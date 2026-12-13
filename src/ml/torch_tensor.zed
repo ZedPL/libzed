@@ -1,0 +1,349 @@
+/// Pure-Zed dense tensor core (`PyTorch`-style `Tensor`, broadcasting, matmul, activations, losses).
+///
+/// Expresses tensor operators as clean, idiomatic Zed loops (`PortCaps = []`) so `zedc`'s compiler passes
+/// handle Perceus buffer reuse, bounds-check elision, and SIMD/tiling lowering.
+
+import src.math.num.{int_to_f64, broadcast_shapes, contiguous_strides, shape_numel};
+
+import src.ml.llama.quant.{all_finite_f64};
+
+/// Fail-closed tensor operation error atom.
+type TorchError = #badShape | #emptyInput | #nonFinite | #badParam;
+
+/// Contiguous or strided dense `f64` tensor with explicit shape and element strides.
+struct Tensor { shape: [int], strides: [int], data: [f64] }
+
+local check_positive_shape(shape: [int]) -> int | TorchError = if shape.len == 0 { #badShape } else {
+  ok = loop {
+    initial i = 0;
+    initial .good = true;
+    while i < shape.len && good;
+    good' = (shape[i] else #outOfBounds -> 0) > 0;
+    i' = i + 1;
+  }.good;
+  if !ok { #badShape } else { shape_numel({ dims: shape }) }
+};
+
+/// Constructs a validated contiguous `Tensor` from `shape` and flat row-major `data`.
+tensor_from_data(shape: [int], data: [f64]) -> Tensor | TorchError = match check_positive_shape(shape) {
+  (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+  n -> if n != data.len { #badShape } else if !all_finite_f64(data) { #nonFinite } else {
+    Tensor(shape:, strides: contiguous_strides({ dims: shape }), data:)
+  },
+};
+
+/// Reshapes `t` to `new_shape` without copying data when total element count matches.
+tensor_reshape(t: Tensor, new_shape: [int]) -> Tensor | TorchError = match check_positive_shape(new_shape) {
+  (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+  n -> if n != t.data.len { #badShape } else {
+    Tensor(shape: new_shape, strides: contiguous_strides({ dims: new_shape }), data: t.data)
+  },
+};
+
+/// Transposes a 2D tensor of shape `[rows, cols]` into a contiguous `[cols, rows]` tensor.
+tensor_transpose_2d(t: Tensor) -> Tensor | TorchError {
+  if t.shape.len != 2 { #badShape } else {
+    rows = t.shape[0] else #outOfBounds -> 0;
+    cols = t.shape[1] else #outOfBounds -> 0;
+    out = loop {
+      initial c = 0;
+      initial .acc: [f64] = [];
+      while c < cols;
+      acc' = loop {
+        initial r = 0;
+        initial .inner = acc;
+        while r < rows;
+        inner' = inner.push(t.data[r * cols + c] else #outOfBounds -> 0.0);
+        r' = r + 1;
+      }.inner;
+      c' = c + 1;
+    }.acc;
+    Tensor(shape: [cols, rows], strides: [rows, 1], data: out)
+  }
+}
+
+/// Slices a tensor along axis 0 over `[start, stop)` with `0 <= start < stop <= shape[0]`.
+tensor_slice_axis0(t: Tensor, start: int, stop: int) -> Tensor | TorchError {
+  if t.shape.len == 0 { #badShape } else {
+    d0 = t.shape[0] else #outOfBounds -> 0;
+    s0 = t.strides[0] else #outOfBounds -> 0;
+    if start < 0 || stop <= start || stop > d0 { #badParam } else {
+      new_shape = loop {
+        initial i = 1;
+        initial .sh: [int] = [stop - start];
+        while i < t.shape.len;
+        sh' = sh.push(t.shape[i] else #outOfBounds -> 1);
+        i' = i + 1;
+      }.sh;
+      lo = start * s0;
+      hi = stop * s0;
+      out = loop {
+        initial i = lo;
+        initial .acc: [f64] = [];
+        while i < hi;
+        acc' = acc.push(t.data[i] else #outOfBounds -> 0.0);
+        i' = i + 1;
+      }.acc;
+      Tensor(shape: new_shape, strides: contiguous_strides({ dims: new_shape }), data: out)
+    }
+  }
+}
+
+local broadcast_flat_index(flat: int, out_shape: [int], t: Tensor) -> int {
+  rank = out_shape.len;
+  pad = rank - t.shape.len;
+  st = loop {
+    initial ax = rank - 1;
+    initial .rem = flat;
+    initial .idx = 0;
+    while ax >= 0;
+    od = out_shape[ax] else #outOfBounds -> 1;
+    coord = if od > 0 { rem mod od } else { 0 };
+    rem' = if od > 0 { rem div od } else { 0 };
+    tax = ax - pad;
+    idx' = if tax >= 0 {
+      td = t.shape[tax] else #outOfBounds -> 1;
+      ts = t.strides[tax] else #outOfBounds -> 0;
+      if td == 1 { idx } else { idx + coord * ts }
+    } else { idx };
+    ax' = ax - 1;
+  };
+  st.idx
+}
+
+local broadcast_binary(a: Tensor, b: Tensor, is_mul: bool) -> Tensor | TorchError = match broadcast_shapes(
+  { dims: a.shape },
+  { dims: b.shape },
+) {
+  #shapeMismatch -> #badShape,
+  out_sh -> {
+    n = shape_numel(out_sh);
+    out = loop {
+      initial i = 0;
+      initial .acc: [f64] = [];
+      while i < n;
+      ia = broadcast_flat_index(i, out_sh.dims, a);
+      ib = broadcast_flat_index(i, out_sh.dims, b);
+      va = a.data[ia] else #outOfBounds -> 0.0;
+      vb = b.data[ib] else #outOfBounds -> 0.0;
+      acc' = acc.push(if is_mul { va * vb } else { va + vb });
+      i' = i + 1;
+    }.acc;
+    Tensor(shape: out_sh.dims, strides: contiguous_strides(out_sh), data: out)
+  },
+};
+
+/// Broadcasted elementwise addition `a + b`.
+tensor_add(a: Tensor, b: Tensor) -> Tensor | TorchError = broadcast_binary(a, b, false);
+
+/// Broadcasted elementwise multiplication `a * b`.
+tensor_mul(a: Tensor, b: Tensor) -> Tensor | TorchError = broadcast_binary(a, b, true);
+
+/// Checked 2D matrix multiplication `a [m, k] @ b [k, n] -> [m, n]`.
+tensor_matmul(a: Tensor, b: Tensor) -> Tensor | TorchError {
+  if a.shape.len != 2 || b.shape.len != 2 { #badShape } else {
+    m = a.shape[0] else #outOfBounds -> 0;
+    k = a.shape[1] else #outOfBounds -> 0;
+    kb = b.shape[0] else #outOfBounds -> 0;
+    n = b.shape[1] else #outOfBounds -> 0;
+    if k != kb || m <= 0 || k <= 0 || n <= 0 { #badShape } else {
+      out = loop {
+        initial r = 0;
+        initial .acc: [f64] = [];
+        while r < m;
+        acc' = loop {
+          initial c = 0;
+          initial .row_acc = acc;
+          while c < n;
+          s = loop {
+            initial j = 0;
+            initial .dot = 0.0;
+            while j < k;
+            av = a.data[r * k + j] else #outOfBounds -> 0.0;
+            bv = b.data[j * n + c] else #outOfBounds -> 0.0;
+            dot' = dot + av * bv;
+            j' = j + 1;
+          }.dot;
+          row_acc' = row_acc.push(s);
+          c' = c + 1;
+        }.row_acc;
+        r' = r + 1;
+      }.acc;
+      Tensor(shape: [m, n], strides: [n, 1], data: out)
+    }
+  }
+}
+
+local map_unary(t: Tensor, f: f64 -> f64) -> Tensor = Tensor(
+  shape: t.shape,
+  strides: t.strides,
+  data: loop {
+    initial i = 0;
+    initial .acc: [f64] = [];
+    while i < t.data.len;
+    acc' = acc.push(f(t.data[i] else #outOfBounds -> 0.0));
+    i' = i + 1;
+  }.acc,
+);
+
+/// Elementwise ReLU activation `max(0.0, x)`.
+tensor_relu(t: Tensor) -> Tensor = map_unary(t, (x: f64) -> if x > 0.0 { x } else { 0.0 });
+
+/// Elementwise SiLU (Swish) activation `x / (1.0 + exp(-x))`.
+tensor_silu(t: Tensor) -> Tensor = map_unary(t, (x: f64) -> x / (1.0 + exp(-x)));
+
+/// Elementwise tanh-approximation GELU activation.
+tensor_gelu(t: Tensor) -> Tensor = map_unary(
+  t,
+  (x: f64) -> {
+    z = 0.7978845608028654 * (x + 0.044715 * x * x * x);
+    th = if z >= 0.0 {
+      e = exp(-2.0 * z);
+      (1.0 - e) / (1.0 + e)
+    } else {
+      e = exp(2.0 * z);
+      (e - 1.0) / (e + 1.0)
+    };
+    0.5 * x * (1.0 + th)
+  },
+);
+
+local softmax_last_impl(t: Tensor, as_log: bool) -> Tensor | TorchError {
+  if t.shape.len == 0 || t.data.len == 0 { #emptyInput } else {
+    width = t.shape[t.shape.len - 1] else #outOfBounds -> 0;
+    if width <= 0 { #badShape } else {
+      rows = t.data.len div width;
+      out = loop {
+        initial r = 0;
+        initial .acc: [f64] = [];
+        while r < rows;
+        base = r * width;
+        mx = loop {
+          initial j = 1;
+          initial .m = t.data[base] else #outOfBounds -> 0.0;
+          while j < width;
+          v = t.data[base + j] else #outOfBounds -> 0.0;
+          m' = if v > m { v } else { m };
+          j' = j + 1;
+        }.m;
+        denom = loop {
+          initial j = 0;
+          initial .s = 0.0;
+          while j < width;
+          s' = s + exp((t.data[base + j] else #outOfBounds -> 0.0) - mx);
+          j' = j + 1;
+        }.s;
+        log_denom = log(denom);
+        acc' = loop {
+          initial j = 0;
+          initial .inner = acc;
+          while j < width;
+          shifted = (t.data[base + j] else #outOfBounds -> 0.0) - mx;
+          inner' = inner.push(if as_log { shifted - log_denom } else { exp(shifted) / denom });
+          j' = j + 1;
+        }.inner;
+        r' = r + 1;
+      }.acc;
+      Tensor(shape: t.shape, strides: t.strides, data: out)
+    }
+  }
+}
+
+/// Numerically stable softmax along the last axis of `t`.
+tensor_softmax_last(t: Tensor) -> Tensor | TorchError = softmax_last_impl(t, false);
+
+/// Numerically stable log-softmax along the last axis of `t`.
+tensor_log_softmax_last(t: Tensor) -> Tensor | TorchError = softmax_last_impl(t, true);
+
+/// Layer normalization across the last axis with affine scale `gamma`, shift `beta`, and `eps > 0`.
+tensor_layer_norm_last(t: Tensor, gamma: [f64], beta: [f64], eps: f64) -> Tensor | TorchError {
+  if t.shape.len == 0 || t.data.len == 0 { #emptyInput } else if eps <= 0.0 { #badParam } else {
+    width = t.shape[t.shape.len - 1] else #outOfBounds -> 0;
+    if width <= 0 || gamma.len != width || beta.len != width { #badShape } else {
+      rows = t.data.len div width;
+      wf = int_to_f64(width);
+      out = loop {
+        initial r = 0;
+        initial .acc: [f64] = [];
+        while r < rows;
+        base = r * width;
+        mean = loop {
+          initial j = 0;
+          initial .s = 0.0;
+          while j < width;
+          s' = s + (t.data[base + j] else #outOfBounds -> 0.0);
+          j' = j + 1;
+        }.s
+          / wf;
+        var = loop {
+          initial j = 0;
+          initial .s = 0.0;
+          while j < width;
+          d = (t.data[base + j] else #outOfBounds -> 0.0) - mean;
+          s' = s + d * d;
+          j' = j + 1;
+        }.s
+          / wf;
+        inv_std = 1.0 / sqrt(var + eps);
+        acc' = loop {
+          initial j = 0;
+          initial .inner = acc;
+          while j < width;
+          norm = ((t.data[base + j] else #outOfBounds -> 0.0) - mean) * inv_std;
+          g = gamma[j] else #outOfBounds -> 1.0;
+          b = beta[j] else #outOfBounds -> 0.0;
+          inner' = inner.push(norm * g + b);
+          j' = j + 1;
+        }.inner;
+        r' = r + 1;
+      }.acc;
+      Tensor(shape: t.shape, strides: t.strides, data: out)
+    }
+  }
+}
+
+/// Mean squared error loss `mean((pred - target)^2)` over matching shapes.
+tensor_mse_loss(pred: Tensor, target: Tensor) -> f64 | TorchError {
+  if pred.shape != target.shape || pred.data.len != target.data.len { #badShape } else if pred.data.len == 0 {
+    #emptyInput
+  } else {
+    ss = loop {
+      initial i = 0;
+      initial .s = 0.0;
+      while i < pred.data.len;
+      d = (pred.data[i] else #outOfBounds -> 0.0) - (target.data[i] else #outOfBounds -> 0.0);
+      s' = s + d * d;
+      i' = i + 1;
+    }.s;
+    ss / int_to_f64(pred.data.len)
+  }
+}
+
+/// Mean cross-entropy loss over 2D `logits [batch, classes]` and integer class `targets [batch]`.
+tensor_cross_entropy_loss(logits: Tensor, targets: [int]) -> f64 | TorchError {
+  if logits.shape.len != 2 { #badShape } else {
+    batch = logits.shape[0] else #outOfBounds -> 0;
+    classes = logits.shape[1] else #outOfBounds -> 0;
+    if batch <= 0 || classes <= 0 || targets.len != batch { #badShape } else {
+      match tensor_log_softmax_last(logits) {
+        (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+        ls -> {
+          st = loop {
+            initial i = 0;
+            initial .total = 0.0;
+            initial .bad = false;
+            while i < batch && !bad;
+            cls = targets[i] else #outOfBounds -> -1;
+            step = if cls < 0 || cls >= classes { (total, true) } else {
+              (total - (ls.data[i * classes + cls] else #outOfBounds -> 0.0), false)
+            };
+            total' = step[0];
+            bad' = step[1];
+            i' = i + 1;
+          };
+          if st.bad { #badParam } else { st.total / int_to_f64(batch) }
+        },
+      }
+    }
+  }
+}

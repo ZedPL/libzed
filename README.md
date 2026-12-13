@@ -6,8 +6,8 @@ prelude (`core`, `math`, `text`, `interval_set`, `algebras`, `linalg`, `codec`,
 
 ## Domain Directory Layout (`src/`)
 
-All `49` top-level standard-library modules (`167` total `.zed` files under
-`src/`, including internal submodules) are organized under 8 domain directories
+All `54` top-level standard-library modules (`173` total `.zed` files under
+`src/`, including internal submodules) are organized under 9 domain directories
 (zero flat `src/*.zed` files). Every pure module carries zero ambient
 capabilities; only capability-safe I/O modules receive explicit least-privilege
 grants in [`zed.manifest`](zed.manifest).
@@ -57,15 +57,23 @@ grants in [`zed.manifest`](zed.manifest).
 - `src/vfs/core.zed`: Unified VFS facade, recursive directory walk, nested archive resolution, and teardown context.
 - `src/vfs/{slice,policy,cache,zip_view,tar_view,rar_view,container,resource}.zed`: Zero-copy slices, materialization & retry/hedge policies, tiered LRU cache, container views, and universal `PerceusResource` lifecycle accounting.
 
+### `src/ml/` — Lightweight Pure-Zed ML (`llama.cpp`, `PyTorch`, `JAX` Idioms)
+- `src/ml/llama_gguf.zed`: Lossless GGUF v3 binary header/KV/tensor-index codec (`magic="GGUF"`, `version=3`, typed KVs, tensor descriptors, power-of-two alignment padding, fail-closed corruption checks).
+- `src/ml/llama.zed` (submodule `src/ml/llama/quant.zed`): Block-quantized `Q4_0`/`Q8_0` pack/dequant/GEMV, RMSNorm, RoPE, SwiGLU, stable softmax, deterministic KV-cache multi-head causal attention, greedy + top-k/temperature sampling, and 1-layer deterministic transformer step.
+- `src/ml/torch_tensor.zed`: Dense `Tensor(shape, strides, data)`, checked reshape/transpose/slice, N-D broadcasted `add`/`mul`, 2D `matmul`, ReLU/SiLU/GELU, last-axis softmax/log-softmax/LayerNorm, MSE, and cross-entropy losses.
+- `src/ml/torch_nn.zed`: Composable `LinearLayer`, `LayerNormLayer`, `Mlp2`, `scaled_dot_product_attention`, analytic reverse-mode VJP (`mlp2_mse_value_and_grad`), and SGD / decoupled AdamW optimizers.
+- `src/ml/jax.zed`: Functional `vmap`, `vmap_batch`, `vmap2`, `scan`, `tree_map`/`tree_map2`/`tree_reduce`, central finite-difference `value_and_grad_fd`/`grad_fd`, native Zed `grad` compatibility, and SI-units-preserving Euler/RK4 ballistic ODE integrators (`m`, `s`, `m/s`, `m/s^2`).
+
 ## Architecture & Verification
 
 - Full 22-crate inventory and complexity contracts: [`docs/bootstrap_manifest.md`](docs/bootstrap_manifest.md)
 - Post-bootstrap push-down extraction plan: [`docs/extract_plan.md`](docs/extract_plan.md)
 - Package manifest & capability grants: [`zed.manifest`](zed.manifest)
 - License: [`LICENSE`](LICENSE)
-- Verification & benchmark suites (`18` entrypoints, `25` total `.zed` files under `tests/` including `*/cases*.zed` submodules):
+- Verification & benchmark suites (`21` entrypoints, `28` total `.zed` files under `tests/` including `*/cases*.zed` submodules):
   - Core, math, text & diagnostics: `tests/ds_math_test.zed`, `tests/text_diag_test.zed`, `tests/all_test.zed`, `tests/bench_drivers.zed`
   - Capability-safe I/O, PMU & EOP workflows: `tests/io_sys_test.zed`, `tests/io_sys_live.zed`, `tests/pmu_test.zed`, `tests/eop_test.zed`, `tests/eop_bench.zed`
   - Push-down algorithms & hardening: `tests/pushdown_test.zed`, `tests/pushdown_bench.zed`, `tests/hardening_test.zed`, `tests/hardening_bench.zed`
   - Compression, archives & VFS: `tests/codec_archive_test.zed`, `tests/codec_archive_bench.zed`, `tests/vfs_test.zed`, `tests/vfs_bench.zed`
   - Two-axis OS & ISA substrate (all 7 `TargetSpec` profiles): `tests/sys_arch_test.zed`
+  - Pure-Zed ML (`llama`, `torch`, `jax` + native `grad`): `tests/ml_test.zed`, `tests/ml_torch_test.zed`, `tests/ml_jax_ad_test.zed`

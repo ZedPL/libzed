@@ -1,0 +1,331 @@
+// Lightweight pure-Zed LLM inference primitives (`libzed::ml::llama`, `PortCaps = []`).
+//
+// RMSNorm, RoPE, SwiGLU, numerically stable softmax, deterministic KV-cache multi-head causal attention,
+// greedy & top-k/temperature sampling, and an end-to-end 1-layer deterministic transformer forward step.
+// Quantized `Q4_0`/`Q8_0` pack/dequant/GEMV live in `src.ml.llama.quant`.
+
+import src.math.num.{int_to_f64};
+
+import src.ml.llama.quant.{all_finite_f64};
+
+/// Fail-closed inference error atom.
+type LlamaError = #badShape | #emptyInput | #nonFinite | #badParam;
+
+/// Deterministic multi-head KV cache storing projected K and V vectors per time step.
+struct KvCache { local _tag: #kvCache = #kvCache, keys: [[f64]], vals: [[f64]], n_heads: int, head_dim: int }
+
+/// Weights for a single deterministic transformer layer (RMSNorm + RoPE MHA + SwiGLU FFN).
+struct TinyLlamaLayer {
+  local _tag: #tinyLlamaLayer = #tinyLlamaLayer,
+  dim: int,
+  hidden_dim: int,
+  n_heads: int,
+  rms_att: [f64],
+  wq: [[f64]],
+  wk: [[f64]],
+  wv: [[f64]],
+  wo: [[f64]],
+  rms_ffn: [f64],
+  w_gate: [[f64]],
+  w_up: [[f64]],
+  w_down: [[f64]],
+  eps: f64,
+  rope_theta: f64,
+}
+
+/// Root Mean Square Layer Normalization: `y_i = (x_i / sqrt(mean(x^2) + eps)) * weight_i`.
+rmsnorm(x: [f64], weight: [f64], eps: f64) -> [f64] | LlamaError = if x.len == 0 || x.len != weight.len {
+  #badShape
+} else if eps <= 0.0 || !all_finite_f64(x) || !all_finite_f64(weight) { #nonFinite } else {
+  ss = loop {
+    initial i = 0;
+    initial .s = 0.0;
+    while i < x.len;
+    v = x[i] else #outOfBounds -> 0.0;
+    s' = s + v * v;
+    i' = i + 1;
+  }.s;
+  inv_rms = 1.0 / sqrt(ss / int_to_f64(x.len) + eps);
+  loop {
+    initial i = 0;
+    initial .out = [];
+    while i < x.len;
+    out' = out.push((x[i] else #outOfBounds -> 0.0) * inv_rms * (weight[i] else #outOfBounds -> 0.0));
+    i' = i + 1;
+  }.out
+};
+
+/// Applies Rotary Position Embeddings (RoPE) pairwise across each head of `x` at token `pos`.
+rope_apply(x: [f64], pos: int, head_dim: int, theta: f64) -> [f64] | LlamaError = if x.len == 0
+  || head_dim <= 0
+  || head_dim mod 2 != 0
+  || x.len mod head_dim != 0
+  || pos < 0
+  || theta <= 0.0 { #badShape } else if !all_finite_f64(x) { #nonFinite } else {
+  n_heads = x.len div head_dim;
+  inv_hd = 1.0 / int_to_f64(head_dim);
+  ln_theta = log(theta);
+  p_f = int_to_f64(pos);
+  loop {
+    initial h = 0;
+    initial .out = [];
+    while h < n_heads;
+    base = h * head_dim;
+    out' = loop {
+      initial i = 0;
+      initial .acc = out;
+      while i < head_dim;
+      angle = p_f * exp(-int_to_f64(i) * inv_hd * ln_theta);
+      c = cos(angle);
+      s = sin(angle);
+      x0 = x[base + i] else #outOfBounds -> 0.0;
+      x1 = x[base + i + 1] else #outOfBounds -> 0.0;
+      acc' = acc.push(x0 * c - x1 * s).push(x0 * s + x1 * c);
+      i' = i + 2;
+    }.acc;
+    h' = h + 1;
+  }.out
+};
+
+/// Elementwise SwiGLU activation: `silu(gate) * up = (gate / (1 + exp(-gate))) * up`.
+swiglu(gate: [f64], up: [f64]) -> [f64] | LlamaError = if gate.len == 0 || gate.len != up.len {
+  #badShape
+} else if !all_finite_f64(gate) || !all_finite_f64(up) { #nonFinite } else {
+  loop {
+    initial i = 0;
+    initial .out = [];
+    while i < gate.len;
+    g = gate[i] else #outOfBounds -> 0.0;
+    u = up[i] else #outOfBounds -> 0.0;
+    out' = out.push(g / (1.0 + exp(-g)) * u);
+    i' = i + 1;
+  }.out
+};
+
+/// Max-shifted numerically stable softmax over `xs`.
+softmax_stable(xs: [f64]) -> [f64] | LlamaError = if xs.len == 0 { #emptyInput } else if !all_finite_f64(xs) {
+  #nonFinite
+} else {
+  mx = loop {
+    initial i = 1;
+    initial .m = xs[0] else #outOfBounds -> 0.0;
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0.0;
+    m' = if v > m { v } else { m };
+    i' = i + 1;
+  }.m;
+  exps = loop {
+    initial i = 0;
+    initial .arr = [];
+    initial .sum = 0.0;
+    while i < xs.len;
+    e = exp((xs[i] else #outOfBounds -> 0.0) - mx);
+    arr' = arr.push(e);
+    sum' = sum + e;
+    i' = i + 1;
+  };
+  inv = 1.0 / exps.sum;
+  loop {
+    initial i = 0;
+    initial .out = [];
+    while i < exps.arr.len;
+    out' = out.push((exps.arr[i] else #outOfBounds -> 0.0) * inv);
+    i' = i + 1;
+  }.out
+};
+
+/// Appends one projected `(k, v)` step to `cache`, checking dimensions `n_heads * head_dim`.
+kv_cache_append(cache: KvCache, k: [f64], v: [f64]) -> KvCache | LlamaError {
+  dim = cache.n_heads * cache.head_dim;
+  if dim <= 0 || k.len != dim || v.len != dim { #badShape } else if !all_finite_f64(k) || !all_finite_f64(v) {
+    #nonFinite
+  } else { cache with { keys = cache.keys.push(k), vals = cache.vals.push(v) } }
+}
+
+/// Deterministic multi-head causal attention step for query `q` over all cached `(K, V)` steps.
+mha_causal_step(q: [f64], cache: KvCache) -> [f64] | LlamaError {
+  dim = cache.n_heads * cache.head_dim;
+  seq_len = cache.keys.len;
+  if dim <= 0 || q.len != dim || seq_len != cache.vals.len { #badShape } else if seq_len == 0 {
+    #emptyInput
+  } else if !all_finite_f64(q) { #nonFinite } else {
+    scale = 1.0 / sqrt(int_to_f64(cache.head_dim));
+    loop {
+      initial h = 0;
+      initial .out = [];
+      while h < cache.n_heads;
+      off = h * cache.head_dim;
+      scores = loop {
+        initial t = 0;
+        initial .sc = [];
+        while t < seq_len;
+        kt: [f64] = cache.keys[t] else #outOfBounds -> [];
+        dot = loop {
+          initial d = 0;
+          initial .s = 0.0;
+          while d < cache.head_dim;
+          s' = s + (q[off + d] else #outOfBounds -> 0.0) * (kt[off + d] else #outOfBounds -> 0.0);
+          d' = d + 1;
+        }.s;
+        sc' = sc.push(dot * scale);
+        t' = t + 1;
+      }.sc;
+      probs: [f64] = match softmax_stable(scores) {
+        (#badShape | #emptyInput | #nonFinite | #badParam) -> [],
+        ps -> ps,
+      };
+      out' = loop {
+        initial d = 0;
+        initial .acc = out;
+        while d < cache.head_dim;
+        val_d = loop {
+          initial t = 0;
+          initial .s = 0.0;
+          while t < seq_len;
+          vt: [f64] = cache.vals[t] else #outOfBounds -> [];
+          s' = s + (probs[t] else #outOfBounds -> 0.0) * (vt[off + d] else #outOfBounds -> 0.0);
+          t' = t + 1;
+        }.s;
+        acc' = acc.push(val_d);
+        d' = d + 1;
+      }.acc;
+      h' = h + 1;
+    }.out
+  }
+}
+
+/// Deterministic greedy argmax sampler (tie-breaking toward lowest token index).
+sample_greedy(logits: [f64]) -> int | LlamaError = if logits.len == 0 { #emptyInput } else if !all_finite_f64(
+  logits,
+) { #nonFinite } else {
+  loop {
+    initial i = 1;
+    initial .best = 0;
+    initial .best_v = logits[0] else #outOfBounds -> 0.0;
+    while i < logits.len;
+    v = logits[i] else #outOfBounds -> 0.0;
+    best' = if v > best_v { i } else { best };
+    best_v' = if v > best_v { v } else { best_v };
+    i' = i + 1;
+  }.best
+};
+
+/// Deterministic top-`k` temperature sampler given uniform draw `u01` in `[0.0, 1.0)`.
+sample_topk_temp(logits: [f64], k: int, temp: f64, u01: f64) -> int | LlamaError = if logits.len == 0 {
+  #emptyInput
+} else if !all_finite_f64(logits) { #nonFinite } else if k <= 0 || temp <= 0.0 || u01 < 0.0 || u01 >= 1.0 {
+  #badParam
+} else {
+  top_k = min(k, logits.len);
+  picked = loop {
+    initial step = 0;
+    initial .idxs = [];
+    initial .vals = [];
+    while step < top_k;
+    best = loop {
+      initial i = 0;
+      initial .bi = -1;
+      initial .bv = -1.0e308;
+      while i < logits.len;
+      used = loop {
+        initial j = 0;
+        initial .seen = false;
+        while j < idxs.len && !seen;
+        seen' = (idxs[j] else #outOfBounds -> -1) == i;
+        j' = j + 1;
+      }.seen;
+      v = logits[i] else #outOfBounds -> 0.0;
+      take = !used && (bi < 0 || v > bv);
+      bi' = if take { i } else { bi };
+      bv' = if take { v } else { bv };
+      i' = i + 1;
+    };
+    idxs' = idxs.push(best.bi);
+    vals' = vals.push(best.bv / temp);
+    step' = step + 1;
+  };
+  probs: [f64] = match softmax_stable(picked.vals) {
+    (#badShape | #emptyInput | #nonFinite | #badParam) -> [],
+    ps -> ps,
+  };
+  loop {
+    initial i = 0;
+    initial .cdf = 0.0;
+    initial .chosen = picked.idxs[0] else #outOfBounds -> 0;
+    initial .done = false;
+    while i < probs.len && !done;
+    cdf' = cdf + (probs[i] else #outOfBounds -> 0.0);
+    hit = u01 < cdf' || i + 1 == probs.len;
+    chosen' = if hit { picked.idxs[i] else #outOfBounds -> chosen } else { chosen };
+    done' = hit;
+    i' = i + 1;
+  }.chosen
+};
+
+/// Dense matrix-vector product `y = W * x` for `TinyLlamaLayer` projections.
+local dense_matvec(w: [[f64]], x: [f64]) -> [f64] = loop {
+  initial r = 0;
+  initial .out = [];
+  while r < w.len;
+  row: [f64] = w[r] else #outOfBounds -> [];
+  dot = loop {
+    initial c = 0;
+    initial .s = 0.0;
+    while c < x.len;
+    s' = s + (row[c] else #outOfBounds -> 0.0) * (x[c] else #outOfBounds -> 0.0);
+    c' = c + 1;
+  }.s;
+  out' = out.push(dot);
+  r' = r + 1;
+}.out;
+
+/// Elementwise vector residual addition `a + b`.
+local vec_add(a: [f64], b: [f64]) -> [f64] = loop {
+  initial i = 0;
+  initial .out = [];
+  while i < a.len;
+  out' = out.push((a[i] else #outOfBounds -> 0.0) + (b[i] else #outOfBounds -> 0.0));
+  i' = i + 1;
+}.out;
+
+/// Executes one complete deterministic 1-layer transformer forward step with KV cache update.
+llama_layer_step(layer: TinyLlamaLayer, x: [f64], pos: int, cache: KvCache) -> ([f64], KvCache) | LlamaError {
+  head_dim = if layer.n_heads > 0 { layer.dim div layer.n_heads else #divByZero -> 0 } else { 0 };
+  if layer.dim <= 0
+    || layer.n_heads <= 0
+    || head_dim * layer.n_heads != layer.dim
+    || x.len != layer.dim
+    || layer.wq.len != layer.dim
+    || layer.wk.len != layer.dim
+    || layer.wv.len != layer.dim
+    || layer.wo.len != layer.dim
+    || layer.w_gate.len != layer.hidden_dim
+    || layer.w_up.len != layer.hidden_dim
+    || layer.w_down.len != layer.dim { #badShape } else {
+    match rmsnorm(x, layer.rms_att, layer.eps) {
+      (#badShape | #emptyInput | #nonFinite | #badParam) -> #nonFinite,
+      xn -> match rope_apply(dense_matvec(layer.wq, xn), pos, head_dim, layer.rope_theta) {
+        (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+        qr -> match rope_apply(dense_matvec(layer.wk, xn), pos, head_dim, layer.rope_theta) {
+          (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+          kr -> match kv_cache_append(cache, kr, dense_matvec(layer.wv, xn)) {
+            (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+            next_cache -> match mha_causal_step(qr, next_cache) {
+              (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+              att -> {
+                h1 = vec_add(x, dense_matvec(layer.wo, att));
+                match rmsnorm(h1, layer.rms_ffn, layer.eps) {
+                  (#badShape | #emptyInput | #nonFinite | #badParam) -> #nonFinite,
+                  hn -> match swiglu(dense_matvec(layer.w_gate, hn), dense_matvec(layer.w_up, hn)) {
+                    (#badShape | #emptyInput | #nonFinite | #badParam) -> #nonFinite,
+                    ff -> (vec_add(h1, dense_matvec(layer.w_down, ff)), next_cache),
+                  },
+                }
+              },
+            },
+          },
+        },
+      },
+    }
+  }
+}

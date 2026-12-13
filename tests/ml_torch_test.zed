@@ -1,0 +1,266 @@
+/// Pure-Zed verification suite for `src.ml.{torch_tensor, torch_nn}` (Tensor ops, SDPA, VJP parity,
+/// SGD/AdamW).
+
+import src.math.num.{f64_approx_eq};
+
+import src.ml.jax.{grad_fd};
+
+import src.ml.torch_tensor.{
+  Tensor,
+  tensor_add,
+  tensor_cross_entropy_loss,
+  tensor_from_data,
+  tensor_gelu,
+  tensor_layer_norm_last,
+  tensor_log_softmax_last,
+  tensor_matmul,
+  tensor_mse_loss,
+  tensor_mul,
+  tensor_relu,
+  tensor_reshape,
+  tensor_silu,
+  tensor_slice_axis0,
+  tensor_softmax_last,
+  tensor_transpose_2d,
+};
+
+import src.ml.torch_nn.{
+  LayerNormLayer,
+  LinearLayer,
+  Mlp2,
+  layernorm_forward,
+  mlp2_adamw_init,
+  mlp2_adamw_step,
+  mlp2_forward,
+  mlp2_mse_value_and_grad,
+  mlp2_sgd_step,
+  scaled_dot_product_attention,
+};
+
+/// Checks elementwise `f64` approximate equality between `a` and `b` within `tol`.
+local vec_approx_eq(a: [f64], b: [f64], tol: f64) -> bool {
+  if a.len != b.len { false } else {
+    loop {
+      initial i = 0;
+      initial .ok = true;
+      while i < a.len && ok;
+      av = a[i] else #outOfBounds -> 0.0;
+      bv = b[i] else #outOfBounds -> 0.0;
+      ok' = f64_approx_eq(av, bv, tol);
+      i' = i + 1;
+    }.ok
+  }
+}
+
+/// Verifies `Tensor` creation, reshape, transpose, slice, N-D broadcast add/mul, and 2D matmul.
+test_torch_tensor_ops_and_broadcast() -> bool {
+  match tensor_from_data([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]) {
+    (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+    a -> match tensor_from_data([1, 3], [10.0, 20.0, 30.0]) {
+      (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+      bias -> match tensor_add(a, bias) {
+        (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+        added -> match tensor_transpose_2d(a) {
+          (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+          at -> match tensor_matmul(a, at) {
+            (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+            mm -> match tensor_slice_axis0(a, 1, 2) {
+              (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+              sl -> match tensor_reshape(a, [3, 2]) {
+                (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+                rs -> match tensor_mul(sl, bias) {
+                  (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+                  prod -> vec_approx_eq(added.data, [11.0, 22.0, 33.0, 14.0, 25.0, 36.0], 1.0e-12)
+                    && mm.shape == [2, 2]
+                    && vec_approx_eq(mm.data, [14.0, 32.0, 32.0, 77.0], 1.0e-12)
+                    && sl.shape == [1, 3]
+                    && vec_approx_eq(prod.data, [40.0, 100.0, 180.0], 1.0e-12)
+                    && rs.shape == [3, 2],
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Verifies activations (ReLU/SiLU/GELU), softmax/log_softmax, LayerNorm, MSE, and cross-entropy.
+test_torch_activations_layernorm_losses() -> bool {
+  match tensor_from_data([2, 3], [-1.0, 0.0, 2.0, 1.0, 2.0, 3.0]) {
+    (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+    t -> {
+      r = tensor_relu(t);
+      s = tensor_silu(t);
+      g = tensor_gelu(t);
+      act_ok = vec_approx_eq(r.data, [0.0, 0.0, 2.0, 1.0, 2.0, 3.0], 1.0e-12)
+        && f64_approx_eq(s.data[1] else #outOfBounds -> 1.0, 0.0, 1.0e-12)
+        && f64_approx_eq(g.data[1] else #outOfBounds -> 1.0, 0.0, 1.0e-12);
+      sm_ok = match tensor_softmax_last(t) {
+        (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+        sm -> match tensor_log_softmax_last(t) {
+          (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+          lsm -> f64_approx_eq(
+            exp(lsm.data[2] else #outOfBounds -> 0.0),
+            sm.data[2] else #outOfBounds -> -1.0,
+            1.0e-12,
+          ),
+        },
+      };
+      ln_ok = match tensor_layer_norm_last(t, [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], 1.0e-9) {
+        (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+        ln -> {
+          mean0 = ((ln.data[0] else #outOfBounds -> 0.0)
+            + (ln.data[1] else #outOfBounds -> 0.0)
+            + (ln.data[2] else #outOfBounds -> 0.0))
+            / 3.0;
+          f64_approx_eq(mean0, 0.0, 1.0e-9)
+        },
+      };
+      mse_val = tensor_mse_loss(t, r) else (#badShape | #emptyInput | #nonFinite | #badParam) -> -1.0;
+      ce_val = tensor_cross_entropy_loss(t, [2, 2])
+        else (#badShape | #emptyInput | #nonFinite | #badParam) -> -1.0;
+      act_ok && sm_ok && ln_ok && f64_approx_eq(mse_val, 1.0 / 6.0, 1.0e-12) && ce_val > 0.0 && ce_val < 1.0
+    },
+  }
+}
+
+/// Verifies fail-closed `torch_tensor` negative controls (shape mismatch, NaN, out-of-range target).
+test_torch_negative_controls() -> bool {
+  nan_val = 0.0 / 0.0;
+  bad_sz = tensor_from_data([2, 2], [1.0, 2.0, 3.0]) is #badShape;
+  bad_nan = tensor_from_data([2], [1.0, nan_val]) is #nonFinite;
+  match tensor_from_data([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]) {
+    (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+    a -> match tensor_from_data([2, 2], [1.0, 0.0, 0.0, 1.0]) {
+      (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+      b -> {
+        bad_mm = tensor_matmul(a, b) is #badShape;
+        bad_add = tensor_add(a, b) is #badShape;
+        bad_sl = tensor_slice_axis0(a, 1, 1) is #badParam;
+        bad_ce = tensor_cross_entropy_loss(a, [0, 5]) is #badParam;
+        bad_sz && bad_nan && bad_mm && bad_add && bad_sl && bad_ce
+      },
+    },
+  }
+}
+
+/// Builds a tiny deterministic 2->3->2 ReLU MLP for VJP and training tests.
+local make_tiny_mlp2(w1: [f64], b1: [f64], w2: [f64], b2: [f64]) -> Mlp2 = Mlp2(
+  fc1: LinearLayer(weight: Tensor(shape: [3, 2], strides: [2, 1], data: w1), bias: b1),
+  fc2: LinearLayer(weight: Tensor(shape: [2, 3], strides: [3, 1], data: w2), bias: b2),
+);
+
+/// Verifies `LinearLayer`, `LayerNormLayer`, `Mlp2`, and causal vs non-causal SDPA.
+test_torch_nn_layers_and_sdpa() -> bool {
+  q = Tensor(shape: [2, 2], strides: [2, 1], data: [1.0, 0.0, 0.0, 1.0]);
+  k = Tensor(shape: [2, 2], strides: [2, 1], data: [1.0, 0.0, 0.0, 1.0]);
+  v = Tensor(shape: [2, 2], strides: [2, 1], data: [10.0, 20.0, 30.0, 40.0]);
+  sdpa_ok = match scaled_dot_product_attention(q, k, v, true) {
+    (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+    out -> f64_approx_eq(out.data[0] else #outOfBounds -> 0.0, 10.0, 1.0e-9)
+      && f64_approx_eq(out.data[1] else #outOfBounds -> 0.0, 20.0, 1.0e-9),
+  };
+  ln = LayerNormLayer(gamma: [1.0, 1.0], beta: [0.5, -0.5], eps: 1.0e-6);
+  ln_ok = match layernorm_forward(ln, v) {
+    (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+    y -> y.shape == [2, 2],
+  };
+  net = make_tiny_mlp2(
+    [0.5, -0.3, 0.2, 0.8, -0.4, 0.6],
+    [0.1, 0.2, 0.3],
+    [0.4, -0.5, 0.7, -0.2, 0.3, 0.5],
+    [0.05, -0.05],
+  );
+  fwd_ok = match mlp2_forward(net, q) {
+    (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+    y -> y.shape == [2, 2],
+  };
+  sdpa_ok && ln_ok && fwd_ok
+}
+
+/// Verifies analytic reverse-mode VJP (`mlp2_mse_value_and_grad`) matches finite differences to `< 1e-6`.
+test_torch_mlp2_vjp_finite_diff_parity() -> bool {
+  w1 = [0.6, 0.4, -0.2, 0.9, 0.5, 0.3];
+  b1 = [0.5, 0.4, 0.6];
+  w2 = [0.4, -0.5, 0.7, -0.2, 0.3, 0.5];
+  b2 = [0.1, -0.1];
+  x = Tensor(shape: [2, 2], strides: [2, 1], data: [1.0, 0.5, 0.3, 1.2]);
+  target = Tensor(shape: [2, 2], strides: [2, 1], data: [0.8, -0.2, 0.4, 0.9]);
+  net = make_tiny_mlp2(w1, b1, w2, b2);
+  eps = 1.0e-6;
+  match mlp2_mse_value_and_grad(net, x, target) {
+    (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+    vg -> {
+      g = vg[1];
+      loss_for = (nw1: [f64], nb1: [f64], nw2: [f64], nb2: [f64]) -> {
+        m = make_tiny_mlp2(nw1, nb1, nw2, nb2);
+        match mlp2_forward(m, x) {
+          (#badShape | #emptyInput | #nonFinite | #badParam) -> 0.0,
+          pred -> tensor_mse_loss(pred, target)
+            else (#badShape | #emptyInput | #nonFinite | #badParam) -> 0.0,
+        }
+      };
+      fd_w1 = grad_fd((p: [f64]) -> loss_for(p, b1, w2, b2), w1, eps) else (#badParam | #emptyInput) -> [];
+      fd_b1 = grad_fd((p: [f64]) -> loss_for(w1, p, w2, b2), b1, eps) else (#badParam | #emptyInput) -> [];
+      fd_w2 = grad_fd((p: [f64]) -> loss_for(w1, b1, p, b2), w2, eps) else (#badParam | #emptyInput) -> [];
+      fd_b2 = grad_fd((p: [f64]) -> loss_for(w1, b1, w2, p), b2, eps) else (#badParam | #emptyInput) -> [];
+      vec_approx_eq(g.d_w1, fd_w1, 1.0e-6)
+        && vec_approx_eq(g.d_b1, fd_b1, 1.0e-6)
+        && vec_approx_eq(g.d_w2, fd_w2, 1.0e-6)
+        && vec_approx_eq(g.d_b2, fd_b2, 1.0e-6)
+    },
+  }
+}
+
+/// Verifies deterministic SGD and AdamW training loops strictly decrease MLP MSE loss.
+test_torch_mlp2_training_sgd_and_adamw() -> bool {
+  net0 = make_tiny_mlp2(
+    [0.6, 0.4, -0.2, 0.9, 0.5, 0.3],
+    [0.5, 0.4, 0.6],
+    [0.4, -0.5, 0.7, -0.2, 0.3, 0.5],
+    [0.1, -0.1],
+  );
+  x = Tensor(shape: [2, 2], strides: [2, 1], data: [1.0, 0.5, 0.3, 1.2]);
+  target = Tensor(shape: [2, 2], strides: [2, 1], data: [0.8, -0.2, 0.4, 0.9]);
+  loss0 = match mlp2_mse_value_and_grad(net0, x, target) {
+    (#badShape | #emptyInput | #nonFinite | #badParam) -> -1.0,
+    vg -> vg[0],
+  };
+  sgd_st = loop {
+    initial step = 0;
+    initial .m = net0;
+    initial .cur_loss = loss0;
+    while step < 8;
+    nxt = match mlp2_mse_value_and_grad(m, x, target) {
+      (#badShape | #emptyInput | #nonFinite | #badParam) -> (m, cur_loss),
+      vg -> match mlp2_sgd_step(m, vg[1], 0.1, 0.0) {
+        (#badShape | #emptyInput | #nonFinite | #badParam) -> (m, cur_loss),
+        m2 -> (m2, vg[0]),
+      },
+    };
+    m' = nxt[0];
+    cur_loss' = nxt[1];
+    step' = step + 1;
+  };
+  adam_st = loop {
+    initial step = 0;
+    initial .m = net0;
+    initial .opt = mlp2_adamw_init(net0);
+    initial .cur_loss = loss0;
+    while step < 8;
+    nxt = match mlp2_mse_value_and_grad(m, x, target) {
+      (#badShape | #emptyInput | #nonFinite | #badParam) -> (m, opt, cur_loss),
+      vg -> match mlp2_adamw_step(m, vg[1], opt, 0.08, 0.001) {
+        (#badShape | #emptyInput | #nonFinite | #badParam) -> (m, opt, cur_loss),
+        upd -> (upd[0], upd[1], vg[0]),
+      },
+    };
+    m' = nxt[0];
+    opt' = nxt[1];
+    cur_loss' = nxt[2];
+    step' = step + 1;
+  };
+  loss0 > 0.1 && sgd_st.cur_loss < loss0 * 0.5 && adam_st.cur_loss < loss0 * 0.5
+}

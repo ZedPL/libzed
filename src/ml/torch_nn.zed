@@ -1,0 +1,354 @@
+/// Pure-Zed neural network layers, reverse-mode VJP, and optimizers (`Linear`, `LayerNorm`, `Mlp2`,
+/// `ScaledDotProductAttention`, SGD, AdamW).
+///
+/// Designed for `PortCaps = []` pure execution: analytic VJP rules compose cleanly with `zedc`'s built-in
+/// reverse-mode `grad` and Perceus `rc == 1` in-place buffer reuse.
+
+import src.math.num.{int_to_f64};
+
+import src.ml.torch_tensor.{
+  TorchError,
+  Tensor,
+  tensor_from_data,
+  tensor_transpose_2d,
+  tensor_add,
+  tensor_matmul,
+  tensor_relu,
+  tensor_softmax_last,
+  tensor_layer_norm_last,
+};
+
+/// Dense linear layer `y = x @ weight^T + bias` (`weight` is `[out_features, in_features]`).
+struct LinearLayer { weight: Tensor, bias: [f64] }
+
+/// Affine layer normalization module over the last dimension.
+struct LayerNormLayer { gamma: [f64], beta: [f64], eps: f64 }
+
+/// Two-layer ReLU MLP: `x -> fc1 -> relu -> fc2`.
+struct Mlp2 { fc1: LinearLayer, fc2: LinearLayer }
+
+/// Parameter gradients for `Mlp2` matching flat row-major weight/bias layouts.
+struct Mlp2Grads { d_w1: [f64], d_b1: [f64], d_w2: [f64], d_b2: [f64] }
+
+/// Per-parameter first/second moment state for decoupled AdamW.
+struct AdamWState { m: [f64], v: [f64], step: int }
+
+/// Combined AdamW optimizer state for all 4 parameter arrays of `Mlp2`.
+struct Mlp2AdamW { w1: AdamWState, b1: AdamWState, w2: AdamWState, b2: AdamWState }
+
+/// Forward pass of a dense linear layer: `x [batch, in] -> [batch, out]`.
+linear_forward(layer: LinearLayer, x: Tensor) -> Tensor | TorchError {
+  if layer.weight.shape.len != 2 || x.shape.len != 2 { #badShape } else {
+    out_f = layer.weight.shape[0] else #outOfBounds -> 0;
+    if layer.bias.len != out_f { #badShape } else {
+      match tensor_transpose_2d(layer.weight) {
+        (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+        wt -> match tensor_matmul(x, wt) {
+          (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+          mm -> match tensor_from_data([1, out_f], layer.bias) {
+            (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+            bt -> tensor_add(mm, bt),
+          },
+        },
+      }
+    }
+  }
+}
+
+/// Forward pass of `LayerNormLayer` over the last axis of `x`.
+layernorm_forward(layer: LayerNormLayer, x: Tensor) -> Tensor | TorchError = if layer.gamma.len
+  != layer.beta.len { #badShape } else if layer.eps <= 0.0 { #badParam } else {
+  tensor_layer_norm_last(x, layer.gamma, layer.beta, layer.eps)
+};
+
+/// Forward pass of a 2-layer ReLU MLP `x -> fc1 -> relu -> fc2`.
+mlp2_forward(net: Mlp2, x: Tensor) -> Tensor | TorchError = match linear_forward(net.fc1, x) {
+  (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+  h1 -> linear_forward(net.fc2, tensor_relu(h1)),
+};
+
+/// Scaled dot-product attention `softmax(q @ k^T / sqrt(d) + mask) @ v` for 2D `[seq, d]` tensors.
+scaled_dot_product_attention(q: Tensor, k: Tensor, v: Tensor, causal: bool) -> Tensor | TorchError {
+  if q.shape.len != 2 || k.shape.len != 2 || v.shape.len != 2 { #badShape } else {
+    sq = q.shape[0] else #outOfBounds -> 0;
+    dq = q.shape[1] else #outOfBounds -> 0;
+    sk = k.shape[0] else #outOfBounds -> 0;
+    if dq != (k.shape[1] else #outOfBounds -> 0)
+      || sk != (v.shape[0] else #outOfBounds -> 0)
+      || dq <= 0
+      || sq <= 0
+      || sk <= 0 { #badShape } else {
+      match tensor_transpose_2d(k) {
+        (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+        kt -> match tensor_matmul(q, kt) {
+          (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+          raw -> {
+            scaled = loop {
+              initial r = 0;
+              initial .acc: [f64] = [];
+              while r < sq;
+              acc' = loop {
+                initial c = 0;
+                initial .inner = acc;
+                while c < sk;
+                val = if causal && c > r { -1.0e30 } else {
+                  (raw.data[r * sk + c] else #outOfBounds -> 0.0) / sqrt(int_to_f64(dq))
+                };
+                inner' = inner.push(val);
+                c' = c + 1;
+              }.inner;
+              r' = r + 1;
+            }.acc;
+            match tensor_softmax_last(Tensor(shape: [sq, sk], strides: [sk, 1], data: scaled)) {
+              (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+              probs -> tensor_matmul(probs, v),
+            }
+          },
+        },
+      }
+    }
+  }
+}
+
+local linear_vjp_params(dy: [f64], x: [f64], batch: int, in_f: int, out_f: int) -> ([f64], [f64]) {
+  dw = loop {
+    initial o = 0;
+    initial .acc: [f64] = [];
+    while o < out_f;
+    acc' = loop {
+      initial j = 0;
+      initial .inner = acc;
+      while j < in_f;
+      s = loop {
+        initial b = 0;
+        initial .dot = 0.0;
+        while b < batch;
+        dot' = dot
+          + (dy[b * out_f + o] else #outOfBounds -> 0.0) * (x[b * in_f + j] else #outOfBounds -> 0.0);
+        b' = b + 1;
+      }.dot;
+      inner' = inner.push(s);
+      j' = j + 1;
+    }.inner;
+    o' = o + 1;
+  }.acc;
+  db = loop {
+    initial o = 0;
+    initial .acc: [f64] = [];
+    while o < out_f;
+    s = loop {
+      initial b = 0;
+      initial .sum = 0.0;
+      while b < batch;
+      sum' = sum + (dy[b * out_f + o] else #outOfBounds -> 0.0);
+      b' = b + 1;
+    }.sum;
+    acc' = acc.push(s);
+    o' = o + 1;
+  }.acc;
+  (dw, db)
+}
+
+/// Analytic reverse-mode VJP returning `(mse_loss, Mlp2Grads)` for `MSE(mlp2_forward(net, x), target)`.
+mlp2_mse_value_and_grad(net: Mlp2, x: Tensor, target: Tensor) -> (f64, Mlp2Grads) | TorchError {
+  if x.shape.len != 2 || target.shape.len != 2 { #badShape } else {
+    batch = x.shape[0] else #outOfBounds -> 0;
+    in_f = x.shape[1] else #outOfBounds -> 0;
+    hid_f = net.fc1.weight.shape[0] else #outOfBounds -> 0;
+    out_f = net.fc2.weight.shape[0] else #outOfBounds -> 0;
+    match linear_forward(net.fc1, x) {
+      (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+      z1 -> {
+        a1 = tensor_relu(z1);
+        match linear_forward(net.fc2, a1) {
+          (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+          y -> if y.shape != target.shape { #badShape } else {
+            n_tot = int_to_f64(y.data.len);
+            fwd = loop {
+              initial i = 0;
+              initial .ss = 0.0;
+              initial .dy: [f64] = [];
+              while i < y.data.len;
+              diff = (y.data[i] else #outOfBounds -> 0.0) - (target.data[i] else #outOfBounds -> 0.0);
+              ss' = ss + diff * diff;
+              dy' = dy.push(2.0 * diff / n_tot);
+              i' = i + 1;
+            };
+            g2 = linear_vjp_params(fwd.dy, a1.data, batch, hid_f, out_f);
+            dz1 = loop {
+              initial b = 0;
+              initial .acc: [f64] = [];
+              while b < batch;
+              acc' = loop {
+                initial h = 0;
+                initial .inner = acc;
+                while h < hid_f;
+                zv = z1.data[b * hid_f + h] else #outOfBounds -> 0.0;
+                grad_h = if zv > 0.0 {
+                  loop {
+                    initial o = 0;
+                    initial .s = 0.0;
+                    while o < out_f;
+                    s' = s
+                      + (fwd.dy[b * out_f + o] else #outOfBounds -> 0.0)
+                        * (net.fc2.weight.data[o * hid_f + h] else #outOfBounds -> 0.0);
+                    o' = o + 1;
+                  }.s
+                } else { 0.0 };
+                inner' = inner.push(grad_h);
+                h' = h + 1;
+              }.inner;
+              b' = b + 1;
+            }.acc;
+            g1 = linear_vjp_params(dz1, x.data, batch, in_f, hid_f);
+            (fwd.ss / n_tot, Mlp2Grads(d_w1: g1[0], d_b1: g1[1], d_w2: g2[0], d_b2: g2[1]))
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Applies one SGD step with decoupled weight decay: `p' = p * (1 - lr * wd) - lr * g`.
+sgd_step_vec(params: [f64], grads: [f64], lr: f64, weight_decay: f64) -> [f64] | TorchError {
+  if params.len != grads.len { #badShape } else if lr <= 0.0 || weight_decay < 0.0 { #badParam } else {
+    loop {
+      initial i = 0;
+      initial .acc: [f64] = [];
+      while i < params.len;
+      p = params[i] else #outOfBounds -> 0.0;
+      g = grads[i] else #outOfBounds -> 0.0;
+      acc' = acc.push(p * (1.0 - lr * weight_decay) - lr * g);
+      i' = i + 1;
+    }.acc
+  }
+}
+
+/// Applies one SGD update to all weights and biases of `net`.
+mlp2_sgd_step(net: Mlp2, grads: Mlp2Grads, lr: f64, weight_decay: f64) -> Mlp2 | TorchError {
+  match sgd_step_vec(net.fc1.weight.data, grads.d_w1, lr, weight_decay) {
+    (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+    w1 -> match sgd_step_vec(net.fc1.bias, grads.d_b1, lr, 0.0) {
+      (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+      b1 -> match sgd_step_vec(net.fc2.weight.data, grads.d_w2, lr, weight_decay) {
+        (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+        w2 -> match sgd_step_vec(net.fc2.bias, grads.d_b2, lr, 0.0) {
+          (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+          b2 -> Mlp2(
+            fc1: LinearLayer(weight: net.fc1.weight with { data = w1 }, bias: b1),
+            fc2: LinearLayer(weight: net.fc2.weight with { data = w2 }, bias: b2),
+          ),
+        },
+      },
+    },
+  }
+}
+
+local zero_state_unchecked(n: int) -> AdamWState {
+  zs = loop {
+    initial i = 0;
+    initial .acc: [f64] = [];
+    while i < n;
+    acc' = acc.push(0.0);
+    i' = i + 1;
+  }.acc;
+  AdamWState(m: zs, v: zs, step: 0)
+}
+
+/// Creates a zero-initialized `AdamWState` of length `n` at step 0.
+adamw_state_zeros(n: int) -> AdamWState | TorchError = if n < 0 { #badParam } else {
+  zero_state_unchecked(n)
+};
+
+local pow_f64_int(base: f64, n: int) -> f64 = loop {
+  initial i = 0;
+  initial .acc = 1.0;
+  while i < n;
+  acc' = acc * base;
+  i' = i + 1;
+}.acc;
+
+/// Applies one bias-corrected decoupled AdamW step to `params` and returns `(new_params, new_state)`.
+adamw_step_vec(
+  params: [f64],
+  grads: [f64],
+  state: AdamWState,
+  lr: f64,
+  beta1: f64,
+  beta2: f64,
+  eps: f64,
+  weight_decay: f64,
+) -> ([f64], AdamWState) | TorchError {
+  if params.len != grads.len || state.m.len != params.len || state.v.len != params.len {
+    #badShape
+  } else if lr <= 0.0
+    || beta1 <= 0.0
+    || beta1 >= 1.0
+    || beta2 <= 0.0
+    || beta2 >= 1.0
+    || eps <= 0.0
+    || weight_decay < 0.0 { #badParam } else {
+    t = state.step + 1;
+    bc1 = 1.0 - pow_f64_int(beta1, t);
+    bc2 = 1.0 - pow_f64_int(beta2, t);
+    res = loop {
+      initial i = 0;
+      initial .ps: [f64] = [];
+      initial .ms: [f64] = [];
+      initial .vs: [f64] = [];
+      while i < params.len;
+      g = grads[i] else #outOfBounds -> 0.0;
+      mi = beta1 * (state.m[i] else #outOfBounds -> 0.0) + (1.0 - beta1) * g;
+      vi = beta2 * (state.v[i] else #outOfBounds -> 0.0) + (1.0 - beta2) * g * g;
+      ps' = ps.push(
+        (params[i] else #outOfBounds -> 0.0) * (1.0 - lr * weight_decay)
+          - lr * (mi / bc1) / (sqrt(vi / bc2) + eps),
+      );
+      ms' = ms.push(mi);
+      vs' = vs.push(vi);
+      i' = i + 1;
+    };
+    (res.ps, AdamWState(m: res.ms, v: res.vs, step: t))
+  }
+}
+
+/// Initializes zero AdamW optimizer state matching all 4 parameter arrays of `net`.
+mlp2_adamw_init(net: Mlp2) -> Mlp2AdamW = Mlp2AdamW(
+  w1: zero_state_unchecked(net.fc1.weight.data.len),
+  b1: zero_state_unchecked(net.fc1.bias.len),
+  w2: zero_state_unchecked(net.fc2.weight.data.len),
+  b2: zero_state_unchecked(net.fc2.bias.len),
+);
+
+/// Applies one AdamW update (`beta1 = 0.9`, `beta2 = 0.999`, `eps = 1e-8`) to `net` and `opt`.
+mlp2_adamw_step(net: Mlp2, grads: Mlp2Grads, opt: Mlp2AdamW, lr: f64, weight_decay: f64) -> (Mlp2, Mlp2AdamW)
+  | TorchError {
+  match adamw_step_vec(net.fc1.weight.data, grads.d_w1, opt.w1, lr, 0.9, 0.999, 1.0e-8, weight_decay) {
+    (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+    w1 -> match adamw_step_vec(net.fc1.bias, grads.d_b1, opt.b1, lr, 0.9, 0.999, 1.0e-8, 0.0) {
+      (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+      b1 -> match adamw_step_vec(
+        net.fc2.weight.data,
+        grads.d_w2,
+        opt.w2,
+        lr,
+        0.9,
+        0.999,
+        1.0e-8,
+        weight_decay,
+      ) {
+        (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+        w2 -> match adamw_step_vec(net.fc2.bias, grads.d_b2, opt.b2, lr, 0.9, 0.999, 1.0e-8, 0.0) {
+          (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+          b2 -> (
+            Mlp2(
+              fc1: LinearLayer(weight: net.fc1.weight with { data = w1[0] }, bias: b1[0]),
+              fc2: LinearLayer(weight: net.fc2.weight with { data = w2[0] }, bias: b2[0]),
+            ),
+            Mlp2AdamW(w1: w1[1], b1: b1[1], w2: w2[1], b2: b2[1]),
+          ),
+        },
+      },
+    },
+  }
+}

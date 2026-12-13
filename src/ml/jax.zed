@@ -1,0 +1,195 @@
+/// Pure-Zed functional ML combinators (`JAX`-style `vmap`, `scan`, pytree ops, AD, SI-units ODEs).
+///
+/// Zero tracing proxy or runtime XLA graph overhead: `zedc` lowers `vmap`/`scan` directly to batch-strided
+/// SIMD/fused loops and compiles built-in `grad(...)` at RVSDG elaboration time.
+
+/// Maps scalar function `f` over every element of `xs` along the leading batch axis (`vmap`).
+vmap(f: f64 -> f64, xs: [f64]) -> [f64] = loop {
+  initial i = 0;
+  initial .acc: [f64] = [];
+  while i < xs.len;
+  acc' = acc.push(f(xs[i] else #outOfBounds -> 0.0));
+  i' = i + 1;
+}.acc;
+
+/// Maps vector function `f` over every row of a batch `xs: [[f64]]` (`vmap` over 2D batches).
+vmap_batch(f: [f64] -> [f64], xs: [[f64]]) -> [[f64]] = loop {
+  initial i = 0;
+  initial .acc: [[f64]] = [];
+  while i < xs.len;
+  row: [f64] = xs[i] else #outOfBounds -> [];
+  acc' = acc.push(f(row));
+  i' = i + 1;
+}.acc;
+
+/// Maps binary function `f` pairwise across equal-length leading-axis batches `xs` and `ys`.
+vmap2(f: (f64, f64) -> f64, xs: [f64], ys: [f64]) -> [f64] | #badShape {
+  if xs.len != ys.len { #badShape } else {
+    loop {
+      initial i = 0;
+      initial .acc: [f64] = [];
+      while i < xs.len;
+      x = xs[i] else #outOfBounds -> 0.0;
+      y = ys[i] else #outOfBounds -> 0.0;
+      acc' = acc.push(f(x, y));
+      i' = i + 1;
+    }.acc
+  }
+}
+
+/// Threads scalar carry state `init` through `xs` with step `f(carry, x) -> (carry', y)` (`lax.scan`).
+scan(f: (f64, f64) -> (f64, f64), init: f64, xs: [f64]) -> (f64, [f64]) {
+  st = loop {
+    initial i = 0;
+    initial .carry = init;
+    initial .ys: [f64] = [];
+    while i < xs.len;
+    res = f(carry, xs[i] else #outOfBounds -> 0.0);
+    carry' = res[0];
+    ys' = ys.push(res[1]);
+    i' = i + 1;
+  };
+  (st.carry, st.ys)
+}
+
+/// Applies `f` to every leaf element in a 2-level parameter pytree (`[[f64]] -> [[f64]]`).
+tree_map(f: f64 -> f64, leaves: [[f64]]) -> [[f64]] = loop {
+  initial i = 0;
+  initial .out: [[f64]] = [];
+  while i < leaves.len;
+  leaf: [f64] = leaves[i] else #outOfBounds -> [];
+  out' = out.push(vmap(f, leaf));
+  i' = i + 1;
+}.out;
+
+/// Applies binary `f` elementwise across two structurally matching parameter pytrees.
+tree_map2(f: (f64, f64) -> f64, lhs: [[f64]], rhs: [[f64]]) -> [[f64]] | #badShape {
+  if lhs.len != rhs.len { #badShape } else {
+    st = loop {
+      initial i = 0;
+      initial .out: [[f64]] = [];
+      initial .bad = false;
+      while i < lhs.len && !bad;
+      a: [f64] = lhs[i] else #outOfBounds -> [];
+      b: [f64] = rhs[i] else #outOfBounds -> [];
+      step = match vmap2(f, a, b) { #badShape -> (out, true), c -> (out.push(c), false) };
+      out' = step[0];
+      bad' = step[1];
+      i' = i + 1;
+    };
+    if st.bad { #badShape } else { st.out }
+  }
+}
+
+/// Folds all leaf elements of a parameter pytree left-to-right into a single `f64` accumulator.
+tree_reduce(f: (f64, f64) -> f64, init: f64, leaves: [[f64]]) -> f64 = loop {
+  initial i = 0;
+  initial .acc = init;
+  while i < leaves.len;
+  leaf: [f64] = leaves[i] else #outOfBounds -> [];
+  acc' = loop {
+    initial j = 0;
+    initial .inner = acc;
+    while j < leaf.len;
+    inner' = f(inner, leaf[j] else #outOfBounds -> 0.0);
+    j' = j + 1;
+  }.inner;
+  i' = i + 1;
+}.acc;
+
+/// Returns a copy of `xs` with index `idx` perturbed by `delta`.
+local perturb_at(xs: [f64], idx: int, delta: f64) -> [f64] = loop {
+  initial i = 0;
+  initial .acc: [f64] = [];
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0.0;
+  acc' = acc.push(if i == idx { v + delta } else { v });
+  i' = i + 1;
+}.acc;
+
+/// Evaluates `f(x)` and its central finite-difference gradient `(f(x + e_i) - f(x - e_i)) / (2*eps)`.
+value_and_grad_fd(f: [f64] -> f64, x: [f64], eps: f64) -> (f64, [f64]) | #badParam | #emptyInput {
+  if x.len == 0 { #emptyInput } else if eps <= 0.0 { #badParam } else {
+    val = f(x);
+    two_eps = 2.0 * eps;
+    g = loop {
+      initial i = 0;
+      initial .acc: [f64] = [];
+      while i < x.len;
+      fp = f(perturb_at(x, i, eps));
+      fm = f(perturb_at(x, i, -eps));
+      acc' = acc.push((fp - fm) / two_eps);
+      i' = i + 1;
+    }.acc;
+    (val, g)
+  }
+}
+
+/// Evaluates only the central finite-difference gradient of `f` at `x` with step `eps > 0`.
+grad_fd(f: [f64] -> f64, x: [f64], eps: f64) -> [f64] | #badParam | #emptyInput = match value_and_grad_fd(
+  f,
+  x,
+  eps,
+) {
+  #badParam -> #badParam,
+  #emptyInput -> #emptyInput,
+  pair -> pair[1],
+};
+
+/// Smooth polynomial energy `0.5 * x^3 - 2.0 * x^2 + 3.0 * x + 1.0` differentiated by native Zed `grad`.
+scalar_poly_energy(x: f64) -> f64 = 0.5 * x * x * x - 2.0 * x * x + 3.0 * x + 1.0;
+
+/// Dimensionally typed 1D ballistic state `(position [m], velocity [m/s])`.
+struct BallisticState { pos: f64 with units("m"), vel: f64 with units("m/s") }
+
+/// Integrates constant-acceleration 1D kinematics for `steps` forward-Euler steps via SI units.
+ode_euler_ballistic(
+  init: BallisticState,
+  accel: f64 with units("m/s^2"),
+  dt: f64 with units("s"),
+  steps: int,
+) -> (BallisticState, [BallisticState]) | #badParam {
+  if steps <= 0 || dt without units("s") <= 0.0 { #badParam } else {
+    st = loop {
+      initial i = 0;
+      initial .cur = init;
+      initial .traj: [BallisticState] = [];
+      while i < steps;
+      nxt = BallisticState(pos: cur.pos + cur.vel * dt, vel: cur.vel + accel * dt);
+      cur' = nxt;
+      traj' = traj.push(nxt);
+      i' = i + 1;
+    };
+    (st.cur, st.traj)
+  }
+}
+
+/// Integrates constant-acceleration 1D kinematics for `steps` classical RK4 steps via SI units.
+ode_rk4_ballistic(
+  init: BallisticState,
+  accel: f64 with units("m/s^2"),
+  dt: f64 with units("s"),
+  steps: int,
+) -> (BallisticState, [BallisticState]) | #badParam {
+  if steps <= 0 || dt without units("s") <= 0.0 { #badParam } else {
+    half_dt = dt * 0.5;
+    sixth_dt = dt / 6.0;
+    st = loop {
+      initial i = 0;
+      initial .cur = init;
+      initial .traj: [BallisticState] = [];
+      while i < steps;
+      k1_x = cur.vel;
+      k2_x = cur.vel + accel * half_dt;
+      k3_x = cur.vel + accel * half_dt;
+      k4_x = cur.vel + accel * dt;
+      dx = (k1_x + k2_x * 2.0 + k3_x * 2.0 + k4_x) * sixth_dt;
+      dv = accel * dt;
+      nxt = BallisticState(pos: cur.pos + dx, vel: cur.vel + dv);
+      cur' = nxt;
+      traj' = traj.push(nxt);
+      i' = i + 1;
+    };
+    (st.cur, st.traj)
+  }
+}
