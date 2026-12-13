@@ -1,0 +1,212 @@
+// Windows process adapter: `CreateProcessW` with MSVCRT argument quoting, hardened `cmd.exe` batch escaping,
+// inheritable-handle-list pipes, and AppContainer sandboxing (`src.sys.arch.os.windows.proc`,
+// `PortCaps = []`).
+//
+// Program resolution never consults an implicit current directory: programs containing a separator (or a
+// drive colon) must be drive-rooted (`X:\`, `X:/`) or UNC (`\\`), and bare names are searched only in the
+// explicit absolute `PATH` entries of the request. Programs ending in `.` or a space fail with `#badName`
+// because Win32 silently strips them (CVE-2024-43402: `"evil.bat."` would bypass batch detection and reach
+// `cmd.exe` unescaped). Batch files (`.bat` / `.cmd`) are always launched through an explicit
+// `cmd.exe /e:ON /v:OFF /d /c` line whose arguments are escaped against `cmd.exe` metacharacter and `%VAR%`
+// expansion (CVE-2024-24576 hardening).
+
+import src.sys.arch.os.contract.{ExitPlan, ProcError, ProcPlan, ProcRequest};
+
+import src.sys.arch.os.posix.{any_nul, has_byte, has_nul};
+
+import src.sys.arch.os.text16.{utf8_bytes_to_str};
+
+import src.sys.arch.spec.{TargetSpec};
+
+import src.sys.fs.paths.{fs_str_to_u8};
+
+import src.text.text.{ascii_to_lower, is_ascii_alpha, join_str};
+
+/// Appends `n` copies of byte `b` to `out`.
+local push_n(out: [int], b: int, n: int[0..]) -> [int] = loop i {
+  initial .acc: [int] = out;
+  while i < n;
+  acc' = acc.push(b);
+}.acc;
+
+/// Returns `true` iff any byte of `bs` satisfies `pred`.
+local any_byte(bs: [int], pred: int -> bool) -> bool = loop i {
+  initial .hit = false;
+  while i < bs.len && !hit;
+  hit' = pred(bs[i] else #outOfBounds -> 0);
+}.hit;
+
+/// Wraps `bs` in double quotes, doubling every backslash run that precedes a `"` or the closing quote.
+///
+/// With `cmd = false` an inner `"` becomes `\"` (MSVCRT); with `cmd = true` it becomes `""` and every `%`
+/// becomes `%%cd:~,%` (a zero-length substring of `%cd%`, so `cmd.exe` never expands `%VAR%`).
+local quote_body(bs: [int], cmd: bool) -> [int] {
+  // `%%cd:~,` = bytes `37 37 99 100 58 126 44`, emitted before the original `%`.
+  pct_escape = [37, 37, 99, 100, 58, 126, 44];
+  st = loop i {
+    initial .out: [int] = [34];
+    initial .pend: int[0..] = 0;
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    if b == 92 {
+      out' = out.push(92);
+      pend' = pend + 1;
+    } else {
+      pre = if b == 34 then push_n(out, 92, pend) else out;
+      esc: [int] = if b == 34 { [if cmd then 34 else 92] } else if cmd && b == 37 { pct_escape } else { [] };
+      out' = pre.concat(esc).push(b);
+      pend' = 0;
+    };
+  };
+  push_n(st.out, 92, st.pend).push(34)
+}
+
+/// Quotes one argument by the MSVCRT / `CommandLineToArgvW` rules.
+///
+/// The argument is quoted iff it is empty or contains a space, tab, newline, or `"`; inside quotes each
+/// backslash run before a `"` is doubled and the quote becomes `\"`, and trailing backslashes are doubled
+/// before the closing quote, so `win_split_command_line` recovers `arg` exactly.
+win_quote_arg(arg: Utf8String) -> Utf8String {
+  bs = fs_str_to_u8(arg);
+  if bs.len > 0 && !any_byte(bs, b -> b is int[9, 10, 32, 34]) { arg } else {
+    utf8_bytes_to_str(quote_body(bs, false)) else #badEncoding -> ""
+  }
+} test { "abc" -> "abc", "" -> "\"\"", "a b" -> "\"a b\"", "a\"b" -> "\"a\\\"b\"" }
+
+/// Returns `true` iff `b` may appear unquoted in a `cmd.exe` argument (`[A-Za-z0-9#$*+-./:?@\_]`).
+local cmd_safe_byte(b: int) -> bool = b is int[35, 36, 42, 43, 45..=58, 63..=90, 92, 95, 97..=122];
+
+/// Escapes one argument of a batch-file command line for `cmd.exe` (CVE-2024-24576 / CVE-2024-43402).
+///
+/// NUL, CR, or LF fail with `#badName` (`cmd.exe` would truncate or split the line there). The argument is
+/// quoted iff it is empty, contains a byte outside `[A-Za-z0-9#$*+-./:?@\_]`, or ends in `\` (which would
+/// otherwise escape the closing quote of the whole `/c` line); inside quotes `"` becomes `""` (preceding
+/// backslashes doubled), `%` becomes `%%cd:~,%`, and trailing backslashes are doubled.
+win_cmd_escape_arg(arg: Utf8String) -> Utf8String | #badName {
+  bs = fs_str_to_u8(arg);
+  last = bs[bs.len - 1] else #outOfBounds -> 0;
+  if any_byte(bs, b -> b is int[0, 10, 13]) { #badName } else if bs.len > 0
+    && last != 92
+    && !any_byte(bs, b -> !cmd_safe_byte(b)) { arg } else {
+    utf8_bytes_to_str(quote_body(bs, true)) else #badEncoding -> ""
+  }
+} test { "abc" -> "abc", "100%" -> "\"100%%cd:~,%\"", "a\"b" -> "\"a\"\"b\"", "a\nb" -> #badName }
+
+/// Returns `true` iff `program` has a `.bat` or `.cmd` extension (case-insensitive).
+win_is_batch(program: Utf8String) -> bool {
+  bs = fs_str_to_u8(program);
+  ext = for b in bs.slice(max(0, bs.len - 4), bs.len) { ascii_to_lower(b) };
+  // `.bat` = `46 98 97 116`, `.cmd` = `46 99 109 100`.
+  ext == [46, 98, 97, 116] || ext == [46, 99, 109, 100]
+}
+
+/// Returns `true` iff `s` is drive-rooted (`X:\` / `X:/`) or a UNC / device path starting with `\\`.
+local win_is_absolute(s: Utf8String) -> bool {
+  b0 = s.byte_at(0) else #outOfBounds -> 0;
+  b1 = s.byte_at(1) else #outOfBounds -> 0;
+  b2 = s.byte_at(2) else #outOfBounds -> 0;
+  is_ascii_alpha(b0) && b1 == 58 && (b2 == 92 || b2 == 47) || b0 == 92 && b1 == 92
+}
+
+/// Validates a Windows program name and returns its search list (`[]` for absolute programs).
+///
+/// Empty names, NUL bytes, a `"` (illegal in Win32 file names and unrepresentable in `argv[0]`), and a
+/// trailing `.` or space fail with `#badName`; names with a separator or drive colon that are not absolute
+/// fail with `#denied` (no implicit current directory, including drive-relative `C:x.exe`); bare names with
+/// no absolute `PATH` entry fail with `#notFound`.
+local win_resolve(req: ProcRequest) -> [Utf8String] | ProcError {
+  prog = req.program;
+  last = prog.byte_at(prog.byte_len - 1) else #outOfBounds -> 0;
+  if prog.byte_len == 0
+    || has_nul(prog)
+    || any_nul(req.args)
+    || has_byte(prog, 34)
+    || last == 46
+    || last == 32 { #badName } else if has_byte(prog, 47) || has_byte(prog, 92) || has_byte(prog, 58) {
+    if win_is_absolute(prog) { [] } else { #denied }
+  } else {
+    dirs = req.path_dirs.where(win_is_absolute).orderedValues;
+    if dirs.len == 0 then #notFound else dirs
+  }
+}
+
+/// Builds the `cmd.exe /e:ON /v:OFF /d /c ""program" args..."` line for a batch file, or `#badName` when an
+/// argument cannot be escaped safely.
+local batch_line(program: Utf8String, args: [Utf8String]) -> Utf8String | #badName {
+  st = loop i {
+    initial .parts: [Utf8String] = [];
+    initial .bad = false;
+    while i < args.len && !bad;
+    match win_cmd_escape_arg(args[i] else #outOfBounds -> "") {
+      #badName -> {
+        bad' = true;
+      },
+      esc -> {
+        parts' = parts.push(" " ++ esc);
+      },
+    };
+  };
+  if st.bad { #badName } else {
+    "cmd.exe /e:ON /v:OFF /d /c \"\"" ++ program ++ "\"" ++ join_str(st.parts, "") ++ "\""
+  }
+}
+
+/// Builds the MSVCRT-quoted command line of `program` followed by `args`.
+local plain_line(program: Utf8String, args: [Utf8String]) -> Utf8String {
+  quoted = for a in args { win_quote_arg(a) };
+  join_str([win_quote_arg(program)].concat(quoted), " ")
+}
+
+/// AppContainer sandbox setup applied through the extended startup-info attribute list.
+local sandbox_rules() -> [Utf8String] = [
+  "CreateAppContainerProfile",
+  "PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES",
+  "lpCurrentDirectory = NULL is forbidden: explicit working directory",
+  "PROC_THREAD_ATTRIBUTE_HANDLE_LIST: inherit only the stdio pipe handles",
+  "PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY: PROCESS_CREATION_CHILD_PROCESS_RESTRICTED",
+  "AssignProcessToJobObject(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)",
+];
+
+/// Process-creation flags `CREATE_UNICODE_ENVIRONMENT (0x400)`, `EXTENDED_STARTUPINFO_PRESENT (0x80000)`, and
+/// `CREATE_NO_WINDOW (0x08000000)`.
+local spawn_flags() -> int[0..] = bitOr(bitOr(0x400, 0x80000), 0x08000000);
+
+/// Plans a capability-checked spawn (`#denied` when `req.granted` is false).
+///
+/// Batch programs get an `is_batch` plan whose `command_line` runs through the escaped `cmd.exe` line; every
+/// other program gets an MSVCRT-quoted command line.
+proc_spawn_plan(spec: TargetSpec, req: ProcRequest) -> ProcPlan | ProcError = if !req.granted {
+  #denied
+} else {
+  _ = spec;
+  match win_resolve(req) {
+    (e is ProcError) -> e,
+    dirs -> {
+      batch = win_is_batch(req.program);
+      line = if batch then batch_line(req.program, req.args) else plain_line(req.program, req.args);
+      match line {
+        #badName -> #badName,
+        cmd -> ProcPlan(
+          os: #windows,
+          spawn_call: "CreateProcessW",
+          program: req.program,
+          search_dirs: dirs,
+          argv: [req.program].concat(req.args),
+          command_line: cmd,
+          is_batch: batch,
+          pipe_call: "CreatePipe+PROC_THREAD_ATTRIBUTE_HANDLE_LIST",
+          spawn_flags: spawn_flags(),
+          sandbox_kind: if req.sandbox then "appcontainer" else "none",
+          sandbox_rules: if req.sandbox then sandbox_rules() else [],
+          native_nrs: [],
+        ),
+      }
+    },
+  }
+};
+
+/// Plans a clean whole-process exit via `ExitProcess` (all threads terminate with `code`).
+proc_exit_plan(spec: TargetSpec, code: int[0..=255]) -> ExitPlan {
+  _ = spec;
+  ExitPlan(call: "ExitProcess", code:, native_nrs: [])
+}

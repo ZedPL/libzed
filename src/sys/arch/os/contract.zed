@@ -1,0 +1,274 @@
+// Uniform capability-gated OS substrate contract shared by all four `src.sys.arch.os.*` adapters
+// (`src.sys.arch.os.contract`, `PortCaps = []`).
+//
+// Every OS adapter (`linux`, `macos`, `windows`, `wasi`) exports the same function names over exactly these
+// record and atom types, so the `src.sys.arch.os` dispatcher can select an adapter with one ordinary
+// `match spec.os` and every adapter stays type-checked on every build. All records are pure plans: they name
+// the native calls, flags, and syscall numbers a runtime port would issue, so they are fully testable on any
+// host without performing I/O.
+
+import src.sys.arch.spec.{IsaKind, OsKind};
+
+// --- Shared Failure Atoms ---
+
+/// Normalized filesystem failure reasons, identical across all four OS adapters.
+type IoReason = #notFound | #notADirectory | #denied | #badName | #unsupported;
+
+/// Virtual-memory planning failures (`#wxViolation` marks a forbidden write+execute transition).
+type VmError = #badSize | #unsupported | #wxViolation;
+
+/// Process-spawn planning failures (`#unsupported` is the fail-closed WASI answer).
+type ProcError = #unsupported | #denied | #badName | #notFound;
+
+/// Hardware performance-counter failures shared with `src.sys.pmu`.
+type PmuArchError = #pmuUnavailable | #pmuMultiplexed;
+
+// --- Virtual Memory ---
+
+/// Page protection requested by a caller; read+write+execute is deliberately unrepresentable (W^X).
+type VmProt = #noAccess | #readOnly | #readWrite | #readExec;
+
+/// Planned reservation of a page-aligned region with optional leading guard pages and JIT eligibility.
+struct VmPlan {
+  os: OsKind,
+  reserve_call: Utf8String,
+  commit_call: Utf8String,
+  protect_call: Utf8String,
+  release_call: Utf8String,
+  native_nrs: [int],
+  map_flags: int[0..],
+  initial_prot: int[0..],
+  granule_bytes: int[1..],
+  usable_bytes: int[0..],
+  guard_bytes: int[0..],
+  total_bytes: int[0..],
+  jit: bool,
+}
+
+/// Planned protection change for an existing `VmPlan` region.
+///
+/// `thread_toggle` marks Apple Silicon `pthread_jit_write_protect_np` per-thread W^X switching and
+/// `icache_flush` marks the instruction-cache maintenance required before executing freshly written code.
+struct VmProtectPlan { calls: [Utf8String], native_prot: int[0..], thread_toggle: bool, icache_flush: bool }
+
+// --- Capability-Confined Filesystem ---
+
+/// Capability token naming one host directory that all relative opens must stay strictly beneath.
+struct FsRoot { local _tag: #fsRoot = #fsRoot, root_path: Utf8String, granted: bool, writable: bool }
+
+/// Grants confined access beneath host directory `root_path`.
+fs_root_grant(root_path: Utf8String, writable: bool) -> FsRoot = FsRoot(root_path:, granted: true, writable:);
+
+/// Fail-closed root denying every open with `#denied`.
+fs_root_deny() -> FsRoot = FsRoot(root_path: "", granted: false, writable: false);
+
+/// Planned symlink-free, component-wise confined open of a relative path beneath an `FsRoot`.
+///
+/// `native_units` holds the exact path units handed to the OS: UTF-8 bytes on POSIX/WASI, UTF-16 code units
+/// on Windows. `verify_containment` marks a post-open `F_GETPATH`-style containment re-check.
+struct FsOpenPlan {
+  os: OsKind,
+  primary_call: Utf8String,
+  fallback_call: Utf8String,
+  components: [Utf8String],
+  open_flags: int[0..],
+  resolve_flags: int[0..],
+  native_path: Utf8String,
+  native_units: [int],
+  verify_containment: bool,
+}
+
+// --- Processes ---
+
+/// Capability-checked process-spawn request (`path_dirs` is the explicit `PATH` search list).
+struct ProcRequest {
+  granted: bool,
+  program: Utf8String,
+  args: [Utf8String],
+  path_dirs: [Utf8String],
+  sandbox: bool,
+}
+
+/// Planned process spawn: native call, program search list, final argv / command line, and sandbox.
+struct ProcPlan {
+  os: OsKind,
+  spawn_call: Utf8String,
+  program: Utf8String,
+  search_dirs: [Utf8String],
+  argv: [Utf8String],
+  command_line: Utf8String,
+  is_batch: bool,
+  pipe_call: Utf8String,
+  spawn_flags: int[0..],
+  sandbox_kind: Utf8String,
+  sandbox_rules: [Utf8String],
+  native_nrs: [int],
+}
+
+/// Planned clean process exit with an 8-bit status code.
+struct ExitPlan { call: Utf8String, code: int[0..=255], native_nrs: [int] }
+
+// --- Networking ---
+
+/// Readiness or completion multiplexing backend selected for a target.
+type NetBackend = #epoll | #ioUring | #kqueue | #wsaPoll | #iocp | #pollOneoff;
+
+/// Socket readiness interest registered with a poller.
+type Interest = #readable | #writable | #both;
+
+/// Planned non-blocking socket creation and readiness-loop calls.
+struct NetPlan {
+  os: OsKind,
+  backend: NetBackend,
+  socket_call: Utf8String,
+  socket_flags: int[0..],
+  create_call: Utf8String,
+  register_call: Utf8String,
+  wait_call: Utf8String,
+  max_events: int[1..=4096],
+  native_nrs: [int],
+}
+
+/// Decoded readiness of one socket event.
+struct Readiness { readable: bool, writable: bool, hangup: bool, error: bool }
+
+// --- Time, Entropy & Threads ---
+
+/// Clock source requested by a caller.
+type ClockKind = #monotonic | #realtime;
+
+/// Scheduler shape: real OS threads, or the single-threaded deterministic `SerialScheduler`.
+type SchedulerKind = #threaded | #serial;
+
+/// Planned clock read (`clock_id` is the native clock identifier, `0` where the call takes none).
+struct ClockPlan { call: Utf8String, clock_id: int[0..], native_nrs: [int] }
+
+/// Planned OS entropy draw split into `calls` invocations of at most `max_chunk_bytes` each.
+struct EntropyPlan { call: Utf8String, flags: int[0..], max_chunk_bytes: int[1..], calls: int[0..] }
+
+/// Planned worker scheduler with its spawn primitive and address-wait / wake primitives.
+struct ThreadPlan {
+  scheduler: SchedulerKind,
+  spawn_call: Utf8String,
+  wait_call: Utf8String,
+  wake_call: Utf8String,
+  wait_op: int[0..],
+  wake_op: int[0..],
+}
+
+// --- Console & Arguments ---
+
+/// Standard stream selector.
+type StdStream = #stdin | #stdout | #stderr;
+
+/// Encoding of bytes handed to a console or pipe write call.
+type ConsoleEncoding = #utf8 | #utf16le;
+
+/// Planned console or pipe I/O call (`handle` is a POSIX fd or a Windows `STD_*_HANDLE` selector).
+struct ConsolePlan { call: Utf8String, handle: int, encoding: ConsoleEncoding }
+
+// --- Performance Counters & Exact Heap Telemetry ---
+
+/// Capability gate for hardware counters (`kernel_permits` models `perf_event_paranoid`, `kpc`, or ETW
+/// rights).
+struct PmuGrant { granted: bool, in_pure: bool, in_cryptosafe: bool, kernel_permits: bool }
+
+/// Raw counter reading with kernel scheduling times (multiplexed iff `time_running != time_enabled`).
+struct PmuReading { count: int[0..], time_enabled: int[0..], time_running: int[0..] }
+
+/// Work metric a benchmark is measured with on a given target.
+type PmuMetric = #instructions | #rtHeapBytes;
+
+/// Planned hardware instruction-counter session.
+struct PmuPlan {
+  os: OsKind,
+  open_call: Utf8String,
+  enable_call: Utf8String,
+  read_call: Utf8String,
+  event_type: int[0..],
+  event_config: int[0..],
+  read_format: int[0..],
+  attr_flags: int[0..],
+  native_nrs: [int],
+}
+
+/// Exact runtime heap counters used whenever hardware counters are unavailable.
+struct RtHeapCounters {
+  alloc_bytes: int[0..],
+  freed_bytes: int[0..],
+  alloc_count: int[0..],
+  live_objects: int[0..],
+}
+
+// --- Shared Pure Helpers ---
+
+/// Selects a Linux raw syscall number by ISA (x86-64 and AArch64 use different syscall tables).
+sysno_for(isa: IsaKind, x86_64_nr: int[0..], aarch64_nr: int[0..]) -> int[0..] = if isa is #aarch64 {
+  aarch64_nr
+} else { x86_64_nr };
+
+/// Rounds `n` up to a multiple of `granule` (`granule >= 1`).
+round_up(n: int[0..], granule: int[1..]) -> int[0..] {
+  // `granule: int[1..]` statically proves the divisor non-zero, so `div` / `mod` are total here.
+  q = n div granule;
+  r = n mod granule;
+  if r == 0 then q * granule else (q + 1) * granule
+} test { (1, 4096) -> 4096, (4096, 4096) -> 4096, (0, 16) -> 0 }
+
+/// Number of calls needed to move `n` bytes in chunks of at most `chunk` bytes (`0` for `n == 0`).
+chunk_count(n: int[0..], chunk: int[1..]) -> int[0..] = round_up(n, chunk) div chunk test {
+  (0, 256) -> 0,
+  (256, 256) -> 1,
+  (257, 256) -> 2,
+}
+
+/// Deterministic single-threaded `SerialScheduler` plan used by single-core, `no_threads`, and WASI targets
+/// (no OS thread is ever created and every address wait degenerates to a no-op).
+serial_thread_plan() -> ThreadPlan = ThreadPlan(
+  scheduler: #serial,
+  spawn_call: "SerialScheduler",
+  wait_call: "",
+  wake_call: "",
+  wait_op: 0,
+  wake_op: 0,
+);
+
+/// Returns `true` iff the PMU capability is granted outside `@pure` / `@cryptosafe` and the kernel permits
+/// it.
+pmu_grant_usable(g: PmuGrant) -> bool = g.granted && !g.in_pure && !g.in_cryptosafe && g.kernel_permits;
+
+/// Validates a raw counter reading, failing closed with `#pmuMultiplexed` when the kernel time-sliced the
+/// counter (`time_running == 0 || time_running != time_enabled`).
+pmu_check_reading(sample: PmuReading) -> int[0..] | #pmuMultiplexed = if sample.time_running == 0
+  || sample.time_running != sample.time_enabled { #pmuMultiplexed } else { sample.count };
+
+/// Fresh all-zero runtime heap counters.
+rt_heap_new() -> RtHeapCounters = RtHeapCounters(
+  alloc_bytes: 0,
+  freed_bytes: 0,
+  alloc_count: 0,
+  live_objects: 0,
+);
+
+/// Records one allocation of `bytes` bytes.
+rt_heap_alloc(h: RtHeapCounters, bytes: int[0..]) -> RtHeapCounters = h with {
+  alloc_bytes = h.alloc_bytes + bytes,
+  alloc_count = h.alloc_count + 1,
+  live_objects = h.live_objects + 1,
+};
+
+/// Records one release of a `bytes`-byte object (live count saturates at `0`).
+rt_heap_free(h: RtHeapCounters, bytes: int[0..]) -> RtHeapCounters {
+  live = h.live_objects;
+  h with { freed_bytes = h.freed_bytes + bytes, live_objects = if live > 0 then live - 1 else 0 }
+}
+
+/// Currently live heap bytes (`alloc_bytes - freed_bytes`, clamped at `0`).
+rt_heap_live_bytes(h: RtHeapCounters) -> int[0..] = max(0, h.alloc_bytes - h.freed_bytes);
+
+/// Returns `true` iff `xs` contains `s` (linear scan over small fixed tables).
+str_in(xs: [Utf8String], s: Utf8String) -> bool = loop i {
+  initial .hit = false;
+  while i < xs.len && !hit;
+  hit' = (xs[i] else #outOfBounds -> "") == s;
+}.hit;

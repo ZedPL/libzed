@@ -1,0 +1,146 @@
+// Uniform ISA hardware-substrate contract shared by all three `src.sys.arch.isa.*` adapters
+// (`src.sys.arch.isa.contract`, `PortCaps = []`).
+//
+// Every ISA adapter (`x86_64`, `aarch64`, `wasm32`) exports the same function names over exactly these types:
+// a cryptosafe instruction auditor (`CsInstr` -> `CsVerdict`), SIMD tier descriptors (`SimdTierInfo`),
+// reference counting plans (`RcOpPlan`, erased to plain non-atomic operations on serial targets), and
+// stack-probe plans (`ProbePlan`). The generic algorithms live here so each adapter only supplies its
+// ISA-specific tables.
+
+import src.sys.arch.spec.{IsaKind, SimdTier};
+
+import src.sys.fs.paths.{fs_str_to_u8};
+
+import src.text.text.{u8_starts_with};
+
+// --- Cryptosafe Instruction Auditing ---
+
+/// Why a cryptosafe instruction sequence was rejected.
+///
+/// `#secretAddress`: a secret selects a memory address (cache timing). `#secretBranch`: a secret drives
+/// control flow or a non-constant-time select. `#notWhitelisted`: a secret flows into an instruction outside
+/// the ISA's data-independent-timing whitelist (Intel DOIT, Arm FEAT_DIT, or the Wasm software masking set).
+type CsReason = #notWhitelisted | #secretAddress | #secretBranch;
+
+/// Verdict of auditing a straight-line instruction sequence (`at` is the first offending index).
+type CsVerdict = #ok | #violation(at: int[0..], reason: CsReason);
+
+/// One lowered instruction plus how secrets reach it.
+struct CsInstr { mnemonic: Utf8String, secret_data: bool, secret_addr: bool, secret_cond: bool }
+
+/// Audits `instrs` in order against an ISA whitelist (`data_ok`) and constant-time select set (`cond_ok`).
+///
+/// Rules per instruction: a secret address always fails; a secret condition fails unless `cond_ok` accepts
+/// the mnemonic; secret data fails unless `data_ok` accepts it. Instructions touching no secret are
+/// unrestricted.
+cs_audit(instrs: [CsInstr], data_ok: Utf8String -> bool, cond_ok: Utf8String -> bool) -> CsVerdict = loop i {
+  initial .v: CsVerdict = #ok;
+  while i < instrs.len && v is #ok;
+  ins = instrs[i]
+    else #outOfBounds -> CsInstr(mnemonic: "", secret_data: false, secret_addr: false, secret_cond: false);
+  m = ins.mnemonic.lower;
+  if ins.secret_addr {
+    v' = #violation(at: i, reason: #secretAddress);
+  } else if ins.secret_cond && !cond_ok(m) {
+    v' = #violation(at: i, reason: #secretBranch);
+  } else if ins.secret_data && !data_ok(m) {
+    v' = #violation(at: i, reason: #notWhitelisted);
+  };
+}.v;
+
+/// Returns `true` iff `s` starts with `prefix` (byte-wise).
+str_has_prefix(s: Utf8String, prefix: Utf8String) -> bool = u8_starts_with(
+  fs_str_to_u8(s),
+  fs_str_to_u8(prefix),
+);
+
+/// Returns `true` iff any instruction text in `seq` starts with `prefix` (e.g. `"lock "` or `"ldadd"`).
+seq_has_prefix(seq: [Utf8String], prefix: Utf8String) -> bool = loop i {
+  initial .hit = false;
+  while i < seq.len && !hit;
+  hit' = str_has_prefix(seq[i] else #outOfBounds -> "", prefix);
+}.hit;
+
+// --- SIMD Tiers ---
+
+/// Descriptor of one SIMD tier: required feature bits (`zed-zir` `cpu_feat` layout), vector width, and the
+/// canonical feature names that make up `req_mask`.
+struct SimdTierInfo {
+  tier: SimdTier,
+  isa: IsaKind,
+  req_mask: int,
+  vector_bits: int[64..=512],
+  features: [Utf8String],
+}
+
+/// Returns `true` iff every bit of `req` is present in `host` (`(host & req) == req`).
+mask_covers(host: int, req: int) -> bool = bitAnd(host, req) == req;
+
+/// ORs together the feature bits of `names` using an ISA bit lookup (unknown names contribute `0`).
+feat_mask(names: [Utf8String], bit_of: Utf8String -> int) -> int = loop i {
+  initial .m = 0;
+  while i < names.len;
+  m' = bitOr(m, bit_of(names[i] else #outOfBounds -> ""));
+}.m;
+
+/// Picks the best-ranked tier of `candidates` (by position in `order`) whose mask `host` covers, falling back
+/// to `#baseline` (runtime multiversion dispatch over `--cpu-tiers` builds).
+pick_tier(
+  host: int,
+  candidates: [SimdTier],
+  order: [SimdTier],
+  mask_of: SimdTier -> int | #invalidTier,
+) -> SimdTier {
+  st = loop i {
+    initial .best: SimdTier = #baseline;
+    initial .best_rank = 0;
+    while i < order.len;
+    t = order[i] else #outOfBounds -> #baseline;
+    listed = loop j {
+      initial .hit = false;
+      while j < candidates.len && !hit;
+      hit' = (candidates[j] else #outOfBounds -> #baseline) == t;
+    }.hit;
+    covered = match mask_of(t) { #invalidTier -> false, req -> mask_covers(host, req) };
+    if listed && covered && i >= best_rank {
+      best' = t;
+      best_rank' = i;
+    };
+  };
+  st.best
+}
+
+// --- Reference Counting ---
+
+/// Reference-count update discipline: real atomics, or plain loads/stores erased by `S0` on serial targets.
+type RcMode = #atomicRc | #plainRc;
+
+/// Planned Perceus RC increment / decrement sequences (`atomic_ops` counts atomic RMW instructions per inc +
+/// dec pair, so `0` proves the atomics were erased).
+struct RcOpPlan {
+  mode: RcMode,
+  inc_seq: [Utf8String],
+  dec_seq: [Utf8String],
+  fence: Utf8String,
+  spin_hint: Utf8String,
+  atomic_ops: int[0..],
+}
+
+// --- Stack Probing ---
+
+/// Guard-page probe interval shared by every target (`4 KiB`, the smallest guard page in the release set).
+probe_interval() -> int[4096..=4096] = 4096;
+
+/// Planned function-prologue stack reservation with guard-page probing.
+///
+/// `helper_call` / `arg_reg` / `arg_value` describe an out-of-line probe helper (Windows `__chkstk`);
+/// `probe_count` counts inline page touches; `seq` is the emitted prologue text.
+struct ProbePlan {
+  frame_bytes: int[0..],
+  needs_probe: bool,
+  probe_count: int[0..],
+  helper_call: Utf8String,
+  arg_reg: Utf8String,
+  arg_value: int[0..],
+  seq: [Utf8String],
+}

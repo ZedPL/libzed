@@ -1,0 +1,68 @@
+// Linux virtual-memory adapter: `mmap` / `mprotect` / `munmap` with `PROT_NONE` guard pages and W^X JIT
+// transitions (`src.sys.arch.os.linux.vm`, `PortCaps = []`).
+//
+// Regions are reserved as one `PROT_NONE` anonymous private mapping (`MAP_NORESERVE`, so untouched pages cost
+// no commit charge); the usable tail is then `mprotect`ed to its requested protection while the leading guard
+// pages stay inaccessible. Raw syscall numbers are specialized on `spec.isa` because x86-64 and AArch64 use
+// different syscall tables.
+
+import src.sys.arch.os.contract.{VmError, VmPlan, VmProt, VmProtectPlan, round_up, sysno_for};
+
+import src.sys.arch.spec.{TargetSpec};
+
+/// Linux `PROT_*` bits for a W^X protection (`PROT_READ = 1`, `PROT_WRITE = 2`, `PROT_EXEC = 4`).
+vm_native_prot(p: VmProt) -> int[0..=7] = match p {
+  #noAccess -> 0,
+  #readOnly -> 1,
+  #readWrite -> 3,
+  #readExec -> 5,
+};
+
+/// `MAP_PRIVATE (0x02) | MAP_ANONYMOUS (0x20) | MAP_NORESERVE (0x4000)` (identical on x86-64 and AArch64).
+local map_flags() -> int[0..] = bitOr(bitOr(0x02, 0x20), 0x4000);
+
+/// Largest single reservation accepted: the `2^47`-byte user half of a 48-bit virtual address space.
+local max_bytes() -> int = shl(1, 47);
+
+/// Plans a page-aligned anonymous reservation of `bytes` usable bytes behind `guard_pages` guard pages.
+///
+/// Fails with `#badSize` for zero-byte or larger-than-address-space requests. `jit` marks the region as
+/// eligible for a later `#readExec` transition (Linux needs no special mapping flag for that).
+vm_alloc_plan(spec: TargetSpec, bytes: int[0..], guard_pages: int[0..=16], jit: bool) -> VmPlan | VmError {
+  page = spec.page_size_bytes;
+  if bytes == 0 || bytes > max_bytes() { #badSize } else {
+    usable = round_up(bytes, page);
+    guard = guard_pages * page;
+    VmPlan(
+      os: #linux,
+      reserve_call: "mmap",
+      commit_call: "mprotect",
+      protect_call: "mprotect",
+      release_call: "munmap",
+      // `mmap`, `mprotect`, `munmap` on x86-64 vs AArch64.
+      native_nrs: [sysno_for(spec.isa, 9, 222), sysno_for(spec.isa, 10, 226), sysno_for(spec.isa, 11, 215)],
+      map_flags: map_flags(),
+      initial_prot: 0,
+      granule_bytes: page,
+      usable_bytes: usable,
+      guard_bytes: guard,
+      total_bytes: usable + guard,
+      jit:,
+    )
+  }
+}
+
+/// Plans an `mprotect` transition of `plan` to protection `to`.
+///
+/// Executable protection is only granted to regions reserved with `jit = true` (`#wxViolation` otherwise);
+/// AArch64 additionally requires `dc cvau` / `ic ivau` cache maintenance before executing new code.
+vm_protect_plan(spec: TargetSpec, plan: VmPlan, to: VmProt) -> VmProtectPlan | VmError = if to is #readExec
+  && !plan.jit { #wxViolation } else {
+  flush = to is #readExec && spec.isa is #aarch64;
+  VmProtectPlan(
+    calls: if flush then ["mprotect", "__clear_cache"] else ["mprotect"],
+    native_prot: vm_native_prot(to),
+    thread_toggle: false,
+    icache_flush: flush,
+  )
+};

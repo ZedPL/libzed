@@ -1,0 +1,80 @@
+// macOS confined filesystem adapter: component-wise `openat(O_NOFOLLOW | O_DIRECTORY)` with whole-path
+// `O_NOFOLLOW_ANY` and a post-open `F_GETPATH` containment check (`src.sys.arch.os.macos.fs`,
+// `PortCaps = []`).
+//
+// XNU has no `openat2`, so the runtime walks the validated components one `libSystem` `openat` at a time with
+// `O_NOFOLLOW | O_DIRECTORY`, additionally passing `O_NOFOLLOW_ANY` (macOS `>= 11`) so no symlink is followed
+// anywhere in the path. After the final open, `fcntl(F_GETPATH)` reports the kernel's canonical path of the
+// descriptor, which must still lie beneath the granted root (`fs_getpath_contained`). `ELOOP` and `ENOTDIR`
+// are normalized exactly like the Linux adapter.
+
+import src.sys.arch.os.contract.{FsOpenPlan, FsRoot, IoReason};
+
+import src.sys.arch.os.path.{components_to_strs, join_under, path_components};
+
+import src.sys.arch.spec.{TargetSpec};
+
+import src.sys.fs.paths.{fs_path_is_under_u8, fs_str_to_u8};
+
+import src.text.text.{join_str};
+
+/// `O_NOFOLLOW_ANY (0x20000000)`: refuse symlinks in every path component (macOS `>= 11`).
+fs_resolve_flags() -> int[0..] = 0x20000000;
+
+/// `O_RDONLY (0) | O_NOFOLLOW (0x100) | O_CLOEXEC (0x1000000) [| O_DIRECTORY (0x100000)]` (identical
+/// `fcntl.h` values on x86-64 and AArch64 macOS).
+fs_open_flags(spec: TargetSpec, want_dir: bool) -> int[0..] {
+  _ = spec;
+  base = bitOr(0x100, 0x1000000);
+  if want_dir then bitOr(base, 0x100000) else base
+}
+
+/// Plans a confined, symlink-free open of `rel` beneath `root` (`#denied` when `root` is not granted).
+fs_open_plan(spec: TargetSpec, root: FsRoot, rel: Utf8String, want_dir: bool) -> FsOpenPlan
+  | IoReason = if !root.granted { #denied } else {
+  match path_components(rel) {
+    (reason is IoReason) -> reason,
+    segs -> {
+      comps = components_to_strs(segs);
+      rel_path = if comps.len == 0 then "." else join_str(comps, "/");
+      FsOpenPlan(
+        os: #macos,
+        primary_call: "openat(O_NOFOLLOW | O_DIRECTORY)",
+        fallback_call: "",
+        components: comps,
+        open_flags: fs_open_flags(spec, want_dir),
+        resolve_flags: fs_resolve_flags(),
+        native_path: join_under(root.root_path, comps, "/"),
+        native_units: fs_str_to_u8(rel_path),
+        // Re-check the opened descriptor with `fcntl(F_GETPATH = 50)`.
+        verify_containment: true,
+      )
+    },
+  }
+};
+
+/// Normalizes a macOS `errno` from a confined open into an `IoReason`.
+///
+/// `ELOOP` (62, a refused symlink), `EACCES` (13), and `EPERM` (1) become `#denied`; `ENOTDIR` (20) is
+/// `#denied` too when the offending component was itself a symlink, matching the Linux adapter exactly.
+/// `EINVAL` (22), `ENAMETOOLONG` (63), and `EILSEQ` (92) are `#badName`; `ENOTSUP` (45) and `ENOSYS` (78) are
+/// `#unsupported`. Unknown codes fail closed as `#denied`.
+fs_map_error(code: int, final_is_symlink: bool) -> IoReason = match code {
+  2 -> #notFound,
+  20 -> if final_is_symlink then #denied else #notADirectory,
+  (1 | 13 | 62) -> #denied,
+  (22 | 63 | 92) -> #badName,
+  (45 | 78) -> #unsupported,
+  _ -> #denied,
+};
+
+/// Returns `true` iff `got_path` (the `F_GETPATH` result) equals `root_path` or lies beneath it on an exact
+/// segment boundary (`"/srv/a"` contains `"/srv/a/x"` but NOT `"/srv/ab"`).
+///
+/// One trailing `/` on `root_path` is ignored; an empty root never contains anything (fail closed).
+fs_getpath_contained(root_path: Utf8String, got_path: Utf8String) -> bool {
+  root_bs = fs_str_to_u8(root_path);
+  last = root_bs[root_bs.len - 1] else #outOfBounds -> 0;
+  prefix = if root_bs.len > 1 && last == 47 then root_bs.slice(0, root_bs.len - 1) else root_bs;
+  fs_path_is_under_u8(fs_str_to_u8(got_path), prefix)
+}

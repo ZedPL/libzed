@@ -1,0 +1,75 @@
+// Windows virtual-memory adapter: `VirtualAlloc(MEM_RESERVE)` / `VirtualAlloc(MEM_COMMIT)` / `VirtualProtect`
+// / `VirtualFree(MEM_RELEASE)` with `PAGE_NOACCESS` guard commits and W^X JIT transitions
+// (`src.sys.arch.os.windows.vm`, `PortCaps = []`).
+//
+// Regions are reserved as one `PAGE_NOACCESS` `MEM_RESERVE` range rounded up to the 64 KiB allocation
+// granularity (so no commit charge is taken until pages are touched); the leading guard pages are committed
+// as `PAGE_NOACCESS` in 4 KiB steps and the usable tail is committed with its requested protection. Windows
+// calls go through Win32 DLL imports rather than raw syscalls, so `native_nrs` is always empty.
+
+import src.sys.arch.os.contract.{VmError, VmPlan, VmProt, VmProtectPlan, round_up};
+
+import src.sys.arch.spec.{TargetSpec};
+
+/// Windows `PAGE_*` constant for a W^X protection (`PAGE_NOACCESS = 0x01`, `PAGE_READONLY = 0x02`,
+/// `PAGE_READWRITE = 0x04`, `PAGE_EXECUTE_READ = 0x20`).
+vm_native_prot(p: VmProt) -> int[0..=0x20] = match p {
+  #noAccess -> 0x01,
+  #readOnly -> 0x02,
+  #readWrite -> 0x04,
+  #readExec -> 0x20,
+};
+
+/// Windows virtual-address allocation granularity (`SYSTEM_INFO.dwAllocationGranularity = 65536`).
+local alloc_granule() -> int[1..] = 65536;
+
+/// Largest single reservation accepted: the `2^47`-byte user half of a 48-bit virtual address space.
+local max_bytes() -> int = shl(1, 47);
+
+/// Plans a granularity-aligned `MEM_RESERVE` reservation of `bytes` usable bytes behind `guard_pages` guard
+/// pages.
+///
+/// Fails with `#badSize` for zero-byte or larger-than-address-space requests. `total_bytes` is rounded up to
+/// the 64 KiB allocation granularity because `VirtualAlloc` reservations always start and end on it. `jit`
+/// marks the region as eligible for a later `#readExec` transition.
+vm_alloc_plan(spec: TargetSpec, bytes: int[0..], guard_pages: int[0..=16], jit: bool) -> VmPlan | VmError {
+  page = spec.page_size_bytes;
+  if bytes == 0 || bytes > max_bytes() { #badSize } else {
+    usable = round_up(bytes, page);
+    guard = guard_pages * page;
+    VmPlan(
+      os: #windows,
+      reserve_call: "VirtualAlloc(MEM_RESERVE)",
+      commit_call: "VirtualAlloc(MEM_COMMIT)",
+      protect_call: "VirtualProtect",
+      release_call: "VirtualFree(MEM_RELEASE)",
+      native_nrs: [],
+      // `MEM_RESERVE = 0x2000` (commit happens per range with `MEM_COMMIT = 0x1000`).
+      map_flags: 0x2000,
+      // `PAGE_NOACCESS = 0x01` until the usable tail is committed.
+      initial_prot: 0x01,
+      granule_bytes: alloc_granule(),
+      usable_bytes: usable,
+      guard_bytes: guard,
+      total_bytes: round_up(usable + guard, alloc_granule()),
+      jit:,
+    )
+  }
+}
+
+/// Plans a `VirtualProtect` transition of `plan` to protection `to`.
+///
+/// Executable protection is only granted to regions reserved with `jit = true` (`#wxViolation` otherwise);
+/// every `#readExec` transition is followed by `FlushInstructionCache`, which Windows requires on all ISAs
+/// before executing freshly written code.
+vm_protect_plan(spec: TargetSpec, plan: VmPlan, to: VmProt) -> VmProtectPlan | VmError = if to is #readExec
+  && !plan.jit { #wxViolation } else {
+  _ = spec;
+  flush = to is #readExec;
+  VmProtectPlan(
+    calls: if flush then ["VirtualProtect", "FlushInstructionCache"] else ["VirtualProtect"],
+    native_prot: vm_native_prot(to),
+    thread_toggle: false,
+    icache_flush: flush,
+  )
+};

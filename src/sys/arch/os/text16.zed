@@ -1,0 +1,205 @@
+// Strict UTF-8 <-> UTF-16 / UTF-16LE transcoding shared by the Windows console, argument, and path adapters
+// (`src.sys.arch.os.text16`, `PortCaps = []`).
+//
+// All decoders fail closed with `#badEncoding`: overlong UTF-8, encoded surrogates, scalars above `U+10FFFF`,
+// truncated sequences, lone UTF-16 surrogates, and odd-length UTF-16LE byte buffers are rejected rather than
+// silently replaced, so a path or argument can never change meaning across the transcoding boundary.
+
+import src.sys.fs.paths.{fs_str_to_u8};
+
+import src.text.text.{join_str, utf8_is_cont, utf8_lead_len};
+
+/// A Unicode scalar value (`U+0000..=U+D7FF` or `U+E000..=U+10FFFF`).
+type Scalar = int[0..=0xD7FF, 0xE000..=0x10FFFF];
+
+/// Decodes one well-formed scalar of `slen` bytes starting at `i` (`0` result plus `ok = false` on error).
+local decode_multi(bs: [int], i: int, slen: int[2..=4]) {
+  b0 = bs[i] else #outOfBounds -> 0;
+  mask0 = match slen { 2 -> 31, 3 -> 15, 4 -> 7 };
+  dec = loop {
+    initial k = 1;
+    initial .cp = bitAnd(b0, mask0);
+    initial .ok = true;
+    while k < slen && ok;
+    bk = bs[i + k] else #outOfBounds -> 0;
+    ok' = utf8_is_cont(bk);
+    cp' = bitOr(shl(cp, 6), bitAnd(bk, 63));
+    k' = k + 1;
+  };
+  // Reject overlong encodings and encoded surrogates / out-of-range values.
+  min_cp = match slen { 2 -> 128, 3 -> 2048, 4 -> 65536 };
+  .cp = dec.cp;
+  .ok = dec.ok && dec.cp >= min_cp && dec.cp is int[0..=0xD7FF, 0xE000..=0x10FFFF];
+}
+
+/// Strictly decodes UTF-8 bytes into Unicode scalars in `O(N)`, or `#badEncoding`.
+utf8_to_scalars(bs: [int]) -> [int] | #badEncoding {
+  st = loop {
+    initial i = 0;
+    initial .out: [int] = [];
+    initial .bad = false;
+    while i < bs.len && !bad;
+    b0 = bs[i] else #outOfBounds -> 256;
+    slen = utf8_lead_len(b0);
+    if b0 is int[0..=127] {
+      out' = out.push(b0);
+      i' = i + 1;
+    } else if slen is int[2..=4] && i + slen <= bs.len {
+      d = decode_multi(bs, i, slen);
+      if d.ok {
+        out' = out.push(d.cp);
+        i' = i + slen;
+      } else {
+        bad' = true;
+      };
+    } else {
+      bad' = true;
+    };
+  };
+  if st.bad then #badEncoding else st.out
+}
+
+/// Encodes Unicode scalars as UTF-8 bytes in `O(N)` (non-scalars are skipped; callers pass decoded scalars).
+scalars_to_utf8(cps: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < cps.len;
+  cp = cps[i] else #outOfBounds -> 0;
+  if cp is int[0..=127] {
+    out' = out.push(cp);
+  } else if cp is int[128..=2047] {
+    out' = out.push(bitOr(192, shr(cp, 6))).push(bitOr(128, bitAnd(cp, 63)));
+  } else if cp is int[2048..=0xD7FF, 0xE000..=0xFFFF] {
+    b1 = bitOr(128, bitAnd(shr(cp, 6), 63));
+    out' = out.push(bitOr(224, shr(cp, 12))).push(b1).push(bitOr(128, bitAnd(cp, 63)));
+  } else if cp is int[0x10000..=0x10FFFF] {
+    b1 = bitOr(128, bitAnd(shr(cp, 12), 63));
+    b2 = bitOr(128, bitAnd(shr(cp, 6), 63));
+    out' = out.push(bitOr(240, shr(cp, 18))).push(b1).push(b2).push(bitOr(128, bitAnd(cp, 63)));
+  };
+}.out;
+
+/// Returns the Unicode scalars of `s` (a `Utf8String` is always well-formed UTF-8).
+str_to_scalars(s: Utf8String) -> [int] = utf8_to_scalars(fs_str_to_u8(s)) else #badEncoding -> [];
+
+/// Builds a `Utf8String` from Unicode scalars in `O(N)` via balanced `join_str`.
+scalars_to_str(cps: [int]) -> Utf8String {
+  frags = loop i {
+    initial .out: [Utf8String] = [];
+    while i < cps.len;
+    cp = cps[i] else #outOfBounds -> 0;
+    if cp is int[0..=0xD7FF, 0xE000..=0x10FFFF] {
+      out' = out.push(from_codepoint(cp));
+    };
+  }.out;
+  join_str(frags, "")
+}
+
+/// Strictly decodes UTF-8 bytes into a `Utf8String`, or `#badEncoding`.
+utf8_bytes_to_str(bs: [int]) -> Utf8String | #badEncoding = match utf8_to_scalars(bs) {
+  #badEncoding -> #badEncoding,
+  cps -> scalars_to_str(cps),
+};
+
+/// Encodes Unicode scalars as UTF-16 code units, splitting supplementary scalars into surrogate pairs.
+scalars_to_utf16(cps: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < cps.len;
+  cp = cps[i] else #outOfBounds -> 0;
+  if cp is int[0x10000..=0x10FFFF] {
+    v = cp - 0x10000;
+    out' = out.push(0xD800 + shr(v, 10)).push(0xDC00 + bitAnd(v, 0x3FF));
+  } else {
+    out' = out.push(cp);
+  };
+}.out;
+
+/// Strictly decodes UTF-16 code units into scalars, rejecting lone or reversed surrogates (`#badEncoding`).
+utf16_to_scalars(units: [int]) -> [int] | #badEncoding {
+  st = loop {
+    initial i = 0;
+    initial .out: [int] = [];
+    initial .bad = false;
+    while i < units.len && !bad;
+    u = units[i] else #outOfBounds -> 0;
+    if u is int[0xD800..=0xDBFF] {
+      lo = units[i + 1] else #outOfBounds -> 0;
+      if lo is int[0xDC00..=0xDFFF] {
+        out' = out.push(0x10000 + shl(u - 0xD800, 10) + (lo - 0xDC00));
+        i' = i + 2;
+      } else {
+        bad' = true;
+      };
+    } else if u is int[0..=0xD7FF, 0xE000..=0xFFFF] {
+      out' = out.push(u);
+      i' = i + 1;
+    } else {
+      bad' = true;
+    };
+  };
+  if st.bad then #badEncoding else st.out
+}
+
+/// Transcodes a `Utf8String` to UTF-16 code units.
+str_to_utf16(s: Utf8String) -> [int] = scalars_to_utf16(str_to_scalars(s));
+
+/// Transcodes UTF-16 code units to a `Utf8String`, or `#badEncoding` on lone surrogates.
+utf16_to_str(units: [int]) -> Utf8String | #badEncoding = match utf16_to_scalars(units) {
+  #badEncoding -> #badEncoding,
+  cps -> scalars_to_str(cps),
+};
+
+/// Serializes UTF-16 code units as little-endian bytes (`2 * N` bytes).
+utf16_to_le_bytes(units: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < units.len;
+  u = units[i] else #outOfBounds -> 0;
+  out' = out.push(bitAnd(u, 255)).push(bitAnd(shr(u, 8), 255));
+}.out;
+
+/// Parses little-endian UTF-16 bytes into code units, failing closed on odd byte counts.
+le_bytes_to_utf16(bs: [int]) -> [int] | #badEncoding = if bs.len mod 2 != 0 { #badEncoding } else {
+  loop {
+    initial i = 0;
+    initial .out: [int] = [];
+    while i + 1 < bs.len;
+    lo = bs[i] else #outOfBounds -> 0;
+    hi = bs[i + 1] else #outOfBounds -> 0;
+    out' = out.push(bitOr(bitAnd(lo, 255), shl(bitAnd(hi, 255), 8)));
+    i' = i + 2;
+  }.out
+};
+
+/// Strictly decodes every UTF-8 record in `recs`, failing closed with `#badEncoding` on the first bad record.
+utf8_records_to_strs(recs: [[int]]) -> [Utf8String] | #badEncoding {
+  st = loop i {
+    initial .out: [Utf8String] = [];
+    initial .bad = false;
+    while i < recs.len && !bad;
+    rec = recs[i] else #outOfBounds -> [];
+    match utf8_bytes_to_str(rec) {
+      #badEncoding -> {
+        bad' = true;
+      },
+      s -> {
+        out' = out.push(s);
+      },
+    };
+  };
+  if st.bad then #badEncoding else st.out
+}
+
+/// Splits a buffer of `unit`-terminated records (POSIX `argv`/`envp`, WASI `args_get`, Windows environment
+/// blocks), dropping one trailing empty record, in `O(N)`.
+split_terminated(buf: [int], unit: int) -> [[int]] {
+  st = loop i {
+    initial .recs: [[int]] = [];
+    initial .start = 0;
+    while i < buf.len;
+    if (buf[i] else #outOfBounds -> 0) == unit {
+      recs' = recs.push(buf.slice(start, i));
+      start' = i + 1;
+    };
+  };
+  // An unterminated final record (no trailing terminator) is still returned.
+  if st.start < buf.len then st.recs.push(buf.slice(st.start, buf.len)) else st.recs
+}

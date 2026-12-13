@@ -1,0 +1,182 @@
+// AArch64 cryptosafe adapter: Arm FEAT_DIT data-independent-timing instruction whitelist, `csel` / `cset`
+// constant-time selects, `PSTATE.DIT` save / enable / restore trampolines, and register / stack wipe
+// sequences (`src.sys.arch.isa.aarch64.cryptosafe`, `PortCaps = []`).
+//
+// `@cryptosafe` code may feed secrets only into the FEAT_DIT-listed instructions below; `sdiv` / `udiv`,
+// conditional branches (`b.cond`, `cbz` / `cbnz`, `tbz` / `tbnz`, `br`), and secret-addressed loads are
+// rejected. When `spec.cryptosafe_hw` guarantees FEAT_DIT the region saves `PSTATE.DIT` in `x16`, sets it,
+// and restores it on exit; otherwise the same whitelist is enforced as a software-only discipline.
+
+import src.sys.arch.isa.contract.{CsInstr, CsVerdict, cs_audit};
+
+import src.sys.arch.os.contract.{round_up, str_in};
+
+import src.sys.arch.spec.{TargetSpec};
+
+/// Scalar FEAT_DIT instructions `adc..=msub` (lowercase mnemonics; split in two tables to keep each `<= 80`
+/// LOC).
+local dit_scalar_lo() -> [Utf8String] = [
+  "adc",
+  "adcs",
+  "add",
+  "adds",
+  "and",
+  "ands",
+  "asr",
+  "asrv",
+  "bic",
+  "bics",
+  "ccmn",
+  "ccmp",
+  "cfinv",
+  "cinc",
+  "cinv",
+  "cls",
+  "clz",
+  "cmn",
+  "cmp",
+  "cneg",
+  "csel",
+  "cset",
+  "csetm",
+  "csinc",
+  "csinv",
+  "csneg",
+  "eon",
+  "eor",
+  "extr",
+  "lsl",
+  "lslv",
+  "lsr",
+  "lsrv",
+  "madd",
+  "mneg",
+  "mov",
+  "movk",
+  "movn",
+  "movz",
+  "msub",
+];
+
+/// Scalar FEAT_DIT instructions `mul..=uxth` (lowercase mnemonics).
+local dit_scalar_hi() -> [Utf8String] = [
+  "mul",
+  "mvn",
+  "neg",
+  "negs",
+  "ngc",
+  "ngcs",
+  "nop",
+  "orn",
+  "orr",
+  "rbit",
+  "rev",
+  "rev16",
+  "rev32",
+  "ror",
+  "rorv",
+  "sbc",
+  "sbcs",
+  "sbfiz",
+  "sbfm",
+  "sbfx",
+  "smaddl",
+  "smnegl",
+  "smsubl",
+  "smulh",
+  "smull",
+  "sub",
+  "subs",
+  "sxtb",
+  "sxth",
+  "sxtw",
+  "tst",
+  "ubfiz",
+  "ubfm",
+  "ubfx",
+  "umaddl",
+  "umnegl",
+  "umsubl",
+  "umulh",
+  "umull",
+  "uxtb",
+  "uxth",
+];
+
+/// ASIMD and crypto-extension instructions on the FEAT_DIT list used by the `crypto` / `sve2` tiers.
+local dit_vector() -> [Utf8String] = [
+  "aesd",
+  "aese",
+  "aesimc",
+  "aesmc",
+  "bcax",
+  "eor3",
+  "movi",
+  "pmull",
+  "pmull2",
+  "sha256h",
+  "sha256h2",
+  "sha256su0",
+  "sha256su1",
+];
+
+/// Returns `true` iff `mnemonic` (lowercase) is FEAT_DIT-whitelisted for secret operands.
+cs_whitelisted(mnemonic: Utf8String) -> bool = str_in(dit_scalar_lo(), mnemonic)
+  || str_in(dit_scalar_hi(), mnemonic)
+  || str_in(dit_vector(), mnemonic);
+
+/// Returns `true` iff `mnemonic` consumes secret-derived flags in constant time (conditional selects,
+/// conditional compares, carry chains); every `b.cond` / `cbz` / `cbnz` / `tbz` / `tbnz` is excluded.
+local cond_select_ok(mnemonic: Utf8String) -> bool = str_in(
+  [
+    "csel",
+    "csinc",
+    "csinv",
+    "csneg",
+    "cset",
+    "csetm",
+    "cinc",
+    "cinv",
+    "cneg",
+    "ccmp",
+    "ccmn",
+    "adc",
+    "adcs",
+    "sbc",
+    "sbcs",
+  ],
+  mnemonic,
+);
+
+/// Audits a lowered `@cryptosafe` AArch64 sequence against the FEAT_DIT whitelist.
+cs_check(instrs: [CsInstr]) -> CsVerdict = cs_audit(instrs, cs_whitelisted, cond_select_ok);
+
+/// Cryptosafe region prologue: saves `PSTATE.DIT` into `x16` and sets it when FEAT_DIT is guaranteed, else
+/// nothing (software-only discipline).
+cs_prologue(spec: TargetSpec) -> [Utf8String] = if spec.cryptosafe_hw then [
+  "mrs x16, dit",
+  "msr dit, #1",
+] else [];
+
+/// Cryptosafe region epilogue: restores the caller's `PSTATE.DIT` from `x16` when FEAT_DIT is guaranteed.
+cs_epilogue(spec: TargetSpec) -> [Utf8String] = if spec.cryptosafe_hw then ["msr dit, x16"] else [];
+
+/// Secret-wipe sequence: clears `v0..=31` with `movi` (which also zeroes the upper SVE `z` lanes), clears
+/// `p0..=15` on the `sve2` tier, and zeroes `stack_bytes` of the dead frame with descending `stp xzr, xzr`.
+cs_wipe_seq(spec: TargetSpec, stack_bytes: int[0..]) -> [Utf8String] {
+  vregs: [Utf8String] = for r in 0..<32 { "movi v" ++ Utf8String(r) ++ ".16b, #0" };
+  pregs: [Utf8String] = if spec.simd_tier is #sve2 { for p in 0..<16 { "pfalse p" ++ Utf8String(p) } } else {
+    []
+  };
+  pairs = round_up(stack_bytes, 16) div 16;
+  stack: [Utf8String] = if pairs == 0 { [] } else {
+    [
+      "mov x9, #" ++ Utf8String(pairs),
+      "mov x10, sp",
+      "1: stp xzr, xzr, [x10, #-16]!",
+      "subs x9, x9, #1",
+      "b.ne 1b",
+    ]
+  };
+  vregs.concat(pregs).concat(stack)
+}

@@ -1,0 +1,233 @@
+// Confined filesystem, `IoReason` normalization, Windows DOS device names, and process-spawn test cases for
+// `tests.sys_arch_test` (`PortCaps = []`).
+//
+// Imported by `tests/sys_arch_test.zed` so every test file stays `<= 500` LOC and every function `<= 80` LOC.
+
+import src.sys.arch as arch;
+
+import src.sys.arch.os.contract as os_c;
+
+import src.sys.arch.os.macos.fs.{fs_getpath_contained};
+
+import src.sys.arch.os.windows.console_args.{win_split_command_line};
+
+import src.sys.arch.os.windows.fs.{win_component_check, win_extended_path, win_reserved_device_name};
+
+import src.sys.arch.os.windows.proc.{win_cmd_escape_arg, win_is_batch, win_quote_arg};
+
+/// Returns `true` iff opening `rel` beneath a granted root on `t` fails with exactly `why`.
+local open_fails(t: arch.TargetSpec, rel: Utf8String, why: arch.IoReason) -> bool = match arch.fs_open_plan(
+  t,
+  arch.fs_root_grant("/srv/data", false),
+  rel,
+  false,
+) {
+  (r is arch.IoReason) -> r == why,
+  _plan -> false,
+};
+
+/// Returns the confined-open plan for `rel` beneath `root` on `t`, or a sentinel-free empty plan on failure.
+local open_ok(t: arch.TargetSpec, root: Utf8String, rel: Utf8String, dir: bool) -> arch.FsOpenPlan
+  | arch.IoReason = arch.fs_open_plan(t, arch.fs_root_grant(root, false), rel, dir);
+
+/// Returns `true` iff the four traversal / absolute / empty / control-byte attacks fail closed on `t`.
+local portable_attacks_rejected(t: arch.TargetSpec) -> bool {
+  nul = "a" ++ from_codepoint(0) ++ "b";
+  open_fails(t, "../escape", #denied)
+    && open_fails(t, "a/../../etc/passwd", #denied)
+    && open_fails(t, "a/b/..", #denied)
+    && open_fails(t, "/etc/passwd", #denied)
+    && open_fails(t, "", #badName)
+    && open_fails(t, nul, #badName)
+    && open_fails(t, "a\\..\\b", #badName)
+    && arch.fs_open_plan(t, arch.fs_root_deny(), "ok.txt", false) is #denied
+}
+
+/// Verifies capability confinement and symlink-free open flags on every OS adapter.
+case_fs_confinement_all_os() -> bool {
+  attacks = arch.target_all().where(t -> !portable_attacks_rejected(t)).orderedValues.len == 0;
+  lin_x64 = open_ok(arch.target_x86_64_linux(), "/srv/data/", "./a//b", true);
+  lin_a64 = open_ok(arch.target_aarch64_linux(), "/srv/data", "a/b", true);
+  mac = open_ok(arch.target_aarch64_macos(), "/srv/data", "a/b", false);
+  wasi = open_ok(arch.target_wasm32_wasi(), "/sandbox", "a/./b", true);
+  lin_ok = match lin_x64 {
+    (_e is arch.IoReason) -> false,
+    p -> p.primary_call == "openat2"
+      && p.fallback_call == "openat"
+      && p.components == ["a", "b"]
+      && p.native_path == "/srv/data/a/b"
+      && p.open_flags == 720896
+      && p.resolve_flags == 14
+      && bitAnd(p.resolve_flags, 0x04) != 0,
+  };
+  // AArch64 Linux uses the asm-generic `O_DIRECTORY` / `O_NOFOLLOW` values (`0x4000` / `0x8000`).
+  lin_a64_ok = match lin_a64 { (_e is arch.IoReason) -> false, p -> p.open_flags == 573440 };
+  mac_ok = match mac {
+    (_e is arch.IoReason) -> false,
+    p -> p.verify_containment && bitAnd(p.open_flags, 0x100) != 0 && p.resolve_flags == 0x20000000,
+  };
+  wasi_ok = match wasi {
+    (_e is arch.IoReason) -> false,
+    p -> p.primary_call == "path_open"
+      && p.resolve_flags == 0
+      && p.open_flags == 2
+      && p.native_units == [97, 47, 98],
+  };
+  attacks
+    && lin_ok
+    && lin_a64_ok
+    && mac_ok
+    && wasi_ok
+    && open_fails(arch.target_x86_64_linux(), "a:b", #badName) == false
+    && fs_getpath_contained("/srv/a", "/srv/a/x")
+    && fs_getpath_contained("/srv/a", "/srv/a")
+    && !fs_getpath_contained("/srv/a", "/srv/ab")
+    && !fs_getpath_contained("", "/srv/a")
+}
+
+/// Verifies that `ELOOP`, `ENOTDIR`-on-symlink, `EXDEV`, and capability errors normalize identically.
+case_fs_errno_normalization() -> bool {
+  arch.fs_map_error(#linux, 2, false) is #notFound
+    && arch.fs_map_error(#linux, 40, false) is #denied
+    && arch.fs_map_error(#linux, 18, false) is #denied
+    && arch.fs_map_error(#linux, 20, false) is #notADirectory
+    && arch.fs_map_error(#linux, 20, true) is #denied
+    && arch.fs_map_error(#linux, 38, false) is #unsupported
+    && arch.fs_map_error(#linux, 9999, false) is #denied
+    && arch.fs_map_error(#macos, 62, false) is #denied
+    && arch.fs_map_error(#macos, 20, true) is #denied
+    && arch.fs_map_error(#macos, 20, false) is #notADirectory
+    && arch.fs_map_error(#macos, 63, false) is #badName
+    && arch.fs_map_error(#windows, 3, false) is #notFound
+    && arch.fs_map_error(#windows, 267, false) is #notADirectory
+    && arch.fs_map_error(#windows, 681, false) is #denied
+    && arch.fs_map_error(#windows, 123, false) is #badName
+    && arch.fs_map_error(#wasi, 44, false) is #notFound
+    && arch.fs_map_error(#wasi, 76, false) is #denied
+    && arch.fs_map_error(#wasi, 54, true) is #denied
+}
+
+/// Returns `true` iff opening `rel` on both Windows targets fails with `#badName`.
+local win_bad(rel: Utf8String) -> bool = open_fails(arch.target_x86_64_windows(), rel, #badName)
+  && open_fails(arch.target_aarch64_windows(), rel, #badName);
+
+/// Verifies DOS device-name / trailing-dot / ADS rejection, `\\?\` UTF-16 paths, and `cmd.exe` escaping.
+case_windows_names_and_escaping() -> bool {
+  names_ok = win_reserved_device_name("CON")
+    && win_reserved_device_name("nul.txt")
+    && win_reserved_device_name("Com1")
+    && win_reserved_device_name("LPT9.log")
+    && win_reserved_device_name("COM¹")
+    && win_reserved_device_name("con .txt")
+    && !win_reserved_device_name("CONSOLE")
+    && !win_reserved_device_name("COM10")
+    && !win_reserved_device_name("xCON");
+  opens_ok = win_bad("CON")
+    && win_bad("docs/NUL")
+    && win_bad("COM1")
+    && win_bad("aux.h")
+    && win_bad("run.bat.")
+    && win_bad("trail ")
+    && win_bad("file.txt:stream")
+    && win_bad("a|b")
+    && win_component_check("report.txt") is #ok;
+  plan = open_ok(arch.target_x86_64_windows(), "C:/data", "a/b.txt", false);
+  path_ok = match plan {
+    (_e is arch.IoReason) -> false,
+    p -> p.native_path == "\\\\?\\C:\\data\\a\\b.txt"
+      && p.native_units == arch.str_to_utf16(p.native_path)
+      && bitAnd(p.open_flags, 0x00200000) != 0
+      && p.resolve_flags == 0x400
+      && p.verify_containment,
+  };
+  esc_ok = win_cmd_escape_arg("hello") == "hello"
+    && win_cmd_escape_arg("a b") == "\"a b\""
+    && win_cmd_escape_arg("100%") == "\"100%%cd:~,%\""
+    && win_cmd_escape_arg("say \"hi\"") == "\"say \"\"hi\"\"\""
+    && win_cmd_escape_arg("x&y") == "\"x&y\""
+    && win_cmd_escape_arg("C:\\dir\\ x\\") == "\"C:\\dir\\ x\\\\\""
+    && win_cmd_escape_arg("a\nb") is #badName
+    && win_cmd_escape_arg("a\rb") is #badName
+    && win_quote_arg("") == "\"\""
+    && win_quote_arg("plain") == "plain"
+    && win_quote_arg("a\"b") == "\"a\\\"b\""
+    && win_is_batch("C:\\s\\BUILD.CMD")
+    && !win_is_batch("C:\\s\\tool.exe");
+  names_ok
+    && opens_ok
+    && path_ok
+    && esc_ok
+    && win_extended_path("\\\\server\\share", ["x"]) == "\\\\?\\UNC\\server\\share\\x"
+}
+
+/// Builds a granted spawn request.
+local req(program: Utf8String, args: [Utf8String], dirs: [Utf8String]) -> arch.ProcRequest = os_c.ProcRequest(
+  granted: true,
+  program:,
+  args:,
+  path_dirs: dirs,
+  sandbox: false,
+);
+
+/// Returns `true` iff spawning `r` on `t` fails with exactly `why`.
+local spawn_fails(
+  t: arch.TargetSpec,
+  r: arch.ProcRequest,
+  why: arch.ProcError,
+) -> bool = match arch.proc_spawn_plan(t, r) { (e is arch.ProcError) -> e == why, _plan -> false };
+
+/// Verifies PATH-only resolution, no implicit CWD, NUL bans, batch hardening, sandboxes, and WASI
+/// fail-closed.
+case_proc_spawn_rules() -> bool {
+  lin = arch.target_x86_64_linux();
+  win = arch.target_x86_64_windows();
+  nul_arg = "x" ++ from_codepoint(0);
+  lin_plan = arch.proc_spawn_plan(
+    lin,
+    req("cc", ["-c", "a.c"], ["", ".", "bin", "/usr/bin"]) with { sandbox = true },
+  );
+  lin_ok = match lin_plan {
+    (_e is arch.ProcError) -> false,
+    p -> p.search_dirs == ["/usr/bin"]
+      && p.argv == ["cc", "-c", "a.c"]
+      && p.sandbox_kind == "landlock+seccomp"
+      && (p.native_nrs[0] else #outOfBounds -> 0) == 435,
+  };
+  win_args = ["x&y", "100%"];
+  bat = arch.proc_spawn_plan(win, req("C:\\s\\build.bat", win_args, []));
+  bat_ok = match bat {
+    (_e is arch.ProcError) -> false,
+    p -> p.is_batch
+      && p.command_line == "cmd.exe /e:ON /v:OFF /d /c \"\"C:\\s\\build.bat\" \"x&y\" \"100%%cd:~,%\"\"",
+  };
+  exe_args = ["two words", "q\"uote", "end\\"];
+  exe = arch.proc_spawn_plan(win, req("C:\\bin\\tool.exe", exe_args, []));
+  // The MSVCRT command line must split back into exactly the original argv (CommandLineToArgvW rules).
+  exe_ok = match exe {
+    (_e is arch.ProcError) -> false,
+    p -> !p.is_batch
+      && (win_split_command_line(arch.str_to_utf16(p.command_line)) else #badEncoding -> []) == p.argv
+      && p.argv == ["C:\\bin\\tool.exe"].concat(exe_args),
+  };
+  win_search = match arch.proc_spawn_plan(win, req("tool.exe", [], [".", "", "C:\\bin", "rel\\dir"])) {
+    (_e is arch.ProcError) -> false,
+    p -> p.search_dirs == ["C:\\bin"],
+  };
+  lin_ok
+    && bat_ok
+    && exe_ok
+    && win_search
+    && spawn_fails(lin, req("./run", [], ["/bin"]), #denied)
+    && spawn_fails(lin, req("cc", [nul_arg], ["/bin"]), #badName)
+    && spawn_fails(lin, req("cc", [], ["", "."]), #notFound)
+    && spawn_fails(lin, req("/bin/true", [], []) with { granted = false }, #denied)
+    && spawn_fails(arch.target_aarch64_macos(), req("sub/run", [], ["/bin"]), #denied)
+    && spawn_fails(win, req("C:\\s\\evil.bat.", [], []), #badName)
+    && spawn_fails(win, req("C:\\s\\evil.bat ", [], []), #badName)
+    && spawn_fails(win, req(".\\tool.exe", [], ["C:\\bin"]), #denied)
+    && spawn_fails(win, req("C:\\s\\b.cmd", ["line\nbreak"], []), #badName)
+    && spawn_fails(arch.target_wasm32_wasi(), req("/bin/sh", [], []), #unsupported)
+    && arch.proc_exit_plan(lin, 3).native_nrs == [231]
+    && arch.proc_exit_plan(arch.target_aarch64_linux(), 3).native_nrs == [94]
+    && arch.proc_exit_plan(arch.target_wasm32_wasi(), 0).call == "proc_exit"
+}

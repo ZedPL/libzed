@@ -1,0 +1,77 @@
+// Windows time, entropy, and threading adapter: `QueryPerformanceCounter`, `GetSystemTimePreciseAsFileTime`,
+// `BCryptGenRandom`, and `CreateThread` workers parked on `WaitOnAddress`, or the deterministic
+// `SerialScheduler` on single-core / `no_threads` targets (`src.sys.arch.os.windows.time_sync`,
+// `PortCaps = []`).
+//
+// Realtime readings arrive as a `FILETIME` (100 ns ticks since 1601-01-01 UTC) split into two 32-bit halves
+// and are rebased to the Unix epoch; monotonic readings arrive as `QueryPerformanceCounter` ticks that
+// `qpc_ticks_to_ns` scales by the `QueryPerformanceFrequency` without intermediate overflow.
+
+import src.sys.arch.os.contract.{
+  ClockKind,
+  ClockPlan,
+  EntropyPlan,
+  ThreadPlan,
+  chunk_count,
+  serial_thread_plan,
+};
+
+import src.sys.arch.spec.{TargetSpec, target_is_serial};
+
+/// Plans a clock read: `QueryPerformanceCounter` for monotonic time, `GetSystemTimePreciseAsFileTime` for
+/// realtime (neither takes a clock identifier, so `clock_id` is `0`).
+time_clock_plan(spec: TargetSpec, kind: ClockKind) -> ClockPlan {
+  _ = spec;
+  ClockPlan(
+    call: match kind {
+      #monotonic -> "QueryPerformanceCounter",
+      #realtime -> "GetSystemTimePreciseAsFileTime",
+    },
+    clock_id: 0,
+    native_nrs: [],
+  )
+}
+
+/// Converts a `FILETIME` (`hi = dwHighDateTime`, `lo = dwLowDateTime`) to nanoseconds since the Unix epoch.
+///
+/// `116444736000000000` is the number of 100 ns ticks between 1601-01-01 and 1970-01-01; instants before 1970
+/// yield negative results.
+time_realtime_ns(hi: int[0..], lo: int[0..]) -> int = (hi * 4294967296 + lo - 116444736000000000) * 100 test {
+  (27111902, 3577643008) -> 0,
+  (27111902, 3577643009) -> 100,
+  (0, 0) -> -11644473600000000000,
+}
+
+/// Scales `ticks` of a `freq`-Hz performance counter to nanoseconds without overflowing the intermediate
+/// product (`(ticks div freq) * 1e9 + ((ticks mod freq) * 1e9) div freq`).
+qpc_ticks_to_ns(ticks: int[0..], freq: int[1..]) -> int[0..] {
+  // `freq: int[1..]` statically proves the divisor non-zero, so `div` / `mod` are total here.
+  whole = ticks div freq;
+  frac = ticks mod freq;
+  whole * 1000000000 + frac * 1000000000 div freq
+} test { (10000000, 10000000) -> 1000000000, (15, 10) -> 1500000000, (1, 3) -> 333333333 }
+
+/// Plans an entropy draw of `bytes` bytes via `BCryptGenRandom(BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x2)`, whose
+/// `ULONG` length caps each call at `4294967295` bytes.
+time_entropy_plan(spec: TargetSpec, bytes: int[0..]) -> EntropyPlan {
+  _ = spec;
+  EntropyPlan(
+    call: "BCryptGenRandom(BCRYPT_USE_SYSTEM_PREFERRED_RNG)",
+    flags: 0x2,
+    max_chunk_bytes: 4294967295,
+    calls: chunk_count(bytes, 4294967295),
+  )
+}
+
+/// Plans the worker scheduler: `CreateThread` workers parked with `WaitOnAddress` / `WakeByAddressSingle` (no
+/// op codes, so both ops are `0`), or the `SerialScheduler` when `spec` is single-core or thread-free.
+time_thread_plan(spec: TargetSpec) -> ThreadPlan = if target_is_serial(spec) { serial_thread_plan() } else {
+  ThreadPlan(
+    scheduler: #threaded,
+    spawn_call: "CreateThread",
+    wait_call: "WaitOnAddress",
+    wake_call: "WakeByAddressSingle",
+    wait_op: 0,
+    wake_op: 0,
+  )
+};

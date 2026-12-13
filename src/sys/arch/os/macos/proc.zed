@@ -1,0 +1,72 @@
+// macOS process adapter: `posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT`, `pipe` + `F_SETFD(FD_CLOEXEC)`,
+// and deny-default Seatbelt sandbox profiles (`src.sys.arch.os.macos.proc`, `PortCaps = []`).
+//
+// Program names are resolved by the shared `src.sys.arch.os.posix` rules: absolute programs run as-is, bare
+// names are searched only in explicit absolute `PATH` entries, relative paths with a separator fail closed
+// with `#denied`, and NUL bytes (which `posix_spawn` would truncate at) fail with `#badName`. Every call goes
+// through `libSystem.B.dylib` (the XNU raw syscall ABI is unstable), so `native_nrs` is always empty.
+
+import src.sys.arch.os.contract.{ExitPlan, ProcError, ProcPlan, ProcRequest};
+
+import src.sys.arch.os.posix.{posix_resolve};
+
+import src.sys.arch.os.text16.{utf8_bytes_to_str};
+
+import src.sys.arch.spec.{TargetSpec};
+
+import src.sys.fs.paths.{fs_str_to_u8};
+
+/// Escapes `s` for an SBPL string literal by prefixing every `"` (34) and `\` (92) with a backslash.
+sbpl_escape(s: Utf8String) -> Utf8String {
+  bs = fs_str_to_u8(s);
+  out = loop i {
+    initial .acc: [int] = [];
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    acc' = if b == 34 || b == 92 then acc.push(92).push(b) else acc.push(b);
+  }.acc;
+  // Only ASCII bytes are inserted next to ASCII bytes, so the result is still well-formed UTF-8.
+  utf8_bytes_to_str(out) else #badEncoding -> ""
+}
+
+/// Deny-default Seatbelt (SBPL) profile allowing only `exec` of `program` and reads beneath `dirs`.
+local sandbox_rules(program: Utf8String, dirs: [Utf8String]) -> [Utf8String] {
+  head: [Utf8String] = [
+    "(version 1)",
+    "(deny default)",
+    "(allow process-exec (literal \"" ++ sbpl_escape(program) ++ "\"))",
+  ];
+  head.concat(for d in dirs { "(allow file-read* (subpath \"" ++ sbpl_escape(d) ++ "\"))" })
+}
+
+/// Plans a capability-checked spawn (`#denied` when `req.granted` is false).
+proc_spawn_plan(spec: TargetSpec, req: ProcRequest) -> ProcPlan | ProcError = if !req.granted {
+  #denied
+} else {
+  _ = spec;
+  match posix_resolve(req) {
+    (e is ProcError) -> e,
+    dirs -> ProcPlan(
+      os: #macos,
+      spawn_call: "posix_spawn",
+      program: req.program,
+      search_dirs: dirs,
+      argv: [req.program].concat(req.args),
+      command_line: "",
+      is_batch: false,
+      pipe_call: "pipe+fcntl(F_SETFD, FD_CLOEXEC)",
+      // `POSIX_SPAWN_CLOEXEC_DEFAULT (0x4000) | POSIX_SPAWN_SETSIGDEF (0x04)`
+      // `| POSIX_SPAWN_SETSIGMASK (0x08)`.
+      spawn_flags: bitOr(bitOr(0x4000, 0x04), 0x08),
+      sandbox_kind: if req.sandbox then "seatbelt" else "none",
+      sandbox_rules: if req.sandbox then sandbox_rules(req.program, dirs) else [],
+      native_nrs: [],
+    ),
+  }
+};
+
+/// Plans a clean whole-process exit via `libSystem` `exit` (runs `atexit` handlers, then terminates).
+proc_exit_plan(spec: TargetSpec, code: int[0..=255]) -> ExitPlan {
+  _ = spec;
+  ExitPlan(call: "exit", code:, native_nrs: [])
+}
