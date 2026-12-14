@@ -70,10 +70,11 @@ grants in [`zed.manifest`](zed.manifest).
 - Post-bootstrap push-down extraction plan: [`docs/extract_plan.md`](docs/extract_plan.md)
 - Package manifest & capability grants: [`zed.manifest`](zed.manifest)
 - License: [`LICENSE`](LICENSE)
-- Verification & benchmark suites (`21` entrypoints, `28` total `.zed` files under `tests/` including `*/cases*.zed` submodules):
+- Verification & benchmark suites (`23` entrypoints, `30` total `.zed` files under `tests/` including `*/cases*.zed` submodules):
   - Core, math, text & diagnostics: `tests/ds_math_test.zed`, `tests/text_diag_test.zed`, `tests/all_test.zed`, `tests/bench_drivers.zed`
   - Capability-safe I/O, PMU & EOP workflows: `tests/io_sys_test.zed`, `tests/io_sys_live.zed`, `tests/pmu_test.zed`, `tests/eop_test.zed`, `tests/eop_bench.zed`
   - Push-down algorithms & hardening: `tests/pushdown_test.zed`, `tests/pushdown_bench.zed`, `tests/hardening_test.zed`, `tests/hardening_bench.zed`
   - Compression, archives & VFS: `tests/codec_archive_test.zed`, `tests/codec_archive_bench.zed`, `tests/vfs_test.zed`, `tests/vfs_bench.zed`
   - Two-axis OS & ISA substrate (all 7 `TargetSpec` profiles): `tests/sys_arch_test.zed`
-  - Pure-Zed ML (`llama`, `torch`, `jax` + native `grad`): `tests/ml_test.zed`, `tests/ml_torch_test.zed`, `tests/ml_jax_ad_test.zed`
+  - Pure-Zed ML (`llama`, `torch`, `jax` + native `grad` + audit): `tests/ml_test.zed`, `tests/ml_torch_test.zed`, `tests/ml_jax_ad_test.zed`, `tests/ml_wave3_audit_test.zed`
+  - Wave 4 runtime & library audit: `tests/wave4_audit_test.zed`
