@@ -3,9 +3,9 @@
 /// Expresses tensor operators as clean, idiomatic Zed loops (`PortCaps = []`) so `zedc`'s compiler passes
 /// handle Perceus buffer reuse, bounds-check elision, and SIMD/tiling lowering.
 
-import src.math.num.{int_to_f64, broadcast_shapes, contiguous_strides, shape_numel};
+import src.math.num.{broadcast_shapes, contiguous_strides, int_to_f64, shape_numel};
 
-import src.ml.llama.quant.{all_finite_f64};
+import src.ml.llama.quant.{all_finite_f64, is_finite_f64};
 
 /// Fail-closed tensor operation error atom.
 type TorchError = #badShape | #emptyInput | #nonFinite | #badParam;
@@ -45,20 +45,22 @@ tensor_transpose_2d(t: Tensor) -> Tensor | TorchError {
   if t.shape.len != 2 { #badShape } else {
     rows = t.shape[0] else #outOfBounds -> 0;
     cols = t.shape[1] else #outOfBounds -> 0;
-    out = loop {
-      initial c = 0;
-      initial .acc: [f64] = [];
-      while c < cols;
-      acc' = loop {
-        initial r = 0;
-        initial .inner = acc;
-        while r < rows;
-        inner' = inner.push(t.data[r * cols + c] else #outOfBounds -> 0.0);
-        r' = r + 1;
-      }.inner;
-      c' = c + 1;
-    }.acc;
-    Tensor(shape: [cols, rows], strides: [rows, 1], data: out)
+    if rows <= 0 || cols <= 0 || rows * cols != t.data.len { #badShape } else {
+      out = loop {
+        initial c = 0;
+        initial .acc: [f64] = [];
+        while c < cols;
+        acc' = loop {
+          initial r = 0;
+          initial .inner = acc;
+          while r < rows;
+          inner' = inner.push(t.data[r * cols + c] else #outOfBounds -> 0.0);
+          r' = r + 1;
+        }.inner;
+        c' = c + 1;
+      }.acc;
+      Tensor(shape: [cols, rows], strides: [rows, 1], data: out)
+    }
   }
 }
 
@@ -67,7 +69,9 @@ tensor_slice_axis0(t: Tensor, start: int, stop: int) -> Tensor | TorchError {
   if t.shape.len == 0 { #badShape } else {
     d0 = t.shape[0] else #outOfBounds -> 0;
     s0 = t.strides[0] else #outOfBounds -> 0;
-    if start < 0 || stop <= start || stop > d0 { #badParam } else {
+    if d0 <= 0 || s0 <= 0 { #badShape } else if start < 0 || stop <= start || stop > d0 {
+      #badParam
+    } else if stop * s0 > t.data.len { #badShape } else {
       new_shape = loop {
         initial i = 1;
         initial .sh: [int] = [stop - start];
@@ -146,7 +150,9 @@ tensor_matmul(a: Tensor, b: Tensor) -> Tensor | TorchError {
     k = a.shape[1] else #outOfBounds -> 0;
     kb = b.shape[0] else #outOfBounds -> 0;
     n = b.shape[1] else #outOfBounds -> 0;
-    if k != kb || m <= 0 || k <= 0 || n <= 0 { #badShape } else {
+    if k != kb || m <= 0 || k <= 0 || n <= 0 || a.data.len != m * k || b.data.len != k * n {
+      #badShape
+    } else if !all_finite_f64(a.data) || !all_finite_f64(b.data) { #nonFinite } else {
       out = loop {
         initial r = 0;
         initial .acc: [f64] = [];
@@ -209,9 +215,9 @@ tensor_gelu(t: Tensor) -> Tensor = map_unary(
 );
 
 local softmax_last_impl(t: Tensor, as_log: bool) -> Tensor | TorchError {
-  if t.shape.len == 0 || t.data.len == 0 { #emptyInput } else {
+  if t.shape.len == 0 || t.data.len == 0 { #emptyInput } else if !all_finite_f64(t.data) { #nonFinite } else {
     width = t.shape[t.shape.len - 1] else #outOfBounds -> 0;
-    if width <= 0 { #badShape } else {
+    if width <= 0 || t.data.len mod width != 0 { #badShape } else {
       rows = t.data.len div width;
       out = loop {
         initial r = 0;
@@ -257,9 +263,13 @@ tensor_log_softmax_last(t: Tensor) -> Tensor | TorchError = softmax_last_impl(t,
 
 /// Layer normalization across the last axis with affine scale `gamma`, shift `beta`, and `eps > 0`.
 tensor_layer_norm_last(t: Tensor, gamma: [f64], beta: [f64], eps: f64) -> Tensor | TorchError {
-  if t.shape.len == 0 || t.data.len == 0 { #emptyInput } else if eps <= 0.0 { #badParam } else {
+  if t.shape.len == 0 || t.data.len == 0 { #emptyInput } else if !is_finite_f64(eps) {
+    #nonFinite
+  } else if eps <= 0.0 { #badParam } else {
     width = t.shape[t.shape.len - 1] else #outOfBounds -> 0;
-    if width <= 0 || gamma.len != width || beta.len != width { #badShape } else {
+    if width <= 0 || t.data.len mod width != 0 || gamma.len != width || beta.len != width {
+      #badShape
+    } else if !all_finite_f64(t.data) || !all_finite_f64(gamma) || !all_finite_f64(beta) { #nonFinite } else {
       rows = t.data.len div width;
       wf = int_to_f64(width);
       out = loop {
@@ -306,7 +316,7 @@ tensor_layer_norm_last(t: Tensor, gamma: [f64], beta: [f64], eps: f64) -> Tensor
 tensor_mse_loss(pred: Tensor, target: Tensor) -> f64 | TorchError {
   if pred.shape != target.shape || pred.data.len != target.data.len { #badShape } else if pred.data.len == 0 {
     #emptyInput
-  } else {
+  } else if !all_finite_f64(pred.data) || !all_finite_f64(target.data) { #nonFinite } else {
     ss = loop {
       initial i = 0;
       initial .s = 0.0;
@@ -324,9 +334,14 @@ tensor_cross_entropy_loss(logits: Tensor, targets: [int]) -> f64 | TorchError {
   if logits.shape.len != 2 { #badShape } else {
     batch = logits.shape[0] else #outOfBounds -> 0;
     classes = logits.shape[1] else #outOfBounds -> 0;
-    if batch <= 0 || classes <= 0 || targets.len != batch { #badShape } else {
+    if batch <= 0 || classes <= 0 || logits.data.len != batch * classes || targets.len != batch {
+      #badShape
+    } else {
       match tensor_log_softmax_last(logits) {
-        (#badShape | #emptyInput | #nonFinite | #badParam) -> #badShape,
+        #badShape -> #badShape,
+        #emptyInput -> #emptyInput,
+        #nonFinite -> #nonFinite,
+        #badParam -> #badParam,
         ls -> {
           st = loop {
             initial i = 0;

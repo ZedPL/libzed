@@ -18,6 +18,8 @@ import src.ml.llama_gguf.{
 };
 
 import src.ml.llama.quant.{
+  Q4Block,
+  Q8Block,
   q4_dequantize_row,
   q4_gemv,
   q4_quantize_row,
@@ -31,6 +33,7 @@ import src.ml.llama.{
   TinyLlamaLayer,
   kv_cache_append,
   llama_layer_step,
+  mha_causal_step,
   rmsnorm,
   rope_apply,
   sample_greedy,
@@ -145,7 +148,8 @@ test_gguf_v3_roundtrip_and_lookup() -> bool {
   }
 }
 
-/// Verifies fail-closed GGUF v3 negative controls (bad magic, version, truncation, alignment, dims).
+/// Verifies fail-closed GGUF v3 negative controls (bad magic, version, truncation, alignment, dims,
+/// overflow).
 test_gguf_negative_controls() -> bool {
   bad_magic = gguf_parse_header(
     [66, 65, 68, 33, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -160,7 +164,27 @@ test_gguf_negative_controls() -> bool {
     [GgufTensorInfo(name: [119], dims: [], ggml_type: 0, offset: 0)],
     32,
   ) is #badDims;
-  bad_magic && bad_ver && trunc && bad_align && bad_dims
+  align_ov = gguf_align_up(9223372036854775807, 32) is #overflow;
+  // Craft a valid 1-tensor GGUF header then set bit 63 of the tensor's u64 offset to trigger `#overflow`.
+  neg_off = match gguf_encode_header(
+    [],
+    [GgufTensorInfo(name: [119], dims: [4], ggml_type: 0, offset: 0)],
+    32,
+  ) {
+    (#badMagic
+    | #unsupportedVersion
+    | #truncated
+    | #overflow
+    | #badValueType
+    | #badDims
+    | #invalidAlignment) -> false,
+    raw -> {
+      // Header=24, name_len=8, name=1, ndims=4, dim0=8, ggml_type=4 -> offset starts at byte 49 (MSB at 56).
+      corrupted = raw.set(56, 128) else #outOfBounds -> raw;
+      gguf_parse_header(corrupted) is #overflow
+    },
+  };
+  bad_magic && bad_ver && trunc && bad_align && bad_dims && align_ov && neg_off
 }
 
 /// Verifies Q4_0 & Q8_0 quantization roundtrip accuracy, fused GEMV, and shape/NaN guards.
@@ -372,4 +396,54 @@ test_jax_ode_units_euler_and_rk4() -> bool {
   };
   bad_steps = ode_rk4_ballistic(init, g, dt, 0) is #badParam;
   rk4_ok && euler_ok && bad_steps
+}
+
+/// Adversarial NaN/Inf/shape/overflow regression controls for `llama`, `llama.quant`, and `jax`.
+test_ml_adversarial_nan_inf_and_block_guards() -> bool {
+  nan = 0.0 / 0.0;
+  inf = 1.0 / 0.0;
+  rms_nan = rmsnorm([1.0, 2.0], [1.0, 1.0], nan) is #nonFinite;
+  rms_inf = rmsnorm([1.0, 2.0], [1.0, 1.0], inf) is #nonFinite;
+  rope_nan = rope_apply([1.0, 0.0], 1, 2, nan) is #nonFinite;
+  rope_inf = rope_apply([1.0, 0.0], 1, 2, inf) is #nonFinite;
+  tk_nan = sample_topk_temp([1.0, 2.0], 2, nan, 0.5) is #nonFinite;
+  tk_u_nan = sample_topk_temp([1.0, 2.0], 2, 1.0, nan) is #nonFinite;
+  tk_ov = sample_topk_temp([1.0e308, 0.0], 2, 1.0e-10, 0.5) is #nonFinite;
+  kv_nan = mha_causal_step(
+    [1.0, 1.0],
+    KvCache(n_heads: 1, head_dim: 2, keys: [[1.0, nan]], vals: [[1.0, 2.0]]),
+  ) is #nonFinite;
+  kv_bad = mha_causal_step(
+    [1.0, 1.0],
+    KvCache(n_heads: 1, head_dim: 2, keys: [[1.0]], vals: [[1.0, 2.0]]),
+  ) is #badShape;
+  x32 = make_row32(1.0);
+  z16 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  z32 = z16.concat(z16);
+  q4_nan = q4_gemv([[Q4Block(scale: nan, qs: z16)]], x32) is #nonFinite;
+  q4_len = q4_gemv([[Q4Block(scale: 1.0, qs: [0, 0])]], x32) is #badShape;
+  q8_nan = q8_gemv([[Q8Block(scale: nan, qs: z32)]], x32) is #nonFinite;
+  q8_len = q8_gemv([[Q8Block(scale: 1.0, qs: [0, 0])]], x32) is #badShape;
+  j_nan = value_and_grad_fd((xs: [f64]) -> xs[0] else #outOfBounds -> 0.0, [1.0], nan) is #badParam;
+  j_inf = value_and_grad_fd((xs: [f64]) -> xs[0] else #outOfBounds -> 0.0, [1.0], inf) is #badParam;
+  st = BallisticState(pos: 0.0 with units("m"), vel: 1.0 with units("m/s"));
+  e_nan = ode_euler_ballistic(st, -9.8 with units("m/s^2"), nan with units("s"), 2) is #badParam;
+  r_inf = ode_rk4_ballistic(st, -9.8 with units("m/s^2"), inf with units("s"), 2) is #badParam;
+  rms_nan
+    && rms_inf
+    && rope_nan
+    && rope_inf
+    && tk_nan
+    && tk_u_nan
+    && tk_ov
+    && kv_nan
+    && kv_bad
+    && q4_nan
+    && q4_len
+    && q8_nan
+    && q8_len
+    && j_nan
+    && j_inf
+    && e_nan
+    && r_inf
 }

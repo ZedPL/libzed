@@ -12,13 +12,16 @@ struct Q4Block { local _tag: #q4Block = #q4Block, scale: f64, qs: [int] }
 /// Standard 32-element `Q8_0` block: scale `d` + 32 signed 8-bit integers in `[-127..=127]`.
 struct Q8Block { local _tag: #q8Block = #q8Block, scale: f64, qs: [int] }
 
+/// Returns `true` iff scalar `v` is finite (not NaN, not +/-Inf).
+is_finite_f64(v: f64) -> bool = !f64_is_nan(v) && !f64_is_inf(v);
+
 /// Returns `true` iff every element of `xs` is finite (not NaN, not +/-Inf).
 all_finite_f64(xs: [f64]) -> bool = loop {
   initial i = 0;
   initial .ok = true;
   while i < xs.len && ok;
   v = xs[i] else #outOfBounds -> 0.0;
-  ok' = !f64_is_nan(v) && !f64_is_inf(v);
+  ok' = is_finite_f64(v);
   i' = i + 1;
 }.ok;
 
@@ -147,6 +150,37 @@ q8_dequantize_row(blocks: [Q8Block]) -> [f64] = loop {
   b' = b + 1;
 }.out;
 
+/// Computes one validated `Q4_0` row dot product, returning `(sum, err)` (`0=ok, 1=badShape, 2=nonFinite`).
+local q4_dot_row(row: [Q4Block], x: [f64], nb: int) -> (f64, int[0..=2]) {
+  st = loop {
+    initial b = 0;
+    initial .sum = 0.0;
+    initial .err: int[0..=2] = 0;
+    while b < nb && err == 0;
+    blk: Q4Block = row[b] else #outOfBounds -> Q4Block(scale: 0.0, qs: []);
+    if blk.qs.len != 16 {
+      err' = 1;
+    } else if !is_finite_f64(blk.scale) {
+      err' = 2;
+    } else {
+      base = b * 32;
+      blk_sum = loop {
+        initial j = 0;
+        initial .s = 0.0;
+        while j < 16;
+        byte = blk.qs[j] else #outOfBounds -> 0;
+        s' = s
+          + int_to_f64(bitAnd(byte, 15) - 8) * (x[base + j] else #outOfBounds -> 0.0)
+          + int_to_f64(bitAnd(shr(byte, 4), 15) - 8) * (x[base + 16 + j] else #outOfBounds -> 0.0);
+        j' = j + 1;
+      }.s;
+      sum' = sum + blk_sum * blk.scale;
+    };
+    b' = b + 1;
+  };
+  (st.sum, st.err)
+}
+
 /// Fused dequant-in-register `Q4_0` matrix-vector product `y = W_q4 * x`.
 q4_gemv(rows: [[Q4Block]], x: [f64]) -> [f64] | #badShape | #nonFinite = if rows.len == 0
   || x.len == 0
@@ -155,37 +189,51 @@ q4_gemv(rows: [[Q4Block]], x: [f64]) -> [f64] | #badShape | #nonFinite = if rows
   res = loop {
     initial r = 0;
     initial .out = [];
-    initial .bad = false;
-    while r < rows.len && !bad;
+    initial .err: int[0..=2] = 0;
+    while r < rows.len && err == 0;
     row: [Q4Block] = rows[r] else #outOfBounds -> [];
     if row.len != nb {
-      bad' = true;
+      err' = 1;
     } else {
-      acc = loop {
-        initial b = 0;
-        initial .sum = 0.0;
-        while b < nb;
-        blk: Q4Block = row[b] else #outOfBounds -> Q4Block(scale: 0.0, qs: []);
-        base = b * 32;
-        blk_sum = loop {
-          initial j = 0;
-          initial .s = 0.0;
-          while j < 16;
-          byte = blk.qs[j] else #outOfBounds -> 0;
-          s' = s
-            + int_to_f64(bitAnd(byte, 15) - 8) * (x[base + j] else #outOfBounds -> 0.0)
-            + int_to_f64(bitAnd(shr(byte, 4), 15) - 8) * (x[base + 16 + j] else #outOfBounds -> 0.0);
-          j' = j + 1;
-        }.s;
-        sum' = sum + blk_sum * blk.scale;
-        b' = b + 1;
-      }.sum;
-      out' = out.push(acc);
+      step = q4_dot_row(row, x, nb);
+      if step[1] != 0 {
+        err' = step[1];
+      } else {
+        out' = out.push(step[0]);
+      }
     };
     r' = r + 1;
   };
-  if res.bad { #badShape } else { res.out }
+  match res.err { 0 -> res.out, 1 -> #badShape, 2 -> #nonFinite }
 };
+
+/// Computes one validated `Q8_0` row dot product, returning `(sum, err)` (`0=ok, 1=badShape, 2=nonFinite`).
+local q8_dot_row(row: [Q8Block], x: [f64], nb: int) -> (f64, int[0..=2]) {
+  st = loop {
+    initial b = 0;
+    initial .sum = 0.0;
+    initial .err: int[0..=2] = 0;
+    while b < nb && err == 0;
+    blk: Q8Block = row[b] else #outOfBounds -> Q8Block(scale: 0.0, qs: []);
+    if blk.qs.len != 32 {
+      err' = 1;
+    } else if !is_finite_f64(blk.scale) {
+      err' = 2;
+    } else {
+      base = b * 32;
+      blk_sum = loop {
+        initial j = 0;
+        initial .s = 0.0;
+        while j < 32;
+        s' = s + int_to_f64(blk.qs[j] else #outOfBounds -> 0) * (x[base + j] else #outOfBounds -> 0.0);
+        j' = j + 1;
+      }.s;
+      sum' = sum + blk_sum * blk.scale;
+    };
+    b' = b + 1;
+  };
+  (st.sum, st.err)
+}
 
 /// Fused dequant-in-register `Q8_0` matrix-vector product `y = W_q8 * x`.
 q8_gemv(rows: [[Q8Block]], x: [f64]) -> [f64] | #badShape | #nonFinite = if rows.len == 0
@@ -195,31 +243,20 @@ q8_gemv(rows: [[Q8Block]], x: [f64]) -> [f64] | #badShape | #nonFinite = if rows
   res = loop {
     initial r = 0;
     initial .out = [];
-    initial .bad = false;
-    while r < rows.len && !bad;
+    initial .err: int[0..=2] = 0;
+    while r < rows.len && err == 0;
     row: [Q8Block] = rows[r] else #outOfBounds -> [];
     if row.len != nb {
-      bad' = true;
+      err' = 1;
     } else {
-      acc = loop {
-        initial b = 0;
-        initial .sum = 0.0;
-        while b < nb;
-        blk: Q8Block = row[b] else #outOfBounds -> Q8Block(scale: 0.0, qs: []);
-        base = b * 32;
-        blk_sum = loop {
-          initial j = 0;
-          initial .s = 0.0;
-          while j < 32;
-          s' = s + int_to_f64(blk.qs[j] else #outOfBounds -> 0) * (x[base + j] else #outOfBounds -> 0.0);
-          j' = j + 1;
-        }.s;
-        sum' = sum + blk_sum * blk.scale;
-        b' = b + 1;
-      }.sum;
-      out' = out.push(acc);
+      step = q8_dot_row(row, x, nb);
+      if step[1] != 0 {
+        err' = step[1];
+      } else {
+        out' = out.push(step[0]);
+      }
     };
     r' = r + 1;
   };
-  if res.bad { #badShape } else { res.out }
+  match res.err { 0 -> res.out, 1 -> #badShape, 2 -> #nonFinite }
 };
