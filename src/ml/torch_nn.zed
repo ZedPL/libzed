@@ -16,7 +16,6 @@ import src.ml.torch_tensor.{
   tensor_layer_norm_last,
   tensor_matmul,
   tensor_relu,
-  tensor_softmax_last,
   tensor_transpose_2d,
 };
 
@@ -103,28 +102,49 @@ scaled_dot_product_attention(q: Tensor, k: Tensor, v: Tensor, causal: bool) -> T
           #nonFinite -> #nonFinite,
           #badParam -> #badParam,
           raw -> {
-            scaled = loop {
+            inv_sqrt_d = 1.0 / sqrt(int_to_f64(dq));
+            probs_st = loop {
               initial r = 0;
               initial .acc: [f64] = [];
-              while r < sq;
-              acc' = loop {
+              initial .bad = false;
+              while r < sq && !bad;
+              lim = if causal { min(sk, r + 1) } else { sk };
+              mx = loop {
                 initial c = 0;
-                initial .inner = acc;
-                while c < sk;
-                val = if causal && c > r { -1.0e30 } else {
-                  (raw.data[r * sk + c] else #outOfBounds -> 0.0) / sqrt(int_to_f64(dq))
-                };
-                inner' = inner.push(val);
+                initial .m = (raw.data[r * sk] else #outOfBounds -> 0.0) * inv_sqrt_d;
+                while c < lim;
+                sc = (raw.data[r * sk + c] else #outOfBounds -> 0.0) * inv_sqrt_d;
+                m' = if c == 0 || sc > m { sc } else { m };
                 c' = c + 1;
-              }.inner;
+              }.m;
+              ex = loop {
+                initial c = 0;
+                initial .es: [f64] = [];
+                initial .sum = 0.0;
+                while c < lim;
+                sc = (raw.data[r * sk + c] else #outOfBounds -> 0.0) * inv_sqrt_d;
+                e = exp(sc - mx);
+                es' = es.push(e);
+                sum' = sum + e;
+                c' = c + 1;
+              };
+              if !is_finite_f64(mx) || !is_finite_f64(ex.sum) || ex.sum <= 0.0 {
+                bad' = true;
+              } else {
+                acc' = loop {
+                  initial c = 0;
+                  initial .inner = acc;
+                  while c < sk;
+                  inner' = inner.push(
+                    if c < lim { (ex.es[c] else #outOfBounds -> 0.0) / ex.sum } else { 0.0 },
+                  );
+                  c' = c + 1;
+                }.inner;
+              };
               r' = r + 1;
-            }.acc;
-            match tensor_softmax_last(Tensor(shape: [sq, sk], strides: [sk, 1], data: scaled)) {
-              #badShape -> #badShape,
-              #emptyInput -> #emptyInput,
-              #nonFinite -> #nonFinite,
-              #badParam -> #badParam,
-              probs -> tensor_matmul(probs, v),
+            };
+            if probs_st.bad { #nonFinite } else {
+              tensor_matmul(Tensor(shape: [sq, sk], strides: [sk, 1], data: probs_st.acc), v)
             }
           },
         },
@@ -315,11 +335,13 @@ adamw_state_zeros(n: int) -> AdamWState | TorchError = if n < 0 { #badParam } el
 };
 
 local pow_f64_int(base: f64, n: int) -> f64 = loop {
-  initial i = 0;
+  initial e = n;
+  initial b = base;
   initial .acc = 1.0;
-  while i < n;
-  acc' = acc * base;
-  i' = i + 1;
+  while e > 0;
+  acc' = if e mod 2 == 1 { acc * b } else { acc };
+  b' = b * b;
+  e' = e div 2;
 }.acc;
 
 /// Applies one bias-corrected decoupled AdamW step to `params` and returns `(new_params, new_state)`.
@@ -344,6 +366,7 @@ adamw_step_vec(
     || !all_finite_f64(grads)
     || !all_finite_f64(state.m)
     || !all_finite_f64(state.v) { #nonFinite } else if state.step < 0
+    || state.step >= 9223372036854775807
     || lr <= 0.0
     || beta1 <= 0.0
     || beta1 >= 1.0
@@ -354,24 +377,26 @@ adamw_step_vec(
     t = state.step + 1;
     bc1 = 1.0 - pow_f64_int(beta1, t);
     bc2 = 1.0 - pow_f64_int(beta2, t);
-    res = loop {
-      initial i = 0;
-      initial .ps: [f64] = [];
-      initial .ms: [f64] = [];
-      initial .vs: [f64] = [];
-      while i < params.len;
-      g = grads[i] else #outOfBounds -> 0.0;
-      mi = beta1 * (state.m[i] else #outOfBounds -> 0.0) + (1.0 - beta1) * g;
-      vi = beta2 * (state.v[i] else #outOfBounds -> 0.0) + (1.0 - beta2) * g * g;
-      ps' = ps.push(
-        (params[i] else #outOfBounds -> 0.0) * (1.0 - lr * weight_decay)
-          - lr * (mi / bc1) / (sqrt(vi / bc2) + eps),
-      );
-      ms' = ms.push(mi);
-      vs' = vs.push(vi);
-      i' = i + 1;
-    };
-    (res.ps, AdamWState(m: res.ms, v: res.vs, step: t))
+    if bc1 <= 0.0 || bc2 <= 0.0 { #badParam } else {
+      res = loop {
+        initial i = 0;
+        initial .ps: [f64] = [];
+        initial .ms: [f64] = [];
+        initial .vs: [f64] = [];
+        while i < params.len;
+        g = grads[i] else #outOfBounds -> 0.0;
+        mi = beta1 * (state.m[i] else #outOfBounds -> 0.0) + (1.0 - beta1) * g;
+        vi = beta2 * (state.v[i] else #outOfBounds -> 0.0) + (1.0 - beta2) * g * g;
+        ps' = ps.push(
+          (params[i] else #outOfBounds -> 0.0) * (1.0 - lr * weight_decay)
+            - lr * (mi / bc1) / (sqrt(vi / bc2) + eps),
+        );
+        ms' = ms.push(mi);
+        vs' = vs.push(vi);
+        i' = i + 1;
+      };
+      (res.ps, AdamWState(m: res.ms, v: res.vs, step: t))
+    }
   }
 }
 
