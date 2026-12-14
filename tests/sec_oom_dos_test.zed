@@ -1,0 +1,477 @@
+// Pure-Zed OOM, integer-overflow, truncation, archive-bomb, and fail-closed non-finite security regression
+// suite (`PortCaps = []`).
+
+import src.codec.archive_base.{
+  ArchiveEntry,
+  archive_effective_max_out,
+  archive_limits_default,
+  archive_ratio_ok,
+  archive_validate_path,
+};
+
+import src.codec.base.{BinReader, bin_read_exact, bin_read_u16, bin_read_u8, bin_reader_remaining};
+
+import src.codec.crc.{codec_append, codec_bytes_eq, codec_empty, codec_set_i, codec_zeros, crc32_ieee};
+
+import src.codec.rar.{rar_unpack};
+
+import src.codec.rar.vint.{rar5_frame_block};
+
+import src.codec.tar.{tar_pack, tar_unpack_default};
+
+import src.codec.tar.header.{tar_make_header, tar_parse_pax};
+
+import src.codec.xz.vli_check.{xz_read_vli};
+
+import src.codec.zip.{zip_open, zip_pack};
+
+import src.codec.zip.headers.{zip_build_eocd, zip_push_cdh, zip_push_lfh};
+
+import src.math.num.{shape_numel};
+
+import src.ml.jax.{
+  BallisticState,
+  JAX_MAX_ODE_STEPS,
+  ode_euler_ballistic,
+  ode_rk4_ballistic,
+  value_and_grad_fd,
+};
+
+import src.ml.llama.{
+  KvCache,
+  LLAMA_MAX_CONTEXT_LEN,
+  TinyLlamaLayer,
+  kv_cache_append,
+  kv_cache_dims_ok,
+  kv_cache_init_checked,
+  llama_layer_step,
+  mha_causal_step,
+  rope_apply,
+};
+
+import src.ml.llama_gguf.{
+  GGUF_MAX_ALIGNMENT,
+  GgufHeader,
+  GgufKv,
+  GgufLlamaConfig,
+  GgufTensorInfo,
+  gguf_align_up,
+  gguf_encode_header,
+  gguf_parse_header,
+  gguf_parse_llama_config,
+  gguf_tensor_byte_size,
+  gguf_validate_file_bounds,
+};
+
+import src.ml.torch_nn.{LinearLayer, Mlp2, adamw_state_zeros, mlp2_mse_value_and_grad};
+
+import src.ml.torch_tensor.{
+  TORCH_MAX_TENSOR_ELEMENTS,
+  Tensor,
+  tensor_add,
+  tensor_from_data,
+  tensor_gelu,
+  tensor_layer_norm_last,
+  tensor_matmul,
+  tensor_mse_loss,
+  tensor_silu,
+  tensor_softmax_last,
+  tensor_transpose_2d,
+};
+
+import src.sys.fs.paths.{fs_str_to_u8};
+
+import src.vfs.core.{vfs_state_new, vfs_walk_recursive};
+
+import src.vfs.policy.{
+  vfs_allowance_check_ratio,
+  vfs_allowance_new,
+  vfs_allowance_reserve,
+  vfs_budget_default,
+  vfs_cache_policy_default,
+};
+
+import src.vfs.rar_view.{vfs_mount_rar5_bytes};
+
+import src.vfs.slice.{vfs_slice_from_bytes};
+
+import src.vfs.tar_view.{vfs_mount_tar_bytes};
+
+import src.vfs.tar_view.header.{vt_parse_pax};
+
+import src.vfs.zip_view.{vfs_mount_zip_bytes};
+
+local fill_f64_n(n: int, v: f64) -> [f64] = loop {
+  initial i = 0;
+  initial .out: [f64] = [];
+  while i < n;
+  out' = out.push(v);
+  i' = i + 1;
+}.out;
+
+local encode_parse_gguf(kvs: [GgufKv], ts: [GgufTensorInfo]) -> GgufHeader | #invalidAlignment | #err {
+  match gguf_encode_header(kvs, ts, 32) {
+    (#badMagic
+    | #unsupportedVersion
+    | #truncated
+    | #overflow
+    | #badValueType
+    | #badDims
+    | #invalidAlignment) -> #err,
+    raw -> match gguf_parse_header(raw) {
+      #invalidAlignment -> #invalidAlignment,
+      (#badMagic | #unsupportedVersion | #truncated | #overflow | #badValueType | #badDims) -> #err,
+      hdr -> hdr,
+    },
+  }
+}
+
+local roundtrip_llama_cfg(kvs: [GgufKv]) -> GgufLlamaConfig | #err = match encode_parse_gguf(kvs, []) {
+  (#invalidAlignment | #err) -> #err,
+  hdr -> match gguf_parse_llama_config(hdr) {
+    (#badMagic
+    | #unsupportedVersion
+    | #truncated
+    | #overflow
+    | #badValueType
+    | #badDims
+    | #invalidAlignment) -> #err,
+    cfg -> cfg,
+  },
+};
+
+local gguf_sz_or_neg1(t: GgufTensorInfo) -> int = gguf_tensor_byte_size(t)
+  else (#badMagic
+  | #unsupportedVersion
+  | #truncated
+  | #overflow
+  | #badValueType
+  | #badDims
+  | #invalidAlignment) -> -1;
+
+/// Verifies Llama KV-cache OOM budgets, negative-times-negative bypass rejection, and RoPE/FFN non-finite
+/// output guards.
+test_ml_llama_kv_oom_neg_dims_and_nonfinite() -> bool {
+  dims_ok = kv_cache_dims_ok(2, 8, 4)
+    && !kv_cache_dims_ok(0, 8, 4)
+    && !kv_cache_dims_ok(2, 0, 4)
+    && !kv_cache_dims_ok(2, 8, -4)
+    && !kv_cache_dims_ok(1, LLAMA_MAX_CONTEXT_LEN + 1, 4)
+    && !kv_cache_dims_ok(64, 65536, 4096);
+  init_ok = kv_cache_init_checked(2, 4) is KvCache
+    && kv_cache_init_checked(-2, -2) is #badShape
+    && kv_cache_init_checked(65536, 4096) is #badShape;
+  v4 = [1.0, 2.0, 3.0, 4.0];
+  forged_neg = KvCache(keys: [], vals: [], n_heads: -2, head_dim: -2);
+  neg_kv_rej = kv_cache_append(forged_neg, v4, v4) is #badShape
+    && mha_causal_step(v4, forged_neg with { keys = [v4], vals = [v4] }) is #badShape;
+  mismatch_kv = KvCache(keys: [[1.0, 2.0]], vals: [], n_heads: 1, head_dim: 2);
+  mis_rej = kv_cache_append(mismatch_kv, [1.0, 2.0], [1.0, 2.0]) is #badShape;
+  rope_ctx_rej = rope_apply([1.0, 0.0], LLAMA_MAX_CONTEXT_LEN, 2, 10000.0) is #badShape;
+  rope_tiny_theta = rope_apply(fill_f64_n(64, 1.0), 1, 64, 1.0e-320) is #nonFinite;
+  rope_rot_ov = rope_apply([1.5e308, -1.5e308], 1, 2, 10.0) is #nonFinite;
+  eye2 = [[1.0, 0.0], [0.0, 1.0]];
+  big_down = [[1.0e308, 0.0], [0.0, 1.0e308]];
+  layer = TinyLlamaLayer(
+    dim: 2,
+    hidden_dim: 2,
+    n_heads: 1,
+    rms_att: [1.0, 1.0],
+    wq: eye2,
+    wk: eye2,
+    wv: eye2,
+    wo: eye2,
+    rms_ffn: [10.0, 10.0],
+    w_gate: eye2,
+    w_up: eye2,
+    w_down: big_down,
+    eps: 1.0e-5,
+    rope_theta: 10000.0,
+  );
+  c0 = KvCache(keys: [], vals: [], n_heads: 1, head_dim: 2);
+  ffn_ov = llama_layer_step(layer, [1.0, 1.0], 0, c0) is #nonFinite;
+  pos_ov = llama_layer_step(layer with { w_down = eye2 }, [1.0, 1.0], LLAMA_MAX_CONTEXT_LEN, c0) is #badShape;
+  dims_ok
+    && init_ok
+    && neg_kv_rej
+    && mis_rej
+    && rope_ctx_rej
+    && rope_tiny_theta
+    && rope_rot_ov
+    && ffn_ov
+    && pos_ov
+}
+
+/// Verifies GGUF alignment OOM caps, tensor byte-size/file-truncation checks, and Llama hyperparameter
+/// guards.
+test_ml_gguf_truncation_alignment_and_llama_hparams() -> bool {
+  align_oom_rej = gguf_align_up(16, GGUF_MAX_ALIGNMENT * 2) is #invalidAlignment
+    && gguf_encode_header([], [], GGUF_MAX_ALIGNMENT * 2) is #invalidAlignment;
+  bad_type_enc = gguf_encode_header(
+    [],
+    [GgufTensorInfo(name: [119], dims: [32], ggml_type: 99, offset: 0)],
+    32,
+  ) is #badValueType;
+  ov_enc = gguf_encode_header(
+    [],
+    [GgufTensorInfo(name: [119], dims: [3, 6148914691236517206], ggml_type: 0, offset: 0)],
+    32,
+  ) is #overflow;
+  bad_align_kv = encode_parse_gguf(
+    [GgufKv(key: fs_str_to_u8("general.alignment"), val: #i32(-32))],
+    [],
+  ) is #invalidAlignment;
+  t_f32 = GgufTensorInfo(name: [119], dims: [8, 4], ggml_type: 0, offset: 0);
+  t_q4 = GgufTensorInfo(name: [113], dims: [32, 2], ggml_type: 2, offset: 128);
+  t_q4_bad = GgufTensorInfo(name: [113], dims: [30], ggml_type: 2, offset: 0);
+  sz_ok = gguf_sz_or_neg1(t_f32) == 128
+    && gguf_sz_or_neg1(t_q4) == 36
+    && gguf_tensor_byte_size(t_q4_bad) is #badDims;
+  bounds_ok = match encode_parse_gguf([], [t_f32, t_q4]) {
+    (#invalidAlignment | #err) -> false,
+    hdr -> gguf_validate_file_bounds(hdr, hdr.data_offset + 163) is #truncated
+      && (gguf_validate_file_bounds(hdr, hdr.data_offset + 164)
+        else (#badMagic
+        | #unsupportedVersion
+        | #truncated
+        | #overflow
+        | #badValueType
+        | #badDims
+        | #invalidAlignment) -> false),
+  };
+  base_kvs = [
+    GgufKv(key: fs_str_to_u8("llama.vocab_size"), val: #u32(32000)),
+    GgufKv(key: fs_str_to_u8("llama.block_count"), val: #u32(4)),
+    GgufKv(key: fs_str_to_u8("llama.embedding_length"), val: #u32(64)),
+    GgufKv(key: fs_str_to_u8("llama.feed_forward_length"), val: #u32(128)),
+    GgufKv(key: fs_str_to_u8("llama.attention.head_count"), val: #u32(4)),
+    GgufKv(key: fs_str_to_u8("llama.attention.head_count_kv"), val: #u32(2)),
+    GgufKv(key: fs_str_to_u8("llama.context_length"), val: #u32(2048)),
+  ];
+  cfg_ok = match roundtrip_llama_cfg(base_kvs) {
+    #err -> false,
+    cfg -> cfg.vocab_size == 32000 && cfg.n_layers == 4 && cfg.n_embd == 64 && cfg.max_seq == 2048,
+  };
+  neg_kvs = [
+    GgufKv(key: fs_str_to_u8("llama.vocab_size"), val: #i32(-16)),
+    GgufKv(key: fs_str_to_u8("llama.block_count"), val: #u32(4)),
+    GgufKv(key: fs_str_to_u8("llama.embedding_length"), val: #u32(64)),
+    GgufKv(key: fs_str_to_u8("llama.feed_forward_length"), val: #u32(128)),
+    GgufKv(key: fs_str_to_u8("llama.attention.head_count"), val: #u32(4)),
+    GgufKv(key: fs_str_to_u8("llama.context_length"), val: #u32(2048)),
+  ];
+  huge_kvs = [
+    GgufKv(key: fs_str_to_u8("llama.vocab_size"), val: #u32(32000)),
+    GgufKv(key: fs_str_to_u8("llama.block_count"), val: #u32(4)),
+    GgufKv(key: fs_str_to_u8("llama.embedding_length"), val: #u32(64)),
+    GgufKv(key: fs_str_to_u8("llama.feed_forward_length"), val: #u32(128)),
+    GgufKv(key: fs_str_to_u8("llama.attention.head_count"), val: #u32(4)),
+    GgufKv(key: fs_str_to_u8("llama.context_length"), val: #u32(LLAMA_MAX_CONTEXT_LEN + 1)),
+  ];
+  neg_cfg_rej = roundtrip_llama_cfg(neg_kvs) is #err;
+  huge_cfg_rej = roundtrip_llama_cfg(huge_kvs) is #err;
+  align_oom_rej
+    && bad_type_enc
+    && ov_enc
+    && bad_align_kv
+    && sz_ok
+    && bounds_ok
+    && cfg_ok
+    && neg_cfg_rej
+    && huge_cfg_rej
+}
+
+/// Verifies Tensor/Torch OOM & 64-bit shape-product overflow guards, extreme activations, and JAX ODE/FD
+/// caps.
+test_ml_torch_and_jax_oom_and_nonfinite_guards() -> bool {
+  sat_ok = shape_numel({ dims: [3, 6148914691236517206] }) == 9223372036854775807;
+  wrap_rej = tensor_from_data([3, 6148914691236517206], [1.0, 2.0]) is #badShape
+    && tensor_transpose_2d(
+      Tensor(shape: [3, 6148914691236517206], strides: [6148914691236517206, 1], data: [1.0, 2.0]),
+    ) is #badShape;
+  col_a = Tensor(shape: [16384, 1], strides: [1, 1], data: fill_f64_n(16384, 1.0));
+  row_b = Tensor(shape: [1, 8192], strides: [8192, 1], data: fill_f64_n(8192, 1.0));
+  bcast_oom_rej = tensor_add(col_a, row_b) is #badShape;
+  mm_oom_rej = tensor_matmul(col_a, row_b) is #badShape;
+  forged = Tensor(shape: [999, 2], strides: [2, 1], data: [1.0, 2.0]);
+  forged_rej = tensor_softmax_last(forged) is #badShape
+    && tensor_layer_norm_last(forged, [1.0, 1.0], [0.0, 0.0], 1.0e-5) is #badShape
+    && tensor_mse_loss(forged, forged) is #badShape;
+  ext = Tensor(shape: [3], strides: [1], data: [-1000.0, -1.0e150, 1.0e150]);
+  silu_ext = tensor_silu(ext);
+  gelu_ext = tensor_gelu(ext);
+  act_ok = (silu_ext.data[1] else #outOfBounds -> 1.0) == 0.0
+    && (gelu_ext.data[1] else #outOfBounds -> 1.0) == 0.0
+    && (gelu_ext.data[2] else #outOfBounds -> 0.0) == 1.0e150;
+  w1 = Tensor(shape: [1, 1], strides: [1, 1], data: [1.0]);
+  net = Mlp2(fc1: LinearLayer(weight: w1, bias: [0.0]), fc2: LinearLayer(weight: w1, bias: [0.0]));
+  vjp_ov = mlp2_mse_value_and_grad(
+    net,
+    Tensor(shape: [1, 1], strides: [1, 1], data: [1.0e200]),
+    Tensor(shape: [1, 1], strides: [1, 1], data: [-1.0e200]),
+  ) is #nonFinite;
+  aw_oom = adamw_state_zeros(TORCH_MAX_TENSOR_ELEMENTS + 1) is #badParam;
+  st0 = BallisticState(pos: 0.0 with units("m"), vel: 1.0e308 with units("m/s"));
+  ode_oom = ode_euler_ballistic(
+    st0,
+    0.0 with units("m/s^2"),
+    0.1 with units("s"),
+    JAX_MAX_ODE_STEPS + 1,
+  ) is #badParam
+    && ode_rk4_ballistic(
+      st0,
+      0.0 with units("m/s^2"),
+      0.1 with units("s"),
+      JAX_MAX_ODE_STEPS + 1,
+    ) is #badParam;
+  ode_ov = ode_euler_ballistic(st0, 0.0 with units("m/s^2"), 10.0 with units("s"), 2) is #badParam
+    && ode_rk4_ballistic(st0, 0.0 with units("m/s^2"), 10.0 with units("s"), 2) is #badParam;
+  fd_ov = value_and_grad_fd(
+    (xs: [f64]) -> (xs[0] else #outOfBounds -> 0.0) * 1.0e308,
+    [10.0],
+    1.0e-5,
+  ) is #badParam
+    && value_and_grad_fd((xs: [f64]) -> xs[0] else #outOfBounds -> 0.0, [1.79e308], 1.0e307) is #badParam;
+  sat_ok
+    && wrap_rej
+    && bcast_oom_rej
+    && mm_oom_rej
+    && forged_rej
+    && act_ok
+    && vjp_ov
+    && aw_oom
+    && ode_oom
+    && ode_ov
+    && fd_ov
+}
+
+/// Verifies BinReader negative/64-bit bounds, overflow-safe ratio helpers, `.xz` canonical VLI, and RAR5
+/// extra-area out-of-record read isolation.
+test_codec_vli_rar5_bounds_and_extra_isolation() -> bool {
+  neg_r = BinReader(data: [10, 20, 30], pos: -1, base_offset: 0);
+  pos_r = BinReader(data: [10, 20, 30], pos: 2, base_offset: 0);
+  bin_ok = bin_reader_remaining(neg_r) == 0
+    && bin_read_u8(neg_r) is #badEncoding(_, _, _)
+    && bin_read_u16(neg_r, #little) is #badEncoding(_, _, _)
+    && bin_read_exact(neg_r, 1) is #badEncoding(_, _, _)
+    && bin_read_exact(pos_r, 9223372036854775807) is #badEncoding(_, _, _);
+  ratio_ok = archive_ratio_ok(100000, 500000, 9223372036854775807)
+    && !archive_ratio_ok(10, 1001, 100)
+    && archive_effective_max_out(100000, 67108864, 9223372036854775807) == 67108864;
+  vli_ok = xz_read_vli([128, 0], 0, 2) is #badXz && !(xz_read_vli([128, 1], 0, 2) is #badXz);
+  sig = [82, 97, 114, 33, 26, 7, 1, 0];
+  main_blk = rar5_frame_block([1, 0, 0]);
+  eoa_blk = rar5_frame_block([5, 0, 0]);
+  // File block (type=2, hflags=1 extra present, extra_sz=4) where header vints spill into extra area.
+  spill_blk = rar5_frame_block([2, 1, 4, 0, 0, 0, 0, 1, 1, 97, 2, 99]);
+  spill_rar = codec_append(codec_append(codec_append(sig, main_blk), spill_blk), eoa_blk);
+  // File block (type=2, hflags=0) with `fflags = 4` (CRC present) but truncated before 4-byte CRC.
+  trunc_crc_blk = rar5_frame_block([2, 0, 4, 0, 0]);
+  trunc_rar = codec_append(codec_append(codec_append(sig, main_blk), trunc_crc_blk), eoa_blk);
+  rar_ok = rar_unpack(spill_rar, archive_limits_default()) is #badRar
+    && vfs_mount_rar5_bytes(spill_rar, 16) is #badRar
+    && rar_unpack(trunc_rar, archive_limits_default()) is #badRar
+    && vfs_mount_rar5_bytes(trunc_rar, 16) is #badRar;
+  bin_ok && ratio_ok && vli_ok && rar_ok
+}
+
+/// Builds a custom 2-entry stored ZIP where Central Directory entries point at `(off0, off1)` in `(b, a)` CD
+/// order to test both out-of-order disjoint spans and `42.zip` shared-payload fanout bombs.
+local make_custom_zip2(share_lfh0: bool) -> [int] {
+  d0 = [65, 66, 67, 68];
+  d1 = [88, 89, 90];
+  n0 = [97, 46, 116, 120, 116];
+  n1 = [98, 46, 116, 120, 116];
+  c0 = crc32_ieee(d0);
+  c1 = crc32_ieee(d1);
+  lfh0 = codec_append(zip_push_lfh(codec_empty(), 0, c0, d0.len, d0.len, n0), d0);
+  off1 = lfh0.len;
+  local_all = codec_append(zip_push_lfh(lfh0, 0, c1, d1.len, d1.len, n1), d1);
+  cd0 = if share_lfh0 { zip_push_cdh(codec_empty(), 0, c0, d0.len, d0.len, 0, n1) } else {
+    zip_push_cdh(codec_empty(), 0, c1, d1.len, d1.len, off1, n1)
+  };
+  cd_all = zip_push_cdh(cd0, 0, c0, d0.len, d0.len, 0, n0);
+  eocd = zip_build_eocd(2, cd_all.len, local_all.len);
+  codec_append(codec_append(local_all, cd_all), eocd)
+}
+
+/// Verifies ZIP `42.zip` shared-payload fanout rejection, out-of-order disjoint CD acceptance, TAR metadata
+/// hardening, strict `archive_validate_path`, and VFS nested walk global entry caps.
+test_codec_and_vfs_zip_bomb_tar_and_walk_caps() -> bool {
+  lim = archive_limits_default();
+  z_disjoint_rev = make_custom_zip2(false);
+  z_fanout_bomb = make_custom_zip2(true);
+  z_cd_overlap = codec_set_i(z_disjoint_rev, 28, 80);
+  zip_ok = !(zip_open(z_disjoint_rev, lim) is #badZip)
+    && !(vfs_mount_zip_bytes(z_disjoint_rev, 16) is #badZip)
+    && zip_open(z_fanout_bomb, lim) is #badZip
+    && vfs_mount_zip_bytes(z_fanout_bomb, 16) is #badZip
+    && zip_open(z_cd_overlap, lim) is #badZip
+    && vfs_mount_zip_bytes(z_cd_overlap, 16) is #badZip;
+  pax_emp_rej = tar_parse_pax(fs_str_to_u8("8 path=\n")) is #badTar
+    && vt_parse_pax(fs_str_to_u8("8 path=\n"), 0, 8) is #badTar;
+  lh_empty = tar_make_header(fs_str_to_u8("././@LongLink"), codec_empty(), 1, 76);
+  f_hdr = tar_make_header(fs_str_to_u8("ok.txt"), codec_empty(), 4, 48);
+  f_blk = codec_append(codec_append(f_hdr, [1, 2, 3, 4]), codec_zeros(508));
+  t_empty_l = codec_append(codec_append(codec_append(lh_empty, codec_zeros(512)), f_blk), codec_zeros(1024));
+  gpax_body = fs_str_to_u8("16 path=aliased\n12 size=512\n");
+  ghdr = tar_make_header(fs_str_to_u8("PaxHeader"), codec_empty(), gpax_body.len, 103);
+  gblk = codec_append(codec_append(ghdr, gpax_body), codec_zeros(512 - gpax_body.len));
+  t_gpax = codec_append(codec_append(gblk, f_blk), codec_zeros(1024));
+  tar_ok = tar_unpack_default(t_empty_l) is #badTar
+    && vfs_mount_tar_bytes(t_empty_l, 16) is #badTar
+    && match tar_unpack_default(t_gpax) {
+      (#badTar | #corruptChecksum | #unsafeArchivePath | #limitExceeded) -> false,
+      es -> {
+        e0 = es[0] else #outOfBounds -> ArchiveEntry(path: [], data: [], is_dir: false);
+        es.len == 1 && codec_bytes_eq(e0.path, fs_str_to_u8("ok.txt")) && e0.data.len == 4
+      },
+    }
+    && !(vfs_mount_tar_bytes(t_gpax, 16) is #badTar | #corruptChecksum | #unsafeArchivePath | #limitExceeded);
+  path_ok = !archive_validate_path(fs_str_to_u8("."))
+    && !archive_validate_path(fs_str_to_u8("./a"))
+    && !archive_validate_path(fs_str_to_u8("a/."))
+    && !archive_validate_path(fs_str_to_u8("a//b"))
+    && !archive_validate_path(fs_str_to_u8("a/"))
+    && archive_validate_path(fs_str_to_u8(".gitignore"))
+    && archive_validate_path(fs_str_to_u8("a/b...c"));
+  a0 = vfs_allowance_new(vfs_budget_default());
+  allow_ov = vfs_allowance_reserve(a0, 100, 9223372036854775800, 1000) is #limitExceeded
+    && (vfs_allowance_check_ratio(
+      vfs_allowance_new(vfs_budget_default() with { max_compression_ratio = 9223372036854775807 }),
+      100000,
+      10,
+    )
+      else #limitExceeded -> false);
+  inner_tar = tar_pack(
+    [
+      ArchiveEntry(path: fs_str_to_u8("x.txt"), data: [1], is_dir: false),
+      ArchiveEntry(path: fs_str_to_u8("y.txt"), data: [2], is_dir: false),
+    ],
+  )
+    else #unsafeArchivePath -> codec_empty();
+  outer_zip = zip_pack(
+    [
+      ArchiveEntry(path: fs_str_to_u8("t1.tar"), data: inner_tar, is_dir: false),
+      ArchiveEntry(path: fs_str_to_u8("t2.tar"), data: inner_tar, is_dir: false),
+    ],
+    false,
+  )
+    else (#unsafeArchivePath | #limitExceeded) -> codec_empty();
+  st_tight = vfs_state_new(
+    vfs_cache_policy_default(),
+    vfs_budget_default() with { max_entries_per_container = 4 },
+  );
+  walk_cap_ok = vfs_walk_recursive(vfs_slice_from_bytes(outer_zip), 4, st_tight) is #limitExceeded;
+  zip_ok && pax_emp_rej && tar_ok && path_ok && allow_ov && walk_cap_ok
+}
+
+/// Standalone verification entrypoint returning `5` iff all 5 security regression groups pass.
+main() -> int {
+  ok = test_ml_llama_kv_oom_neg_dims_and_nonfinite()
+    && test_ml_gguf_truncation_alignment_and_llama_hparams()
+    && test_ml_torch_and_jax_oom_and_nonfinite_guards()
+    && test_codec_vli_rar5_bounds_and_extra_isolation()
+    && test_codec_and_vfs_zip_bomb_tar_and_walk_caps();
+  if ok { 5 } else { 0 }
+}

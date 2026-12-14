@@ -17,7 +17,14 @@ import src.codec.archive_base.{
   archive_validate_path,
 };
 
-import src.codec.crc.{codec_empty, codec_slice_bytes, codec_u32_le, crc32_ieee, crc32_ieee_slice};
+import src.codec.crc.{
+  codec_empty,
+  codec_get_u8,
+  codec_slice_bytes,
+  codec_u32_le,
+  crc32_ieee,
+  crc32_ieee_slice,
+};
 
 import src.codec.rar.vint.{rar_read_vint};
 
@@ -38,12 +45,12 @@ local rar5_extra_has_crypt(data: [int], start: int, end: int) -> bool | #badRar 
         bad' = true;
       },
       rs -> {
-        rec_end = rs[0] + rs[1];
-        // Every extra record must be non-empty (`rs[1] > 0`) and fit strictly within `end`.
-        if rs[1] <= 0 || rec_end > end {
+        // Every extra record must be non-empty (`rs[1] > 0`) and fit strictly within `end` without overflow.
+        if rs[1] <= 0 || rs[1] > end - rs[0] {
           p' = end;
           bad' = true;
         } else {
+          rec_end = rs[0] + rs[1];
           match rar_read_vint(data, rs[0], rec_end) {
             #badRar -> {
               p' = end;
@@ -74,19 +81,20 @@ local rar5_skip_block_end(data: [int], htype: int, p_after_flags: int, hflags: i
   r_ex = if bitAnd(hflags, 1) != 0 { rar_read_vint(data, p_after_flags, hend) } else { (p_after_flags, 0) };
   match r_ex {
     #badRar -> #badRar,
-    ex -> {
-      // Header flag bit 1 (`2`) indicates an optional trailing data-area size vint.
-      r_ds = if bitAnd(hflags, 2) != 0 { rar_read_vint(data, ex[0], hend) } else { (ex[0], 0) };
+    ex -> if ex[1] < 0 || ex[1] > hend - ex[0] { #badRar } else {
+      body_end = hend - ex[1];
+      // Header flag bit 1 (`2`) indicates an optional trailing data-area size vint inside `body_end`.
+      r_ds = if bitAnd(hflags, 2) != 0 { rar_read_vint(data, ex[0], body_end) } else { (ex[0], 0) };
       match r_ds {
         #badRar -> #badRar,
-        // Ensure extra area stays inside header (`hend`) and data area stays inside `data`.
-        ds -> if ex[1] < 0 || ds[1] < 0 || ds[0] + ex[1] > hend || hend + ds[1] > data.len { #badRar } else {
-          enc_r = if ex[1] > 0 { rar5_extra_has_crypt(data, hend - ex[1], hend) } else { false };
+        // Ensure data area stays strictly inside `data` without 64-bit addition overflow.
+        ds -> if ds[1] < 0 || ds[1] > data.len - hend { #badRar } else {
+          enc_r = if ex[1] > 0 { rar5_extra_has_crypt(data, body_end, hend) } else { false };
           match enc_r {
             #badRar -> #badRar,
             is_enc -> if is_enc { #encryptedArchive } else if htype == 1 {
               // Main Archive Header (`htype == 1`): reject volume (`1`) and solid (`4`) flags.
-              match rar_read_vint(data, ds[0], hend - ex[1]) {
+              match rar_read_vint(data, ds[0], body_end) {
                 #badRar -> #badRar,
                 af -> if bitAnd(af[1], 5) != 0 { #unsupportedRarMethod } else { hend + ds[1] },
               }
@@ -144,11 +152,14 @@ local rar5_finish_file(
   | #unsafeArchivePath
   | #corruptChecksum
   | #limitExceeded = if ex_sz < 0
+  || ex_sz > hend
   || name_len < 0
   || data_sz < 0
   || unp_sz < 0
-  || name_pos + name_len > hend - ex_sz
-  || hend + data_sz > data.len {
+  || name_pos < 0
+  || name_pos > hend - ex_sz
+  || name_len > hend - ex_sz - name_pos
+  || data_sz > data.len - hend {
   // Reject negative vints, filename overlapping extra area, or payload past EOF.
   #badRar
 } else {
@@ -157,11 +168,15 @@ local rar5_finish_file(
   match enc_res {
     #badRar -> #badRar,
     is_enc -> if is_enc { #encryptedArchive } else {
-      path = codec_slice_bytes(data, name_pos, name_len);
-      // File flag bit 0 (`0x01`) marks a directory entry.
+      raw_p = codec_slice_bytes(data, name_pos, name_len);
+      // File flag bit 0 (`0x01`) marks a directory entry; trim a single trailing `/` when present.
       is_dir = bitAnd(fflags, 1) != 0;
+      path = if is_dir && raw_p.len > 1 && codec_get_u8(raw_p, raw_p.len - 1) == 47 {
+        codec_slice_bytes(raw_p, 0, raw_p.len - 1)
+      } else { raw_p };
       if !archive_validate_path(path) { #unsafeArchivePath } else if cur_count >= limits.max_entry_count
-        || cur_total + unp_sz > limits.max_uncompressed_bytes
+        || limits.max_uncompressed_bytes < 0
+        || unp_sz > limits.max_uncompressed_bytes - cur_total
         || !archive_ratio_ok(data_sz, unp_sz, limits.max_compression_ratio) {
         // Reject entry-count, cumulative-size, and compression-ratio zip-bombs.
         #limitExceeded
@@ -203,32 +218,35 @@ local rar5_parse_file_tail(
   | #unsupportedRarMethod
   | #unsafeArchivePath
   | #corruptChecksum
-  | #limitExceeded = match rar_read_vint(data, p_ci, hend) {
-  #badRar -> #badRar,
-  ci -> match rar_read_vint(data, ci[0], hend) {
+  | #limitExceeded {
+  body_end = hend - ex_sz;
+  match rar_read_vint(data, p_ci, body_end) {
     #badRar -> #badRar,
-    // Skip `host_os` vint (`0` Windows, `1` UNIX) and read UTF-8 `name_len` vint.
-    hos -> match rar_read_vint(data, hos[0], hend) {
+    ci -> match rar_read_vint(data, ci[0], body_end) {
       #badRar -> #badRar,
-      nl -> rar5_finish_file(
-        data,
-        nl[0],
-        nl[1],
-        hend,
-        ex_sz,
-        data_sz,
-        fflags,
-        unp_sz,
-        has_crc,
-        fcrc,
-        ci[1],
-        limits,
-        cur_count,
-        cur_total,
-      ),
+      // Skip `host_os` vint (`0` Windows, `1` UNIX) and read UTF-8 `name_len` vint within `body_end`.
+      hos -> match rar_read_vint(data, hos[0], body_end) {
+        #badRar -> #badRar,
+        nl -> rar5_finish_file(
+          data,
+          nl[0],
+          nl[1],
+          hend,
+          ex_sz,
+          data_sz,
+          fflags,
+          unp_sz,
+          has_crc,
+          fcrc,
+          ci[1],
+          limits,
+          cur_count,
+          cur_total,
+        ),
+      },
     },
-  },
-};
+  }
+}
 
 /// Parses the leading vints of a RAR5 file header block (`htype == 2`) starting after `(htype, hflags)`.
 /// Rejects split-volume flags (`0x08 | 0x10`) and decodes optional `extra_sz`, `data_sz`, `fflags`, `unp_sz`,
@@ -257,37 +275,43 @@ local rar5_parse_file_block(
   };
   match r_ex {
     #badRar -> #badRar,
-    ex -> {
-      r_ds = if bitAnd(hflags, 2) != 0 { rar_read_vint(data, ex[0], hend) } else { (ex[0], 0) };
+    ex -> if ex[1] < 0 || ex[1] > hend - ex[0] { #badRar } else {
+      body_end = hend - ex[1];
+      r_ds = if bitAnd(hflags, 2) != 0 { rar_read_vint(data, ex[0], body_end) } else { (ex[0], 0) };
       match r_ds {
         #badRar -> #badRar,
-        // Read mandatory file_flags (`ff`), unpacked_size (`us`), and OS attributes (`at`).
-        ds -> match rar_read_vint(data, ds[0], hend) {
+        // Read mandatory file_flags (`ff`), unpacked_size (`us`), and OS attributes (`at`) within `body_end`.
+        ds -> match rar_read_vint(data, ds[0], body_end) {
           #badRar -> #badRar,
-          ff -> match rar_read_vint(data, ff[0], hend) {
+          ff -> match rar_read_vint(data, ff[0], body_end) {
             #badRar -> #badRar,
-            us -> match rar_read_vint(data, us[0], hend) {
+            us -> match rar_read_vint(data, us[0], body_end) {
               #badRar -> #badRar,
               at -> {
                 // File flag bit 1 (`0x02`) adds a 4-byte UNIX mtime; bit 2 (`0x04`) adds CRC-32.
-                p_mt = if bitAnd(ff[1], 2) != 0 { at[0] + 4 } else { at[0] };
+                has_mt = bitAnd(ff[1], 2) != 0;
                 has_crc = bitAnd(ff[1], 4) != 0;
-                fcrc = if has_crc && p_mt + 4 <= hend { codec_u32_le(data, p_mt) } else { 0 };
-                p_ci = if has_crc { p_mt + 4 } else { p_mt };
-                rar5_parse_file_tail(
-                  data,
-                  p_ci,
-                  hend,
-                  ex[1],
-                  ds[1],
-                  ff[1],
-                  us[1],
-                  has_crc,
-                  fcrc,
-                  limits,
-                  cur_count,
-                  cur_total,
-                )
+                if has_mt && 4 > body_end - at[0] { #badRar } else {
+                  p_mt = if has_mt { at[0] + 4 } else { at[0] };
+                  if has_crc && 4 > body_end - p_mt { #badRar } else {
+                    fcrc = if has_crc { codec_u32_le(data, p_mt) } else { 0 };
+                    p_ci = if has_crc { p_mt + 4 } else { p_mt };
+                    rar5_parse_file_tail(
+                      data,
+                      p_ci,
+                      hend,
+                      ex[1],
+                      ds[1],
+                      ff[1],
+                      us[1],
+                      has_crc,
+                      fcrc,
+                      limits,
+                      cur_count,
+                      cur_total,
+                    )
+                  }
+                }
               },
             },
           },
@@ -301,7 +325,7 @@ local rar5_parse_file_block(
 /// `(htype, hflags, p_after_flags, hend)` or `#badRar` / `#corruptChecksum`.
 local rar5_read_block_preamble(data: [int], p: int) -> (int, int, int, int)
   | #badRar
-  | #corruptChecksum = if p + 7 > data.len {
+  | #corruptChecksum = if p < 0 || 7 > data.len - p {
   // Every valid RAR5 block requires at least 4-byte CRC + 1-byte size + type + flags.
   #badRar
 } else {
@@ -309,20 +333,21 @@ local rar5_read_block_preamble(data: [int], p: int) -> (int, int, int, int)
   match rar_read_vint(data, p + 4, data.len) {
     #badRar -> #badRar,
     hs -> {
-      hend = hs[0] + hs[1];
-      // Header body must be non-empty and lie strictly inside the input buffer.
-      if hs[1] <= 0 || hend > data.len { #badRar } else if crc32_ieee_slice(data, p + 4, hend - (p + 4))
-        != want_crc {
-        // Header CRC-32 covers `[vint(header_size) || header_body]`.
-        #corruptChecksum
-      } else {
-        // Decode block type (`1` main, `2` file, `3` service, `4` crypt, `5` end) and flags.
-        match rar_read_vint(data, hs[0], hend) {
-          #badRar -> #badRar,
-          ht -> match rar_read_vint(data, ht[0], hend) {
+      // Header body must be non-empty and lie strictly inside the input buffer without overflow.
+      if hs[1] <= 0 || hs[1] > data.len - hs[0] { #badRar } else {
+        hend = hs[0] + hs[1];
+        if crc32_ieee_slice(data, p + 4, hend - (p + 4)) != want_crc {
+          // Header CRC-32 covers `[vint(header_size) || header_body]`.
+          #corruptChecksum
+        } else {
+          // Decode block type (`1` main, `2` file, `3` service, `4` crypt, `5` end) and flags.
+          match rar_read_vint(data, hs[0], hend) {
             #badRar -> #badRar,
-            hf -> (ht[1], hf[1], hf[0], hend),
-          },
+            ht -> match rar_read_vint(data, ht[0], hend) {
+              #badRar -> #badRar,
+              hf -> (ht[1], hf[1], hf[0], hend),
+            },
+          }
         }
       }
     },

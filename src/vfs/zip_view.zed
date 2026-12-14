@@ -22,6 +22,8 @@ import src.codec.crc.{
   codec_zeros,
 };
 
+import src.codec.zip.headers.{zip_spans_disjoint};
+
 import src.vfs.slice.{VfsSlice, vfs_normalize_vfs_path, vfs_path_hash, vfs_slice_from_bytes};
 
 import src.vfs.zip_view.headers.{vz_find_eocd, vz_resolve_cd, vz_verify_lfh, vz_z64_extra};
@@ -154,7 +156,7 @@ vfs_mount_lookup(m: VfsMount, norm_path: [int]) -> int {
 }
 
 /// Completes path normalization and Local File Header verification for a parsed CD entry, producing
-/// `(VfsEntryRec, next_cd_offset, skip_root_dir)`.
+/// `(VfsEntryRec, next_cd_offset, skip_root_dir, local_hdr_offset)`.
 local vz_finish_entry(
   s: VfsSlice,
   abs: int,
@@ -164,7 +166,7 @@ local vz_finish_entry(
   method: int,
   crc: int,
   z64: (int, int, int),
-) -> (VfsEntryRec, int, bool) | #badZip | #encryptedArchive | #unsafeArchivePath | #corruptChecksum {
+) -> (VfsEntryRec, int, bool, int) | #badZip | #encryptedArchive | #unsafeArchivePath | #corruptChecksum {
   raw_p = codec_slice_bytes(s.data, abs + 46, nlen);
   // Trailing `/` (ASCII 47) marks a directory entry in PKZIP archives.
   is_dir = raw_p.len > 0 && codec_get_u8(raw_p, raw_p.len - 1) == 47;
@@ -173,7 +175,7 @@ local vz_finish_entry(
     #unsafeArchivePath -> #unsafeArchivePath,
     norm -> if norm.len == 0 {
       // Skip explicit `./` root directory entries; reject empty file names.
-      if is_dir { (vfs_empty_entry_rec(), next_p, true) } else { #unsafeArchivePath }
+      if is_dir { (vfs_empty_entry_rec(), next_p, true, 0) } else { #unsafeArchivePath }
     } else if is_dir {
       // Directory entries carry zero payload bytes and never invoke LFH cross-verification.
       (
@@ -192,6 +194,7 @@ local vz_finish_entry(
         ),
         next_p,
         false,
+        0,
       )
     } else {
       // Regular files must pass LFH cross-check before recording their zero-copy offset.
@@ -215,6 +218,7 @@ local vz_finish_entry(
           ),
           next_p,
           false,
+          z64[2],
         ),
       }
     },
@@ -224,15 +228,15 @@ local vz_finish_entry(
 /// Parses a single PKZIP Central Directory entry at relative offset `p` inside `s`, validating encryption
 /// flags, compression method (`0 = Stored`, `8 = DEFLATE`), ZIP64 sizes/offsets, fail-closed path
 /// normalization, and Local File Header parity for regular files. Returns
-/// `(record, next_cd_offset, skip_root_dir)` or a typed archive error atom.
-local vz_parse_entry(s: VfsSlice, p: int, cd_end: int) -> (VfsEntryRec, int, bool)
+/// `(record, next_cd_offset, skip_root_dir, local_hdr_offset)` or a typed archive error atom.
+local vz_parse_entry(s: VfsSlice, p: int, cd_end: int) -> (VfsEntryRec, int, bool, int)
   | #badZip
   | #encryptedArchive
   | #unsupportedMethod
   | #unsafeArchivePath
   | #corruptChecksum {
   // Each Central Directory header is at least 46 bytes starting with signature `0x0201_4b50`.
-  if p + 46 > cd_end || codec_u32_le(s.data, s.offset + p) != 33639248 { #badZip } else {
+  if p < 0 || 46 > cd_end - p || codec_u32_le(s.data, s.offset + p) != 33639248 { #badZip } else {
     abs = s.offset + p;
     // Decode fixed-offset Central Directory fields (flags, method, CRC, 32-bit sizes, lengths).
     flags = codec_u16_le(s.data, abs + 8);
@@ -244,14 +248,14 @@ local vz_parse_entry(s: VfsSlice, p: int, cd_end: int) -> (VfsEntryRec, int, boo
     elen = codec_u16_le(s.data, abs + 30);
     clen = codec_u16_le(s.data, abs + 32);
     o0 = codec_u32_le(s.data, abs + 42);
-    next_p = p + 46 + nlen + elen + clen;
-    if next_p > cd_end { #badZip } else if bitAnd(flags, 65) != 0 {
+    if nlen + elen + clen > cd_end - (p + 46) { #badZip } else if bitAnd(flags, 65) != 0 {
       // Reject classic PKZIP encryption (bit 0) and strong encryption (bit 6).
       #encryptedArchive
     } else if method is not int[0, 8] {
       // Only Stored (`0`) and raw DEFLATE (`8`) compression methods are supported.
       #unsupportedMethod
     } else {
+      next_p = p + 46 + nlen + elen + clen;
       // Resolve ZIP64 extra fields whenever any 32-bit size or offset holds `0xFFFF_FFFF`.
       match vz_z64_extra(s.data, abs + 46 + nlen, elen, u0, c0, o0) {
         #badZip -> #badZip,
@@ -262,8 +266,8 @@ local vz_parse_entry(s: VfsSlice, p: int, cd_end: int) -> (VfsEntryRec, int, boo
 }
 
 /// Mounts a PKZIP `VfsSlice` (ZIP64, Stored 0, DEFLATE 8), cross-checking LFH vs CD headers. Enforces
-/// `max_entries`, rejects trailing/unparsed Central Directory bytes, and rejects duplicate normalized paths
-/// (`#duplicatePath` surfaces as `#badZip`).
+/// `max_entries`, rejects trailing/unparsed Central Directory bytes, rejects overlapping local file spans
+/// (`42.zip` fanout bombs) or Central Directory overlaps, and rejects duplicate normalized paths.
 vfs_mount_zip(s: VfsSlice, max_entries: int) -> VfsMount
   | #badZip
   | #encryptedArchive
@@ -282,6 +286,8 @@ vfs_mount_zip(s: VfsSlice, max_entries: int) -> VfsMount
         initial i = 0;
         initial .p = cd[0];
         initial .recs = empty_r;
+        initial .los = codec_empty();
+        initial .his = codec_empty();
         initial .err: int[0..=5] = 0;
         while i < cd[2] && err == 0;
         match vz_parse_entry(s, p, cd_end) {
@@ -303,20 +309,25 @@ vfs_mount_zip(s: VfsSlice, max_entries: int) -> VfsMount
           res -> {
             p' = res[1];
             if !res[2] {
-              recs' = recs.push(res[0]);
+              rec = res[0];
+              recs' = recs.push(rec);
+              if !rec.is_dir {
+                los' = los.push(res[3]);
+                his' = his.push(rec.data_offset + rec.comp_size);
+              };
             };
           },
         };
         i' = i + 1;
       };
-      // Dispatch bounded status code exhaustively and verify exact CD consumption (`st.p == cd_end`).
+      // Dispatch bounded status code exhaustively, verify exact CD consumption and disjoint local spans.
       match st.err {
         1 -> #badZip,
         2 -> #encryptedArchive,
         3 -> #unsupportedMethod,
         4 -> #unsafeArchivePath,
         5 -> #corruptChecksum,
-        0 -> if st.p != cd_end { #badZip } else {
+        0 -> if st.p != cd_end || !zip_spans_disjoint(st.los, st.his, cd[0]) { #badZip } else {
           match vfs_build_mount(VFS_FMT_ZIP(), s, st.recs) { #duplicatePath -> #badZip, m -> m }
         },
       }

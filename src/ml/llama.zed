@@ -11,8 +11,29 @@ import src.ml.llama.quant.{all_finite_f64, is_finite_f64};
 /// Fail-closed inference error atom.
 type LlamaError = #badShape | #emptyInput | #nonFinite | #badParam;
 
+/// Maximum supported Llama context length (blocks OOM DoS on crafted headers or unbounded KV growth).
+LLAMA_MAX_CONTEXT_LEN = 131072;
+
+/// Maximum total `f64` elements per K or V cache or dense layer matrix (`67_108_864` = 512 MiB).
+LLAMA_MAX_KV_ELEMENTS = 67108864;
+
+/// Returns `true` iff `(n_layers, max_seq, kv_dim)` fits within safe KV-cache bounds without overflow.
+kv_cache_dims_ok(n_layers: int, max_seq: int, kv_dim: int) -> bool = n_layers >= 1
+  && max_seq >= 1
+  && max_seq <= LLAMA_MAX_CONTEXT_LEN
+  && kv_dim >= 1
+  && n_layers <= LLAMA_MAX_KV_ELEMENTS div kv_dim
+  && max_seq <= LLAMA_MAX_KV_ELEMENTS div (n_layers * kv_dim);
+
 /// Deterministic multi-head KV cache storing projected K and V vectors per time step.
 struct KvCache { local _tag: #kvCache = #kvCache, keys: [[f64]], vals: [[f64]], n_heads: int, head_dim: int }
+
+/// Checked empty `KvCache` constructor rejecting non-positive or overflowing `(n_heads, head_dim)`.
+kv_cache_init_checked(n_heads: int, head_dim: int) -> KvCache | LlamaError = if n_heads <= 0
+  || head_dim <= 0
+  || n_heads > LLAMA_MAX_KV_ELEMENTS div head_dim { #badShape } else {
+  KvCache(keys: [], vals: [], n_heads:, head_dim:)
+};
 
 /// Weights for a single deterministic transformer layer (RMSNorm + RoPE MHA + SwiGLU FFN).
 struct TinyLlamaLayer {
@@ -84,12 +105,13 @@ rope_apply(x: [f64], pos: int, head_dim: int, theta: f64) -> [f64] | LlamaError 
   || head_dim mod 2 != 0
   || x.len mod head_dim != 0
   || pos < 0
+  || pos >= LLAMA_MAX_CONTEXT_LEN
   || theta <= 0.0 { #badShape } else if !is_finite_f64(theta) || !all_finite_f64(x) { #nonFinite } else {
   n_heads = x.len div head_dim;
   inv_hd = 1.0 / int_to_f64(head_dim);
   ln_theta = log(theta);
   p_f = int_to_f64(pos);
-  loop {
+  res = loop {
     initial h = 0;
     initial .out = [];
     while h < n_heads;
@@ -107,7 +129,8 @@ rope_apply(x: [f64], pos: int, head_dim: int, theta: f64) -> [f64] | LlamaError 
       i' = i + 2;
     }.acc;
     h' = h + 1;
-  }.out
+  }.out;
+  if !all_finite_f64(res) { #nonFinite } else { res }
 };
 
 /// Elementwise SwiGLU activation: `silu(gate) * up = (gate / (1 + exp(-gate))) * up`.
@@ -158,13 +181,18 @@ softmax_stable(xs: [f64]) -> [f64] | LlamaError = if xs.len == 0 { #emptyInput }
   }.out
 };
 
-/// Appends one projected `(k, v)` step to `cache`, checking dimensions `n_heads * head_dim`.
-kv_cache_append(cache: KvCache, k: [f64], v: [f64]) -> KvCache | LlamaError {
+/// Appends one projected `(k, v)` step to `cache`, checking dimensions and KV-cache OOM budgets.
+kv_cache_append(cache: KvCache, k: [f64], v: [f64]) -> KvCache | LlamaError = if cache.n_heads <= 0
+  || cache.head_dim <= 0
+  || cache.n_heads > (LLAMA_MAX_KV_ELEMENTS div cache.head_dim else #divByZero -> 0)
+  || cache.keys.len != cache.vals.len { #badShape } else {
   dim = cache.n_heads * cache.head_dim;
-  if dim <= 0 || k.len != dim || v.len != dim { #badShape } else if !all_finite_f64(k) || !all_finite_f64(v) {
-    #nonFinite
-  } else { cache with { keys = cache.keys.push(k), vals = cache.vals.push(v) } }
-}
+  if k.len != dim || v.len != dim || !kv_cache_dims_ok(1, cache.keys.len + 1, dim) {
+    #badShape
+  } else if !all_finite_f64(k) || !all_finite_f64(v) { #nonFinite } else {
+    cache with { keys = cache.keys.push(k), vals = cache.vals.push(v) }
+  }
+};
 
 /// Validates every cached `(K, V)` vector has exact length `dim` and finite entries
 /// (`0=ok, 1=badShape, 2=nonFinite`).
@@ -205,59 +233,59 @@ local mha_head_step(q: [f64], cache: KvCache, off: int, scale: f64) -> [f64] | L
     #emptyInput -> #emptyInput,
     #nonFinite -> #nonFinite,
     #badParam -> #badParam,
-    probs -> loop {
-      initial d = 0;
-      initial .acc = [];
-      while d < cache.head_dim;
-      val_d = loop {
-        initial t = 0;
-        initial .s = 0.0;
-        while t < seq_len;
-        vt: [f64] = cache.vals[t] else #outOfBounds -> [];
-        s' = s + (probs[t] else #outOfBounds -> 0.0) * (vt[off + d] else #outOfBounds -> 0.0);
-        t' = t + 1;
-      }.s;
-      acc' = acc.push(val_d);
-      d' = d + 1;
-    }.acc,
+    probs -> {
+      res = loop {
+        initial d = 0;
+        initial .acc = [];
+        while d < cache.head_dim;
+        val_d = loop {
+          initial t = 0;
+          initial .s = 0.0;
+          while t < seq_len;
+          vt: [f64] = cache.vals[t] else #outOfBounds -> [];
+          s' = s + (probs[t] else #outOfBounds -> 0.0) * (vt[off + d] else #outOfBounds -> 0.0);
+          t' = t + 1;
+        }.s;
+        acc' = acc.push(val_d);
+        d' = d + 1;
+      }.acc;
+      if !all_finite_f64(res) { #nonFinite } else { res }
+    },
   }
 }
 
 /// Deterministic multi-head causal attention step for query `q` over all cached `(K, V)` steps.
 mha_causal_step(q: [f64], cache: KvCache) -> [f64] | LlamaError {
-  dim = cache.n_heads * cache.head_dim;
   seq_len = cache.keys.len;
-  if dim <= 0 || cache.n_heads <= 0 || cache.head_dim <= 0 || q.len != dim || seq_len != cache.vals.len {
-    #badShape
-  } else if seq_len == 0 { #emptyInput } else if !all_finite_f64(q) { #nonFinite } else {
-    kv_err = validate_kv_cache(cache, dim);
-    if kv_err == 1 { #badShape } else if kv_err == 2 { #nonFinite } else {
-      scale = 1.0 / sqrt(int_to_f64(cache.head_dim));
-      st = loop {
-        initial h = 0;
-        initial .out: [f64] = [];
-        initial .err: int[0..=4] = 0;
-        while h < cache.n_heads && err == 0;
-        match mha_head_step(q, cache, h * cache.head_dim, scale) {
-          #badShape -> {
-            err' = 1;
-          },
-          #emptyInput -> {
-            err' = 2;
-          },
-          #nonFinite -> {
-            err' = 3;
-          },
-          #badParam -> {
-            err' = 4;
-          },
-          hd -> {
-            out' = out.concat(hd);
-          },
+  if cache.n_heads <= 0
+    || cache.head_dim <= 0
+    || cache.n_heads > (LLAMA_MAX_KV_ELEMENTS div cache.head_dim else #divByZero -> 0)
+    || seq_len != cache.vals.len { #badShape } else if seq_len == 0 { #emptyInput } else {
+    dim = cache.n_heads * cache.head_dim;
+    if q.len != dim || !kv_cache_dims_ok(1, seq_len, dim) { #badShape } else if !all_finite_f64(q) {
+      #nonFinite
+    } else {
+      kv_err = validate_kv_cache(cache, dim);
+      if kv_err == 1 { #badShape } else if kv_err == 2 { #nonFinite } else {
+        scale = 1.0 / sqrt(int_to_f64(cache.head_dim));
+        st = loop {
+          initial h = 0;
+          initial .out: [f64] = [];
+          initial .err: int[0..=4] = 0;
+          while h < cache.n_heads && err == 0;
+          step = match mha_head_step(q, cache, h * cache.head_dim, scale) {
+            #badShape -> (out, 1),
+            #emptyInput -> (out, 2),
+            #nonFinite -> (out, 3),
+            #badParam -> (out, 4),
+            hd -> (out.concat(hd), 0),
+          };
+          out' = step[0];
+          err' = step[1];
+          h' = h + 1;
         };
-        h' = h + 1;
-      };
-      match st.err { 0 -> st.out, 1 -> #badShape, 2 -> #emptyInput, 3 -> #nonFinite, 4 -> #badParam }
+        match st.err { 0 -> st.out, 1 -> #badShape, 2 -> #emptyInput, 3 -> #nonFinite, 4 -> #badParam }
+      }
     }
   }
 }
@@ -371,14 +399,18 @@ local llama_ffn_step(layer: TinyLlamaLayer, h1: [f64], next_cache: KvCache) -> (
     #emptyInput -> #emptyInput,
     #nonFinite -> #nonFinite,
     #badParam -> #badParam,
-    ff -> (vec_add(h1, dense_matvec(layer.w_down, ff)), next_cache),
+    ff -> {
+      out = vec_add(h1, dense_matvec(layer.w_down, ff));
+      if !all_finite_f64(out) { #nonFinite } else { (out, next_cache) }
+    },
   },
 };
 
-/// Validates matrix `w` has exact dimensions `[rows, cols]` and all finite entries
+/// Validates matrix `w` has exact dimensions `[rows, cols]` within budget and all finite entries
 /// (`0=ok, 1=badShape, 2=nonFinite`).
 local validate_matrix(w: [[f64]], rows: int, cols: int) -> int[0..=2] = if rows <= 0
   || cols <= 0
+  || rows > LLAMA_MAX_KV_ELEMENTS div cols
   || w.len != rows { 1 } else {
   loop {
     initial r = 0;

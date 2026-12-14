@@ -1,72 +1,72 @@
-# `libzed` Post-Bootstrap Push-Down Extraction Plan (`R9-00`)
+# `libzed` Post-Bootstrap Push-Down Extraction Plan
 
 This document is the authoritative post-bootstrap audit and extraction architecture
-plan for **`R9-00/stdlib-extract-audit`**. It audits every self-hosted compiler
+plan for `libzed`. It audits every self-hosted compiler
 module in `zed/compiler/` (17 modules, `10,301` LOC), the runtime layout module
 `zed/rt/libzed.zed` (`495` LOC), active `zed/tooling/` and `zed/backend/`
 modules (`36` modules, `11,516` LOC), the external reference software list
-(`docs/reference_software.md`), and the 14 existing `R8-00` bootstrap standard
+(`docs/reference_software.md`), and the 14 existing bootstrap standard
 library modules (`libzed/docs/bootstrap_manifest.md`, tag `bootstrap-core-v0.1`,
 `6,101` LOC).
 
 Its goal is twofold:
 1. **Enrich `libzed`** with 8 cohesive, zero-compiler-dependency, pure (`PortCaps = []`)
-   standard-library packages extracted atop the 14 `R8-00` bootstrap core modules
+   standard-library packages extracted atop the 14 bootstrap core modules
    (zero overlap with existing `libzed/src/**/*.zed` files or `zed/prelude/*.zed`).
-2. **Shrink self-hosted `zedc`** during `R9-00/zedc-rebind` by deleting duplicated
+2. **Shrink self-hosted `zedc`** during compiler rebinding by deleting duplicated
    compiler-internal data structures, solvers, caches, and protocol framers —
    preserving hermetic `stage2 == stage3` equivalence and 1-to-16 core compilation
-   scaling in `R9-00/post-extract-reverify`.
+   scaling during post-extraction reverification.
 
 ---
 
-## 1. Non-Overlap Boundary with `R8-00` (`bootstrap-core-v0.1`) & `zed/prelude/`
+## 1. Non-Overlap Boundary with Bootstrap Core (`bootstrap-core-v0.1`) & `zed/prelude/`
 
-Every proposed `R9-00` push-down package builds strictly **atop** `zed/prelude/`
-and the 14 existing `R8-00` modules in `libzed/src/` with zero duplicate symbol
+Every proposed push-down package builds strictly **atop** `zed/prelude/`
+and the 14 existing bootstrap core modules in `libzed/src/` with zero duplicate symbol
 ownership:
 
-| Layer | Existing Modules (Never Duplicated by `R9-00`) | How `R9-00` Push-Down Packages Layer Atop Them |
+| Layer | Existing Modules (Never Duplicated by Push-Down) | How Push-Down Packages Layer Atop Them |
 |---|---|---|
 | `zed/prelude/` | `core.zed`, `math.zed`, `codec.zed`, `codec_bin.zed`, `codec_text.zed`, `algebras.zed`, `linalg.zed` | Reuses `Ordering`, `Pair`, `CodecLayer`, `BadEncoding`, `Endian`, `LinalgError`, and matrix/algebra primitives directly. |
-| `R8-00` Pure Core (`11` modules) | `src/core/brand.zed`, `src/core/ds.zed`, `src/algo/graph.zed`, `src/math/num.zed`, `src/core/hash.zed`, `src/text/text.zed`, `src/core/intern.zed`, `src/text/diag.zed`, `src/codec/base.zed`, `src/sys/cli.zed`, `src/sys/parallel.zed` | Reuses branded IDs, `IntArena`, `BitSet`, `UnionFind`, `UndoLog`, CSR `DiGraph`, `tarjan_scc`, `bourdoncle_wto`, `IntInterval`, `Congruence`, `TensorShape`, `FramedHasher`/`Digest256`, `SplitMix64`, `LineIndex`, `DiagBag`/`FixPlan`, `BinWriter`/`JsonWriter`, and `WorkBudget`. |
-| `R8-00` Capability I/O (`4` modules) | `src/sys/fs.zed` (`fs`), `src/sys/proc.zed` (`proc, env`), `src/text/log.zed` (`stdio, clock, log`), `src/sys/pmu.zed` (`pmu`) | Remains isolated to explicit least-privilege `zed.manifest` grants; all 8 `R9-00` push-down packages are 100% pure (`PortCaps = []`) and require zero new capability grants. |
+| Bootstrap Pure Core (`11` modules) | `src/core/brand.zed`, `src/core/ds.zed`, `src/algo/graph.zed`, `src/math/num.zed`, `src/core/hash.zed`, `src/text/text.zed`, `src/core/intern.zed`, `src/text/diag.zed`, `src/codec/base.zed`, `src/sys/cli.zed`, `src/sys/parallel.zed` | Reuses branded IDs, `IntArena`, `BitSet`, `UnionFind`, `UndoLog`, CSR `DiGraph`, `tarjan_scc`, `bourdoncle_wto`, `IntInterval`, `Congruence`, `TensorShape`, `FramedHasher`/`Digest256`, `SplitMix64`, `LineIndex`, `DiagBag`/`FixPlan`, `BinWriter`/`JsonWriter`, and `WorkBudget`. |
+| Bootstrap Capability I/O (`4` modules) | `src/sys/fs.zed` (`fs`), `src/sys/proc.zed` (`proc, env`), `src/text/log.zed` (`stdio, clock, log`), `src/sys/pmu.zed` (`pmu`) | Remains isolated to explicit least-privilege `zed.manifest` grants; all 8 push-down packages are 100% pure (`PortCaps = []`) and require zero new capability grants. |
 
 ---
 
 ## 2. Exhaustive Audit of All 17 `zed/compiler/*.zed` Modules & `zed/rt/libzed.zed`
 
 Every self-hosted compiler and runtime file (`10,796` LOC total) is classified
-into: (a) already covered by `R8-00` `bootstrap-core-v0.1` (ready for direct
-import & deletion in `zedc-rebind`), (b) extractable into one of the 8 new
-`R9-00` push-down packages, and (c) compiler-only semantics retained in
+into: (a) already covered by `bootstrap-core-v0.1` (ready for direct
+import & deletion during compiler rebinding), (b) extractable into one of the 8 new
+push-down packages, and (c) compiler-only semantics retained in
 `zed/compiler/` or `zed/rt/`.
 
 | # | Source Module | Current LOC | Reusable Subsystems Identified | Target `libzed` Destination | Compiler-Only Core Retained | Est. Rebind LOC Saved |
 |---:|---|---:|---|---|---|---:|
-| 1 | `zed/compiler/span.zed` | 302 | `FileId`, `BytePos`, `LineNo`, `Span`, `LineIndex`, `SourceMap` | `R8-00`: `src/text/text.zed`, `src/core/brand.zed` | Thin compiler `FileId` alias wrapper (~30 LOC) | 272 |
-| 2 | `zed/compiler/ds.zed` | 1,056 | `IntArena`, `StrArena`, `BitSet`, `UnionFind`, CSR `DiGraph`, Kahn `topoSort`, Tarjan SCC, Bourdoncle WTO, dominators | `R8-00`: `src/core/ds.zed`, `src/algo/graph.zed`, `src/core/brand.zed` | Compiler-specific index aliases (~45 LOC) | 1,011 |
-| 3 | `zed/compiler/num.zed` | 315 | `floor_div`, `ceil_div`, `egcd`, `mod_inv`, refusal-safe `crt`, `pow_mod`, canonical `Rat` | `R8-00`: `src/math/num.zed` | Compiler numeric constant folds (~25 LOC) | 290 |
-| 4 | `zed/compiler/diag.zed` | 691 | `DiagSpan`, `Severity`, `RepairSafety`, `TextEdit`, `Repair`, `DiagDoc`, `DiagBag`, plain/ANSI/JSON renderers, `sanitize_diag_u8`, `json_escape_u8` | `R8-00`: `src/text/diag.zed`, `src/codec/base.zed`; `R9-00`: `src/proto/json_rpc.zed` | Compiler error-code registry `E_*` (~110 LOC) | 581 |
-| 5 | `zed/compiler/intern.zed` | 504 | `SymId`, `StringInterner`, `SymMap`, `SymSet`, rolling prefix hash, SymSpell typo index | `R8-00`: `src/core/intern.zed`, `src/core/brand.zed` | Reserved keyword table (~65 LOC) | 439 |
-| 6 | `zed/compiler/hash.zed` | 473 | `Digest256`, `blake3_u8`, `HashDomain`, `FramedHasher`, `fnv1a_64_u8`, deterministic hash seeds | `R8-00`: `src/core/hash.zed` | Compiler-specific domain tags (~35 LOC) | 438 |
-| 7 | `zed/compiler/syntax.zed` | 482 | Packrat memo table scaffolding, left-recursive seed-growing loop, token span/delimiter helpers, bijective formatting buffer | `R9-00`: `src/algo/peg.zed`; `R8-00`: `src/text/text.zed` | Zed concrete token table, Pratt operator precedence, Zed AST schema (~320 LOC) | 162 |
-| 8 | `zed/compiler/kernel.zed` | 336 | Fuel-bounded iterative reduction worklist, generic keypath/closure framing | `R8-00`: `src/sys/parallel.zed`, `src/core/ds.zed` | 7-generator core kernel semantics (`Fam..Port`, `Fix`, `Gen`) (~290 LOC) | 46 |
-| 9 | `zed/compiler/domains.zed` | 394 | `Interval` (`iv_join`/`iv_meet`/`iv_widen`), `Congruence`, Granger reduced product, difference/UTVPI constraints, WTO chaotic fixpoint driver | `R9-00`: `src/algo/fixpoint.zed`; `R8-00`: `src/math/num.zed`, `src/algo/graph.zed` | Zed refinement preimage narrowing & unit affine checks (~130 LOC) | 264 |
-| 10 | `zed/compiler/zir.zed` | 476 | Alpha-invariant structural hashing, hierarchical `(Shape, Stride)` + GF(2) swizzle layout metadata, JVP/VJP/Revolve schedule helpers | `R9-00`: `src/math/tensor_ad.zed`, `src/algo/diff_patch.zed`, `src/sys/cache.zed` | RVSDG region/node IR opcodes, Perceus RC planner, ZIR validator (~350 LOC) | 126 |
-| 11 | `zed/compiler/types.zed` | 817 | Hash-consed interning cache for canonical structural terms, bitmask carrier lattice algebra | `R9-00`: `src/sys/cache.zed`; `R8-00`: `src/core/ds.zed`, `src/core/hash.zed` | Set-theoretic DNF/BDD subtyping, emptiness & physical unit/quantization types (~680 LOC) | 137 |
-| 12 | `zed/compiler/resolve.zed` | 487 | `LexEnv` scoped undo-stack, import DAG cycle witness builder, export-surface diffing | `R8-00`: `src/core/ds.zed`, `src/algo/graph.zed`; `R9-00`: `src/algo/diff_patch.zed` | Multi-unit Zed name/overload/UFCS resolution & `zed.manifest` semantics (~330 LOC) | 157 |
-| 13 | `zed/compiler/check.zed` | 675 | Transactional `UndoLog` rollback scaffolding, monotone dataflow lattice propagation | `R9-00`: `src/algo/fixpoint.zed`; `R8-00`: `src/core/ds.zed`, `src/text/diag.zed` | Bidirectional Zed type inference, uniform 4-form blocks, effect/descent/cost/AD checking (~560 LOC) | 115 |
-| 14 | `zed/compiler/stage.zed` | 989 | `CompileDag` dirty-cone scheduler, Tarjan wait-SCC, Adapton early-cutoff memo table, `ChangeStratum` / 4-axis budget planner, `StageLimits` | `R9-00`: `src/algo/incremental.zed`, `src/sys/cache.zed` | Zed-specific BTA, `mix` / Futamura specialization & call-site polyvariance (~480 LOC) | 509 |
-| 15 | `zed/compiler/opt.zed` | 649 | Flat-arena `EGraph` (`egraph_new`, `egraph_add`, `egraph_merge`, `egraph_rebuild`, `egraph_saturate`), bytecode e-matcher, Knuth-Dijkstra `egraph_extract` | `R9-00`: `src/algo/egraph.zed`; `R8-00`: `src/core/ds.zed` | Zed algebraic/builder-fusion/SIMD rewrite rule tables & cost model (~210 LOC) | 439 |
-| 16 | `zed/compiler/verify.zed` | 1,222 | Generic e-graph proof-forest congruence replay, linear inequality / rational Farkas checker helpers, graph acyclicity/rank verifier | `R9-00`: `src/algo/egraph.zed`, `src/algo/fixpoint.zed`; `R8-00`: `src/math/num.zed` | Sealed TCB `TraceOrderCert`, `BilinearCert`, `FPTaylor` & `zed.proof` replay kernel (~910 LOC — TCB remains self-contained!) | 312 |
-| 17 | `zed/compiler/clif_shim.zed` | 433 | Binary instruction/object framing, LEB128/endian writers, target ABI tables | `R8-00`: `src/codec/base.zed`, `src/math/num.zed` | Cranelift SSA opcode/type shim, C ABI export/call bridge (~385 LOC) | 48 |
+| 1 | `zed/compiler/span.zed` | 302 | `FileId`, `BytePos`, `LineNo`, `Span`, `LineIndex`, `SourceMap` | Bootstrap: `src/text/text.zed`, `src/core/brand.zed` | Thin compiler `FileId` alias wrapper (~30 LOC) | 272 |
+| 2 | `zed/compiler/ds.zed` | 1,056 | `IntArena`, `StrArena`, `BitSet`, `UnionFind`, CSR `DiGraph`, Kahn `topoSort`, Tarjan SCC, Bourdoncle WTO, dominators | Bootstrap: `src/core/ds.zed`, `src/algo/graph.zed`, `src/core/brand.zed` | Compiler-specific index aliases (~45 LOC) | 1,011 |
+| 3 | `zed/compiler/num.zed` | 315 | `floor_div`, `ceil_div`, `egcd`, `mod_inv`, refusal-safe `crt`, `pow_mod`, canonical `Rat` | Bootstrap: `src/math/num.zed` | Compiler numeric constant folds (~25 LOC) | 290 |
+| 4 | `zed/compiler/diag.zed` | 691 | `DiagSpan`, `Severity`, `RepairSafety`, `TextEdit`, `Repair`, `DiagDoc`, `DiagBag`, plain/ANSI/JSON renderers, `sanitize_diag_u8`, `json_escape_u8` | Bootstrap: `src/text/diag.zed`, `src/codec/base.zed`; Push-down: `src/proto/json_rpc.zed` | Compiler error-code registry `E_*` (~110 LOC) | 581 |
+| 5 | `zed/compiler/intern.zed` | 504 | `SymId`, `StringInterner`, `SymMap`, `SymSet`, rolling prefix hash, SymSpell typo index | Bootstrap: `src/core/intern.zed`, `src/core/brand.zed` | Reserved keyword table (~65 LOC) | 439 |
+| 6 | `zed/compiler/hash.zed` | 473 | `Digest256`, `blake3_u8`, `HashDomain`, `FramedHasher`, `fnv1a_64_u8`, deterministic hash seeds | Bootstrap: `src/core/hash.zed` | Compiler-specific domain tags (~35 LOC) | 438 |
+| 7 | `zed/compiler/syntax.zed` | 482 | Packrat memo table scaffolding, left-recursive seed-growing loop, token span/delimiter helpers, bijective formatting buffer | Push-down: `src/algo/peg.zed`; Bootstrap: `src/text/text.zed` | Zed concrete token table, Pratt operator precedence, Zed AST schema (~320 LOC) | 162 |
+| 8 | `zed/compiler/kernel.zed` | 336 | Fuel-bounded iterative reduction worklist, generic keypath/closure framing | Bootstrap: `src/sys/parallel.zed`, `src/core/ds.zed` | 7-generator core kernel semantics (`Fam..Port`, `Fix`, `Gen`) (~290 LOC) | 46 |
+| 9 | `zed/compiler/domains.zed` | 394 | `Interval` (`iv_join`/`iv_meet`/`iv_widen`), `Congruence`, Granger reduced product, difference/UTVPI constraints, WTO chaotic fixpoint driver | Push-down: `src/algo/fixpoint.zed`; Bootstrap: `src/math/num.zed`, `src/algo/graph.zed` | Zed refinement preimage narrowing & unit affine checks (~130 LOC) | 264 |
+| 10 | `zed/compiler/zir.zed` | 476 | Alpha-invariant structural hashing, hierarchical `(Shape, Stride)` + GF(2) swizzle layout metadata, JVP/VJP/Revolve schedule helpers | Push-down: `src/math/tensor_ad.zed`, `src/algo/diff_patch.zed`, `src/sys/cache.zed` | RVSDG region/node IR opcodes, Perceus RC planner, ZIR validator (~350 LOC) | 126 |
+| 11 | `zed/compiler/types.zed` | 817 | Hash-consed interning cache for canonical structural terms, bitmask carrier lattice algebra | Push-down: `src/sys/cache.zed`; Bootstrap: `src/core/ds.zed`, `src/core/hash.zed` | Set-theoretic DNF/BDD subtyping, emptiness & physical unit/quantization types (~680 LOC) | 137 |
+| 12 | `zed/compiler/resolve.zed` | 487 | `LexEnv` scoped undo-stack, import DAG cycle witness builder, export-surface diffing | Bootstrap: `src/core/ds.zed`, `src/algo/graph.zed`; Push-down: `src/algo/diff_patch.zed` | Multi-unit Zed name/overload/UFCS resolution & `zed.manifest` semantics (~330 LOC) | 157 |
+| 13 | `zed/compiler/check.zed` | 675 | Transactional `UndoLog` rollback scaffolding, monotone dataflow lattice propagation | Push-down: `src/algo/fixpoint.zed`; Bootstrap: `src/core/ds.zed`, `src/text/diag.zed` | Bidirectional Zed type inference, uniform 4-form blocks, effect/descent/cost/AD checking (~560 LOC) | 115 |
+| 14 | `zed/compiler/stage.zed` | 989 | `CompileDag` dirty-cone scheduler, Tarjan wait-SCC, Adapton early-cutoff memo table, `ChangeStratum` / 4-axis budget planner, `StageLimits` | Push-down: `src/algo/incremental.zed`, `src/sys/cache.zed` | Zed-specific BTA, `mix` / Futamura specialization & call-site polyvariance (~480 LOC) | 509 |
+| 15 | `zed/compiler/opt.zed` | 649 | Flat-arena `EGraph` (`egraph_new`, `egraph_add`, `egraph_merge`, `egraph_rebuild`, `egraph_saturate`), bytecode e-matcher, Knuth-Dijkstra `egraph_extract` | Push-down: `src/algo/egraph.zed`; Bootstrap: `src/core/ds.zed` | Zed algebraic/builder-fusion/SIMD rewrite rule tables & cost model (~210 LOC) | 439 |
+| 16 | `zed/compiler/verify.zed` | 1,222 | Generic e-graph proof-forest congruence replay, linear inequality / rational Farkas checker helpers, graph acyclicity/rank verifier | Push-down: `src/algo/egraph.zed`, `src/algo/fixpoint.zed`; Bootstrap: `src/math/num.zed` | Sealed TCB `TraceOrderCert`, `BilinearCert`, `FPTaylor` & `zed.proof` replay kernel (~910 LOC — TCB remains self-contained!) | 312 |
+| 17 | `zed/compiler/clif_shim.zed` | 433 | Binary instruction/object framing, LEB128/endian writers, target ABI tables | Bootstrap: `src/codec/base.zed`, `src/math/num.zed` | Cranelift SSA opcode/type shim, C ABI export/call bridge (~385 LOC) | 48 |
 | 18 | `zed/rt/libzed.zed` | 495 | Pure bit-layout/alignment arithmetic helpers (`word_size_bytes`, tag layout constants) | None (`zed/rt/` stays standalone zero-dep runtime!) | `Word` 16-byte ABI, `RcHeader`, Perceus RC heap, AVL rope, persistent `Vec`/HAMT runtime (~495 LOC — **0 LOC removed**; runtime must never depend on high-level `libzed`) | 0 |
 
 **Total `zed/compiler/` + `zed/rt/` audit summary:**
 - Current `zed/compiler/*.zed` footprint: **`10,301` LOC** (`10,796` LOC including `zed/rt/libzed.zed`).
-- Estimated `zed/compiler/` deletion from `R8-00` bootstrap rebind (`span`, `ds`, `num`, `diag`, `intern`, `hash`, `clif_shim`, `kernel`): **`~3,125` LOC** (`30.3%`).
-- Estimated `zed/compiler/` deletion from `R9-00` push-down rebind (`incremental`, `peg`, `fixpoint`, `egraph`, `tensor_ad`, `cache`, `diff_patch`, `json_rpc`): **`~2,221` LOC** (`21.6%`).
+- Estimated `zed/compiler/` deletion from bootstrap rebind (`span`, `ds`, `num`, `diag`, `intern`, `hash`, `clif_shim`, `kernel`): **`~3,125` LOC** (`30.3%`).
+- Estimated `zed/compiler/` deletion from push-down rebind (`incremental`, `peg`, `fixpoint`, `egraph`, `tensor_ad`, `cache`, `diff_patch`, `json_rpc`): **`~2,221` LOC** (`21.6%`).
 - **Combined projected `zed/compiler/` footprint reduction:** **`~5,346` LOC (`51.9%`)**, shrinking `zed/compiler/` from `10,301` LOC down to **`~4,955` LOC** of pure Zed-specific compiler logic!
 
 ### Cross-Tooling & Backend Reuse Multiplier (`zed/tooling/` & `zed/backend/`)
@@ -75,7 +75,7 @@ Auditing the `36` tooling and backend modules (`11,516` LOC) on `main` confirms
 that the same 8 push-down packages eliminate widespread duplication outside
 `zed/compiler/` as well:
 
-| Tooling / Backend Modules Audited | Duplicated Reusable Logic | Target `R9-00` Package | Est. Downstream LOC Saved |
+| Tooling / Backend Modules Audited | Duplicated Reusable Logic | Target Push-Down Package | Est. Downstream LOC Saved |
 |---|---|---|---:|
 | `zed/tooling/lsp_core/dag.zed` (482), `zed/tooling/repl/session.zed`, reactive playground | Dirty-cone CSR invalidation, topological wave scheduling, Adapton early cutoff, `ChangeStratum` | `libzed/src/algo/incremental.zed` | ~520 |
 | `zed/tooling/lsp_core.zed` (414), `zed/tooling/agent_api/mcp_stdio.zed` (270), `repair_rpc.zed` (313) | Strict RFC-8259 JSON parsing/escaping, `Content-Length` & NDJSON JSON-RPC 2.0 framing | `libzed/src/proto/json_rpc.zed` | ~480 |
@@ -88,20 +88,20 @@ that the same 8 push-down packages eliminate widespread duplication outside
 ## 3. External Reference Software Coverage (`docs/reference_software.md`)
 
 Every category and reference system in `docs/reference_software.md` maps directly
-onto `libzed` bootstrap (`R8-00`) and push-down (`R9-00`) packages:
+onto `libzed` bootstrap and push-down packages:
 
 | `docs/reference_software.md` Category | Reference System | Architectural Requirements Covered | Target `libzed` Package(s) |
 |---|---|---|---|
-| **Numerical Computing, Tensors & Automatic Differentiation** | **FrankenTorch** (`https://frankentorch.com/`) | Core tensor metadata, hierarchical `(Shape, Stride)` views, right-aligned broadcasting, GF(2) bank-conflict-free swizzles, zero-copy slicing, Deterministic Autograd Contract (DAC) with `jvp`/`vjp`/`hvp`, Griewank-Walther binomial Revolve & online `Theta` checkpointing, `#notDifferentiable` kink propagation, reproducible keyed PRNG (`SplitMix64`), opt-in quantization/precision descriptors, and lossless framed binary tensor/checkpoint codecs | `R9-00`: `src/math/tensor_ad.zed`, `src/sys/cache.zed`; `R8-00`: `src/math/num.zed`, `src/core/hash.zed`, `src/codec/base.zed`, `src/sys/parallel.zed` |
-| **Graph Algorithms & Network Analysis** | **FrankenNetworkX** (`https://franken-networkx.com/`) | Flat CSR and persistent adjacency graphs, deterministic traversal and tie-break ordering (`PMap`/`PSet`), Dijkstra/Bellman-Ford shortest paths, Tarjan SCC, Bourdoncle WTO, PageRank/centrality, max-flow/matching, typed `#atom` failure semantics, deterministic multi-core parallelism, and lossless graph serialization | `R8-00`: `src/algo/graph.zed`, `src/core/ds.zed`, `src/core/hash.zed`, `src/sys/parallel.zed`, `src/codec/base.zed`; `R9-00`: `src/algo/fixpoint.zed`, `src/algo/diff_patch.zed` |
-| **Native Backend Lowering, Encoders & Machine-Code Verification** | **NoCompiler ("Not Only Compilers")** (`https://github.com/h5i-dev/NoCompiler`) | ISA-generic `MOp` micro-operation verification, computed algorithmic x86-64/AArch64/RV64 machine-code encoding (`decode(encode(i)) == i`), cutting-plane Presburger and relational equivalence checking over linked ELF `.text` words, and deterministic footprint accounting | `R8-00`: `src/codec/base.zed`, `src/math/num.zed`, `src/algo/graph.zed`, `src/core/hash.zed`, `src/sys/pmu.zed`; `R9-00`: `src/algo/fixpoint.zed`, `src/algo/egraph.zed`, `src/algo/diff_patch.zed` (plus pure-Zed backend lowering and verification in `zed/backend/` and `zed/verify/`) |
+| **Numerical Computing, Tensors & Automatic Differentiation** | **FrankenTorch** (`https://frankentorch.com/`) | Core tensor metadata, hierarchical `(Shape, Stride)` views, right-aligned broadcasting, GF(2) bank-conflict-free swizzles, zero-copy slicing, Deterministic Autograd Contract (DAC) with `jvp`/`vjp`/`hvp`, Griewank-Walther binomial Revolve & online `Theta` checkpointing, `#notDifferentiable` kink propagation, reproducible keyed PRNG (`SplitMix64`), opt-in quantization/precision descriptors, and lossless framed binary tensor/checkpoint codecs | Push-down: `src/math/tensor_ad.zed`, `src/sys/cache.zed`; Bootstrap: `src/math/num.zed`, `src/core/hash.zed`, `src/codec/base.zed`, `src/sys/parallel.zed` |
+| **Graph Algorithms & Network Analysis** | **FrankenNetworkX** (`https://franken-networkx.com/`) | Flat CSR and persistent adjacency graphs, deterministic traversal and tie-break ordering (`PMap`/`PSet`), Dijkstra/Bellman-Ford shortest paths, Tarjan SCC, Bourdoncle WTO, PageRank/centrality, max-flow/matching, typed `#atom` failure semantics, deterministic multi-core parallelism, and lossless graph serialization | Bootstrap: `src/algo/graph.zed`, `src/core/ds.zed`, `src/core/hash.zed`, `src/sys/parallel.zed`, `src/codec/base.zed`; Push-down: `src/algo/fixpoint.zed`, `src/algo/diff_patch.zed` |
+| **Native Backend Lowering, Encoders & Machine-Code Verification** | **NoCompiler ("Not Only Compilers")** (`https://github.com/h5i-dev/NoCompiler`) | ISA-generic `MOp` micro-operation verification, computed algorithmic x86-64/AArch64/RV64 machine-code encoding (`decode(encode(i)) == i`), cutting-plane Presburger and relational equivalence checking over linked ELF `.text` words, and deterministic footprint accounting | Bootstrap: `src/codec/base.zed`, `src/math/num.zed`, `src/algo/graph.zed`, `src/core/hash.zed`, `src/sys/pmu.zed`; Push-down: `src/algo/fixpoint.zed`, `src/algo/egraph.zed`, `src/algo/diff_patch.zed` (plus pure-Zed backend lowering and verification in `zed/backend/` and `zed/verify/`) |
 
 ---
 
-## 4. Detailed Specification of the 8 `R9-00` Push-Down Packages
+## 4. Detailed Specification of the 8 Push-Down Packages
 
 Every package below obeys strict architectural invariants:
-- **Zero compiler dependencies:** Imports ONLY `zed/prelude/*` and `libzed/src/*` (`R8-00` bootstrap core); ZERO imports from `zed/compiler/`, `zed/tooling/`, or `zed/backend/`.
+- **Zero compiler dependencies:** Imports ONLY `zed/prelude/*` and `libzed/src/*` (bootstrap core); ZERO imports from `zed/compiler/`, `zed/tooling/`, or `zed/backend/`.
 - **Least-privilege capability boundary:** All 8 packages are 100% pure (`PortCaps = []`, zero entries added to `libzed/zed.manifest` `grants`). Any filesystem/stdio transport lives strictly in caller adapters using `libzed/src/sys/fs.zed` or `libzed/src/sys/proc.zed`.
 - **Module size & safety:** Each file `<= 500` LOC (split into submodules under `libzed/src/<pkg>/` when needed), strictly iterative (`O(V + E)` / zero unbounded recursion), zero global mutable state, `live_objects() == 0`, and `@cost(#required)` complexity contracts verified by pinned hardware-PMU `1x -> 8x` scaling.
 
@@ -121,7 +121,7 @@ Every package below obeys strict architectural invariants:
 - **Capabilities:** Pure (`PortCaps = []`).
 - **Exported APIs:** `PegGrammar`, `PegRule`, `PegOp`, `PegMemoTable`, `PegParseResult`, `PegPrintResult`, `peg_compile_rules`, `peg_check_well_formed`, `peg_parse_packrat`, `peg_parse_left_rec`, `peg_print_bijective`, `peg_verify_roundtrip`, `peg_rule_lookup_o1`.
 - **`@cost(#required)` Contract:** `peg_compile_rules` `O(|G|)`, `peg_parse_packrat` `O(|G| * N)` linear in input bytes `N` (`<= 9.0x` at `8x`, `MustAllocate`), `peg_print_bijective` `O(N)`, `peg_rule_lookup_o1` `O(1)` (`<= 1.5x`, `0 -> 0 B` `ExpectZero`).
-- **Est. Compiler Footprint Reduction:** `~162` LOC in `zed/compiler/syntax.zed` (plus reusable user-grammar execution across `R7-03b` workloads).
+- **Est. Compiler Footprint Reduction:** `~162` LOC in `zed/compiler/syntax.zed` (plus reusable user-grammar execution across benchmark workloads).
 
 ### Package 3: `libzed/src/algo/fixpoint.zed`
 - **Purpose:** Iterative Bourdoncle Weak Topological Ordering (WTO) chaotic fixpoint solver parameterized by abstract domains: exact `Interval`, `Congruence` (`a mod m`), Granger reduced product (`Interval x Congruence`), difference-bound / UTVPI relational graphs (`x - y <= c`, `±x ± y <= c`), and finite-height widening/narrowing operators.
@@ -179,9 +179,9 @@ Every package below obeys strict architectural invariants:
 
 ---
 
-## 5. Consolidation Summary & Execution Verification Matrix (`R9-00`)
+## 5. Consolidation Summary & Execution Verification Matrix
 
-| # | Package File | Dependencies (`R8-00` Only) | `PortCaps` | Primary Scaling Drivers (`1x -> 8x` PMU) | Target `O(1)` Driver (`ExpectZero`) | Compiler LOC Saved |
+| # | Package File | Dependencies (Bootstrap Core Only) | `PortCaps` | Primary Scaling Drivers (`1x -> 8x` PMU) | Target `O(1)` Driver (`ExpectZero`) | Compiler LOC Saved |
 |---:|---|---|---|---|---|---:|
 | 1 | `libzed/src/algo/incremental.zed` | `brand, ds, graph, hash, parallel` | Pure (`[]`) | `inc_plan_strata`, `inc_eval_wave_cutoff` (sublinear) | `inc_o1_stratum_lookup` | ~430 |
 | 2 | `libzed/src/algo/peg.zed` | `brand, ds, text, codec, hash` | Pure (`[]`) | `peg_parse_packrat` (`256 -> 2,048` B) | `peg_rule_lookup_o1` | ~162 |
@@ -192,13 +192,13 @@ Every package below obeys strict architectural invariants:
 | 7 | `libzed/src/algo/diff_patch.zed` | `brand, ds, graph, hash, diag` | Pure (`[]`) | `semantic_diff_snapshots` + `compute_impact_cone` | `diff_digest_eq_o1` | ~157 |
 | 8 | `libzed/src/proto/json_rpc.zed` | `brand, ds, text, codec` | Pure (`[]`) | `json_parse_strict` + `rpc_decode_frame` | `rpc_err_code_lookup_o1` | ~110 |
 
-### Verification Criteria for Downstream `R9-00` Milestones
+### Verification Criteria for Push-Down & Compiler Rebinding
 
-1. **`R9-00/libzed-pushdown`:**
+1. **Standard-Library Push-Down:**
    - Every new file under `libzed/src/` is `<= 500` LOC (or modularized into `<= 500` LOC submodules), parses and checks with zero errors and zero warnings under uniform 4-form blocks, and holds `PortCaps = []` in `libzed/zed.manifest`.
    - Full 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`, `0` compiler symbols across `defined` and `undefined`, `live_objects() == 0`) across all 8 new packages + all 14 existing `bootstrap-core-v0.1` packages (`22/22` modules green).
    - Pinned hardware-PMU `1x -> 8x` scaling (`ZED_BENCH_REQUIRE_PMU=1 --profile bench-test -- --test-threads=1`): all linear drivers `<= 9.0x` preferred (`< 10.5x` hard cap) with `MustAllocate`, all `O(1)` drivers `<= 1.5x` with `0 -> 0 B` `ExpectZero`, and quadratic + `UnexpectedAllocation` + `SublinearLimitExceeded` negative controls passing.
-2. **`R9-00/zedc-rebind`:**
-   - Refactors `zed/compiler/*.zed` to import both the 14 `R8-00` core modules and the 8 `R9-00` push-down modules, deleting duplicated compiler-internal code and proving measured compiler LOC reduction `>= 45%` (`10,301` LOC -> `<= 5,650` LOC) while keeping `zed/rt/libzed.zed` strictly dependency-free.
-3. **`R9-00/post-extract-reverify`:**
-   - Re-runs hermetic `stage1 -> stage2 -> stage3` fixpoint bootstrap (`stage2 == stage3` bit-exact SHA-256), re-proves 31/31 corpus equivalence against the `R8-02` Rust-`zedc` baseline, and re-verifies 1-to-16 core compilation-time scaling with zero regression.
+2. **Self-Hosted Compiler Rebinding:**
+   - Refactors `zed/compiler/*.zed` to import both the 14 bootstrap core modules and the 8 push-down modules, deleting duplicated compiler-internal code and proving measured compiler LOC reduction `>= 45%` (`10,301` LOC -> `<= 5,650` LOC) while keeping `zed/rt/libzed.zed` strictly dependency-free.
+3. **Post-Extraction Reverification:**
+   - Re-runs hermetic `stage1 -> stage2 -> stage3` fixpoint bootstrap (`stage2 == stage3` bit-exact SHA-256), re-proves 31/31 corpus equivalence against the Rust-`zedc` baseline, and re-verifies 1-to-16 core compilation-time scaling with zero regression.

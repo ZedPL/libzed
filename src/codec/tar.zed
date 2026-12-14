@@ -48,71 +48,70 @@ struct TarScan {
 /// 103 PAX global header), updating pending overrides in `cur`.
 local tar_step_meta(cur: TarScan, data: [int], limits: ArchiveLimits, tflag: int, hdr_sz: int) -> TarScan {
   // Metadata payloads are padded to the next 512-byte TAR block boundary.
-  padded = (hdr_sz + 511) div 512 * 512;
-  dstart = cur.pos + 512;
-  if hdr_sz > limits.max_uncompressed_bytes { cur with { err = 4 } } else if dstart + padded > data.len {
-    cur with { err = 1 }
-  } else if tflag == 76 {
-    // GNU `'L'` longname payload holds the NUL-terminated path for the next entry.
-    cur with { pos = dstart + padded, next_path = archive_trim_nul(data, dstart, hdr_sz) }
-  } else {
-    // PAX `'x'` (per-entry) or `'g'` (global) extended header key/value payload.
-    match tar_parse_pax(codec_slice_bytes(data, dstart, hdr_sz)) {
-      #badTar -> cur with { err = 1 },
-      pax -> {
-        pax_path = pax[0];
-        pax_has_sz = pax[1];
-        pax_sz = pax[2];
-        if tflag == 120 {
-          // Per-entry PAX overrides preserve any earlier `L` path if `path=` is absent.
-          np = if pax_path.len > 0 { pax_path } else { cur.next_path };
-          ns = if pax_has_sz { pax_sz } else { cur.next_size };
+  if hdr_sz < 0 || 512 > data.len - cur.pos { cur with { err = 1 } } else {
+    padded = (hdr_sz + 511) div 512 * 512;
+    dstart = cur.pos + 512;
+    if hdr_sz > limits.max_uncompressed_bytes { cur with { err = 4 } } else if padded > data.len - dstart {
+      cur with { err = 1 }
+    } else if tflag == 76 {
+      // GNU `'L'` longname payload holds a non-empty NUL-terminated path for the next entry.
+      lp = archive_trim_nul(data, dstart, hdr_sz);
+      if lp.len == 0 { cur with { err = 1 } } else { cur with { pos = dstart + padded, next_path = lp } }
+    } else {
+      // PAX `'x'` (per-entry) or `'g'` (global) extended header key/value payload.
+      match tar_parse_pax(codec_slice_bytes(data, dstart, hdr_sz)) {
+        #badTar -> cur with { err = 1 },
+        pax -> if tflag == 120 {
+          // Per-entry PAX `'x'` overrides preserve any earlier `L` path if `path=` is absent.
+          np = if pax[0].len > 0 { pax[0] } else { cur.next_path };
+          ns = if pax[1] { pax[2] } else { cur.next_size };
           cur with { pos = dstart + padded, next_path = np, next_size = ns }
         } else {
-          // Global PAX `'g'` overrides persist across subsequent entries.
-          gp = if pax_path.len > 0 { pax_path } else { cur.glob_path };
-          gs = if pax_has_sz { pax_sz } else { cur.glob_size };
-          cur with { pos = dstart + padded, glob_path = gp, glob_size = gs }
-        }
-      },
+          // Global PAX `'g'`: validate record framing without poisoning subsequent entry paths/sizes.
+          cur with { pos = dstart + padded }
+        },
+      }
     }
   }
 }
 
 /// Consumes a regular file, directory, or skipped non-file entry block after resolving per-entry (`L`/`x`)
-/// and global (`g`) path/size overrides and enforcing all limits.
+/// path/size overrides and enforcing all limits.
 local tar_step_entry(cur: TarScan, data: [int], limits: ArchiveLimits, tflag: int, hdr_sz: int) -> TarScan {
   // Precedence: per-entry PAX size -> global PAX size -> 512-byte header size.
   sz = if cur.next_size >= 0 { cur.next_size } else if cur.glob_size >= 0 { cur.glob_size } else { hdr_sz };
-  padded = (sz + 511) div 512 * 512;
-  dstart = cur.pos + 512;
-  if dstart + padded > data.len { cur with { err = 1 } } else {
-    // Precedence: per-entry `L`/`x` path -> global `g` path -> ustar `prefix/name`.
-    raw_p = if cur.next_path.len > 0 { cur.next_path } else if cur.glob_path.len > 0 { cur.glob_path } else {
-      tar_join_ustar_name(data, cur.pos)
-    };
-    // Typeflag `'5'` (53) denotes a directory; strip a single trailing `'/'` (47).
-    is_dir = tflag == 53;
-    clean_p = if is_dir && raw_p.len > 1 && codec_get_u8(raw_p, raw_p.len - 1) == 47 {
-      raw_p.slice(0, raw_p.len - 1)
-    } else { raw_p };
-    if !archive_validate_path(clean_p) { cur with { err = 3 } } else if cur.entries.len
-      >= limits.max_entry_count
-      || cur.total_bytes + sz > limits.max_uncompressed_bytes {
-      cur with { err = 4 }
-    } else if tflag is int[0, 48, 53] {
-      // Emit regular file (`'\0'` = 0 or `'0'` = 48) or directory (`'5'` = 53).
-      body = if is_dir { codec_empty() } else { codec_slice_bytes(data, dstart, sz) };
-      cur with {
-        pos = dstart + padded,
-        entries = cur.entries.push(ArchiveEntry(path: clean_p, data: body, is_dir:)),
-        total_bytes = cur.total_bytes + body.len,
-        next_path = codec_empty(),
-        next_size = -1,
+  if sz < 0 || 512 > data.len - cur.pos { cur with { err = 1 } } else {
+    padded = (sz + 511) div 512 * 512;
+    dstart = cur.pos + 512;
+    if padded > data.len - dstart { cur with { err = 1 } } else {
+      // Precedence: per-entry `L`/`x` path -> global `g` path -> ustar `prefix/name`.
+      raw_p = if cur.next_path.len > 0 { cur.next_path } else if cur.glob_path.len > 0 {
+        cur.glob_path
+      } else { tar_join_ustar_name(data, cur.pos) };
+      // Typeflag `'5'` (53) denotes a directory; strip a single trailing `'/'` (47).
+      is_dir = tflag == 53;
+      clean_p = if is_dir && raw_p.len > 1 && codec_get_u8(raw_p, raw_p.len - 1) == 47 {
+        raw_p.slice(0, raw_p.len - 1)
+      } else { raw_p };
+      if !archive_validate_path(clean_p) { cur with { err = 3 } } else if cur.entries.len
+        >= limits.max_entry_count
+        || limits.max_uncompressed_bytes < 0
+        || sz > limits.max_uncompressed_bytes - cur.total_bytes {
+        cur with { err = 4 }
+      } else if tflag is int[0, 48, 53] {
+        // Emit regular file (`'\0'` = 0 or `'0'` = 48) or directory (`'5'` = 53).
+        body = if is_dir { codec_empty() } else { codec_slice_bytes(data, dstart, sz) };
+        cur with {
+          pos = dstart + padded,
+          entries = cur.entries.push(ArchiveEntry(path: clean_p, data: body, is_dir:)),
+          total_bytes = cur.total_bytes + body.len,
+          next_path = codec_empty(),
+          next_size = -1,
+        }
+      } else {
+        // Skip other POSIX entry kinds (symlinks, fifos) while clearing pending overrides.
+        cur with { pos = dstart + padded, next_path = codec_empty(), next_size = -1 }
       }
-    } else {
-      // Skip other POSIX entry kinds (symlinks, fifos) while clearing pending overrides.
-      cur with { pos = dstart + padded, next_path = codec_empty(), next_size = -1 }
     }
   }
 }
@@ -185,12 +184,15 @@ tar_pack(entries: [ArchiveEntry]) -> [int] | #unsafeArchivePath {
     initial .bad = false;
     while i < entries.len && !bad;
     e = entries[i] else #outOfBounds -> ArchiveEntry(path: codec_empty(), data: codec_empty(), is_dir: false);
-    if !archive_validate_path(e.path) {
+    clean_p = if e.is_dir && e.path.len > 1 && codec_get_u8(e.path, e.path.len - 1) == 47 {
+      e.path.slice(0, e.path.len - 1)
+    } else { e.path };
+    if !archive_validate_path(clean_p) {
       bad' = true;
     } else {
-      // Emit a GNU longname (`L`) header + NUL-terminated path when `path.len > 100`.
-      o0 = if e.path.len > 100 {
-        lp = e.path.push(0);
+      // Emit a GNU longname (`L`) header + NUL-terminated path when `clean_p.len > 100`.
+      o0 = if clean_p.len > 100 {
+        lp = clean_p.push(0);
         // Canonical GNU longlink sentinel name `"././@LongLink"`.
         long_tag = [46, 47, 46, 47, 64, 76, 111, 110, 103, 76, 105, 110, 107];
         lh = tar_make_header(long_tag, codec_empty(), lp.len, 76);
@@ -200,7 +202,7 @@ tar_pack(entries: [ArchiveEntry]) -> [int] | #unsafeArchivePath {
       // Directory entries carry typeflag `'5'` (53) and zero payload bytes.
       tflag = if e.is_dir { 53 } else { 48 };
       body = if e.is_dir { codec_empty() } else { e.data };
-      hdr = tar_make_header(e.path, codec_empty(), body.len, tflag);
+      hdr = tar_make_header(clean_p, codec_empty(), body.len, tflag);
       pad = (512 - body.len mod 512) mod 512;
       out' = codec_append(codec_append(codec_append(o0, hdr), body), codec_zeros(pad));
     };

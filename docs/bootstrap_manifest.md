@@ -1,7 +1,7 @@
-# `libzed` Bootstrap Standard Library Manifest (`R8-00`)
+# `libzed` Bootstrap Standard Library Manifest
 
 This document is the architectural inventory and module contract for the `libzed`
-bootstrap standard-library core (`R8-00/libzed-audit`). It maps every reusable
+bootstrap standard-library core. It maps every reusable
 data structure, graph/numerical algorithm, nominal brand facet, text/interning
 engine, diagnostic renderer, binary/text codec, CLI parser, and capability-safe
 system utility identified across all 22 Rust `zedc` compiler crates and the
@@ -31,11 +31,11 @@ compilation unit:
 ## 2. Exhaustive 22-Crate Layer-0..Layer-5 Inventory (`crates/*` -> `libzed` Modules)
 
 Every Rust crate across Layers 0–5 of the host `zedc` workspace has been audited
-to separate **reusable standard-library primitives** (placed in `libzed` now for
-`R8-00`, or scheduled for `R9-00` post-bootstrap push-down) from
-**compiler-specific logic** (retained in `zed/compiler/` during `R8-01`).
+to separate **reusable standard-library primitives** (placed in the `libzed`
+bootstrap core, or scheduled for post-bootstrap push-down) from
+**compiler-specific logic** (retained in `zed/compiler/` during compiler self-hosting).
 
-| # | Layer | Rust Crate | Reusable Primitives Identified | Target `libzed` Module(s) | Compiler-Only (Stays in `zed/compiler/` for `R8-01`) |
+| # | Layer | Rust Crate | Reusable Primitives Identified | Target `libzed` Module(s) | Compiler-Only (Stays in `zed/compiler/`) |
 |---:|---:|---|---|---|---|
 | 1 | L0 | `zed-span` | `FileId`, `BytePos`, `Span`, `LineCol`, `LineIndex` (`O(log L)` binary-search lookup), `SourceFile`, `SourceMap`, UTF-8 char-boundary floor/ceil, newline normalization (`CRLF` -> `LF`) | `src/text/text.zed`, `src/core/brand.zed` | None (100% general text/source infrastructure). |
 | 2 | L0 | `zed-ds` | Typed `u32` `Id`/`NodeId` handles, flat `Arena`, `DenseMap`, word-packed `BitSet` (64 bits/word, deterministic ascending scan), iterative `UnionFind` (path compression + union by rank), CSR `DiGraph` + `DiGraphBuilder`, deterministic Kahn `topo_sort`, iterative Tarjan `tarjan_scc`, Bourdoncle `bourdoncle_wto`, Lengauer-Tarjan `Dominators` + dominance frontiers, stable 8-bit LSD radix sort | `src/core/ds.zed`, `src/algo/graph.zed`, `src/core/brand.zed` | None (100% general algorithms & containers). |
@@ -44,9 +44,9 @@ to separate **reusable standard-library primitives** (placed in `libzed` now for
 | 5 | L0 | `zed-intern` | Contiguous arena `StringInterner` (`SymId` handles, dedup map, resolve), dense `SymMap`/`SymSet`, `O(L)` Mersenne-prime (`2^61 - 1`) rolling prefix hash, single-edit delete-neighborhood SymSpell `SpellingIndex` with deterministic rank/tie-breaking | `src/core/intern.zed`, `src/core/ds.zed`, `src/core/brand.zed` | None (100% general interning & typo suggestion). |
 | 6 | L0 | `zed-diag` | Immutable `DiagDoc`, `Severity` (`Error`/`Warning`/`Note`/`Remark`), `Label`, `DiagnosticNote`, `TextEdit`, `RepairSafety`, `RepairOption`, `Repair`, `DiagnosticFixPlan`, `DiagBag`, deterministic plain/ANSI/JSON renderers, Unicode display width & control-char sanitization, rule catalog explain lookup | `src/text/diag.zed`, `src/text/text.zed`, `src/codec/base.zed` | Compiler-specific diagnostic code catalog (`E_*` messages). |
 | 7 | L0 | `zed-rt` | Capability-checked `PortCaps` & `PathGrant` normalization, `MemoryPortHost` deterministic virtual filesystem/stdio/clock model, binary `ReplayLog` framing, deterministic parallel chunk/worklist reducer (`par_chunks`, `par_reduce`), `CancelGroup` cooperative cancellation, `ffi_arena` symmetric `O(N)` DAG framing, `LimitTracker` | `src/sys/fs.zed`, `src/sys/proc.zed`, `src/text/log.zed`, `src/sys/parallel.zed`, `src/codec/base.zed` | C ABI `zed_rt_*` shims, Perceus RC heap & Cranelift runtime archive (`zed/rt/libzed.zed`). |
-| 8 | L1 | `zed-syntax` | Flat arena node indexing, token span helpers, ASCII/UTF-8 character class predicates, string literal escape/unescape, line/column formatting buffers; (general PEG grammar engine slated for `R9-00` push-down) | `src/text/text.zed`, `src/core/ds.zed`, `src/codec/base.zed` | Zed concrete lexer, surface PEG parser, AST schema, canonical formatter (`zed/compiler/syntax.zed`). |
+| 8 | L1 | `zed-syntax` | Flat arena node indexing, token span helpers, ASCII/UTF-8 character class predicates, string literal escape/unescape, line/column formatting buffers; (general PEG grammar engine slated for post-bootstrap push-down) | `src/text/text.zed`, `src/core/ds.zed`, `src/codec/base.zed` | Zed concrete lexer, surface PEG parser, AST schema, canonical formatter (`zed/compiler/syntax.zed`). |
 | 9 | L1 | `zed-kernel` | Fuel-bounded step counters, deterministic reduction tree plans, canonical keypath segments, pure port-trace record schemas | `src/core/ds.zed`, `src/sys/parallel.zed`, `src/codec/base.zed` | 7-generator kernel semantics & reference evaluator (`zed/compiler/kernel.zed`). |
-| 10 | L1 | `zed-domains` | `Bound` (`NegInf`/`Finite`/`PosInf`), exact `IntInterval`, `Congruence` (`a mod m`), `FiniteSet`, tensor `Shape`/`Stride`/broadcasting/view descriptors, Bourdoncle WTO fixpoint loop driver; (`DiffGraph`/`UTVPI`/`AcyclicLinearSolver` slated for `R9-00` push-down) | `src/math/num.zed`, `src/algo/graph.zed` | Refinement type preimage narrowing & unit affine polynomial solver (`zed/compiler/domains.zed`). |
+| 10 | L1 | `zed-domains` | `Bound` (`NegInf`/`Finite`/`PosInf`), exact `IntInterval`, `Congruence` (`a mod m`), `FiniteSet`, tensor `Shape`/`Stride`/broadcasting/view descriptors, Bourdoncle WTO fixpoint loop driver; (`DiffGraph`/`UTVPI`/`AcyclicLinearSolver` slated for post-bootstrap push-down) | `src/math/num.zed`, `src/algo/graph.zed` | Refinement type preimage narrowing & unit affine polynomial solver (`zed/compiler/domains.zed`). |
 | 11 | L1 | `zed-zir` | Flat RVSDG arena patterns, alpha-invariant Merkle/BLAKE3 framing, binary/text IR codec primitives, AD tangent/cotangent & Revolve binomial checkpoint schedule descriptors (`revolve_max_steps`), layout stride/swizzle descriptors, DDG topological rank | `src/core/hash.zed`, `src/codec/base.zed`, `src/math/num.zed`, `src/algo/graph.zed` | RVSDG node/region IR, Perceus RC planner, ZIR validator (`zed/compiler/zir.zed`). |
 | 12 | L2 | `zed-types` | Zero-byte `#semantic brand(#tag)` nominal facet module, hash-consing table patterns over flat arenas, bitmask carrier sets, deterministic structural key ordering | `src/core/brand.zed`, `src/core/ds.zed`, `src/core/hash.zed` | Set-theoretic DNF/emptiness/subtyping solver (`zed/compiler/types.zed`). |
 | 13 | L2 | `zed-resolve` | Undo-trail lexical scope stack (`ScopeStack`), dotted path parser & validator, Tarjan SCC shortest-cycle reporter, manifest key-value parser, BLAKE3 pin lockfile codec, capability grant lattice (`Capability`, `GrantSet`) | `src/core/ds.zed`, `src/algo/graph.zed`, `src/text/text.zed`, `src/codec/base.zed`, `src/sys/fs.zed` | Multi-unit name/overload/UFCS resolver & export hash (`zed/compiler/resolve.zed`). |
@@ -55,7 +55,7 @@ to separate **reusable standard-library primitives** (placed in `libzed` now for
 | 16 | L3 | `zed-stage` | Explicit resource budget tracker (`WorkBudget`: `W` work units & `M` memory bytes), memoization key/table framing, topological dependency barrier scheduler, specialization dedup keys | `src/sys/parallel.zed`, `src/core/hash.zed`, `src/core/ds.zed` | Interleaved `CompileDag`, BTA, `mix` / Futamura partial evaluator (`zed/compiler/stage.zed`). |
 | 17 | L3 | `zed-opt` | Disjoint-set e-class merging (`UnionFind`), canonical reduction tree combiner plans, cost-guarded chunk split heuristics (`WorkQuantum`, `ForkMode`) | `src/core/ds.zed`, `src/sys/parallel.zed` | Congruence-closure e-graph rewrite engine, fusion, SIMD/placement passes (`zed/compiler/opt.zed`). |
 | 18 | L3 | `zed-codegen` | Little/big-endian binary writers, LEB128/ULEB128/SLEB128 encoders, alignment & section-offset calculators, C11 ABI framing / native-bundle pin verification, target triple descriptors | `src/codec/base.zed`, `src/math/num.zed`, `src/sys/proc.zed` | Cranelift SSA lowering, DWARF5 emission, C ABI export/call shims, LLD linking (`zed/compiler/clif_shim.zed`). |
-| 19 | L4 | `zed-driver` | Streaming `JsonWriter` (escaped strings, arrays, objects), atomic workspace staging transactions (`AtomicStage`, temp-write + rename + rollback plan), deterministic file discovery & path normalization, structured event logging, level-synchronized DAG wave scheduling (`DirtyConeEngine` slated for `R9-00` push-down) | `src/codec/base.zed`, `src/sys/fs.zed`, `src/text/log.zed`, `src/sys/parallel.zed` | Compiler pipeline orchestration, `rt_compile_jit`, agent commands, differential oracle (`zed/compiler/driver.zed`). |
+| 19 | L4 | `zed-driver` | Streaming `JsonWriter` (escaped strings, arrays, objects), atomic workspace staging transactions (`AtomicStage`, temp-write + rename + rollback plan), deterministic file discovery & path normalization, structured event logging, level-synchronized DAG wave scheduling (`DirtyConeEngine` slated for post-bootstrap push-down) | `src/codec/base.zed`, `src/sys/fs.zed`, `src/text/log.zed`, `src/sys/parallel.zed` | Compiler pipeline orchestration, `rt_compile_jit`, agent commands, differential oracle (`zed/compiler/driver.zed`). |
 | 20 | L4 | `zedc` | Pure deterministic CLI flag/option/subcommand parser (`CliSpec`, `FlagDef`, `ParsedCli`, unknown-flag typo hints via `src/core/intern.zed`, structured error rendering via `src/text/diag.zed`), process exit-code conventions | `src/sys/cli.zed`, `src/sys/proc.zed`, `src/text/diag.zed` | `zedc` subcommand definitions & command dispatch (`zed/compiler/zedc.zed`). |
 | 21 | L5 | `zed-benchkit` | Scaling ratio verification (`ratio_le`, `1x -> 8x` threshold predicates: `<= 9.0x` preferred, `< 10.5x` hard cap, `<= 1.5x` `O(1)`, `<= 2.0x` `O(log n)`), deterministic sample statistics | `src/math/num.zed`, `src/text/log.zed` | Linux `perf_event_open` PMU harness & Rust Cargo test runner. |
 | 22 | L5 | `xtask` | Acyclic DAG validator, transitive-reduction checker (built on `src/algo/graph.zed`), source/prose hygiene lexical scanner, structured report aggregation | `src/algo/graph.zed`, `src/text/text.zed`, `src/sys/cli.zed` | Workspace Cargo metadata & `llvm-cov` CLI driver. |
@@ -102,7 +102,7 @@ blowup on deep inputs), deterministic ordering across all collections, zero
 leaked heap objects (`live_objects() == 0`), and verified asymptotic scaling
 (`<= 9.0x` preferred, `< 10.5x` hard cap at `8x` input scale).
 
-### Phase 1: `R8-00/libzed-ds-math` (Pure, Zero Capabilities)
+### Phase 1: Data Structures, Graphs, Math & Hashing (Pure, Zero Capabilities)
 
 | Module | File | Core Exports | Time Complexity | Memory / Heap Contract |
 |---|---|---|---|---|
@@ -112,7 +112,7 @@ leaked heap objects (`live_objects() == 0`), and verified asymptotic scaling
 | **Exact Math & Tensors** | `src/math/num.zed` | `EgcdResult` (`egcd`, `mod_inv`), `CrtResult` (refusal-safe `crt`), `floor_div`, `ceil_div`, `pow_mod`, canonical `Rat` (`rat_new`, `rat_add`, `rat_sub`, `rat_mul`, `rat_div`, `rat_cmp`), `IntInterval` (`iv_join`, `iv_meet`, `iv_add`, `iv_sub`, `iv_contains`), `Congruence` (`cong_meet`), IEEE canonical total-order `f64_total_cmp`, `TensorShape` (`contiguous_strides`, `broadcast_shapes`, `numel`, `flat_index`), `QuantFormat` (`quant_bits`, `quant_packed_bytes`, `dequant_affine`), `AdMode` / `revolve_max_steps`, scaling-ratio predicates (`scaling_within_preferred`, `scaling_within_hard_cap`) | `egcd`/`mod_inv`/`crt` `O(log min(a, b))`; `pow_mod` `O(log e)`; `Rat`/`IntInterval`/`Congruence` `O(1)` (plus `gcd`); `broadcast_shapes` `O(rank)`; `revolve_max_steps` `O(snaps * reps)` | Pure immutable value structs; exact unbounded `int` numerators/denominators without overflow. |
 | **Hashing & PRNG** | `src/core/hash.zed` | `HashDomain` (`#source`, `#ast`, `#type`, `#value`, `#kernelTerm`, `#zir`, `#module`, `#cert`, `#tensor`), `Digest256` (8 x 32-bit words + canonical lowercase hex formatting), `FramedHasher` (domain-separated length-framed BLAKE3-style compression + streaming `write_int`/`write_bytes`/`write_str`/`write_list_len`/`finalize`), `fnv1a_64` (exact 64-bit FNV-1a), `SplitMix64` (`prng_new`, `prng_next`, `prng_range`, `prng_split`) | Compression `O(bytes / 64)` linear in input; `fnv1a_64` `O(N)`; `SplitMix64` `O(1)` per word; hex format `O(1)` (64 chars) | Fixed 8-word chaining state + bounded 64-byte block buffer; zero global state. |
 
-### Phase 2: `R8-00/libzed-text-diag` (Pure, Zero Capabilities)
+### Phase 2: Text, Interning, Diagnostics, Codecs & CLI (Pure, Zero Capabilities)
 
 | Module | File | Core Exports | Time Complexity | Memory / Heap Contract |
 |---|---|---|---|---|
@@ -122,7 +122,7 @@ leaked heap objects (`live_objects() == 0`), and verified asymptotic scaling
 | **Codecs** | `src/codec/base.zed` | `BinWriter` / `BinReader` (u8, u16/u32/u64 big & little endian, ULEB128, SLEB128 via prelude zigzag, length-prefixed `Bytes`/`Utf8String`, magic+version framed envelopes), `hex_encode`/`hex_decode`, `base64_encode`/`base64_decode`, `JsonWriter` (objects, arrays, escaped strings, ints, bools, null), `csv_quote_field` (built atop prelude `CodecLayer`, `Endian`, `BadEncoding`, `text_escape_needed`, `text_csv_needs_quote`) | All encoders/decoders strictly `O(N)` single-pass with exact base-byte `BadEncoding(at, layer, why)` positions | Linear output byte/string buffers; zero quadratic string-concat loops in binary framing. |
 | **CLI Parser** | `src/sys/cli.zed` | `FlagKind` (`#boolFlag`, `#valueFlag`, `#multiFlag`), `FlagSpec`, `CommandSpec`, `ParsedCli`, `CliError` (`#unknownFlag`, `#missingValue`, `#unexpectedArg`, `#unknownCommand`), deterministic `parse_cli(spec, argv)` with `--`, `--flag=val`, `-f val`, subcommand dispatch, `suggest_flag` typo hints, and formatted usage help renderer | `O(len(argv) + len(specs))` linear scan with `O(1)` map lookup per flag | Pure argv array in -> immutable `ParsedCli` record out; zero ambient `env::args` reads. |
 
-### Phase 3: `R8-00/libzed-io-sys` (Explicit Least-Privilege Capabilities)
+### Phase 3: System I/O, Parallelism & PMU (Explicit Least-Privilege Capabilities)
 
 | Module | File | Capability Grant (`zed.manifest`) | Core Exports | Time & Memory Contract |
 |---|---|---|---|---|
@@ -136,10 +136,10 @@ leaked heap objects (`live_objects() == 0`), and verified asymptotic scaling
 
 ## 5. Verification & Push-Down Roadmap
 
-1. **`R8-00` Verification (this milestone):**
+1. **Bootstrap Core Verification:**
    - Every module in `src/**/*.zed` and suite in `tests/*.zed` parses and checks cleanly under `zedc check --deny-warnings` (0 errors, 0 warnings) against `zed.manifest`.
    - Every module carries inline `test { ... }` tables and/or dedicated `tests/*_test.zed` suites executed natively through `zedc test` (Cranelift JIT) with verified `live_objects() == 0`.
-2. **`R8-01` Compiler Self-Hosting Consumption:**
+2. **Compiler Self-Hosting Consumption:**
    - `zed/compiler/` imports `libzed` bootstrap modules directly for arenas, graphs, exact math, framed BLAKE3 hashing, spans, interning, diagnostics, codecs, CLI parsing, atomic filesystem staging, process specs, logging, and deterministic parallel waves.
-3. **`R9-00` Post-Bootstrap Push-Down:**
-   - After hermetic `stage2 == stage3` bootstrap convergence (`R8-02`), higher-level reusable compiler subsystems (`CompileDag` dirty-cone incremental engine, PEG grammar runtime, `DiffGraph`/UTVPI relational solvers, congruence-closure e-graph library, content-addressed cache, and diff/patch engines) are extracted cleanly down into `libzed` atop this `R8-00` bootstrap core.
+3. **Post-Bootstrap Push-Down:**
+   - After hermetic `stage2 == stage3` bootstrap convergence, higher-level reusable compiler subsystems (`CompileDag` dirty-cone incremental engine, PEG grammar runtime, `DiffGraph`/UTVPI relational solvers, congruence-closure e-graph library, content-addressed cache, and diff/patch engines) are extracted cleanly down into `libzed` atop this bootstrap core.
