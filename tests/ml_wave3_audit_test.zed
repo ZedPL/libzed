@@ -1,0 +1,156 @@
+// Wave 3 adversarial regression suite for `libzed::ml::{llama, llama.quant, llama_gguf, jax}`
+// (`PortCaps = []`).
+
+import src.math.num.{f64_approx_eq};
+
+import src.ml.jax.{BallisticState, ode_euler_ballistic, ode_rk4_ballistic, value_and_grad_fd};
+
+import src.ml.llama.{KvCache, TinyLlamaLayer, llama_layer_step, rmsnorm};
+
+import src.ml.llama.quant.{
+  Q4Block,
+  Q8Block,
+  q4_dequantize_row,
+  q4_gemv,
+  q4_quantize_row,
+  q8_dequantize_row,
+  q8_gemv,
+  q8_quantize_row,
+};
+
+import src.ml.llama_gguf.{GgufTensorInfo, gguf_encode_header, gguf_parse_header};
+
+local make_subnormal_row32() -> [f64] = loop {
+  initial i = 0;
+  initial .out: [f64] = [];
+  while i < 32;
+  out' = out.push(if i == 0 { 1.0e-310 } else { 0.0 });
+  i' = i + 1;
+}.out;
+
+local make_const_row32(v: f64) -> [f64] = loop {
+  initial i = 0;
+  initial .out: [f64] = [];
+  while i < 32;
+  out' = out.push(v);
+  i' = i + 1;
+}.out;
+
+test_wave3_quant_subnormal_and_gemv_overflow() -> bool {
+  row = make_subnormal_row32();
+  q4_ok = match q4_quantize_row(row) {
+    #badShape -> false,
+    #nonFinite -> false,
+    blks -> {
+      dq = q4_dequantize_row(blks);
+      dq.len == 32 && (dq[1] else #outOfBounds -> 1.0) == 0.0 && (dq[31] else #outOfBounds -> 1.0) == 0.0
+    },
+  };
+  q8_ok = match q8_quantize_row(row) {
+    #badShape -> false,
+    #nonFinite -> false,
+    blks -> {
+      dq = q8_dequantize_row(blks);
+      dq.len == 32 && (dq[1] else #outOfBounds -> 1.0) == 0.0 && (dq[31] else #outOfBounds -> 1.0) == 0.0
+    },
+  };
+  ones16 = [15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15];
+  ones32 = [
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+    127,
+  ];
+  big_x = make_const_row32(1.0e10);
+  q4_ov = q4_gemv([[Q4Block(scale: 1.0e305, qs: ones16)]], big_x) is #nonFinite;
+  q8_ov = q8_gemv([[Q8Block(scale: 1.0e305, qs: ones32)]], big_x) is #nonFinite;
+  q4_ok && q8_ok && q4_ov && q8_ov
+}
+
+test_wave3_rmsnorm_overflow_and_llama_layer_guards() -> bool {
+  rms_ok = match rmsnorm([1.0e200, 1.0e200], [2.0, 3.0], 1.0e-5) {
+    (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
+    ys -> ys.len == 2
+      && f64_approx_eq(ys[0] else #outOfBounds -> 0.0, 2.0, 1.0e-9)
+      && f64_approx_eq(ys[1] else #outOfBounds -> 0.0, 3.0, 1.0e-9),
+  };
+  nan = 0.0 / 0.0;
+  eye = [[1.0, 0.0], [0.0, 1.0]];
+  ragged = TinyLlamaLayer(
+    dim: 2,
+    hidden_dim: 2,
+    n_heads: 1,
+    rms_att: [1.0, 1.0],
+    wq: [[1.0], [0.0, 1.0]],
+    wk: eye,
+    wv: eye,
+    wo: eye,
+    rms_ffn: [1.0, 1.0],
+    w_gate: eye,
+    w_up: eye,
+    w_down: eye,
+    eps: 1.0e-5,
+    rope_theta: 10000.0,
+  );
+  nan_down = ragged with { wq = eye, w_down = [[nan, 0.0], [0.0, 1.0]] };
+  cache = KvCache(keys: [], vals: [], n_heads: 1, head_dim: 2);
+  rag_rej = llama_layer_step(ragged, [1.0, 1.0], 0, cache) is #badShape;
+  nan_rej = llama_layer_step(nan_down, [1.0, 1.0], 0, cache) is #nonFinite;
+  rms_ok && rag_rej && nan_rej
+}
+
+test_wave3_gguf_dim_overflow_and_jax_finite_guards() -> bool {
+  hostile = GgufTensorInfo(
+    name: [119],
+    dims: [1000000000, 1000000000, 1000000000, 1],
+    ggml_type: 0,
+    offset: 0,
+  );
+  gguf_ov = match gguf_encode_header([], [hostile], 32) {
+    (#badMagic
+    | #unsupportedVersion
+    | #truncated
+    | #overflow
+    | #badValueType
+    | #badDims
+    | #invalidAlignment) -> true,
+    bs -> gguf_parse_header(bs) is #overflow,
+  };
+  nan = 0.0 / 0.0;
+  inf = 1.0 / 0.0;
+  fd_ov = value_and_grad_fd((xs: [f64]) -> xs[0] else #outOfBounds -> 0.0, [1.0], 1.0e308) is #badParam;
+  fd_nan = value_and_grad_fd((xs: [f64]) -> xs[0] else #outOfBounds -> 0.0, [nan], 1.0e-5) is #badParam;
+  st_ok = BallisticState(pos: 0.0 with units("m"), vel: 1.0 with units("m/s"));
+  st_inf = BallisticState(pos: inf with units("m"), vel: 1.0 with units("m/s"));
+  e_acc = ode_euler_ballistic(st_ok, nan with units("m/s^2"), 0.1 with units("s"), 2) is #badParam;
+  r_pos = ode_rk4_ballistic(st_inf, -9.8 with units("m/s^2"), 0.1 with units("s"), 2) is #badParam;
+  gguf_ov && fd_ov && fd_nan && e_acc && r_pos
+}
