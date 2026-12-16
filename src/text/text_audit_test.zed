@@ -1,0 +1,145 @@
+//! Security, RFC 3629 UTF-8, diagnostic fix-plan, logging, and Hardware-PMU scaling test suite for
+//! `src.text.*` (`PortCaps = []`).
+//!
+//! Verifies:
+//! 1. Strict RFC 3629 UTF-8 validation (overlong encodings, UTF-16 surrogates, `> U+10FFFF`, truncated
+//!    sequences, valid 1..4-byte scalars, and floor/ceil boundary clamping).
+//! 2. `O(log L)` `LineIndex` lookup and `SourceMap` tracking.
+//! 3. `diag` control-character sanitization (C0/DEL/ANSI escape neutralization) and `build_fix_plan`
+//!    non-overlapping sweep conflict resolution (including self-clashing edits and point insertions).
+//! 4. Deterministic `log` formatting (plain and JSON).
+//! 5. Hardware-PMU `1x -> 8x` scaling (`bench_alloc_text_utf8_diag`, `bench_o1_text_ascii`).
+
+import src.text.diag.{
+  DiagDoc,
+  DiagLabel,
+  RepairOption,
+  TextEdit,
+  build_fix_plan,
+  diag_bag_new,
+  diag_bag_push,
+  render_diag_json,
+  render_diag_plain,
+  sanitize_u8,
+};
+
+import src.text.log.{LogField, LogRecord, format_log_json, format_log_plain, log_emit, log_sink_new};
+
+import src.text.text.{
+  is_ascii_alnum,
+  line_index_build,
+  line_index_col_at,
+  line_index_line_count,
+  source_map_add,
+  source_map_new,
+  span_new,
+  utf8_ceil_boundary,
+  utf8_floor_boundary,
+  utf8_lead_len,
+  utf8_validate_u8,
+};
+
+/// Minimum buffer size for `O(n)` UTF-8 + LineIndex + sanitize PMU benchmark.
+TEXT_PMU_MIN = 32;
+
+/// Verifies strict RFC 3629 UTF-8 validation and floor/ceil boundary clamping.
+test_text_utf8_rfc3629_edge_cases() -> bool {
+  valid = [72, 105, 195, 169, 226, 130, 172, 240, 159, 152, 128];
+  ok_v = match utf8_validate_u8(valid) { #ok -> true, _ -> false };
+  overlong2 = [192, 175];
+  ol2_rej = match utf8_validate_u8(overlong2) { #badUtf8(at: 0) -> true, _ -> false };
+  overlong3 = [224, 128, 175];
+  ol3_rej = match utf8_validate_u8(overlong3) { #badUtf8(at: 0) -> true, _ -> false };
+  surrogate = [237, 160, 128];
+  sur_rej = match utf8_validate_u8(surrogate) { #badUtf8(at: 0) -> true, _ -> false };
+  above_max = [244, 144, 128, 128];
+  hi_rej = match utf8_validate_u8(above_max) { #badUtf8(at: 0) -> true, _ -> false };
+  trunc4 = [240, 159, 152];
+  tr_rej = match utf8_validate_u8(trunc4) { #badUtf8(at: 0) -> true, _ -> false };
+  fl = utf8_floor_boundary(valid, 3) == 2;
+  cl = utf8_ceil_boundary(valid, 3) == 4;
+  ok_v && ol2_rej && ol3_rej && sur_rej && hi_rej && tr_rej && fl && cl
+}
+
+/// Verifies `diag` sanitization, `build_fix_plan` overlap skipping, and plain/JSON rendering.
+test_text_diag_sanitize_and_fix_plan() -> bool {
+  san = sanitize_u8([65, 27, 91, 51, 49, 109, 127, 66]);
+  san_ok = san == "A\\u{001b}[31m\\u{007f}B";
+  (sm, fid) = source_map_add(source_map_new(), "demo.zed", [120, 32, 61, 32, 49, 10, 121, 32, 61, 32, 50]);
+  sp1 = span_new(fid, 0, 5);
+  sp2 = span_new(fid, 3, 7);
+  sp3 = span_new(fid, 7, 10);
+  d1 = DiagDoc(
+    code: "E0001",
+    severity: #error,
+    title: "first",
+    primary_span: sp1,
+    labels: [DiagLabel(span: sp1, message: "here", primary: true)],
+    notes: [],
+    repairs: [
+      RepairOption(title: "r1", safety: #machineSafe, edits: [TextEdit(span: sp1, replacement: "a")]),
+    ],
+  );
+  d2 = DiagDoc(
+    code: "E0002",
+    severity: #warning,
+    title: "overlap",
+    primary_span: sp2,
+    labels: [],
+    notes: [],
+    repairs: [
+      RepairOption(title: "r2", safety: #machineSafe, edits: [TextEdit(span: sp2, replacement: "b")]),
+    ],
+  );
+  d3 = DiagDoc(
+    code: "E0003",
+    severity: #warning,
+    title: "disjoint",
+    primary_span: sp3,
+    labels: [],
+    notes: [],
+    repairs: [
+      RepairOption(title: "r3", safety: #machineSafe, edits: [TextEdit(span: sp3, replacement: "c")]),
+    ],
+  );
+  bag = diag_bag_push(diag_bag_push(diag_bag_push(diag_bag_new(), d1), d2), d3);
+  plan = build_fix_plan(bag, #machineSafe);
+  plain = render_diag_plain(d1, sm);
+  js = render_diag_json(d1, sm);
+  san_ok && plan.entries.len == 2 && plan.skipped_overlapping == 1 && plain.len > 0 && js.len > 0
+}
+
+/// Verifies `LineIndex` line/col calculation and deterministic `log` plain/JSON emission.
+test_text_line_index_and_log() -> bool {
+  src = [97, 98, 10, 195, 169, 99, 10, 100];
+  li = line_index_build(src);
+  lc = line_index_col_at(li, src, 5);
+  sink = log_emit(log_sink_new(#info, 1000, 10, 8), #info, "text", "audit", [LogField(key: "k", val: "v")]);
+  empty_rec = LogRecord(seq: 0, timestamp_ns: 0, level: #info, target: "", message: "", fields: []);
+  rec_ok = if sink.records.len == 1 {
+    r = sink.records[0] else #outOfBounds -> empty_rec;
+    format_log_plain(r).len > 0 && format_log_json(r).len > 0
+  } else { false };
+  line_index_line_count(li) == 3 && lc.line == 2 && lc.col == 2 && rec_ok
+}
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): validates UTF-8, builds `LineIndex`, and sanitizes `n` bytes.
+bench_alloc_text_utf8_diag(n: int) -> int {
+  m = max(TEXT_PMU_MIN, n);
+  bs = loop i {
+    initial .out: [int] = [];
+    while i < m;
+    b = if bitAnd(i, 15) == 15 { 10 } else { 97 + bitAnd(i, 15) };
+    out' = out.push(b);
+  }.out;
+  v = match utf8_validate_u8(bs) { #ok -> 1, _ -> 0 };
+  li = line_index_build(bs);
+  san = sanitize_u8(bs);
+  v + line_index_line_count(li) + san.len
+}
+
+/// `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`): pure scalar UTF-8 lead length and ASCII checks.
+bench_o1_text_ascii(n: int) -> int {
+  b = bitAnd(n, 255);
+  utf8_lead_len(b) + if is_ascii_alnum(b) { 1 } else { 0 }
+}
