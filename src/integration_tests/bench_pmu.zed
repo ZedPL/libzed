@@ -1,0 +1,201 @@
+//! Cross-package Hardware-PMU `1x -> 8x` scaling benchmark suite for `libzed.integration_tests`
+//! (`PortCaps = []`).
+//!
+//! Proves under live Linux `PERF_COUNT_HW_INSTRUCTIONS`
+//! (`ZED_BENCH_REQUIRE_PMU=1 zedc bench --dot-assign --require-pmu src/integration_tests/bench_pmu.zed`):
+//! 1. `bench_alloc_ds_df_ml_svg`: `O(n)` dataframe -> linear scoring -> SVG charting (`<= 9.0x`).
+//! 2. `bench_alloc_backlink_cluster`: `O(n)` backlink graph -> delta emission -> 4-worker cluster
+//!    (`<= 9.0x`).
+//! 3. `bench_alloc_copper_flight_log`: `O(n)` CopperList cycle execution -> binary `flight_log` (`<= 9.0x`).
+//! 4. `bench_o1_cross_pkg_scalar`: `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`) cross-package scalar check.
+//! 5. `test_pmu_scaling_negative_controls`: verifies `bench_eval_scaling` fails closed on violations.
+
+import src.backlink.keyed_graph.{graph_add_edge_fast, graph_insert_node, graph_new};
+
+import src.cache_abi.handle_table.{handle_pack, handle_validate_o1};
+
+import src.charting.charting.{quick_lineplot_svg};
+
+import src.cluster.frontier.{ProgressTime};
+
+import src.cluster.partition.{ZDelta, cluster_reduce_deltas};
+
+import src.copper.control_ekf.{pid_step_o1_scalar};
+
+import src.copper.copperlist.{
+  CopperCycleRecord,
+  CopperEdge,
+  CopperGraph,
+  CopperNode,
+  copper_plan_compile,
+  copper_plan_step,
+};
+
+import src.copper.flight_log.{flight_log_decode, flight_log_encode};
+
+import src.dataframe.types.{col_float_dense, col_valid_slot_o1, df_empty, df_new, df_nrows};
+
+import src.ml_unified.sklearn.linear.{LinearModel, linear_predict};
+
+import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
+
+/// Minimum row count for `O(n)` Data Science pipeline benchmark.
+PMU_DS_MIN = 16;
+
+/// Minimum node count for `O(n)` Backlink + Cluster benchmark.
+PMU_GRAPH_MIN = 16;
+
+/// Worker count for `O(n)` Cluster reduction benchmark.
+PMU_WORKERS = 4;
+
+/// Minimum cycle count for `O(n)` Copper + FlightLog benchmark.
+PMU_COPPER_MIN = 16;
+
+/// Cycle period in microseconds for Copper benchmark.
+PMU_DT_US = 1000;
+
+/// Handle table capacity for `O(1)` scalar check.
+PMU_HANDLE_CAP = 64;
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): builds a length-`n` DataFrame, runs linear scoring, and renders SVG.
+bench_alloc_ds_df_ml_svg(n: int) -> int {
+  m = max(PMU_DS_MIN, n);
+  xs = loop i {
+    initial .out: [f64] = [];
+    while i < m;
+    out' = out.push(f64(i) * 0.1);
+  }.out;
+  xmat = loop i {
+    initial .rows: [[f64]] = [];
+    while i < m;
+    rows' = rows.push([f64(i) * 0.1]);
+  }.rows;
+  df = df_new([col_float_dense("x", xs)]) else #lengthMismatch -> df_empty(), #duplicateColumn -> df_empty();
+  ys = linear_predict(LinearModel(weights: [1.5], intercept: 0.25), xmat);
+  svg = quick_lineplot_svg(xs, ys, "PMU");
+  df_nrows(df) + svg.len
+}
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): builds an `n`-node `backlink` graph and reduces its deltas across 4
+/// `cluster` workers.
+bench_alloc_backlink_cluster(n: int) -> int {
+  m = max(PMU_GRAPH_MIN, n);
+  t0 = ProgressTime(epoch: 0, loop_iter: 0);
+  st = loop i {
+    initial .g = graph_new();
+    initial .prev = -1;
+    initial .ds: [ZDelta] = [];
+    while i < m;
+    (g1, nid) = graph_insert_node(g, i);
+    g2 = if prev >= 0 { graph_add_edge_fast(g1, prev, nid, #tree) else #notFound -> g1 } else { g1 };
+    g' = g2;
+    prev' = nid;
+    ds' = ds.push(ZDelta(key: bitAnd(nid, 7), weight: 1, time: t0));
+  };
+  reduced = cluster_reduce_deltas(st.ds, PMU_WORKERS, #consistentHash) else #invalidWorkers -> [];
+  st.g.live_count + reduced.len
+}
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): executes `n` CopperList control cycles and round-trips them through
+/// binary `flight_log` encode + decode.
+bench_alloc_copper_flight_log(n: int) -> int {
+  m = max(PMU_COPPER_MIN, n);
+  g = CopperGraph(
+    nodes: [
+      CopperNode(id: 0, kind: #src, slot: #imu, budget_us: 100, gain_u: 1),
+      CopperNode(id: 1, kind: #sink, slot: #control, budget_us: 100, gain_u: 2),
+    ],
+    edges: [CopperEdge(src: 0, dst: 1, slot: #imu)],
+  );
+  match copper_plan_compile(g) {
+    #cycleDetected -> 0,
+    #invalidEdge -> 0,
+    plan -> {
+      recs = loop i {
+        initial .out: [CopperCycleRecord] = [];
+        while i < m;
+        out' = out.push(copper_plan_step(plan, i, i * PMU_DT_US, i * 3 + 1));
+      }.out;
+      bs = flight_log_encode(recs);
+      match flight_log_decode(bs) {
+        #badMagic -> 0,
+        #badVersion -> 0,
+        #truncated -> 0,
+        #badChecksum -> 0,
+        dec -> dec.len,
+      }
+    },
+  }
+}
+
+/// `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`): zero-allocation combined scalar check across `dataframe`,
+/// `copper`, and `cache_abi`.
+bench_o1_cross_pkg_scalar(n: int) -> int {
+  k = max(1, n);
+  slot = col_valid_slot_o1(k);
+  u = pid_step_o1_scalar(0.25, 0.2, 0.1, 0.01);
+  h = handle_pack(bitAnd(k, 63), 1);
+  hv = handle_validate_o1(h, 1, PMU_HANDLE_CAP, true)
+    else #nullHandle -> 0, #outOfRange -> 0, #staleGeneration -> 0;
+  slot + hv + (if u == u then 1 else 0)
+}
+
+/// Negative controls proving `bench_eval_scaling` fails closed on quadratic `O(n^2)` drift, over-budget
+/// `O(1)` instruction growth, unexpected heap allocation on `ExpectZero`, and live-object leaks.
+test_pmu_scaling_negative_controls() -> bool {
+  quad_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(
+        small_work: 10000,
+        large_work: 640000,
+        small_bytes: 1024,
+        large_bytes: 8192,
+        live_after: 0,
+      ),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  o1_slow_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 3200, small_bytes: 0, large_bytes: 0, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  o1_alloc_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 64, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  leak_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 8000, small_bytes: 256, large_bytes: 2048, live_after: 1),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  lin_ok = bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(
+        small_work: 10000,
+        large_work: 80000,
+        small_bytes: 2048,
+        large_bytes: 16384,
+        live_after: 0,
+      ),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  o1_ok = bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 0, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  quad_fail && o1_slow_fail && o1_alloc_fail && leak_fail && lin_ok && o1_ok
+}

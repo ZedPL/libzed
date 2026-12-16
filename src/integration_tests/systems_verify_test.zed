@@ -1,0 +1,279 @@
+//! End-to-end Systems, Verification & Fuzzing cross-package integration tests
+//! (`libzed.integration_tests.systems_verify_test`, `PortCaps = []`).
+//!
+//! Exercises `backlink` (`KeyedGraph` + `NodeView` + single-arena C-FFI export) -> `cluster` (4-worker
+//! partitioning + CALM zero-barrier monotone parity + `1-worker == 4-worker` equivalence) -> `cache_abi`
+//! (`.zedi` interface-hash cutoff + `O(1)` LRU cache + ABA-safe generation handles) -> `fuzz_smt` (coherent
+//! mutator fuzzing `ml_ext/gguf` GGUF v3 binary codec & `compiler_ext/ctor_ban` ELF64 header parser).
+
+import src.backlink.arena_export.{arena_export, arena_import, arena_validate};
+
+import src.backlink.keyed_graph.{
+  graph_add_edge,
+  graph_edge_count,
+  graph_insert_node,
+  graph_live_count,
+  graph_new,
+  graph_verify_invariants,
+};
+
+import src.backlink.node_view.{node_view, view_bfs, view_scc};
+
+import src.cache_abi.handle_table.{
+  handle_alloc,
+  handle_free,
+  handle_get,
+  handle_table_new,
+  handle_table_no_leaks,
+};
+
+import src.cache_abi.lru_cache.{digest256_bytes, lru_corrupt_payload, lru_get, lru_new, lru_put};
+
+import src.cache_abi.zedi_cutoff.{UnitSpec, unit_graph_build, zedi_apply_edit};
+
+import src.cluster.calm.{DagNode, plan_calm_barriers};
+
+import src.cluster.frontier.{ProgressTime};
+
+import src.cluster.partition.{KeyWeight, ZDelta, cluster_reduce_deltas};
+
+import src.compiler_ext.ctor_ban.{AuditPolicy, audit_binary_ctors};
+
+import src.core.hash.{SplitMix64};
+
+import src.fuzz_smt.mutator.{FormatSchema, SchemaField, mutate_coherent};
+
+import src.ml_ext.gguf.{GgufFile, GgufTensorInfo, gguf_decode, gguf_encode};
+
+import src.ml_ext.gguf_kv.{gguf_kv_int};
+
+import src.tensor.core.{get_int};
+
+/// System integration test constants (worker counts, cache sizes, fuzz seeds, ELF/UF2 headers).
+SYS_SPEC = {
+  #workers4 -> 4,
+  #lruEntries -> 4,
+  #lruBytes -> 256,
+  #handleCap -> 8,
+  #fuzzSeed -> 13379001,
+  #elfMagic0 -> 127,
+  #elfMagic1 -> 69,
+  #elfMagic2 -> 76,
+  #elfMagic3 -> 70,
+  #elfHdrBytes -> 64,
+  #ggufVer -> 3,
+  #ggufAlign -> 32,
+};
+
+/// Checks exact equality of two sorted `[KeyWeight]` Z-sets.
+local kw_list_eq(a: [KeyWeight], b: [KeyWeight]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < a.len && ok;
+      ka = a[i] else #outOfBounds -> KeyWeight(key: -1, weight: 0);
+      kb = b[i] else #outOfBounds -> KeyWeight(key: -2, weight: 0);
+      if ka.key != kb.key || ka.weight != kb.weight {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Checks exact equality of two byte arrays.
+local bytes_eq(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < a.len && ok;
+      if get_int(a, i) != get_int(b, i) {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// End-to-end test: cyclic `backlink` graph + single-arena export -> 4-worker `cluster` + CALM parity.
+test_backlink_to_cluster_calm_pipeline() -> bool {
+  (g1, n0) = graph_insert_node(graph_new(), 10);
+  (g2, n1) = graph_insert_node(g1, 20);
+  (g3, n2) = graph_insert_node(g2, 30);
+  (g4, n3) = graph_insert_node(g3, 40);
+  e1 = graph_add_edge(g4, n0, n1) else #notFound -> g4, #duplicateEdge -> g4;
+  e2 = graph_add_edge(e1, n1, n2) else #notFound -> e1, #duplicateEdge -> e1;
+  e3 = graph_add_edge(e2, n2, n0) else #notFound -> e2, #duplicateEdge -> e2;
+  g = graph_add_edge(e3, n2, n3) else #notFound -> e3, #duplicateEdge -> e3;
+  inv_ok = graph_verify_invariants(g) && graph_live_count(g) == 4 && graph_edge_count(g) == 4;
+  sccs = view_scc(g);
+  bfs_ok = match node_view(g, n0) { #notFound -> false, v0 -> view_bfs(v0).len == 4 };
+  arena_bytes = arena_export(g);
+  arena_ok = arena_validate(arena_bytes)
+    && match arena_import(arena_bytes) {
+      #invalidMagic -> false,
+      #unsupportedVersion -> false,
+      #corruptArena -> false,
+      g_imp -> graph_verify_invariants(g_imp) && graph_live_count(g_imp) == 4 && graph_edge_count(g_imp) == 4,
+    };
+  t0 = ProgressTime(epoch: 0, loop_iter: 0);
+  deltas: [ZDelta] = [
+    ZDelta(key: n0, weight: 2, time: t0),
+    ZDelta(key: n1, weight: 3, time: t0),
+    ZDelta(key: n2, weight: 5, time: t0),
+    ZDelta(key: n3, weight: 1, time: t0),
+    ZDelta(key: n0, weight: -1, time: t0),
+    ZDelta(key: n2, weight: 2, time: t0),
+  ];
+  r1 = cluster_reduce_deltas(deltas, 1, #consistentHash) else #invalidWorkers -> [];
+  r4 = cluster_reduce_deltas(deltas, SYS_SPEC[#workers4], #consistentHash) else #invalidWorkers -> [];
+  dag: [DagNode] = [
+    DagNode(id: 0, op: #map, inputs: []),
+    DagNode(id: 1, op: #filter, inputs: [0]),
+    DagNode(id: 2, op: #union, inputs: [1]),
+  ];
+  calm_ok = match plan_calm_barriers(dag) {
+    #invalidGraph -> false,
+    #unstratifiedCycle -> false,
+    bp -> bp.coordination_free && bp.barrier_nodes.len == 0,
+  };
+  inv_ok && sccs.len == 2 && bfs_ok && arena_ok && kw_list_eq(r1, r4) && r4.len == 4 && calm_ok
+}
+
+/// End-to-end test: `.zedi` interface-hash cutoff + `O(1)` LRU cache + ABA-safe generation handles.
+test_cache_abi_zedi_lru_handles_pipeline() -> bool {
+  ug = unit_graph_build(
+    [
+      UnitSpec(id: 0, pub_sig_bytes: [1, 2, 3], priv_body_bytes: [10, 11], imports: []),
+      UnitSpec(id: 1, pub_sig_bytes: [4, 5], priv_body_bytes: [20, 21], imports: [0]),
+      UnitSpec(id: 2, pub_sig_bytes: [6, 7], priv_body_bytes: [30, 31], imports: [1]),
+    ],
+  );
+  priv_ok = match zedi_apply_edit(ug, 0, [1, 2, 3], [99, 100]) {
+    #unknownUnit -> false,
+    rp -> rp.cutoff_hit && !rp.interface_changed && rp.dirty_units.len == 1,
+  };
+  pub_ok = match zedi_apply_edit(ug, 0, [1, 2, 99], [10, 11]) {
+    #unknownUnit -> false,
+    rp -> !rp.cutoff_hit && rp.interface_changed && rp.dirty_units.len == 3,
+  };
+  payload = [7, 14, 21, 28, 35, 42];
+  key = digest256_bytes(payload);
+  lru_ok = match lru_put(lru_new(SYS_SPEC[#lruEntries], SYS_SPEC[#lruBytes]), key, payload) {
+    #digestMismatch -> false,
+    #oversizedPayload -> false,
+    c1 -> {
+      (c2, got) = lru_get(c1, key);
+      hit_ok = match got { #miss -> false, #digestMismatch -> false, bs -> bytes_eq(bs, payload) };
+      c_bad = lru_corrupt_payload(c2, key, [0, 0, 0, 0, 0, 0]);
+      (_, bad_got) = lru_get(c_bad, key);
+      tamper_ok = match bad_got { #digestMismatch -> true, _ -> false };
+      hit_ok && tamper_ok
+    },
+  };
+  ht0 = handle_table_new(SYS_SPEC[#handleCap]);
+  aba_ok = match handle_alloc(ht0, 1234) {
+    #tableFull -> false,
+    res1 -> {
+      (ht1, h1) = res1;
+      v1_ok = match handle_get(ht1, h1) {
+        #nullHandle -> false,
+        #outOfRange -> false,
+        #staleGeneration -> false,
+        v -> v == 1234,
+      };
+      ht2 = handle_free(ht1, h1)
+        else #nullHandle -> ht1, #outOfRange -> ht1, #staleGeneration -> ht1, #doubleFree -> ht1;
+      match handle_alloc(ht2, 5678) {
+        #tableFull -> false,
+        res2 -> {
+          (ht3, h2) = res2;
+          stale_rejected = match handle_get(ht3, h1) { #staleGeneration -> true, _ -> false };
+          v2_ok = match handle_get(ht3, h2) {
+            #nullHandle -> false,
+            #outOfRange -> false,
+            #staleGeneration -> false,
+            v -> v == 5678,
+          };
+          ht4 = handle_free(ht3, h2)
+            else #nullHandle -> ht3, #outOfRange -> ht3, #staleGeneration -> ht3, #doubleFree -> ht3;
+          v1_ok && stale_rejected && v2_ok && handle_table_no_leaks(ht4)
+        },
+      }
+    },
+  };
+  priv_ok && pub_ok && lru_ok && aba_ok
+}
+
+/// End-to-end test: `fuzz_smt` coherent mutator driving `ml_ext/gguf` & `compiler_ext/ctor_ban`.
+test_fuzz_mutator_against_gguf_and_ctor_ban() -> bool {
+  elf_seed = loop i {
+    initial .out: [int] = [];
+    while i < SYS_SPEC[#elfHdrBytes];
+    b = if i == 0 then SYS_SPEC[#elfMagic0] else if i == 1 then SYS_SPEC[#elfMagic1] else if i
+      == 2 then SYS_SPEC[#elfMagic2] else if i == 3 then SYS_SPEC[#elfMagic3] else if i == 4 then 2 else if i
+      == 5 then 1 else 0;
+    out' = out.push(b);
+  }.out;
+  elf_schema = FormatSchema(
+    fields: [
+      SchemaField(
+        kind: #sfMagic,
+        offset: 0,
+        width: 4,
+        target_start: 0,
+        target_end: 4,
+        fixed_bytes: [SYS_SPEC[#elfMagic0], SYS_SPEC[#elfMagic1], SYS_SPEC[#elfMagic2], SYS_SPEC[#elfMagic3]],
+      ),
+    ],
+    payload_start: 4,
+    payload_end_pad: 0,
+  );
+  prng0 = SplitMix64(state: SYS_SPEC[#fuzzSeed]);
+  (m1, prng1) = mutate_coherent(elf_seed, elf_schema, #mutBitflip, prng0, elf_seed);
+  (m2, prng2) = mutate_coherent(m1, elf_schema, #mutDeleteByte, prng1, elf_seed);
+  corrupt_magic = elf_seed.set(0, 0) else #outOfBounds -> elf_seed;
+  pol = AuditPolicy(isolate: false, waived_kinds: []);
+  elf_bad_magic = match audit_binary_ctors(corrupt_magic, pol) { #badHeader -> true, _ -> false };
+  elf_mut_safe = match audit_binary_ctors(m2, pol) {
+    #badHeader -> true,
+    #truncated -> true,
+    rep -> rep.format == #elf64,
+  };
+  gguf_valid = GgufFile(
+    version: SYS_SPEC[#ggufVer],
+    alignment: SYS_SPEC[#ggufAlign],
+    kv: [gguf_kv_int([107, 48], #u32, 7)],
+    tensors: [GgufTensorInfo(name: [119, 48], dims: [2], ggml_type: #f32, offset: 0)],
+    tensor_data: [0, 0, 128, 63, 0, 0, 0, 64],
+  );
+  gguf_ok = match gguf_encode(gguf_valid) {
+    #badMagic -> false,
+    #unsupportedVersion -> false,
+    #truncated -> false,
+    #alignmentViolation -> false,
+    #duplicateTensor -> false,
+    gguf_bytes -> {
+      roundtrip_ok = match gguf_decode(gguf_bytes) {
+        #badMagic -> false,
+        #unsupportedVersion -> false,
+        #truncated -> false,
+        #alignmentViolation -> false,
+        #duplicateTensor -> false,
+        dec -> dec.version == SYS_SPEC[#ggufVer] && dec.tensors.len == 1,
+      };
+      gguf_bad_hdr = gguf_bytes.set(0, 0) else #outOfBounds -> gguf_bytes;
+      hdr_rejected = match gguf_decode(gguf_bad_hdr) { #badMagic -> true, _ -> false };
+      gguf_schema = FormatSchema(fields: [], payload_start: 0, payload_end_pad: 0);
+      (gguf_mut, _) = mutate_coherent(gguf_bytes, gguf_schema, #mutDeleteByte, prng2, gguf_bytes);
+      mut_safe = match gguf_decode(gguf_mut) {
+        #badMagic -> true,
+        #unsupportedVersion -> true,
+        #truncated -> true,
+        #alignmentViolation -> true,
+        #duplicateTensor -> true,
+        dec -> dec.version == SYS_SPEC[#ggufVer],
+      };
+      roundtrip_ok && hdr_rejected && mut_safe
+    },
+  };
+  elf_bad_magic && elf_mut_safe && gguf_ok
+}

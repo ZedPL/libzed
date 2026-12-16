@@ -1,0 +1,277 @@
+//! End-to-end Robotics & Embedded MCU cross-package integration tests
+//! (`libzed.integration_tests.robotics_mcu_test`, `PortCaps = []`).
+//!
+//! Exercises `copper` (`CopperList` + `SO(3)`/`SE(3)` + built-in-AD EKF + binary `flight_log` replay) ->
+//! `embedded_synth` (zero-FPU Q30 fixed-point CORDIC parity + MCU SRAM budget) -> `mcu_emit` (ARM Cortex-M
+//! Thumb-1/2 codegen + vector table + UF2 firmware image + static flash/SRAM/stack budget + round-trip).
+
+import src.copper.control_ekf.{EkfState2, Mat2, ekf_meas_jacobian, ekf_predict, ekf_update};
+
+import src.copper.copperlist.{
+  CopperCycleRecord,
+  CopperEdge,
+  CopperGraph,
+  CopperNode,
+  copper_plan_compile,
+  copper_plan_step,
+  copperlist_len,
+  copperlist_new,
+  copperlist_push,
+};
+
+import src.copper.flight_log.{flight_log_decode, flight_log_encode, flight_log_replay_matches};
+
+import src.copper.lie_groups.{
+  Twist6,
+  Vec3,
+  quat_exp,
+  quat_log,
+  se3_compose,
+  se3_exp,
+  se3_inverse,
+  se3_log,
+  vec3_norm,
+};
+
+import src.embedded_synth.fixed_cordic.{
+  FX_CONST,
+  FixedQ30,
+  McuBudget,
+  cordic_atan2,
+  cordic_sincos,
+  verify_mcu_budget,
+};
+
+import src.mcu_emit.firmware_image.{
+  CallFrameSpec,
+  FirmwareBudget,
+  UF2_FAMILY,
+  VectorTableSpec,
+  decode_uf2,
+  emit_cortex_m_vectors,
+  emit_raw_bin,
+  emit_uf2,
+  verify_firmware_budget,
+};
+
+import src.mcu_emit.thumb.{ThumbInst, encode_thumb_bytes};
+
+import src.tensor.core.{get_int};
+
+/// Geometry, timing, and MCU budget constants for the Robotics & Embedded pipeline test.
+ROBO_SPEC = {
+  #cycles -> 8,
+  #dtUs -> 10000,
+  #cap -> 16,
+  #sramBuf -> 2048,
+  #stackBytes -> 1024,
+  #reserveBytes -> 512,
+  #flashLimit -> 262144,
+  #sramLimit -> 65536,
+  #stackLimit -> 4096,
+  #baseAddr -> 0x08000000,
+  #mspAddr -> 0x20010000,
+  #resetAddr -> 0x08000040,
+  #nmiAddr -> 0x08000050,
+  #hfAddr -> 0x08000060,
+  #systickAddr -> 0x08000070,
+};
+
+/// Floating-point tolerances and EKF noise parameters.
+ROBO_FLOAT = {
+  #dtSec -> 0.05,
+  #qProc -> 0.002,
+  #rMeas -> 0.05,
+  #lieTol -> 1.0e-9,
+  #cordicTol -> 1.0e-4,
+  #q30Scale -> 1073741824.0,
+};
+
+/// Converts an `f64` angle in `(-1.5, 1.5)` radians into a `FixedQ30` representation.
+local f64_to_q30(x: f64) -> FixedQ30 {
+  scaled = x * ROBO_FLOAT[#q30Scale];
+  raw = if scaled >= 0.0 then loop {
+    initial .lo = 0;
+    initial .hi = FX_CONST[#q30Max];
+    while lo < hi;
+    m = (lo + hi + 1) div 2;
+    if f64(m) <= scaled + 0.5 {
+      lo' = m;
+    } else {
+      hi' = m - 1;
+    };
+  }.lo else -loop {
+    initial .lo = 0;
+    initial .hi = FX_CONST[#q30Max];
+    while lo < hi;
+    m = (lo + hi + 1) div 2;
+    if f64(m) <= -scaled + 0.5 {
+      lo' = m;
+    } else {
+      hi' = m - 1;
+    };
+  }.lo;
+  FixedQ30(raw:)
+}
+
+/// Checks exact equality of two byte arrays.
+local bytes_eq(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < a.len && ok;
+      if get_int(a, i) != get_int(b, i) {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// End-to-end test: CopperList + SO(3)/SE(3) + AD-EKF -> flight_log replay -> Q30 CORDIC parity.
+test_robotics_copper_ekf_log_cordic_pipeline() -> bool {
+  g = CopperGraph(
+    nodes: [
+      CopperNode(id: 0, kind: #src, slot: #imu, budget_us: 200, gain_u: 1),
+      CopperNode(id: 1, kind: #task, slot: #pose, budget_us: 400, gain_u: 2),
+      CopperNode(id: 2, kind: #sink, slot: #control, budget_us: 300, gain_u: 1),
+    ],
+    edges: [CopperEdge(src: 0, dst: 1, slot: #imu), CopperEdge(src: 1, dst: 2, slot: #pose)],
+  );
+  match copper_plan_compile(g) {
+    #cycleDetected -> false,
+    #invalidEdge -> false,
+    plan -> {
+      q_proc = Mat2(m00: ROBO_FLOAT[#qProc], m01: 0.0, m10: 0.0, m11: ROBO_FLOAT[#qProc]);
+      ekf0 = EkfState2(x0: 0.6, x1: 0.2, p: Mat2(m00: 0.1, m01: 0.0, m10: 0.0, m11: 0.1));
+      st = loop i {
+        initial .cl = copperlist_new(ROBO_SPEC[#cap]);
+        initial .recs: [CopperCycleRecord] = [];
+        initial .ekf = ekf0;
+        initial .ok = true;
+        while i < ROBO_SPEC[#cycles] && ok;
+        pred = ekf_predict(ekf, 0.15, ROBO_FLOAT[#dtSec], q_proc);
+        z = sqrt(pred.x0 * pred.x0 + pred.x1 * pred.x1 + 0.01) + 0.05 * sin(pred.x0);
+        upd = ekf_update(pred, z, ROBO_FLOAT[#rMeas]);
+        rec = copper_plan_step(plan, i, i * ROBO_SPEC[#dtUs], 100 + i * 7);
+        match copperlist_push(cl, rec) {
+          #nonMonotonicTime -> {
+            ok' = false;
+          },
+          cl2 -> {
+            cl' = cl2;
+            recs' = recs.push(rec);
+            ekf' = upd;
+          },
+        };
+      };
+      (hx, hv) = ekf_meas_jacobian(st.ekf.x0, st.ekf.x1);
+      log_bytes = flight_log_encode(st.recs);
+      replay_ok = flight_log_replay_matches(st.recs, log_bytes);
+      tampered = log_bytes.set(log_bytes.len - 1, bitXor(get_int(log_bytes, log_bytes.len - 1), 255))
+        else #outOfBounds -> log_bytes;
+      tamper_rejected = match flight_log_decode(tampered) { #badChecksum -> true, _ -> false };
+      w_vec = Vec3(x: 0.0, y: 0.0, z: st.ekf.x0);
+      q_rot = quat_exp(w_vec);
+      w_back = quat_log(q_rot);
+      se_t = se3_exp(Twist6(lin: Vec3(x: 0.4, y: -0.2, z: 0.1), ang: w_vec));
+      se_id = se3_compose(se_t, se3_inverse(se_t));
+      se_err = vec3_norm(se3_log(se_id).lin) + vec3_norm(se3_log(se_id).ang);
+      lie_ok = fabs(w_back.z - st.ekf.x0) < ROBO_FLOAT[#lieTol] && se_err < ROBO_FLOAT[#lieTol];
+      ang_q30 = f64_to_q30(st.ekf.x0);
+      (sn_q30, cs_q30) = cordic_sincos(ang_q30);
+      atan_q30 = cordic_atan2(sn_q30, cs_q30);
+      inv_q30 = 1.0 / ROBO_FLOAT[#q30Scale];
+      cordic_ok = fabs(f64(cs_q30.raw) * inv_q30 - cos(st.ekf.x0)) < ROBO_FLOAT[#cordicTol]
+        && fabs(f64(sn_q30.raw) * inv_q30 - sin(st.ekf.x0)) < ROBO_FLOAT[#cordicTol]
+        && fabs(f64(atan_q30.raw) * inv_q30 - st.ekf.x0) < ROBO_FLOAT[#cordicTol];
+      sram_ok = match verify_mcu_budget(
+        McuBudget(
+          target: #cortexM4,
+          static_buf_bytes: ROBO_SPEC[#sramBuf],
+          stack_frame_bytes: ROBO_SPEC[#stackBytes],
+          reserve_bytes: ROBO_SPEC[#reserveBytes],
+        ),
+      ) {
+        #sramExceeded -> false,
+        rep -> rep.headroom_bytes > 0,
+      };
+      st.ok
+        && copperlist_len(st.cl) == ROBO_SPEC[#cycles]
+        && hx == hx
+        && hv == hv
+        && replay_ok
+        && tamper_rejected
+        && lie_ok
+        && cordic_ok
+        && sram_ok
+    },
+  }
+}
+
+/// End-to-end test: ARM Cortex-M Thumb-1/2 codegen -> vector table -> budget -> UF2 round-trip.
+test_robotics_cortex_m_thumb_uf2_budget_pipeline() -> bool {
+  insts: [ThumbInst] = [
+    #movImm(rd: 0, imm8: 42),
+    #addImm(rd: 0, imm8: 7),
+    #movImm(rd: 1, imm8: 12),
+    #addReg(rd: 2, rn: 0, rm: 1),
+  ];
+  match encode_thumb_bytes(insts) {
+    #invalidReg -> false,
+    #immOutOfRange -> false,
+    #branchOutOfRange -> false,
+    #unalignedBranch -> false,
+    #invalidOpcode -> false,
+    code -> {
+      vecs = emit_cortex_m_vectors(
+        VectorTableSpec(
+          initial_msp: ROBO_SPEC[#mspAddr],
+          reset_addr: ROBO_SPEC[#resetAddr],
+          nmi_addr: ROBO_SPEC[#nmiAddr],
+          hardfault_addr: ROBO_SPEC[#hfAddr],
+          systick_addr: ROBO_SPEC[#systickAddr],
+          irq_addrs: [],
+        ),
+      );
+      bin = emit_raw_bin(vecs, code);
+      bud_ok = match verify_firmware_budget(
+        FirmwareBudget(
+          flash_limit: ROBO_SPEC[#flashLimit],
+          sram_limit: ROBO_SPEC[#sramLimit],
+          stack_limit: ROBO_SPEC[#stackLimit],
+          flash_used: bin.len,
+          static_sram_used: ROBO_SPEC[#sramBuf],
+          call_graph: [
+            CallFrameSpec(fn_id: 0, frame_bytes: 64, callees: [1]),
+            CallFrameSpec(fn_id: 1, frame_bytes: 96, callees: []),
+          ],
+        ),
+      ) {
+        #flashExceeded -> false,
+        #sramExceeded -> false,
+        #stackExceeded -> false,
+        #cycleInCallGraph -> false,
+        #badChecksum -> false,
+        #badRecord -> false,
+        #badMagic -> false,
+        #badBlockSize -> false,
+        sum -> sum.flash_used == bin.len && sum.max_stack_depth == 160,
+      };
+      uf2 = emit_uf2(ROBO_SPEC[#baseAddr], bin, UF2_FAMILY[#stm32f4]);
+      uf2_ok = match decode_uf2(uf2) {
+        #flashExceeded -> false,
+        #sramExceeded -> false,
+        #stackExceeded -> false,
+        #cycleInCallGraph -> false,
+        #badChecksum -> false,
+        #badRecord -> false,
+        #badMagic -> false,
+        #badBlockSize -> false,
+        img -> img.base_addr == ROBO_SPEC[#baseAddr]
+          && img.family_id == UF2_FAMILY[#stm32f4]
+          && bytes_eq(img.bytes, bin),
+      };
+      bud_ok && uf2_ok
+    },
+  }
+}
