@@ -1,0 +1,194 @@
+// GF(2) / Affine Shared-Memory Bank-Conflict-Free Swizzle Synthesizer & Verifier for `libzed.gpu_sym`
+// (`PortCaps = []`). Models 32-bank GPU shared memory (4-byte banks) and 2D tile layouts
+// `(row, col) -> bank_id`.
+
+/// Number of lanes in a GPU warp.
+WARP_SIZE = 32;
+
+/// Number of 4-byte shared-memory banks on NVIDIA/AMD GPUs.
+BANK_COUNT = 32;
+
+/// Bitmask for modulo-32 bank indexing.
+BANK_MASK = 31;
+
+/// Maximum XOR-swizzle bit-width explored during synthesis.
+MAX_SWIZZLE_BITS = 5;
+
+/// Maximum row-shift base explored during synthesis.
+MAX_SWIZZLE_BASE = 4;
+
+/// Maximum column-shift offset explored during synthesis.
+MAX_SWIZZLE_SHIFT = 4;
+
+/// Bitmask for 8-column MMA tile lane folding.
+MMA_COL_MASK = 7;
+
+/// Access pattern for a 32-lane warp over a 2D shared-memory tile.
+type AccessMode = #rowMajor | #colMajor | #mmaTransposed;
+
+/// CuTe/MMA-style XOR swizzle parameters `(bits, base, shift)` with row stride in 4-byte words.
+struct SwizzleSpec { bits: int, base: int, shift: int, stride_words: int }
+
+/// Construct a default unswizzled layout specification for a given row stride in 4-byte words.
+identity_swizzle(stride_words: int) -> SwizzleSpec = SwizzleSpec(bits: 0, base: 0, shift: 0, stride_words:);
+
+/// Clamp a bit shift count into `[0..MAX_SWIZZLE_BITS]`.
+local clamp_shift(x: int) -> int[0..] = if x < 0 { 0 } else if x > MAX_SWIZZLE_BITS {
+  MAX_SWIZZLE_BITS
+} else { x };
+
+/// Zero-allocation O(1) scalar bank lookup: `((row * stride + col) ^ ((row & mask) << shift)) & 31`.
+swizzle_bank_raw(row: int, col: int, stride_words: int, bits: int, shift: int) -> int {
+  safe_bits = clamp_shift(bits);
+  safe_shift = clamp_shift(shift);
+  mask = shl(1, safe_bits) - 1;
+  linear_word = row * stride_words + col;
+  xor_term = shl(bitAnd(row, mask), safe_shift);
+  bitAnd(bitXor(linear_word, xor_term), BANK_MASK)
+}
+
+/// Compute the 4-byte shared-memory bank index `[0..31]` for `(row, col)` under `spec`.
+swizzle_bank(spec: SwizzleSpec, row: int, col: int) -> int {
+  safe_bits = clamp_shift(spec.bits);
+  safe_base = clamp_shift(spec.base);
+  safe_shift = clamp_shift(spec.shift);
+  mask = shl(1, safe_bits) - 1;
+  linear_word = row * spec.stride_words + col;
+  row_bits = bitAnd(shr(row, safe_base), mask);
+  swizzled = bitXor(linear_word, shl(row_bits, safe_shift));
+  bitAnd(swizzled, BANK_MASK)
+}
+
+/// Validate that a swizzle specification has non-negative parameters and positive stride.
+local is_valid_spec(spec: SwizzleSpec) -> bool = spec.bits >= 0
+  && spec.bits <= MAX_SWIZZLE_BITS
+  && spec.base >= 0
+  && spec.shift >= 0
+  && spec.stride_words > 0;
+
+/// Compute the row index accessed by `lane` for a given `AccessMode`.
+local lane_row(mode: AccessMode, lane: int) -> int = match mode {
+  #rowMajor -> 0,
+  #colMajor -> lane,
+  #mmaTransposed -> lane,
+};
+
+/// Compute the column index accessed by `lane` for a given `AccessMode`.
+local lane_col(mode: AccessMode, lane: int) -> int = match mode {
+  #rowMajor -> lane,
+  #colMajor -> 0,
+  #mmaTransposed -> bitAnd(lane, MMA_COL_MASK),
+};
+
+/// Allocate a zero-initialized bank histogram of length `BANK_COUNT`.
+local zero_bank_counts() -> [int] = loop {
+  initial i = 0;
+  initial .acc: [int] = [];
+  while i < BANK_COUNT;
+  acc' = acc.push(0);
+  i' = i + 1;
+}.acc;
+
+/// Compute the maximum bank-conflict degree across explicit 32-lane `(rows, cols)` coordinates. Returns `1`
+/// when conflict-free, `#bankConflict(degree)` on collisions, or `#invalidSpec`.
+verify_tile_access(spec: SwizzleSpec, rows: [int], cols: [int]) -> int | #bankConflict(int) | #invalidSpec {
+  if !is_valid_spec(spec) || rows.len != WARP_SIZE || cols.len != WARP_SIZE { #invalidSpec } else {
+    counts = loop {
+      initial lane = 0;
+      initial .hist = zero_bank_counts();
+      while lane < WARP_SIZE;
+      r = rows[lane] else #outOfBounds -> 0;
+      c = cols[lane] else #outOfBounds -> 0;
+      bank = swizzle_bank(spec, r, c);
+      prev = hist[bank] else #outOfBounds -> 0;
+      hist' = hist.set(bank, prev + 1) else #outOfBounds -> hist;
+      lane' = lane + 1;
+    }.hist;
+    max_deg = loop {
+      initial b = 0;
+      initial .best = 0;
+      while b < BANK_COUNT;
+      cnt = counts[b] else #outOfBounds -> 0;
+      if cnt > best {
+        best' = cnt;
+      };
+      b' = b + 1;
+    }.best;
+    if max_deg <= 1 { 1 } else { #bankConflict(max_deg) }
+  }
+}
+
+/// Exhaustively verify a 32-lane warp access in `mode` under `spec`. Returns `1` if conflict-free,
+/// `#bankConflict(degree)` on collision, or `#invalidSpec`.
+verify_warp_swizzle(spec: SwizzleSpec, mode: AccessMode) -> int | #bankConflict(int) | #invalidSpec {
+  if !is_valid_spec(spec) { #invalidSpec } else {
+    coords = loop {
+      initial lane = 0;
+      initial .rows: [int] = [];
+      initial .cols: [int] = [];
+      while lane < WARP_SIZE;
+      rows' = rows.push(lane_row(mode, lane));
+      cols' = cols.push(lane_col(mode, lane));
+      lane' = lane + 1;
+    };
+    verify_tile_access(spec, coords.rows, coords.cols)
+  }
+}
+
+/// Check whether `spec` is conflict-free for both `#rowMajor` and `target_mode`.
+local is_dual_conflict_free(spec: SwizzleSpec, target_mode: AccessMode) -> bool {
+  row_ok = match verify_warp_swizzle(spec, #rowMajor) {
+    #bankConflict(_) -> false,
+    #invalidSpec -> false,
+    deg -> deg == 1,
+  };
+  if !row_ok { false } else {
+    match verify_warp_swizzle(spec, target_mode) {
+      #bankConflict(_) -> false,
+      #invalidSpec -> false,
+      deg -> deg == 1,
+    }
+  }
+}
+
+/// Synthesize a conflict-free GF(2) XOR swizzle `(bits, base, shift)` for `stride_words` that is
+/// conflict-free for both row-major stores and `target_mode` loads.
+synthesize_swizzle(stride_words: int, target_mode: AccessMode) -> SwizzleSpec | #noConflictFreeSwizzle {
+  if stride_words <= 0 { #noConflictFreeSwizzle } else {
+    res = loop {
+      initial bits = 1;
+      initial .found = false;
+      initial .best = identity_swizzle(stride_words);
+      while bits <= MAX_SWIZZLE_BITS && !found;
+      inner_b = loop {
+        initial base = 0;
+        initial .f_b = false;
+        initial .s_b = best;
+        while base <= MAX_SWIZZLE_BASE && !f_b;
+        inner_s = loop {
+          initial shift = 0;
+          initial .f_s = false;
+          initial .s_s = s_b;
+          while shift <= MAX_SWIZZLE_SHIFT && !f_s;
+          cand = SwizzleSpec(bits:, base:, shift:, stride_words:);
+          if is_dual_conflict_free(cand, target_mode) {
+            f_s' = true;
+            s_s' = cand;
+          };
+          shift' = shift + 1;
+        };
+        if inner_s.f_s {
+          f_b' = true;
+          s_b' = inner_s.s_s;
+        };
+        base' = base + 1;
+      };
+      if inner_b.f_b {
+        found' = true;
+        best' = inner_b.s_b;
+      };
+      bits' = bits + 1;
+    };
+    if res.found { res.best } else { #noConflictFreeSwizzle }
+  }
+}
