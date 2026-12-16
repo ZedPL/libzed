@@ -1,0 +1,299 @@
+// Publication-grade, zero-dependency pure-Zed SVG 1.1 renderer (`libzed.charting.svg`, `PortCaps = []`).
+//
+// Renders any `Scene2D` IR graph to a clean, well-formed, strictly XML-escaped SVG 1.1 document
+// (`<svg xmlns="http://www.w3.org/2000/svg" viewBox="...">`) with accessible `<title>`/`<desc>` tags,
+// `<defs>` `<clipPath>` definitions, and strict `O(N)` emission via iterative traversal + balanced join.
+
+import src.text.text.ascii.{ascii_join_str};
+
+import src.charting.scale.{fmt_f64};
+
+import src.charting.scene.{ClipBox, Point2D, Scene2D, SceneNode, Style, TextAnchor, Transform};
+
+/// ASCII codepoints requiring strict XML entity escaping.
+XML_CHAR = { #amp -> 38, #lt -> 60, #gt -> 62, #quot -> 34, #apos -> 39 };
+
+/// Default decimal precision for SVG geometry coordinates (`2` decimal places).
+SVG_COORD_DEC = 2;
+
+/// Default decimal precision for SVG opacity values (`3` decimal places).
+SVG_OPACITY_DEC = 3;
+
+/// Sentinel tag distinguishing `#group` close events on the iterative DFS stack.
+type WalkItem = #enter(node_id: int) | #leaveGroup;
+
+/// Escapes all five XML special characters (`&`, `<`, `>`, `"`, `'`) in strict `O(N)` work.
+xml_escape(s: Utf8String) -> Utf8String {
+  n = s.len;
+  amp_b = XML_CHAR[#amp];
+  lt_b = XML_CHAR[#lt];
+  gt_b = XML_CHAR[#gt];
+  quot_b = XML_CHAR[#quot];
+  apos_b = XML_CHAR[#apos];
+  st = loop {
+    initial i = 0;
+    initial .start = 0;
+    initial .acc: [Utf8String] = [];
+    while i < n;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    esc = if b == amp_b { "&amp;" } else if b == lt_b { "&lt;" } else if b == gt_b { "&gt;" } else if b
+      == quot_b { "&quot;" } else if b == apos_b { "&#39;" } else { "" };
+    if esc.len > 0 {
+      a1 = if i > start { acc.push(s.slice(start, i)) } else { acc };
+      acc' = a1.push(esc);
+      start' = i + 1;
+    };
+    i' = i + 1;
+  };
+  parts = if st.start < n { st.acc.push(s.slice(st.start, n)) } else { st.acc };
+  ascii_join_str(parts, "")
+}
+
+/// Formats an SVG `f64` coordinate with 2-decimal precision.
+local svg_num(v: f64) -> Utf8String = fmt_f64(v, SVG_COORD_DEC);
+
+/// Renders SVG `Style` attributes (`fill`, `stroke`, `stroke-width`, `opacity`, `stroke-dasharray`).
+local emit_style_attrs(st: Style) -> Utf8String {
+  f = " fill=\"" ++ xml_escape(st.fill) ++ "\"";
+  s = " stroke=\"" ++ xml_escape(st.stroke) ++ "\"";
+  sw = if st.stroke_width > 0.0 && st.stroke != "none" {
+    " stroke-width=\"" ++ svg_num(st.stroke_width) ++ "\""
+  } else { "" };
+  op = if st.opacity < 0.999 { " opacity=\"" ++ fmt_f64(st.opacity, SVG_OPACITY_DEC) ++ "\"" } else { "" };
+  da = if st.dash_array.len > 0 { " stroke-dasharray=\"" ++ xml_escape(st.dash_array) ++ "\"" } else { "" };
+  f ++ s ++ sw ++ op ++ da
+}
+
+/// Renders SVG `text-anchor` attribute value for `TextAnchor`.
+local anchor_str(a: TextAnchor) -> Utf8String = match a {
+  #start -> "start",
+  #middle -> "middle",
+  #end -> "end",
+};
+
+/// Renders SVG `transform="..."` attribute string for `Transform`.
+local emit_transform_attr(tr: Transform) -> Utf8String = match tr {
+  #none -> "",
+  #translate(dx:, dy:) -> " transform=\"translate(" ++ svg_num(dx) ++ "," ++ svg_num(dy) ++ ")\"",
+  #scale(sx:, sy:) -> " transform=\"scale(" ++ svg_num(sx) ++ "," ++ svg_num(sy) ++ ")\"",
+  #rotate(deg:, cx:, cy:) -> " transform=\"rotate("
+    ++ svg_num(deg)
+    ++ " "
+    ++ svg_num(cx)
+    ++ " "
+    ++ svg_num(cy)
+    ++ ")\"",
+};
+
+/// Formats `[Point2D]` into an SVG `points="x1,y1 x2,y2 ..."` attribute value in `O(N)`.
+local format_points(pts: [Point2D]) -> Utf8String {
+  ps = loop {
+    initial i = 0;
+    initial .acc: [Utf8String] = [];
+    while i < pts.len;
+    p = pts[i] else #outOfBounds -> Point2D(x: 0.0, y: 0.0);
+    acc' = acc.push(svg_num(p.x) ++ "," ++ svg_num(p.y));
+    i' = i + 1;
+  }.acc;
+  ascii_join_str(ps, " ")
+}
+
+/// Collects `<clipPath>` definitions for all `#group` nodes carrying a `ClipBox`.
+local emit_defs(nodes: [SceneNode]) -> Utf8String {
+  clips = loop {
+    initial i = 0;
+    initial .acc: [Utf8String] = [];
+    while i < nodes.len;
+    nd = nodes[i]
+      else #outOfBounds -> #line(
+        x1: 0.0,
+        y1: 0.0,
+        x2: 0.0,
+        y2: 0.0,
+        style: Style(fill: "none", stroke: "none", stroke_width: 0.0, opacity: 1.0, dash_array: ""),
+      );
+    c = match nd {
+      #group(id:, transform:, clip:, children:) -> {
+        _ = (id, transform, children);
+        match clip {
+          #noClip -> "",
+          ClipBox(x:, y:, width:, height:) -> "<clipPath id=\"clip_"
+            ++ int_to_dec(i)
+            ++ "\"><rect x=\""
+            ++ svg_num(x)
+            ++ "\" y=\""
+            ++ svg_num(y)
+            ++ "\" width=\""
+            ++ svg_num(width)
+            ++ "\" height=\""
+            ++ svg_num(height)
+            ++ "\"/></clipPath>",
+        }
+      },
+      _ -> "",
+    };
+    if c.len > 0 {
+      acc' = acc.push(c);
+    };
+    i' = i + 1;
+  }.acc;
+  if clips.len == 0 { "" } else { "<defs>" ++ ascii_join_str(clips, "") ++ "</defs>" }
+}
+
+/// Emits one leaf `SceneNode` as a well-formed SVG element string.
+local emit_leaf(node: SceneNode) -> Utf8String = match node {
+  #rect(x:, y:, width:, height:, rx:, style:) -> {
+    rx_attr = if rx > 0.0 { " rx=\"" ++ svg_num(rx) ++ "\"" } else { "" };
+    "<rect x=\""
+      ++ svg_num(x)
+      ++ "\" y=\""
+      ++ svg_num(y)
+      ++ "\" width=\""
+      ++ svg_num(width)
+      ++ "\" height=\""
+      ++ svg_num(height)
+      ++ "\""
+      ++ rx_attr
+      ++ emit_style_attrs(style)
+      ++ "/>"
+  },
+  #circle(cx:, cy:, r:, style:) -> "<circle cx=\""
+    ++ svg_num(cx)
+    ++ "\" cy=\""
+    ++ svg_num(cy)
+    ++ "\" r=\""
+    ++ svg_num(r)
+    ++ "\""
+    ++ emit_style_attrs(style)
+    ++ "/>",
+  #line(x1:, y1:, x2:, y2:, style:) -> "<line x1=\""
+    ++ svg_num(x1)
+    ++ "\" y1=\""
+    ++ svg_num(y1)
+    ++ "\" x2=\""
+    ++ svg_num(x2)
+    ++ "\" y2=\""
+    ++ svg_num(y2)
+    ++ "\""
+    ++ emit_style_attrs(style)
+    ++ "/>",
+  #polyline(points:, style:) -> "<polyline points=\""
+    ++ format_points(points)
+    ++ "\""
+    ++ emit_style_attrs(style)
+    ++ "/>",
+  #path(d:, style:) -> "<path d=\"" ++ xml_escape(d) ++ "\"" ++ emit_style_attrs(style) ++ "/>",
+  #text(x:, y:, content:, font_size:, font_weight:, fill:, anchor:, rotate_deg:) -> {
+    rot = if fabs(rotate_deg) > 0.01 {
+      " transform=\"rotate(" ++ svg_num(rotate_deg) ++ " " ++ svg_num(x) ++ " " ++ svg_num(y) ++ ")\""
+    } else { "" };
+    fw = if font_weight.len > 0 { " font-weight=\"" ++ xml_escape(font_weight) ++ "\"" } else { "" };
+    "<text x=\""
+      ++ svg_num(x)
+      ++ "\" y=\""
+      ++ svg_num(y)
+      ++ "\" font-family=\"sans-serif\" font-size=\""
+      ++ svg_num(font_size)
+      ++ "\""
+      ++ fw
+      ++ " fill=\""
+      ++ xml_escape(fill)
+      ++ "\" text-anchor=\""
+      ++ anchor_str(anchor)
+      ++ "\""
+      ++ rot
+      ++ ">"
+      ++ xml_escape(content)
+      ++ "</text>"
+  },
+  #group(id:, transform:, clip:, children:) -> {
+    _ = (id, transform, clip, children);
+    ""
+  },
+};
+
+/// Pushes `[WalkItem]` entries onto `stack` in reverse child order so DFS visits left-to-right.
+local push_children_rev(stack: [WalkItem], ids: [int]) -> [WalkItem] = loop {
+  initial j = ids.len - 1;
+  initial .st = stack;
+  while j >= 0;
+  cid = ids[j] else #outOfBounds -> 0;
+  st' = st.push(#enter(node_id: cid));
+  j' = j - 1;
+}.st;
+
+/// Renders `scene` into a standalone, well-formed, XML-escaped SVG 1.1 document in strict `O(N)`.
+render_svg(scene: Scene2D) -> Utf8String {
+  w_s = svg_num(scene.width);
+  h_s = svg_num(scene.height);
+  header = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 "
+    ++ w_s
+    ++ " "
+    ++ h_s
+    ++ "\" width=\""
+    ++ w_s
+    ++ "\" height=\""
+    ++ h_s
+    ++ "\" role=\"img\">";
+  title_tag = "<title>" ++ xml_escape(scene.title) ++ "</title>";
+  desc_tag = "<desc>" ++ xml_escape(scene.description) ++ "</desc>";
+  defs_tag = emit_defs(scene.nodes);
+  bg_tag = if scene.background.len > 0 && scene.background != "none" {
+    "<rect x=\"0\" y=\"0\" width=\""
+      ++ w_s
+      ++ "\" height=\""
+      ++ h_s
+      ++ "\" fill=\""
+      ++ xml_escape(scene.background)
+      ++ "\"/>"
+  } else { "" };
+  init_stack = push_children_rev([], scene.roots);
+  body_parts = loop {
+    initial stack = init_stack;
+    initial .out: [Utf8String] = [header, title_tag, desc_tag, defs_tag, bg_tag];
+    while stack.len > 0;
+    top_idx = stack.len - 1;
+    item = stack[top_idx] else #outOfBounds -> #leaveGroup;
+    popped = stack.slice(0, top_idx);
+    match item {
+      #leaveGroup -> {
+        stack' = popped;
+        out' = out.push("</g>");
+      },
+      #enter(node_id:) -> {
+        if node_id < 0 || node_id >= scene.nodes.len {
+          stack' = popped;
+        } else {
+          nd = scene.nodes[node_id]
+            else #outOfBounds -> #line(
+              x1: 0.0,
+              y1: 0.0,
+              x2: 0.0,
+              y2: 0.0,
+              style: Style(fill: "none", stroke: "none", stroke_width: 0.0, opacity: 1.0, dash_array: ""),
+            );
+          match nd {
+            #group(id:, transform:, clip:, children:) -> {
+              id_attr = if id.len > 0 { " id=\"" ++ xml_escape(id) ++ "\"" } else { "" };
+              clip_attr = match clip {
+                #noClip -> "",
+                ClipBox(x:, y:, width:, height:) -> {
+                  _ = (x, y, width, height);
+                  " clip-path=\"url(#clip_" ++ int_to_dec(node_id) ++ ")\""
+                },
+              };
+              open_g = "<g" ++ id_attr ++ emit_transform_attr(transform) ++ clip_attr ++ ">";
+              out' = out.push(open_g);
+              stack' = push_children_rev(popped.push(#leaveGroup), children);
+            },
+            leaf -> {
+              out' = out.push(emit_leaf(leaf));
+              stack' = popped;
+            },
+          };
+        };
+      },
+    };
+  }.out;
+  ascii_join_str(body_parts.push("</svg>"), "")
+}

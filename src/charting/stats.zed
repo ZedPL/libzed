@@ -1,0 +1,366 @@
+// Statistical kernels for `libzed.charting` (`PortCaps = []`): iterative `O(n log n)` merge sort, exact R-7
+// quartiles, `O(n)` histogram binning, Gaussian KDE with Silverman's rule of thumb, monotone ECDF, Tukey
+// boxplot fences, OLS regression with 95% confidence bands, and group summaries.
+
+import src.math.num.{int_to_f64};
+
+import src.charting.scale.{f64_floor_int};
+
+/// Result of `O(n)` uniform-width histogram binning.
+struct HistResult { edges: [f64], counts: [int], densities: [f64], bin_width: f64 }
+
+/// Result of Gaussian kernel density estimation over a uniform grid.
+struct KdeResult { grid_x: [f64], density: [f64], bandwidth: f64, integral: f64 }
+
+/// Result of empirical cumulative distribution function (`ECDF`) evaluation.
+struct EcdfResult { xs: [f64], ys: [f64] }
+
+/// Five-number Tukey boxplot summary with outlier points (`1.5 * IQR` fences).
+struct BoxStats { q1: f64, median: f64, q3: f64, whisker_lo: f64, whisker_hi: f64, outliers: [f64] }
+
+/// Ordinary least-squares linear regression summary (`y = intercept + slope * x`).
+struct OlsResult { slope: f64, intercept: f64, r_squared: f64, se_resid: f64, mean_x: f64, sxx: f64, n: int }
+
+/// Mean and 95% confidence interval half-width (`1.96 * s / sqrt(n)`).
+struct SummaryStats { mean: f64, ci_half: f64, count: int }
+
+/// `1 / sqrt(2 * pi)` normal kernel normalization constant.
+INV_SQRT_2PI = 0.3989422804014327;
+
+/// Silverman's rule-of-thumb multiplier (`0.9`).
+SILVERMAN_COEFF = 0.9;
+
+/// Normal IQR-to-sigma ratio (`1.34`).
+IQR_SIGMA_DIV = 1.34;
+
+/// Silverman exponent (`-1 / 5 = -0.2`).
+SILVERMAN_EXP = -0.2;
+
+/// Tukey whisker fence multiplier (`1.5 * IQR`).
+TUKEY_FENCE = 1.5;
+
+/// 95% normal confidence z-score (`1.96`).
+Z_SCORE_95 = 1.96;
+
+/// KDE domain padding in bandwidth multiples (`3.0 * h`).
+KDE_PAD_BW = 3.0;
+
+/// Small epsilon guarding zero variance or zero span.
+STATS_EPS = 0.000000000001;
+
+/// Quartile fractions (`0.25`, `0.50`, `0.75`).
+Q1_PROB = 0.25;
+
+/// Median quantile probability (`0.50`).
+Q2_PROB = 0.5;
+
+/// Upper quartile probability (`0.75`).
+Q3_PROB = 0.75;
+
+/// Merges two adjacent sorted runs `src[lo..mid]` and `src[mid..hi]` into `out`.
+local merge_runs(src: [f64], lo: int, mid: int, hi: int, out: [f64]) -> [f64] = loop {
+  initial i = lo;
+  initial j = mid;
+  initial .acc = out;
+  while i < mid || j < hi;
+  take_left = if i >= mid { false } else if j >= hi { true } else {
+    lv = src[i] else #outOfBounds -> 0.0;
+    rv = src[j] else #outOfBounds -> 0.0;
+    lv <= rv
+  };
+  if take_left {
+    acc' = acc.push(src[i] else #outOfBounds -> 0.0);
+    i' = i + 1;
+  } else {
+    acc' = acc.push(src[j] else #outOfBounds -> 0.0);
+    j' = j + 1;
+  };
+}.acc;
+
+/// Strictly iterative bottom-up merge sort for `[f64]` in deterministic `O(n log n)`.
+sort_f64(xs: [f64]) -> [f64] = if xs.len <= 1 { xs } else {
+  n = xs.len;
+  loop {
+    initial width = 1;
+    initial .cur = xs;
+    while width < n;
+    nxt = loop {
+      initial lo = 0;
+      initial .buf: [f64] = [];
+      while lo < n;
+      mid = min(lo + width, n);
+      hi = min(lo + width * 2, n);
+      buf' = merge_runs(cur, lo, mid, hi, buf);
+      lo' = lo + width * 2;
+    }.buf;
+    cur' = nxt;
+    width' = width * 2;
+  }.cur
+};
+
+/// Returns `(min_val, max_val)` of `xs` (or `(0.0, 1.0)` when empty).
+min_max_f64(xs: [f64]) -> (f64, f64) = if xs.len == 0 { (0.0, 1.0) } else {
+  first = xs[0] else #outOfBounds -> 0.0;
+  st = loop {
+    initial i = 1;
+    initial .lo = first;
+    initial .hi = first;
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> first;
+    lo' = if v < lo { v } else { lo };
+    hi' = if v > hi { v } else { hi };
+    i' = i + 1;
+  };
+  (st.lo, st.hi)
+};
+
+/// Computes the arithmetic mean of `xs` (`0.0` if empty).
+mean_f64(xs: [f64]) -> f64 = if xs.len == 0 { 0.0 } else {
+  s = loop {
+    initial i = 0;
+    initial .acc = 0.0;
+    while i < xs.len;
+    acc' = acc + (xs[i] else #outOfBounds -> 0.0);
+    i' = i + 1;
+  }.acc;
+  s / int_to_f64(xs.len)
+};
+
+/// Computes sample standard deviation (`n - 1` Bessel-corrected; `0.0` when `n < 2`).
+std_f64(xs: [f64]) -> f64 = if xs.len < 2 { 0.0 } else {
+  mu = mean_f64(xs);
+  ss = loop {
+    initial i = 0;
+    initial .acc = 0.0;
+    while i < xs.len;
+    d = (xs[i] else #outOfBounds -> mu) - mu;
+    acc' = acc + d * d;
+    i' = i + 1;
+  }.acc;
+  sqrt(ss / int_to_f64(xs.len - 1))
+};
+
+/// Computes linear-interpolated R-7 quantile at `p in [0.0, 1.0]` on an already-sorted array.
+quantile_sorted(sorted: [f64], p: f64) -> f64 = if sorted.len == 0 { 0.0 } else if sorted.len == 1 {
+  sorted[0] else #outOfBounds -> 0.0
+} else {
+  clamped_p = clamp(p, 0.0, 1.0);
+  idx_f = clamped_p * int_to_f64(sorted.len - 1);
+  lo = clamp(f64_floor_int(idx_f), 0, sorted.len - 1);
+  hi = min(lo + 1, sorted.len - 1);
+  frac = idx_f - int_to_f64(lo);
+  v_lo = sorted[lo] else #outOfBounds -> 0.0;
+  v_hi = sorted[hi] else #outOfBounds -> v_lo;
+  v_lo + (v_hi - v_lo) * frac
+};
+
+/// Computes `O(n)` uniform-width histogram with `bins >= 1` bins (RC=1 in-place bucket updates).
+compute_histogram(xs: [f64], bins: int) -> HistResult {
+  b = max(1, bins);
+  (lo, hi) = min_max_f64(xs);
+  span = if fabs(hi - lo) < STATS_EPS { 1.0 } else { hi - lo };
+  bw = span / int_to_f64(b);
+  edges = loop {
+    initial i = 0;
+    initial .es: [f64] = [];
+    while i <= b;
+    es' = es.push(lo + int_to_f64(i) * bw);
+    i' = i + 1;
+  }.es;
+  init_counts = loop {
+    initial i = 0;
+    initial .cs: [int] = [];
+    while i < b;
+    cs' = cs.push(0);
+    i' = i + 1;
+  }.cs;
+  counts = loop {
+    initial i = 0;
+    initial .cs = init_counts;
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> lo;
+    raw_idx = f64_floor_int((v - lo) / bw);
+    bi = clamp(raw_idx, 0, b - 1);
+    prev = cs[bi] else #outOfBounds -> 0;
+    cs' = if bi >= 0 && bi < cs.len { cs.set(bi, prev + 1) else #outOfBounds -> [] } else { cs };
+    i' = i + 1;
+  }.cs;
+  denom = if xs.len == 0 { 1.0 } else { int_to_f64(xs.len) * bw };
+  densities = loop {
+    initial i = 0;
+    initial .ds: [f64] = [];
+    while i < b;
+    c = counts[i] else #outOfBounds -> 0;
+    ds' = ds.push(int_to_f64(c) / denom);
+    i' = i + 1;
+  }.ds;
+  HistResult(edges:, counts:, densities:, bin_width: bw)
+}
+
+/// Computes Silverman's rule-of-thumb Gaussian KDE bandwidth (`0.9 * min(std, IQR/1.34) * n^(-1/5)`).
+silverman_bandwidth(xs: [f64]) -> f64 = if xs.len < 2 { 1.0 } else {
+  sorted = sort_f64(xs);
+  s = std_f64(sorted);
+  q1 = quantile_sorted(sorted, Q1_PROB);
+  q3 = quantile_sorted(sorted, Q3_PROB);
+  iqr_sigma = (q3 - q1) / IQR_SIGMA_DIV;
+  scale_est = if iqr_sigma > STATS_EPS && s > STATS_EPS {
+    if s < iqr_sigma { s } else { iqr_sigma }
+  } else if s > STATS_EPS { s } else if iqr_sigma > STATS_EPS { iqr_sigma } else { 1.0 };
+  n_factor = exp(SILVERMAN_EXP * log(int_to_f64(xs.len)));
+  h = SILVERMAN_COEFF * scale_est * n_factor;
+  if h < STATS_EPS { 1.0 } else { h }
+};
+
+/// Evaluates Gaussian kernel density estimate over `grid_n` points and computes its trapezoidal integral.
+compute_kde(xs: [f64], grid_n: int) -> KdeResult {
+  gn = max(2, grid_n);
+  h = silverman_bandwidth(xs);
+  (lo, hi) = min_max_f64(xs);
+  g_lo = lo - KDE_PAD_BW * h;
+  g_hi = hi + KDE_PAD_BW * h;
+  step = (g_hi - g_lo) / int_to_f64(gn - 1);
+  inv_nh = if xs.len == 0 { 0.0 } else { INV_SQRT_2PI / (int_to_f64(xs.len) * h) };
+  st = loop {
+    initial i = 0;
+    initial .gx: [f64] = [];
+    initial .dy: [f64] = [];
+    while i < gn;
+    x_eval = g_lo + int_to_f64(i) * step;
+    sum_k = loop {
+      initial j = 0;
+      initial .acc = 0.0;
+      while j < xs.len;
+      u = (x_eval - (xs[j] else #outOfBounds -> 0.0)) / h;
+      acc' = acc + exp(-0.5 * u * u);
+      j' = j + 1;
+    }.acc;
+    gx' = gx.push(x_eval);
+    dy' = dy.push(sum_k * inv_nh);
+    i' = i + 1;
+  };
+  area = loop {
+    initial i = 0;
+    initial .acc = 0.0;
+    while i + 1 < gn;
+    y0 = st.dy[i] else #outOfBounds -> 0.0;
+    y1 = st.dy[i + 1] else #outOfBounds -> 0.0;
+    acc' = acc + 0.5 * (y0 + y1) * step;
+    i' = i + 1;
+  }.acc;
+  KdeResult(grid_x: st.gx, density: st.dy, bandwidth: h, integral: area)
+}
+
+/// Computes empirical cumulative distribution function (`ECDF`) with monotone `y in (0, 1]`.
+compute_ecdf(xs: [f64]) -> EcdfResult {
+  sorted = sort_f64(xs);
+  n_f = if sorted.len == 0 { 1.0 } else { int_to_f64(sorted.len) };
+  ys = loop {
+    initial i = 0;
+    initial .out: [f64] = [];
+    while i < sorted.len;
+    out' = out.push(int_to_f64(i + 1) / n_f);
+    i' = i + 1;
+  }.out;
+  EcdfResult(xs: sorted, ys:)
+}
+
+/// Computes Tukey boxplot quartiles, `1.5 * IQR` whiskers, and outlier list.
+compute_boxplot(xs: [f64]) -> BoxStats = if xs.len == 0 {
+  BoxStats(q1: 0.0, median: 0.0, q3: 0.0, whisker_lo: 0.0, whisker_hi: 0.0, outliers: [])
+} else {
+  sorted = sort_f64(xs);
+  q1 = quantile_sorted(sorted, Q1_PROB);
+  med = quantile_sorted(sorted, Q2_PROB);
+  q3 = quantile_sorted(sorted, Q3_PROB);
+  iqr = q3 - q1;
+  lo_fence = q1 - TUKEY_FENCE * iqr;
+  hi_fence = q3 + TUKEY_FENCE * iqr;
+  st = loop {
+    initial i = 0;
+    initial .w_lo = q1;
+    initial .w_hi = q3;
+    initial .has_in = false;
+    initial .outs: [f64] = [];
+    while i < sorted.len;
+    v = sorted[i] else #outOfBounds -> med;
+    if v < lo_fence || v > hi_fence {
+      outs' = outs.push(v);
+    } else if !has_in {
+      w_lo' = v;
+      w_hi' = v;
+      has_in' = true;
+    } else {
+      w_lo' = if v < w_lo { v } else { w_lo };
+      w_hi' = if v > w_hi { v } else { w_hi };
+    };
+    i' = i + 1;
+  };
+  BoxStats(q1:, median: med, q3:, whisker_lo: st.w_lo, whisker_hi: st.w_hi, outliers: st.outs)
+};
+
+/// Computes ordinary least-squares fit (`slope`, `intercept`, `R^2`, residual SE) for paired `(xs, ys)`.
+compute_ols(xs: [f64], ys: [f64]) -> OlsResult {
+  n = min(xs.len, ys.len);
+  if n < 2 {
+    OlsResult(slope: 0.0, intercept: 0.0, r_squared: 0.0, se_resid: 0.0, mean_x: 0.0, sxx: 0.0, n:)
+  } else {
+    sums = loop {
+      initial i = 0;
+      initial .sx = 0.0;
+      initial .sy = 0.0;
+      while i < n;
+      sx' = sx + (xs[i] else #outOfBounds -> 0.0);
+      sy' = sy + (ys[i] else #outOfBounds -> 0.0);
+      i' = i + 1;
+    };
+    nf = int_to_f64(n);
+    mx = sums.sx / nf;
+    my = sums.sy / nf;
+    cov = loop {
+      initial i = 0;
+      initial .sxx = 0.0;
+      initial .sxy = 0.0;
+      initial .syy = 0.0;
+      while i < n;
+      dx = (xs[i] else #outOfBounds -> mx) - mx;
+      dy = (ys[i] else #outOfBounds -> my) - my;
+      sxx' = sxx + dx * dx;
+      sxy' = sxy + dx * dy;
+      syy' = syy + dy * dy;
+      i' = i + 1;
+    };
+    slope = if cov.sxx > STATS_EPS { cov.sxy / cov.sxx } else { 0.0 };
+    intercept = my - slope * mx;
+    rss = loop {
+      initial i = 0;
+      initial .acc = 0.0;
+      while i < n;
+      xv = xs[i] else #outOfBounds -> mx;
+      yv = ys[i] else #outOfBounds -> my;
+      r = yv - (intercept + slope * xv);
+      acc' = acc + r * r;
+      i' = i + 1;
+    }.acc;
+    r_sq = if cov.syy > STATS_EPS { clamp(1.0 - rss / cov.syy, 0.0, 1.0) } else { 1.0 };
+    se_r = if n > 2 { sqrt(rss / int_to_f64(n - 2)) } else { 0.0 };
+    OlsResult(slope:, intercept:, r_squared: r_sq, se_resid: se_r, mean_x: mx, sxx: cov.sxx, n:)
+  }
+}
+
+/// Evaluates OLS 95% mean-response confidence band half-width at `x`.
+ols_ci_half(ols: OlsResult, x: f64) -> f64 = if ols.n <= 2 || ols.sxx <= STATS_EPS { 0.0 } else {
+  dx = x - ols.mean_x;
+  se_mean = ols.se_resid * sqrt(1.0 / int_to_f64(ols.n) + dx * dx / ols.sxx);
+  Z_SCORE_95 * se_mean
+};
+
+/// Computes group mean and 95% confidence interval half-width for `barplot` error bars.
+group_summary(xs: [f64]) -> SummaryStats {
+  n = xs.len;
+  if n == 0 { SummaryStats(mean: 0.0, ci_half: 0.0, count: 0) } else {
+    mu = mean_f64(xs);
+    ci = if n < 2 { 0.0 } else { Z_SCORE_95 * std_f64(xs) / sqrt(int_to_f64(n)) };
+    SummaryStats(mean: mu, ci_half: ci, count: n)
+  }
+}
