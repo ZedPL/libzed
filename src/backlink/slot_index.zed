@@ -1,0 +1,139 @@
+//! Dense-slot indexing and intrusive swap-remove handles for `libzed.backlink` (`PortCaps = []`).
+//!
+//! Provides O(1) intrusive dense-slot `swap_remove` primitives for outgoing edges and child backlink sets,
+//! plus O(1) free-list slot recycling using Perceus `rc == 1` in-place `.set` and `.pop`.
+
+/// Edge classification tag in the spanning-DAG + cyclic back-edge decomposition.
+type EdgeKind = #tree | #back | #forward | #cross;
+
+/// Sentinel value indicating no parent or absent dense slot index.
+NO_SLOT = -1;
+
+/// Canonical integer codes for serializing `EdgeKind` values into C-FFI arenas.
+EDGE_KIND_CODE = { #tree -> 0, #back -> 1, #forward -> 2, #cross -> 3 };
+
+/// Intrusive outgoing edge handle stored on an upstream node `u`.
+///
+/// `backlink_slot` is the exact dense index inside `G[target].backlinks` holding `u`'s reverse entry,
+/// enabling strict O(1) swap-remove unlinking.
+struct OutEdge { target: int, backlink_slot: int, kind: EdgeKind }
+
+/// Intrusive reverse backlink entry stored on a child node `c`.
+///
+/// `out_slot` is the exact dense index inside `G[owner].out_edges` pointing to `c`, enabling strict O(1)
+/// back-patching when either side performs a `swap_remove`.
+struct BacklinkEntry { owner: int, out_slot: int, kind: EdgeKind }
+
+/// Result of an O(1) dense `swap_remove` on an `[OutEdge]` array.
+struct OutSwapResult { edges: [OutEdge], removed: OutEdge, moved: OutEdge, had_moved: bool }
+
+/// Result of an O(1) dense `swap_remove` on a `[BacklinkEntry]` array.
+struct BacklinkSwapResult {
+  entries: [BacklinkEntry],
+  removed: BacklinkEntry,
+  moved: BacklinkEntry,
+  had_moved: bool,
+}
+
+/// Encodes an `EdgeKind` atom into its canonical 32-bit arena code.
+edge_kind_to_code(kind: EdgeKind) -> int = match kind {
+  #tree -> EDGE_KIND_CODE[#tree],
+  #back -> EDGE_KIND_CODE[#back],
+  #forward -> EDGE_KIND_CODE[#forward],
+  #cross -> EDGE_KIND_CODE[#cross],
+};
+
+/// Decodes a 32-bit arena code back into an `EdgeKind` atom.
+edge_kind_from_code(code: int) -> EdgeKind | #invalidEdgeKind = if code == EDGE_KIND_CODE[#tree] {
+  #tree
+} else if code == EDGE_KIND_CODE[#back] { #back } else if code == EDGE_KIND_CODE[#forward] {
+  #forward
+} else if code == EDGE_KIND_CODE[#cross] { #cross } else { #invalidEdgeKind };
+
+/// Total integer array lookup with explicit fallback on out-of-bounds.
+slot_get_int(xs: [int], idx: int, fallback: int) -> int = xs[idx] else #outOfBounds -> fallback;
+
+/// In-place (Perceus `rc == 1`) integer array update returning original on out-of-bounds.
+slot_set_int(xs: [int], idx: int, val: int) -> [int] = xs.set(idx, val) else #outOfBounds -> xs;
+
+/// Total boolean array lookup with `false` fallback on out-of-bounds.
+slot_get_bool(xs: [bool], idx: int) -> bool = xs[idx] else #outOfBounds -> false;
+
+/// In-place (Perceus `rc == 1`) boolean array update returning original on out-of-bounds.
+slot_set_bool(xs: [bool], idx: int, val: bool) -> [bool] = xs.set(idx, val) else #outOfBounds -> xs;
+
+/// Total `OutEdge` lookup with sentinel fallback.
+slot_get_out(xs: [OutEdge], idx: int) -> OutEdge = xs[idx]
+  else #outOfBounds -> OutEdge(target: NO_SLOT, backlink_slot: NO_SLOT, kind: #cross);
+
+/// In-place (Perceus `rc == 1`) `OutEdge` array update.
+slot_set_out(xs: [OutEdge], idx: int, val: OutEdge) -> [OutEdge] = xs.set(idx, val) else #outOfBounds -> xs;
+
+/// Total `BacklinkEntry` lookup with sentinel fallback.
+slot_get_bl(xs: [BacklinkEntry], idx: int) -> BacklinkEntry = xs[idx]
+  else #outOfBounds -> BacklinkEntry(owner: NO_SLOT, out_slot: NO_SLOT, kind: #cross);
+
+/// In-place (Perceus `rc == 1`) `BacklinkEntry` array update.
+slot_set_bl(xs: [BacklinkEntry], idx: int, val: BacklinkEntry) -> [BacklinkEntry] = xs.set(idx, val)
+  else #outOfBounds -> xs;
+
+/// Pops the top integer from a stack-like `[int]` array in O(1).
+slot_pop_int(xs: [int]) -> ([int], int) | #empty = xs.pop();
+
+/// Performs O(1) dense `swap_remove` at [idx] on an `[OutEdge]` array.
+///
+/// If [idx] is not the last element, moves the last element into [idx] and reports `had_moved: true` with
+/// `moved` so the caller can back-patch `G[moved.target].backlinks` in O(1).
+swap_remove_out(xs: [OutEdge], idx: int) -> OutSwapResult | #outOfBounds {
+  n = xs.len;
+  if idx < 0 || idx >= n { #outOfBounds } else {
+    removed = slot_get_out(xs, idx);
+    last_idx = n - 1;
+    if idx == last_idx {
+      popped = match xs.pop() { #empty -> [], p -> p[0] };
+      OutSwapResult(edges: popped, removed:, moved: removed, had_moved: false)
+    } else {
+      moved = slot_get_out(xs, last_idx);
+      swapped = slot_set_out(xs, idx, moved);
+      popped = match swapped.pop() { #empty -> [], p -> p[0] };
+      OutSwapResult(edges: popped, removed:, moved:, had_moved: true)
+    }
+  }
+}
+
+/// Performs O(1) dense `swap_remove` at [idx] on a `[BacklinkEntry]` array.
+///
+/// If [idx] is not the last element, moves the last element into [idx] and reports `had_moved: true` with
+/// `moved` so the caller can back-patch `G[moved.owner].out_edges` in O(1).
+swap_remove_bl(xs: [BacklinkEntry], idx: int) -> BacklinkSwapResult | #outOfBounds {
+  n = xs.len;
+  if idx < 0 || idx >= n { #outOfBounds } else {
+    removed = slot_get_bl(xs, idx);
+    last_idx = n - 1;
+    if idx == last_idx {
+      popped = match xs.pop() { #empty -> [], p -> p[0] };
+      BacklinkSwapResult(entries: popped, removed:, moved: removed, had_moved: false)
+    } else {
+      moved = slot_get_bl(xs, last_idx);
+      swapped = slot_set_bl(xs, idx, moved);
+      popped = match swapped.pop() { #empty -> [], p -> p[0] };
+      BacklinkSwapResult(entries: popped, removed:, moved:, had_moved: true)
+    }
+  }
+}
+
+/// Allocates a dense slot index from `(live, free_list)` in O(1), reusing a freed slot when available or
+/// appending a new slot otherwise.
+slot_alloc(live: [bool], free_list: [int]) -> ([bool], [int], int) = match free_list.pop() {
+  #empty -> (live.push(true), free_list, live.len),
+  p -> {
+    key = p[1];
+    (slot_set_bool(live, key, true), p[0], key)
+  },
+};
+
+/// Frees a live dense slot [key] onto `free_list` in O(1).
+slot_free(live: [bool], free_list: [int], key: int) -> ([bool], [int]) = (
+  slot_set_bool(live, key, false),
+  free_list.push(key),
+);

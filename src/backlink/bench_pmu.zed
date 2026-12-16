@@ -1,0 +1,192 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmark suite for `libzed.backlink` (`PortCaps = []`).
+//!
+//! Proves under live Linux `PERF_COUNT_HW_INSTRUCTIONS`
+//! (`ZED_BENCH_REQUIRE_PMU=1 zedc bench --dot-assign --require-pmu src/backlink/bench_pmu.zed`):
+//! 1. `bench_alloc_graph_build_unlink`: `O(n)` graph build + O(1) intrusive dense-slot unlink (`<= 9.0x`).
+//! 2. `bench_alloc_backlinked_delta_preimage`: `O(n)` `#backlinked` delta update + preimage (`<= 9.0x`).
+//! 3. `bench_alloc_arena_export`: `O(n)` single-arena C-FFI cyclic graph export (`<= 9.0x`).
+//! 4. `bench_ologn_zero_injective_pull`: `O(log n)` zero-alloc `#injective` bisection pull (`<= 2.0x`,
+//!    `0 -> 0 B`).
+//! 5. `bench_o1_bijective_pull`: `O(1)` zero-alloc `#bijective` closed-form inverse pull (`<= 1.5x`,
+//!    `0 -> 0 B`).
+//! 6. `test_pmu_scaling_negative_controls`: verifies `bench_eval_scaling` fails closed on violations.
+
+import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
+
+import src.backlink.slot_index.{NO_SLOT};
+
+import src.backlink.keyed_graph.{
+  graph_add_edge_fast,
+  graph_edge_count,
+  graph_insert_node,
+  graph_new,
+  graph_remove_edge_at,
+};
+
+import src.backlink.preimage.{
+  BijectiveEdge,
+  backlink_index_delete,
+  backlink_index_new,
+  backlink_index_preimage,
+  backlink_index_upsert,
+  bijective_preimage_point,
+  injective_bisect_key,
+};
+
+import src.backlink.arena_export.{arena_export};
+
+/// Minimum `O(n)` graph/index size to amortize fixed setup overhead.
+PMU_MIN_N = 64;
+
+/// Fixed iteration count for O(1) and O(log n) zero-alloc queries.
+PMU_QUERY_REPS = 64;
+
+/// Domain multiplier for O(log n) injective bisection so `log2(hi)` grows cleanly on `1x -> 8x`.
+PMU_INJ_SCALE = 1024;
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): builds an `n`-node cyclic graph with O(1) fast edge insertion, then
+/// unlinks half the edges in strict O(1) via intrusive dense-slot `swap_remove`.
+bench_alloc_graph_build_unlink(n: int) -> int {
+  cnt = max(PMU_MIN_N, n);
+  g_nodes = loop i {
+    initial .g = graph_new();
+    while i < cnt;
+    (g2, _) = graph_insert_node(g, i);
+    g' = g2;
+  }.g;
+  g_edges = loop i {
+    initial .g = g_nodes;
+    while i < cnt;
+    nxt = if i + 1 < cnt { i + 1 } else { 0 };
+    kind = if i + 1 < cnt { #tree } else { #back };
+    g' = graph_add_edge_fast(g, i, nxt, kind) else #notFound -> g;
+  }.g;
+  half = cnt div 2;
+  g_unlinked = loop i {
+    initial .g = g_edges;
+    while i < half;
+    g' = graph_remove_edge_at(g, i, 0) else #notFound -> g, #outOfBounds -> g;
+  }.g;
+  graph_edge_count(g_unlinked)
+}
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): materializes a Tier-4 `#backlinked` reverse index of size `n`, applies
+/// `n` insert + `n/2` rekey + `n/4` delete deltas in O(1) each, and queries preimages.
+bench_alloc_backlinked_delta_preimage(n: int) -> int {
+  cnt = max(PMU_MIN_N, n);
+  idx0 = backlink_index_new(true, cnt, cnt);
+  idx1 = loop k {
+    initial .idx = idx0;
+    while k < cnt;
+    idx' = backlink_index_upsert(idx, k, k mod 16);
+  }.idx;
+  half = cnt div 2;
+  idx2 = loop k {
+    initial .idx = idx1;
+    while k < half;
+    idx' = backlink_index_upsert(idx, k, (k + 1) mod 16);
+  }.idx;
+  qtr = cnt div 4;
+  idx3 = loop k {
+    initial .idx = idx2;
+    while k < qtr;
+    idx' = backlink_index_delete(idx, k);
+  }.idx;
+  fib = backlink_index_preimage(idx3, 3) else #unmaterialized -> [];
+  fib.len + idx3.live_count
+}
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): constructs an `n`-node cyclic graph and exports it into a single
+/// contiguous C-FFI flat arena in O(V + E).
+bench_alloc_arena_export(n: int) -> int {
+  cnt = max(PMU_MIN_N, n);
+  g_nodes = loop i {
+    initial .g = graph_new();
+    while i < cnt;
+    (g2, _) = graph_insert_node(g, i * 3);
+    g' = g2;
+  }.g;
+  g_cyc = loop i {
+    initial .g = g_nodes;
+    while i < cnt;
+    nxt = if i + 1 < cnt { i + 1 } else { 0 };
+    kind = if i + 1 < cnt { #tree } else { #back };
+    g' = graph_add_edge_fast(g, i, nxt, kind) else #notFound -> g;
+  }.g;
+  arena_export(g_cyc).len
+}
+
+/// `O(log n)` `ExpectZero` (`<= 2.0x`, `0 -> 0 B`): zero-storage Tier-2 `#injective` monotone bisection pull
+/// over domain `[0..=n * 1024]`.
+bench_ologn_zero_injective_pull(n: int) -> int {
+  hi = max(PMU_MIN_N, n) * PMU_INJ_SCALE;
+  loop rep {
+    initial .acc = 0;
+    while rep < PMU_QUERY_REPS;
+    target_k = rep * 997 mod hi;
+    y = target_k * target_k + 3 * target_k + 7;
+    found = injective_bisect_key(0, hi, 1, 3, 7, y);
+    acc' = acc + found;
+  }.acc
+}
+
+/// `O(1)` `ExpectZero` (`<= 1.5x`, `0 -> 0 B`): zero-storage Tier-1 `#bijective` closed-form modular inverse
+/// pull independent of `n`.
+bench_o1_bijective_pull(n: int) -> int {
+  modulus = 65536;
+  be = BijectiveEdge(a: 257, a_inv: 65281, b: 1337, modulus:);
+  seed = bitAnd(n, modulus - 1);
+  loop rep {
+    initial .acc = 0;
+    while rep < PMU_QUERY_REPS;
+    k_out = bitAnd(seed + rep * 17, modulus - 1);
+    acc' = acc + bijective_preimage_point(be, k_out);
+  }.acc
+}
+
+/// Negative controls verifying `bench_eval_scaling` fails closed on quadratic blowup, `O(log n)` violation,
+/// `O(1)` slowdown, unexpected `ExpectZero` allocation, and heap leak.
+test_pmu_scaling_negative_controls() -> bool {
+  quad_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(
+        small_work: 10000,
+        large_work: 640000,
+        small_bytes: 1024,
+        large_bytes: 8192,
+        live_after: 0,
+      ),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  ologn_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 2500, small_bytes: 0, large_bytes: 0, live_after: 0),
+      #ologn,
+      #expectZero,
+    ),
+  );
+  o1_slow_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 1800, small_bytes: 0, large_bytes: 0, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  o1_alloc_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 64, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  leak_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 8000, small_bytes: 256, large_bytes: 2048, live_after: 1),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  quad_fail && ologn_fail && o1_slow_fail && o1_alloc_fail && leak_fail
+}

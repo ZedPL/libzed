@@ -1,0 +1,172 @@
+//! Unit, randomized property, and negative-control tests for `KeyedGraph` and `BiMapView`
+//! (`libzed.backlink.graph_bimap_test`, `PortCaps = []`).
+
+import src.backlink.slot_index.{NO_SLOT, slot_get_int};
+
+import src.backlink.keyed_graph.{
+  KeyedGraph,
+  graph_add_edge,
+  graph_edge_count,
+  graph_get_backlink_node,
+  graph_get_node,
+  graph_insert_node,
+  graph_is_live,
+  graph_live_count,
+  graph_new,
+  graph_remove_edge,
+  graph_remove_edge_at,
+  graph_remove_node,
+  graph_remove_subgraph_postorder,
+  graph_verify_invariants,
+};
+
+import src.backlink.bimap_view.{
+  bimap_get_key,
+  bimap_get_val,
+  bimap_len,
+  bimap_new,
+  bimap_remove_key,
+  bimap_remove_val,
+  bimap_set,
+  bimap_try_set,
+  bimap_verify_bijection,
+};
+
+/// Deterministic LCG parameters for randomized invariant stress tests.
+PRNG_CFG = { #mul -> 1103515245, #inc -> 12345, #mask -> 2147483647 };
+
+/// Advances deterministic LCG seed by one step.
+local next_seed(s: int) -> int = bitAnd(s * PRNG_CFG[#mul] + PRNG_CFG[#inc], PRNG_CFG[#mask]);
+
+/// Verifies Option-A backlink totality (zero `#notFound` deref), O(1) intrusive dense-slot swap-remove
+/// unlinking, slot recycling, and duplicate/missing negative controls.
+test_keyed_graph_backlink_totality_and_unlink() -> bool {
+  (g1, k0) = graph_insert_node(graph_new(), 100);
+  (g2, k1) = graph_insert_node(g1, 200);
+  (g3, k2) = graph_insert_node(g2, 300);
+  (g4, k3) = graph_insert_node(g3, 400);
+  g5 = graph_add_edge(g4, k0, k2) else #notFound -> g4, #duplicateEdge -> g4;
+  g6 = graph_add_edge(g5, k1, k2) else #notFound -> g5, #duplicateEdge -> g5;
+  g7 = graph_add_edge(g6, k3, k2) else #notFound -> g6, #duplicateEdge -> g6;
+  g8 = graph_add_edge(g7, k2, k0) else #notFound -> g7, #duplicateEdge -> g7;
+  // Total zero-#notFound backlink deref on child k2:
+  bl0 = graph_get_backlink_node(g8, k2, 0);
+  bl1 = graph_get_backlink_node(g8, k2, 1);
+  bl2 = graph_get_backlink_node(g8, k2, 2);
+  totality_ok = bl0.label == 100 && bl1.label == 200 && bl2.label == 400;
+  // Remove middle backlink owner k0 -> triggers O(1) swap_remove + back-patch on k2.backlinks:
+  g9 = graph_remove_edge_at(g8, k0, 0) else #notFound -> g8, #outOfBounds -> g8;
+  inv9 = graph_verify_invariants(g9) && graph_edge_count(g9) == 3;
+  // Remove node k1 (unlinks k1 -> k2) and recycle slot k1:
+  g10 = graph_remove_node(g9, k1) else #notFound -> g9;
+  (g11, k_recycled) = graph_insert_node(g10, 999);
+  recycle_ok = k_recycled == k1 && graph_verify_invariants(g11) && graph_live_count(g11) == 4;
+  // Negative controls: duplicate edge, dead node, out-of-bounds edge slot
+  dup_err = graph_add_edge(g8, k0, k2) is #duplicateEdge;
+  missing_err = graph_get_node(g10, k1) is #notFound
+    && graph_add_edge(g10, k1, k2) is #notFound
+    && graph_remove_edge(g10, k0, k3) is #notFound
+    && graph_remove_edge_at(g11, k0, 99) is #outOfBounds;
+  totality_ok && inv9 && recycle_ok && dup_err && missing_err
+}
+
+/// Verifies deterministic postorder cascading removal of unreferenced subgraph nodes while preserving
+/// externally referenced shared children.
+test_postorder_cascading_subgraph_removal() -> bool {
+  // Graph: root(0) -> a(1) -> leaf(2); root(0) -> shared(3); ext(4) -> shared(3)
+  (g1, r) = graph_insert_node(graph_new(), 10);
+  (g2, a) = graph_insert_node(g1, 20);
+  (g3, leaf) = graph_insert_node(g2, 30);
+  (g4, shared) = graph_insert_node(g3, 40);
+  (g5, ext) = graph_insert_node(g4, 50);
+  g6 = graph_add_edge(g5, r, a) else #notFound -> g5, #duplicateEdge -> g5;
+  g7 = graph_add_edge(g6, a, leaf) else #notFound -> g6, #duplicateEdge -> g6;
+  g8 = graph_add_edge(g7, r, shared) else #notFound -> g7, #duplicateEdge -> g7;
+  g9 = graph_add_edge(g8, ext, shared) else #notFound -> g8, #duplicateEdge -> g8;
+  match graph_remove_subgraph_postorder(g9, r) {
+    #notFound -> false,
+    res -> {
+      (g_after, deleted) = res;
+      // r, a, leaf must be deleted; shared and ext must survive with exact invariants.
+      graph_verify_invariants(g_after)
+        && !graph_is_live(g_after, r)
+        && !graph_is_live(g_after, a)
+        && !graph_is_live(g_after, leaf)
+        && graph_is_live(g_after, shared)
+        && graph_is_live(g_after, ext)
+        && graph_live_count(g_after) == 2
+        && graph_edge_count(g_after) == 1
+        && deleted.len == 3
+    },
+  }
+}
+
+/// Randomized property test: executes 80 deterministic insert/add-edge/remove-edge/remove-node operations
+/// (including self-loops and multi-node cycles) and asserts `graph_verify_invariants` after every single
+/// mutation.
+test_randomized_graph_invariants_property() -> bool {
+  base = loop i {
+    initial .g = graph_new();
+    while i < 12;
+    (g2, _) = graph_insert_node(g, i * 10);
+    g' = g2;
+  }.g;
+  st = loop step {
+    initial .g = base;
+    initial .seed = 424242;
+    initial .ok = graph_verify_invariants(base);
+    while step < 80 && ok;
+    s1 = next_seed(seed);
+    s2 = next_seed(s1);
+    s3 = next_seed(s2);
+    op = s1 mod 5;
+    u = s2 mod 12;
+    v = s3 mod 12;
+    g_next = if op == 0 || op == 1 {
+      graph_add_edge(g, u, v) else #notFound -> g, #duplicateEdge -> g
+    } else if op == 2 { graph_remove_edge(g, u, v) else #notFound -> g } else if op == 3
+      && graph_live_count(g) > 4 { graph_remove_node(g, u) else #notFound -> g } else {
+      (g_ins, _) = graph_insert_node(g, step + 1000);
+      g_ins
+    };
+    g' = g_next;
+    seed' = s3;
+    ok' = graph_verify_invariants(g_next);
+  };
+  st.ok && graph_live_count(st.g) >= 4
+}
+
+/// Verifies `BiMapView` symmetric collision-free overwrite (`bimap_set`), checked `#collision` on
+/// `bimap_try_set`, rehashing across growth, removals, and bijection invariant.
+test_bimap_symmetric_overwrite_and_try_set() -> bool {
+  bm0 = bimap_new();
+  bm1 = bimap_set(bm0, 1, 100);
+  bm2 = bimap_set(bm1, 2, 200);
+  // Symmetric overwrite: setting (2, 100) must evict BOTH (1 <-> 100) AND (2 <-> 200)!
+  bm3 = bimap_set(bm2, 2, 100);
+  evict_ok = bimap_len(bm3) == 1
+    && bimap_get_val(bm3, 1) is #notFound
+    && bimap_get_key(bm3, 200) is #notFound
+    && (bimap_get_val(bm3, 2) else #notFound -> NO_SLOT) == 100
+    && (bimap_get_key(bm3, 100) else #notFound -> NO_SLOT) == 2
+    && bimap_verify_bijection(bm3);
+  // Checked try_set: idempotent on (2, 100), #collision on key or value conflict
+  idem_ok = match bimap_try_set(bm3, 2, 100) { #collision -> false, b -> bimap_len(b) == 1 };
+  coll_key = bimap_try_set(bm3, 2, 999) is #collision;
+  coll_val = bimap_try_set(bm3, 9, 100) is #collision;
+  // Grow beyond initial capacity (16) to exercise rehash + remove_key/remove_val
+  grown = loop i {
+    initial .b = bm3;
+    while i < 40;
+    b' = bimap_set(b, i + 10, (i + 10) * 3);
+  }.b;
+  trimmed = bimap_remove_val(bimap_remove_key(grown, 10), 33);
+  grow_ok = bimap_verify_bijection(grown)
+    && bimap_verify_bijection(trimmed)
+    && bimap_len(grown) == 41
+    && bimap_len(trimmed) == 39
+    && bimap_get_val(trimmed, 10) is #notFound
+    && bimap_get_key(trimmed, 33) is #notFound
+    && (bimap_get_val(trimmed, 25) else #notFound -> NO_SLOT) == 75;
+  evict_ok && idem_ok && coll_key && coll_val && grow_ok
+}

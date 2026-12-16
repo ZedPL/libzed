@@ -1,0 +1,382 @@
+//! Transparent spanning-DAG + back-edge cyclic view (`libzed.backlink.node_view`, `PortCaps = []`).
+//!
+//! Exposes a lightweight immutable cursor `NodeView` (snapshot reference + dense slot key) over `KeyedGraph`
+//! that transparently traverses both spanning-DAG tree edges and cycle-closing back/chord edges with uniform
+//! navigation (`view_neighbors`, `view_parents`, `view_backlinks`, `view_next`, cycle-safe BFS, DFS, shortest
+//! path, and Kosaraju SCC), while the underlying Perceus heap remains 100% cycle-free.
+
+import src.backlink.slot_index.{
+  EdgeKind,
+  NO_SLOT,
+  slot_get_bl,
+  slot_get_bool,
+  slot_get_int,
+  slot_get_out,
+  slot_set_bool,
+  slot_set_int,
+};
+
+import src.backlink.keyed_graph.{
+  GraphNode,
+  KeyedGraph,
+  graph_add_edge,
+  graph_capacity,
+  graph_get_backlink_node,
+  graph_get_node,
+  graph_get_out_target_node,
+  graph_is_live,
+  graph_remove_edge,
+};
+
+/// Lightweight immutable cursor binding a `KeyedGraph` snapshot to a guaranteed-live key.
+struct NodeView { graph: KeyedGraph, key: int }
+
+/// Allocates a boolean array of length [n] initialized to `false`.
+local false_flags(n: int) -> [bool] = loop i {
+  initial .out: [bool] = [];
+  while i < n;
+  out' = out.push(false);
+}.out;
+
+/// Allocates an integer array of length [n] initialized to [val].
+local fill_ints(n: int, val: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(val);
+}.out;
+
+/// Internal total node accessor for a guaranteed-live `NodeView`.
+local view_node(v: NodeView) -> GraphNode = graph_get_node(v.graph, v.key)
+  else #notFound -> GraphNode(
+    key: NO_SLOT,
+    label: 0,
+    out_edges: [],
+    backlinks: [],
+    parent: NO_SLOT,
+    depth: 0,
+  );
+
+/// Opens a `NodeView` cursor on live node [key] inside snapshot [g], or `#notFound`.
+node_view(g: KeyedGraph, key: int) -> NodeView | #notFound = if graph_is_live(g, key) {
+  NodeView(graph: g, key:)
+} else { #notFound };
+
+/// Returns the dense slot key of [v].
+view_key(v: NodeView) -> int = v.key;
+
+/// Returns the payload label of [v].
+view_label(v: NodeView) -> int = view_node(v).label;
+
+/// Returns the spanning-tree parent key of [v], or `NO_SLOT` for roots.
+view_spanning_parent(v: NodeView) -> int = view_node(v).parent;
+
+/// Returns all outgoing neighbor cursors of [v], transparently spanning tree, back, forward, and cross edges
+/// with zero `#notFound` checks.
+view_neighbors(v: NodeView) -> [NodeView] {
+  n = view_node(v).out_edges.len;
+  loop i {
+    initial .out: [NodeView] = [];
+    while i < n;
+    target_node = graph_get_out_target_node(v.graph, v.key, i);
+    out' = out.push(NodeView(graph: v.graph, key: target_node.key));
+  }.out
+}
+
+/// Returns all incoming backlink cursors pointing to [v] (guaranteed live, zero `#notFound`).
+view_backlinks(v: NodeView) -> [NodeView] {
+  n = view_node(v).backlinks.len;
+  loop i {
+    initial .out: [NodeView] = [];
+    while i < n;
+    owner_node = graph_get_backlink_node(v.graph, v.key, i);
+    out' = out.push(NodeView(graph: v.graph, key: owner_node.key));
+  }.out
+}
+
+/// Returns all incoming parent cursors of [v] (alias for transparent reverse navigation).
+view_parents(v: NodeView) -> [NodeView] = view_backlinks(v);
+
+/// Returns the first outgoing neighbor cursor of [v] (following tree or cycle-closing back-edge
+/// transparently), or `#endOfChain` if [v] has out-degree 0.
+view_next(v: NodeView) -> NodeView | #endOfChain {
+  if view_node(v).out_edges.len == 0 { #endOfChain } else {
+    target_node = graph_get_out_target_node(v.graph, v.key, 0);
+    NodeView(graph: v.graph, key: target_node.key)
+  }
+}
+
+/// Returns the transparent edge classification (`#tree`, `#back`, `#forward`, `#cross`) for edge
+/// `v -> target_key`, or `#notFound` if no such outgoing edge exists.
+view_edge_kind(v: NodeView, target_key: int) -> EdgeKind | #notFound {
+  edges = view_node(v).out_edges;
+  n = edges.len;
+  idx = loop i {
+    initial .found = NO_SLOT;
+    while i < n && found == NO_SLOT;
+    if slot_get_out(edges, i).target == target_key {
+      found' = i;
+    };
+  }.found;
+  if idx == NO_SLOT { #notFound } else { slot_get_out(edges, idx).kind }
+}
+
+/// Returns outgoing target keys classified as spanning-DAG `#tree` edges.
+view_tree_edges(v: NodeView) -> [int] {
+  edges = view_node(v).out_edges;
+  loop i {
+    initial .out: [int] = [];
+    while i < edges.len;
+    e = slot_get_out(edges, i);
+    if e.kind is #tree {
+      out' = out.push(e.target);
+    };
+  }.out
+}
+
+/// Returns outgoing target keys classified as cycle-closing `#back` edges.
+view_back_edges(v: NodeView) -> [int] {
+  edges = view_node(v).out_edges;
+  loop i {
+    initial .out: [int] = [];
+    while i < edges.len;
+    e = slot_get_out(edges, i);
+    if e.kind is #back {
+      out' = out.push(e.target);
+    };
+  }.out
+}
+
+/// Connects `v -> target_key` in the underlying graph, maintaining both spanning-DAG classification and
+/// backlink totality, and returning the updated `NodeView`.
+view_connect(v: NodeView, target_key: int) -> NodeView | #notFound | #duplicateEdge = match graph_add_edge(
+  v.graph,
+  v.key,
+  target_key,
+) {
+  #notFound -> #notFound,
+  #duplicateEdge -> #duplicateEdge,
+  g2 -> NodeView(graph: g2, key: v.key),
+};
+
+/// Disconnects `v -> target_key` in O(1) intrusive unlink, returning the updated `NodeView`.
+view_disconnect(v: NodeView, target_key: int) -> NodeView | #notFound = match graph_remove_edge(
+  v.graph,
+  v.key,
+  target_key,
+) {
+  #notFound -> #notFound,
+  g2 -> NodeView(graph: g2, key: v.key),
+};
+
+/// Cycle-safe breadth-first traversal starting from [start], returning visited keys in BFS order.
+view_bfs(start: NodeView) -> [int] {
+  g = start.graph;
+  cap = graph_capacity(g);
+  init_vis = slot_set_bool(false_flags(cap), start.key, true);
+  loop {
+    initial .queue: [int] = [start.key];
+    initial .head = 0;
+    initial .vis = init_vis;
+    while head < queue.len;
+    u = slot_get_int(queue, head, NO_SLOT);
+    head' = head + 1;
+    edges = (graph_get_node(g, u) else #notFound -> view_node(start)).out_edges;
+    st = loop i {
+      initial .q = queue;
+      initial .vs = vis;
+      while i < edges.len;
+      c = slot_get_out(edges, i).target;
+      if !slot_get_bool(vs, c) {
+        vs' = slot_set_bool(vs, c, true);
+        q' = q.push(c);
+      };
+    };
+    queue' = st.q;
+    vis' = st.vs;
+  }.queue
+}
+
+/// Cycle-safe depth-first preorder traversal starting from [start].
+view_dfs(start: NodeView) -> [int] {
+  g = start.graph;
+  cap = graph_capacity(g);
+  init_vis = slot_set_bool(false_flags(cap), start.key, true);
+  loop {
+    initial .stack: [int] = [start.key];
+    initial .vis = init_vis;
+    initial .order: [int] = [];
+    while stack.len > 0;
+    empty_stk: [int] = [];
+    popped = match stack.pop() { #empty -> (empty_stk, NO_SLOT), p -> p };
+    u = popped[1];
+    order' = order.push(u);
+    edges = (graph_get_node(g, u) else #notFound -> view_node(start)).out_edges;
+    st = loop j {
+      initial .stk: [int] = popped[0];
+      initial .vs = vis;
+      while j < edges.len;
+      rev_i = edges.len - 1 - j;
+      c = slot_get_out(edges, rev_i).target;
+      if !slot_get_bool(vs, c) {
+        vs' = slot_set_bool(vs, c, true);
+        stk' = stk.push(c);
+      };
+    };
+    stack' = st.stk;
+    vis' = st.vs;
+  }.order
+}
+
+/// Reverses an integer array.
+local reverse_ints(xs: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < xs.len;
+  out' = out.push(slot_get_int(xs, xs.len - 1 - i, NO_SLOT));
+}.out;
+
+/// Cycle-safe unweighted shortest path from [start] to [target_key], or `#unreachable`.
+view_shortest_path(start: NodeView, target_key: int) -> [int] | #unreachable {
+  g = start.graph;
+  if !graph_is_live(g, target_key) { #unreachable } else if start.key == target_key { [start.key] } else {
+    cap = graph_capacity(g);
+    init_vis = slot_set_bool(false_flags(cap), start.key, true);
+    res = loop {
+      initial .queue: [int] = [start.key];
+      initial .head = 0;
+      initial .vis = init_vis;
+      initial .prev = fill_ints(cap, NO_SLOT);
+      initial .found = false;
+      while head < queue.len && !found;
+      u = slot_get_int(queue, head, NO_SLOT);
+      head' = head + 1;
+      edges = (graph_get_node(g, u) else #notFound -> view_node(start)).out_edges;
+      st = loop i {
+        initial .q = queue;
+        initial .vs = vis;
+        initial .pr = prev;
+        initial .hit = false;
+        while i < edges.len && !hit;
+        c = slot_get_out(edges, i).target;
+        if !slot_get_bool(vs, c) {
+          vs' = slot_set_bool(vs, c, true);
+          pr' = slot_set_int(pr, c, u);
+          q' = q.push(c);
+          if c == target_key {
+            hit' = true;
+          };
+        };
+      };
+      queue' = st.q;
+      vis' = st.vs;
+      prev' = st.pr;
+      found' = st.hit;
+    };
+    if !res.found { #unreachable } else {
+      rev_path = loop step {
+        initial .cur = target_key;
+        initial .acc: [int] = [];
+        while step <= cap && cur != NO_SLOT;
+        acc' = acc.push(cur);
+        cur' = if cur == start.key { NO_SLOT } else { slot_get_int(res.prev, cur, NO_SLOT) };
+      }.acc;
+      reverse_ints(rev_path)
+    }
+  }
+}
+
+/// Computes forward DFS finish-order stack for Kosaraju's SCC algorithm.
+local kosaraju_finish_order(g: KeyedGraph) -> [int] {
+  cap = graph_capacity(g);
+  loop start {
+    initial .vis = false_flags(cap);
+    initial .order: [int] = [];
+    while start < cap;
+    if graph_is_live(g, start) && !slot_get_bool(vis, start) {
+      res = loop {
+        initial .sk: [int] = [start];
+        initial .se: [int] = [0];
+        initial .vs = slot_set_bool(vis, start, true);
+        initial .ord = order;
+        while sk.len > 0;
+        top_i = sk.len - 1;
+        u = slot_get_int(sk, top_i, NO_SLOT);
+        ei = slot_get_int(se, top_i, 0);
+        edges = (graph_get_node(g, u)
+          else #notFound -> GraphNode(
+            key: NO_SLOT,
+            label: 0,
+            out_edges: [],
+            backlinks: [],
+            parent: NO_SLOT,
+            depth: 0,
+          )).out_edges;
+        if ei < edges.len {
+          se_step = slot_set_int(se, top_i, ei + 1);
+          c = slot_get_out(edges, ei).target;
+          if !slot_get_bool(vs, c) {
+            vs' = slot_set_bool(vs, c, true);
+            sk' = sk.push(c);
+            se' = se_step.push(0);
+          } else {
+            se' = se_step;
+          };
+        } else {
+          sk' = match sk.pop() { #empty -> [], p -> p[0] };
+          se' = match se.pop() { #empty -> [], p -> p[0] };
+          ord' = ord.push(u);
+        };
+      };
+      vis' = res.vs;
+      order' = res.ord;
+    };
+  }.order
+}
+
+/// Computes strongly connected components (SCCs) of cyclic `KeyedGraph` [g] in O(V + E) using Kosaraju's
+/// algorithm, leveraging Option-A `backlinks` directly as the transpose graph `G^T` with zero extra edge
+/// storage.
+view_scc(g: KeyedGraph) -> [[int]] {
+  cap = graph_capacity(g);
+  order = kosaraju_finish_order(g);
+  loop i {
+    initial .vis = false_flags(cap);
+    initial .comps: [[int]] = [];
+    while i < order.len;
+    root = slot_get_int(order, order.len - 1 - i, NO_SLOT);
+    if !slot_get_bool(vis, root) {
+      res = loop {
+        initial .stk: [int] = [root];
+        initial .vs = slot_set_bool(vis, root, true);
+        initial .comp: [int] = [];
+        while stk.len > 0;
+        empty_s: [int] = [];
+        popped = match stk.pop() { #empty -> (empty_s, NO_SLOT), p -> p };
+        u = popped[1];
+        comp' = comp.push(u);
+        bls = (graph_get_node(g, u)
+          else #notFound -> GraphNode(
+            key: NO_SLOT,
+            label: 0,
+            out_edges: [],
+            backlinks: [],
+            parent: NO_SLOT,
+            depth: 0,
+          )).backlinks;
+        st = loop j {
+          initial .s: [int] = popped[0];
+          initial .v = vs;
+          while j < bls.len;
+          owner = slot_get_bl(bls, j).owner;
+          if !slot_get_bool(v, owner) {
+            v' = slot_set_bool(v, owner, true);
+            s' = s.push(owner);
+          };
+        };
+        stk' = st.s;
+        vs' = st.v;
+      };
+      vis' = res.vs;
+      comps' = comps.push(res.comp);
+    };
+  }.comps
+}

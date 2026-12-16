@@ -1,0 +1,220 @@
+//! Unit, property, and negative-control tests for `NodeView`, 4-tier push-pull `preimage`, and single-arena
+//! C-FFI `arena_export` (`libzed.backlink.view_preimage_arena_test`, `PortCaps = []`).
+
+import src.backlink.slot_index.{NO_SLOT, slot_get_int, slot_set_int};
+
+import src.backlink.keyed_graph.{
+  KeyedGraph,
+  graph_add_edge,
+  graph_edge_count,
+  graph_get_node,
+  graph_insert_node,
+  graph_live_count,
+  graph_new,
+  graph_remove_node,
+  graph_verify_invariants,
+};
+
+import src.backlink.node_view.{
+  node_view,
+  view_back_edges,
+  view_backlinks,
+  view_bfs,
+  view_connect,
+  view_dfs,
+  view_disconnect,
+  view_edge_kind,
+  view_key,
+  view_label,
+  view_neighbors,
+  view_next,
+  view_parents,
+  view_scc,
+  view_shortest_path,
+  view_tree_edges,
+};
+
+import src.backlink.preimage.{
+  BijectiveEdge,
+  FiniteFiberEdge,
+  InjectiveEdge,
+  backlink_index_delete,
+  backlink_index_is_materialized,
+  backlink_index_new,
+  backlink_index_preimage,
+  backlink_index_upsert,
+  bijective_forward,
+  bijective_preimage,
+  bijective_preimage_point,
+  finite_fiber_forward,
+  finite_fiber_preimage,
+  injective_forward,
+  injective_preimage,
+  injective_preimage_point,
+  preimage_tier_rank,
+};
+
+import src.backlink.arena_export.{ARENA_HDR_OFF, arena_byte_size, arena_export, arena_import, arena_validate};
+
+/// Returns `true` iff `[int]` array [xs] contains [target].
+local contains_int(xs: [int], target: int) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  if slot_get_int(xs, i, NO_SLOT) == target {
+    found' = true;
+  };
+}.found;
+
+/// Builds a 5-node cyclic graph with two SCCs: `{0, 1, 2}` (cycle `0->1->2->0`) and `{3, 4}` (cycle
+/// `3->4->3`), connected by bridge `2->3` and forward edge `0->2`.
+local build_cyclic_fixture() -> KeyedGraph {
+  g0 = loop i {
+    initial .g = graph_new();
+    while i < 5;
+    (g2, _) = graph_insert_node(g, (i + 1) * 10);
+    g' = g2;
+  }.g;
+  g1 = graph_add_edge(g0, 0, 1) else #notFound -> g0, #duplicateEdge -> g0;
+  g2 = graph_add_edge(g1, 1, 2) else #notFound -> g1, #duplicateEdge -> g1;
+  g3 = graph_add_edge(g2, 2, 0) else #notFound -> g2, #duplicateEdge -> g2;
+  g4 = graph_add_edge(g3, 0, 2) else #notFound -> g3, #duplicateEdge -> g3;
+  g5 = graph_add_edge(g4, 2, 3) else #notFound -> g4, #duplicateEdge -> g4;
+  g6 = graph_add_edge(g5, 3, 4) else #notFound -> g5, #duplicateEdge -> g5;
+  graph_add_edge(g6, 4, 3) else #notFound -> g6, #duplicateEdge -> g6
+}
+
+/// Verifies `NodeView` transparent spanning-DAG + back-edge classification, uniform navigation (`neighbors`,
+/// `parents`, `backlinks`, `next`), cycle-safe BFS/DFS/shortest-path, Kosaraju SCC, and
+/// `view_connect`/`view_disconnect`.
+test_node_view_cyclic_navigation_and_scc() -> bool {
+  g = build_cyclic_fixture();
+  match node_view(g, 0) {
+    #notFound -> false,
+    v0 -> match node_view(g, 2) {
+      #notFound -> false,
+      v2 -> {
+        kind_ok = view_edge_kind(v0, 1) is #tree
+          && view_edge_kind(v0, 2) is #forward
+          && view_edge_kind(v2, 0) is #back
+          && view_tree_edges(v0).len == 1
+          && view_back_edges(v2).len == 1;
+        // Transparent next follows tree edge on v0 and cycle-closing back edge on v2
+        next_ok = match view_next(v0) {
+          #endOfChain -> false,
+          n1 -> view_key(n1) == 1 && view_label(n1) == 20,
+        }
+          && match view_next(v2) { #endOfChain -> false, n0 -> view_key(n0) == 0 && view_label(n0) == 10 };
+        nav_ok = view_neighbors(v0).len == 2 && view_backlinks(v0).len == 1 && view_parents(v2).len == 2;
+        bfs = view_bfs(v0);
+        dfs = view_dfs(v0);
+        trav_ok = bfs.len == 5 && dfs.len == 5 && contains_int(bfs, 4) && contains_int(dfs, 4);
+        sp_ok = match view_shortest_path(v0, 4) {
+          #unreachable -> false,
+          path -> path.len == 4 && slot_get_int(path, 0, NO_SLOT) == 0 && slot_get_int(path, 3, NO_SLOT) == 4,
+        };
+        sccs = view_scc(g);
+        scc_ok = sccs.len == 2;
+        // Connect and disconnect via NodeView preserving invariants
+        conn_ok = match view_connect(v0, 4) {
+          #notFound -> false,
+          #duplicateEdge -> false,
+          v0_c -> match view_disconnect(v0_c, 4) {
+            #notFound -> false,
+            v0_d -> graph_verify_invariants(v0_d.graph) && graph_edge_count(v0_d.graph) == 7,
+          },
+        };
+        kind_ok && next_ok && nav_ok && trav_ok && sp_ok && scc_ok && conn_ok
+      },
+    },
+  }
+}
+
+/// Verifies all 4 runtime push-pull preimage tiers (`#bijective`, `#injective`, `#finitelyInvertible`,
+/// `#backlinked`), including 0-byte allocation when unmaterialized and O(1) insert/rekey/delete deltas when
+/// materialized.
+test_four_tier_push_pull_preimage() -> bool {
+  rank_ok = preimage_tier_rank(#bijective) < preimage_tier_rank(#injective)
+    && preimage_tier_rank(#injective) < preimage_tier_rank(#finitelyInvertible)
+    && preimage_tier_rank(#finitelyInvertible) < preimage_tier_rank(#backlinked);
+  // Tier 1: Bijective f(k) = (5*k + 7) mod 16, inverse a_inv = 13 (5*13 = 65 = 1 mod 16)
+  be = BijectiveEdge(a: 5, a_inv: 13, b: 7, modulus: 16);
+  t1_ok = loop k {
+    initial .ok = true;
+    while k < 16 && ok;
+    y = bijective_forward(be, k);
+    inv_k = bijective_preimage_point(be, y);
+    fib = bijective_preimage(be, y);
+    ok' = inv_k == k && fib.len == 1 && slot_get_int(fib, 0, NO_SLOT) == k;
+  }.ok;
+  // Tier 2: Injective f(k) = 2*k^2 + 3*k + 5 on [0..=100]
+  ie = InjectiveEdge(lo: 0, hi: 100, a: 2, b: 3, c: 5);
+  y42 = injective_forward(ie, 42);
+  t2_ok = (injective_preimage_point(ie, y42) else #notFound -> NO_SLOT) == 42
+    && injective_preimage(ie, y42).len == 1
+    && injective_preimage_point(ie, y42 + 1) is #notFound
+    && injective_preimage(ie, y42 + 1).len == 0;
+  // Tier 3: FinitelyInvertible f(k) = k mod 7 on [10..=30]
+  fe = FiniteFiberEdge(mod_n: 7, lo: 10, hi: 30);
+  fib3 = finite_fiber_preimage(fe, 3);
+  t3_ok = fib3.len == 3
+    && finite_fiber_forward(fe, slot_get_int(fib3, 0, 0)) == 3
+    && finite_fiber_forward(fe, slot_get_int(fib3, 1, 0)) == 3
+    && finite_fiber_forward(fe, slot_get_int(fib3, 2, 0)) == 3
+    && finite_fiber_preimage(fe, 99).len == 0;
+  // Tier 4a: Unmaterialized (has_consumer == false) -> 0 bytes allocated
+  idx_off = backlink_index_upsert(backlink_index_new(false, 32, 16), 3, 77);
+  t4_zero_ok = !backlink_index_is_materialized(idx_off)
+    && idx_off.bucket_head.len == 0
+    && idx_off.src_val.len == 0
+    && backlink_index_preimage(idx_off, 77) is #unmaterialized;
+  // Tier 4b: Materialized (has_consumer == true) -> O(1) insert, rekey, delete deltas
+  i0 = backlink_index_new(true, 32, 16);
+  i1 = backlink_index_upsert(i0, 1, 50);
+  i2 = backlink_index_upsert(i1, 2, 50);
+  i3 = backlink_index_upsert(i2, 3, 50);
+  // Rekey key 2 from 50 -> 60 and delete key 1
+  i4 = backlink_index_upsert(i3, 2, 60);
+  i5 = backlink_index_delete(i4, 1);
+  fib50 = backlink_index_preimage(i5, 50) else #unmaterialized -> [];
+  fib60 = backlink_index_preimage(i5, 60) else #unmaterialized -> [];
+  t4_mat_ok = backlink_index_is_materialized(i5)
+    && fib50.len == 1
+    && slot_get_int(fib50, 0, NO_SLOT) == 3
+    && fib60.len == 1
+    && slot_get_int(fib60, 0, NO_SLOT) == 2;
+  rank_ok && t1_ok && t2_ok && t3_ok && t4_zero_ok && t4_mat_ok
+}
+
+/// Verifies O(V + E) single-arena C-FFI cyclic graph export, lossless decoder round-trip (including graphs
+/// with recycled/sparse live slots), and malformed-header negative controls.
+test_single_arena_roundtrip_and_negative_controls() -> bool {
+  g0 = build_cyclic_fixture();
+  // Delete node 1 so slot 1 is dead (tests sparse live slot table + free_list reconstruction)
+  g = graph_remove_node(g0, 1) else #notFound -> g0;
+  buf = arena_export(g);
+  size_ok = buf.len == arena_byte_size(graph_live_count(g), graph_edge_count(g));
+  rt_ok = arena_validate(buf)
+    && match arena_import(buf) {
+      #invalidMagic -> false,
+      #unsupportedVersion -> false,
+      #corruptArena -> false,
+      g2 -> graph_verify_invariants(g2)
+        && graph_live_count(g2) == graph_live_count(g)
+        && graph_edge_count(g2) == graph_edge_count(g)
+        && graph_get_node(g2, 1) is #notFound
+        && match graph_get_node(g2, 2) {
+          #notFound -> false,
+          n2 -> n2.label == 30 && n2.out_edges.len == 2 && n2.backlinks.len == 1,
+        },
+    };
+  // Negative controls: bad magic, unsupported version, truncated buffer
+  bad_magic = slot_set_int(buf, ARENA_HDR_OFF[#magic], 0);
+  bad_ver = slot_set_int(buf, ARENA_HDR_OFF[#version], 99);
+  trunc = buf.slice(0, 16);
+  neg_ok = arena_import(bad_magic) is #invalidMagic
+    && arena_import(bad_ver) is #unsupportedVersion
+    && arena_import(trunc) is #corruptArena
+    && !arena_validate(bad_magic)
+    && !arena_validate(trunc);
+  size_ok && rt_ok && neg_ok
+}
