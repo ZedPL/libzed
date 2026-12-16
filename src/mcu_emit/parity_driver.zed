@@ -1,0 +1,214 @@
+//! 4-way differential parity driver for `libzed.mcu_emit` (`PortCaps = []`).
+//!
+//! Exercises Thumb-1/2, RV32IMAC, AVR8, Cortex-M vector tables + static call-stack budgets, and Intel HEX /
+//! UF2 round-trips, returning `11111` when all 5 subsystems pass identically across `--interp`, `--opt off`,
+//! `--opt release`, and stripped AOT ELF.
+
+import src.mcu_emit.thumb.{decode_thumb_packed, encode_thumb_bytes, encode_thumb_packed};
+
+import src.mcu_emit.rv32.{decode_rv32, encode_rv32};
+
+import src.mcu_emit.avr8.{decode_avr8, encode_avr8};
+
+import src.mcu_emit.firmware_image.{
+  CallFrameSpec,
+  FirmwareBudget,
+  UF2_FAMILY,
+  VectorTableSpec,
+  decode_ihex,
+  decode_uf2,
+  emit_cortex_m_vectors,
+  emit_ihex,
+  emit_raw_bin,
+  emit_uf2,
+  verify_firmware_budget,
+};
+
+/// Decimal bitmask weights for the 5 parity checks (`11111` = all PASS).
+PARITY_BIT = { #thumb -> 10000, #rv32 -> 1000, #avr8 -> 100, #budget -> 10, #images -> 1 };
+
+/// Checks Thumb-1/2 packed encode/decode round-trip and branch range guard.
+local check_thumb() -> bool {
+  a = #bl(byte_off: -512);
+  rt = match encode_thumb_packed(a) {
+    #invalidReg -> false,
+    #immOutOfRange -> false,
+    #branchOutOfRange -> false,
+    #unalignedBranch -> false,
+    #invalidOpcode -> false,
+    p -> match decode_thumb_packed(p) {
+      #invalidReg -> false,
+      #immOutOfRange -> false,
+      #branchOutOfRange -> false,
+      #unalignedBranch -> false,
+      #invalidOpcode -> false,
+      d -> d == a,
+    },
+  };
+  rej = match encode_thumb_packed(#bCond(cond: 0, byte_off: 512)) { #branchOutOfRange -> true, _ -> false };
+  rt && rej
+}
+
+/// Checks RV32IM + RVC encode/decode round-trip and unaligned branch guard.
+local check_rv32() -> bool {
+  a = #jal(rd: 1, byte_off: 4096);
+  b = #cLw(rd_p: 3, rs1_p: 2, word_off: 19);
+  ok_a = match encode_rv32(a) {
+    #invalidReg -> false,
+    #immOutOfRange -> false,
+    #branchOutOfRange -> false,
+    #unalignedBranch -> false,
+    #invalidOpcode -> false,
+    w -> match decode_rv32(w) {
+      #invalidReg -> false,
+      #immOutOfRange -> false,
+      #branchOutOfRange -> false,
+      #unalignedBranch -> false,
+      #invalidOpcode -> false,
+      d -> d == a,
+    },
+  };
+  ok_b = match encode_rv32(b) {
+    #invalidReg -> false,
+    #immOutOfRange -> false,
+    #branchOutOfRange -> false,
+    #unalignedBranch -> false,
+    #invalidOpcode -> false,
+    w -> match decode_rv32(w) {
+      #invalidReg -> false,
+      #immOutOfRange -> false,
+      #branchOutOfRange -> false,
+      #unalignedBranch -> false,
+      #invalidOpcode -> false,
+      d -> d == b,
+    },
+  };
+  rej = match encode_rv32(#jal(rd: 1, byte_off: 5)) { #unalignedBranch -> true, _ -> false };
+  ok_a && ok_b && rej
+}
+
+/// Checks AVR8 encode/decode round-trip and `LDI` high-register guard.
+local check_avr8() -> bool {
+  a = #ldi(rd: 24, imm8: 0x5A);
+  b = #rjmp(word_off: -256);
+  ok_a = match encode_avr8(a) {
+    #invalidReg -> false,
+    #invalidIoPort -> false,
+    #invalidBit -> false,
+    #immOutOfRange -> false,
+    #branchOutOfRange -> false,
+    #invalidOpcode -> false,
+    w -> match decode_avr8(w) {
+      #invalidReg -> false,
+      #invalidIoPort -> false,
+      #invalidBit -> false,
+      #immOutOfRange -> false,
+      #branchOutOfRange -> false,
+      #invalidOpcode -> false,
+      d -> d == a,
+    },
+  };
+  ok_b = match encode_avr8(b) {
+    #invalidReg -> false,
+    #invalidIoPort -> false,
+    #invalidBit -> false,
+    #immOutOfRange -> false,
+    #branchOutOfRange -> false,
+    #invalidOpcode -> false,
+    w -> match decode_avr8(w) {
+      #invalidReg -> false,
+      #invalidIoPort -> false,
+      #invalidBit -> false,
+      #immOutOfRange -> false,
+      #branchOutOfRange -> false,
+      #invalidOpcode -> false,
+      d -> d == b,
+    },
+  };
+  rej = match encode_avr8(#ldi(rd: 4, imm8: 1)) { #invalidReg -> true, _ -> false };
+  ok_a && ok_b && rej
+}
+
+/// Checks Cortex-M vector table + static call-stack/SRAM budget verifier.
+local check_budget() -> bool {
+  cg: [CallFrameSpec] = [
+    CallFrameSpec(fn_id: 0, frame_bytes: 32, callees: [1]),
+    CallFrameSpec(fn_id: 1, frame_bytes: 64, callees: []),
+  ];
+  match verify_firmware_budget(
+    FirmwareBudget(
+      flash_limit: 32768,
+      sram_limit: 4096,
+      stack_limit: 256,
+      flash_used: 128,
+      static_sram_used: 512,
+      call_graph: cg,
+    ),
+  ) {
+    #flashExceeded -> false,
+    #sramExceeded -> false,
+    #stackExceeded -> false,
+    #cycleInCallGraph -> false,
+    #badChecksum -> false,
+    #badRecord -> false,
+    #badMagic -> false,
+    #badBlockSize -> false,
+    s -> s.max_stack_depth == 96 && s.total_sram_used == 608,
+  }
+}
+
+/// Checks Intel HEX + Microsoft UF2 lossless round-trip over a real linked Cortex-M image.
+local check_images() -> bool {
+  vecs = emit_cortex_m_vectors(
+    VectorTableSpec(
+      initial_msp: 0x20004000,
+      reset_addr: 0x08000040,
+      nmi_addr: 0x08000050,
+      hardfault_addr: 0x08000060,
+      systick_addr: 0x08000070,
+      irq_addrs: [],
+    ),
+  );
+  code = match encode_thumb_bytes([#movImm(rd: 0, imm8: 1), #nop, #bx(rm: 14)]) {
+    #invalidReg -> [],
+    #immOutOfRange -> [],
+    #branchOutOfRange -> [],
+    #unalignedBranch -> [],
+    #invalidOpcode -> [],
+    bs -> bs,
+  };
+  bin = emit_raw_bin(vecs, code);
+  hex_ok = match decode_ihex(emit_ihex(0x08000000, bin)) {
+    #flashExceeded -> false,
+    #sramExceeded -> false,
+    #stackExceeded -> false,
+    #cycleInCallGraph -> false,
+    #badChecksum -> false,
+    #badRecord -> false,
+    #badMagic -> false,
+    #badBlockSize -> false,
+    seg -> seg.bytes == bin,
+  };
+  uf2_ok = match decode_uf2(emit_uf2(0x10000000, bin, UF2_FAMILY[#rp2350Arm])) {
+    #flashExceeded -> false,
+    #sramExceeded -> false,
+    #stackExceeded -> false,
+    #cycleInCallGraph -> false,
+    #badChecksum -> false,
+    #badRecord -> false,
+    #badMagic -> false,
+    #badBlockSize -> false,
+    img -> img.family_id == UF2_FAMILY[#rp2350Arm] && img.bytes == bin,
+  };
+  hex_ok && uf2_ok
+}
+
+/// Program entry point returning `11111` when all 5 subsystems pass.
+main() -> int {
+  b1 = if check_thumb() { PARITY_BIT[#thumb] } else { 0 };
+  b2 = if check_rv32() { PARITY_BIT[#rv32] } else { 0 };
+  b3 = if check_avr8() { PARITY_BIT[#avr8] } else { 0 };
+  b4 = if check_budget() { PARITY_BIT[#budget] } else { 0 };
+  b5 = if check_images() { PARITY_BIT[#images] } else { 0 };
+  b1 + b2 + b3 + b4 + b5
+}

@@ -1,0 +1,369 @@
+//! ARM Cortex-M Thumb-1 (16-bit) and Thumb-2 (32-bit) algorithmic instruction encoder and lossless round-trip
+//! decoder (`PortCaps = []`, zero external SDK).
+
+/// Typed failure union for Thumb-1 / Thumb-2 encoding and decoding.
+type ThumbError = #invalidReg | #immOutOfRange | #branchOutOfRange | #unalignedBranch | #invalidOpcode;
+
+/// Core ARM Cortex-M Thumb-1 (16-bit) and Thumb-2 (32-bit) instruction set.
+type ThumbInst = #movImm(rd: int, imm8: int)
+  | #addReg(rd: int, rn: int, rm: int)
+  | #subReg(rd: int, rn: int, rm: int)
+  | #addImm(rd: int, imm8: int)
+  | #subImm(rd: int, imm8: int)
+  | #cmpImm(rn: int, imm8: int)
+  | #lslImm(rd: int, rm: int, imm5: int)
+  | #lsrImm(rd: int, rm: int, imm5: int)
+  | #asrImm(rd: int, rm: int, imm5: int)
+  | #andReg(rdn: int, rm: int)
+  | #eorReg(rdn: int, rm: int)
+  | #orrReg(rdn: int, rm: int)
+  | #ldrImm(rt: int, rn: int, word_off: int)
+  | #strImm(rt: int, rn: int, word_off: int)
+  | #push(reg_mask: int, lr: bool)
+  | #pop(reg_mask: int, pc: bool)
+  | #bUncond(byte_off: int)
+  | #bCond(cond: int, byte_off: int)
+  | #bl(byte_off: int)
+  | #bx(rm: int)
+  | #nop
+  | #wfi
+  | #cpsid
+  | #cpsie;
+
+/// Thumb-1 and Thumb-2 base opcodes, bitmasks, and range limits.
+THUMB_OP = {
+  #lslImm -> 0x0000,
+  #lsrImm -> 0x0800,
+  #asrImm -> 0x1000,
+  #addReg -> 0x1800,
+  #subReg -> 0x1A00,
+  #movImm -> 0x2000,
+  #cmpImm -> 0x2800,
+  #addImm -> 0x3000,
+  #subImm -> 0x3800,
+  #andReg -> 0x4000,
+  #eorReg -> 0x4040,
+  #orrReg -> 0x4300,
+  #bx -> 0x4700,
+  #strImm -> 0x6000,
+  #ldrImm -> 0x6800,
+  #push -> 0xB400,
+  #pop -> 0xBC00,
+  #cpsie -> 0xB662,
+  #cpsid -> 0xB672,
+  #nop -> 0xBF00,
+  #wfi -> 0xBF30,
+  #bCond -> 0xD000,
+  #bUncond -> 0xE000,
+  #blHw1 -> 0xF000,
+  #blHw2 -> 0xD000,
+};
+
+/// Bitmasks, shifts, and signed range limits for Thumb encodings.
+THUMB_LIM = {
+  #loRegMax -> 7,
+  #hiRegMax -> 15,
+  #imm5Max -> 31,
+  #imm8Max -> 255,
+  #condMax -> 13,
+  #bCondMin -> -256,
+  #bCondMax -> 254,
+  #bUncondMin -> -2048,
+  #bUncondMax -> 2046,
+  #blMin -> -16777216,
+  #blMax -> 16777214,
+  #mask3 -> 7,
+  #mask4 -> 15,
+  #mask5 -> 31,
+  #mask8 -> 255,
+  #mask10 -> 1023,
+  #mask11 -> 2047,
+  #mask16 -> 65535,
+  #wideFlag -> 0x100000000,
+};
+
+/// Sign-extends an unsigned [bits]-wide integer value [v].
+local sign_ext(v: int, bits: int) -> int {
+  if bits < 1 || bits > 30 { v } else {
+    sign_bit = shl(1, bits - 1);
+    if bitAnd(v, sign_bit) != 0 { v - shl(1, bits) } else { v }
+  }
+}
+
+/// Checks whether [r] is a valid low Thumb register (`r0..r7`).
+local is_lo_reg(r: int) -> bool = r >= 0 && r <= THUMB_LIM[#loRegMax];
+
+/// Encodes a 32-bit Thumb-2 `BL` instruction into packed `(wideFlag | (hw1 << 16) | hw2)`.
+local encode_thumb_bl_packed(byte_off: int) -> int | ThumbError {
+  if bitAnd(byte_off, 1) != 0 { #unalignedBranch } else if byte_off < THUMB_LIM[#blMin]
+    || byte_off > THUMB_LIM[#blMax] { #branchOutOfRange } else {
+    s = if byte_off < 0 { 1 } else { 0 };
+    imm24 = bitAnd(shr(byte_off, 1), 0xFFFFFF);
+    i1 = bitAnd(shr(imm24, 22), 1);
+    i2 = bitAnd(shr(imm24, 21), 1);
+    j1 = bitXor(bitXor(i1, s), 1);
+    j2 = bitXor(bitXor(i2, s), 1);
+    imm10 = bitAnd(shr(imm24, 11), THUMB_LIM[#mask10]);
+    imm11 = bitAnd(imm24, THUMB_LIM[#mask11]);
+    hw1 = bitOr(bitOr(THUMB_OP[#blHw1], shl(s, 10)), imm10);
+    hw2 = bitOr(bitOr(bitOr(THUMB_OP[#blHw2], shl(j1, 13)), shl(j2, 11)), imm11);
+    bitOr(bitOr(THUMB_LIM[#wideFlag], shl(hw1, 16)), hw2)
+  }
+}
+
+/// Decodes a 32-bit Thumb-2 `BL` instruction from halfwords [hw1] and [hw2].
+local decode_thumb_bl_pair(hw1: int, hw2: int) -> ThumbInst | ThumbError {
+  if bitAnd(hw1, 0xF800) != THUMB_OP[#blHw1] || bitAnd(hw2, 0xD000) != THUMB_OP[#blHw2] {
+    #invalidOpcode
+  } else {
+    s = bitAnd(shr(hw1, 10), 1);
+    imm10 = bitAnd(hw1, THUMB_LIM[#mask10]);
+    j1 = bitAnd(shr(hw2, 13), 1);
+    j2 = bitAnd(shr(hw2, 11), 1);
+    imm11 = bitAnd(hw2, THUMB_LIM[#mask11]);
+    i1 = bitXor(bitXor(j1, 1), s);
+    i2 = bitXor(bitXor(j2, 1), s);
+    raw25 = bitOr(bitOr(bitOr(shl(s, 24), shl(i1, 23)), bitOr(shl(i2, 22), shl(imm10, 12))), shl(imm11, 1));
+    #bl(byte_off: sign_ext(raw25, 25))
+  }
+}
+
+/// Encodes a Thumb-1/2 shift or 3-register ALU instruction into a 16-bit halfword.
+local encode_thumb_alu(inst: ThumbInst) -> int | ThumbError = match inst {
+  #lslImm(rd, rm, imm5) -> if !is_lo_reg(rd) || !is_lo_reg(rm) { #invalidReg } else if imm5 < 0
+    || imm5 > THUMB_LIM[#imm5Max] { #immOutOfRange } else {
+    bitOr(bitOr(THUMB_OP[#lslImm], shl(imm5, 6)), bitOr(shl(rm, 3), rd))
+  },
+  #lsrImm(rd, rm, imm5) -> if !is_lo_reg(rd) || !is_lo_reg(rm) { #invalidReg } else if imm5 < 0
+    || imm5 > THUMB_LIM[#imm5Max] { #immOutOfRange } else {
+    bitOr(bitOr(THUMB_OP[#lsrImm], shl(imm5, 6)), bitOr(shl(rm, 3), rd))
+  },
+  #asrImm(rd, rm, imm5) -> if !is_lo_reg(rd) || !is_lo_reg(rm) { #invalidReg } else if imm5 < 0
+    || imm5 > THUMB_LIM[#imm5Max] { #immOutOfRange } else {
+    bitOr(bitOr(THUMB_OP[#asrImm], shl(imm5, 6)), bitOr(shl(rm, 3), rd))
+  },
+  #addReg(rd, rn, rm) -> if !is_lo_reg(rd) || !is_lo_reg(rn) || !is_lo_reg(rm) { #invalidReg } else {
+    bitOr(bitOr(THUMB_OP[#addReg], shl(rm, 6)), bitOr(shl(rn, 3), rd))
+  },
+  #subReg(rd, rn, rm) -> if !is_lo_reg(rd) || !is_lo_reg(rn) || !is_lo_reg(rm) { #invalidReg } else {
+    bitOr(bitOr(THUMB_OP[#subReg], shl(rm, 6)), bitOr(shl(rn, 3), rd))
+  },
+  #andReg(rdn, rm) -> if !is_lo_reg(rdn) || !is_lo_reg(rm) { #invalidReg } else {
+    bitOr(THUMB_OP[#andReg], bitOr(shl(rm, 3), rdn))
+  },
+  #eorReg(rdn, rm) -> if !is_lo_reg(rdn) || !is_lo_reg(rm) { #invalidReg } else {
+    bitOr(THUMB_OP[#eorReg], bitOr(shl(rm, 3), rdn))
+  },
+  #orrReg(rdn, rm) -> if !is_lo_reg(rdn) || !is_lo_reg(rm) { #invalidReg } else {
+    bitOr(THUMB_OP[#orrReg], bitOr(shl(rm, 3), rdn))
+  },
+  _ -> #invalidOpcode,
+};
+
+/// Encodes a Thumb-1 immediate, memory, stack, or control-flow instruction into a packed scalar word (16-bit
+/// halfword for Thumb-1, or `wideFlag | (hw1 << 16) | hw2` for 32-bit Thumb-2 `BL`).
+encode_thumb_packed(inst: ThumbInst) -> int | ThumbError = match inst {
+  #movImm(rd, imm8) -> if !is_lo_reg(rd) { #invalidReg } else if imm8 < 0 || imm8 > THUMB_LIM[#imm8Max] {
+    #immOutOfRange
+  } else { bitOr(bitOr(THUMB_OP[#movImm], shl(rd, 8)), imm8) },
+  #cmpImm(rn, imm8) -> if !is_lo_reg(rn) { #invalidReg } else if imm8 < 0 || imm8 > THUMB_LIM[#imm8Max] {
+    #immOutOfRange
+  } else { bitOr(bitOr(THUMB_OP[#cmpImm], shl(rn, 8)), imm8) },
+  #addImm(rd, imm8) -> if !is_lo_reg(rd) { #invalidReg } else if imm8 < 0 || imm8 > THUMB_LIM[#imm8Max] {
+    #immOutOfRange
+  } else { bitOr(bitOr(THUMB_OP[#addImm], shl(rd, 8)), imm8) },
+  #subImm(rd, imm8) -> if !is_lo_reg(rd) { #invalidReg } else if imm8 < 0 || imm8 > THUMB_LIM[#imm8Max] {
+    #immOutOfRange
+  } else { bitOr(bitOr(THUMB_OP[#subImm], shl(rd, 8)), imm8) },
+  #strImm(rt, rn, off) -> if !is_lo_reg(rt) || !is_lo_reg(rn) { #invalidReg } else if off < 0
+    || off > THUMB_LIM[#imm5Max] { #immOutOfRange } else {
+    bitOr(bitOr(THUMB_OP[#strImm], shl(off, 6)), bitOr(shl(rn, 3), rt))
+  },
+  #ldrImm(rt, rn, off) -> if !is_lo_reg(rt) || !is_lo_reg(rn) { #invalidReg } else if off < 0
+    || off > THUMB_LIM[#imm5Max] { #immOutOfRange } else {
+    bitOr(bitOr(THUMB_OP[#ldrImm], shl(off, 6)), bitOr(shl(rn, 3), rt))
+  },
+  #push(mask, lr) -> if mask < 0 || mask > THUMB_LIM[#imm8Max] { #immOutOfRange } else {
+    bitOr(bitOr(THUMB_OP[#push], if lr { 256 } else { 0 }), mask)
+  },
+  #pop(mask, pc) -> if mask < 0 || mask > THUMB_LIM[#imm8Max] { #immOutOfRange } else {
+    bitOr(bitOr(THUMB_OP[#pop], if pc { 256 } else { 0 }), mask)
+  },
+  #bUncond(off) -> if bitAnd(off, 1) != 0 { #unalignedBranch } else if off < THUMB_LIM[#bUncondMin]
+    || off > THUMB_LIM[#bUncondMax] { #branchOutOfRange } else {
+    bitOr(THUMB_OP[#bUncond], bitAnd(shr(off, 1), THUMB_LIM[#mask11]))
+  },
+  #bCond(cond, off) -> if cond < 0 || cond > THUMB_LIM[#condMax] { #immOutOfRange } else if bitAnd(off, 1)
+    != 0 { #unalignedBranch } else if off < THUMB_LIM[#bCondMin] || off > THUMB_LIM[#bCondMax] {
+    #branchOutOfRange
+  } else { bitOr(bitOr(THUMB_OP[#bCond], shl(cond, 8)), bitAnd(shr(off, 1), THUMB_LIM[#mask8])) },
+  #bl(off) -> encode_thumb_bl_packed(off),
+  #bx(rm) -> if rm < 0 || rm > THUMB_LIM[#hiRegMax] { #invalidReg } else { bitOr(THUMB_OP[#bx], shl(rm, 3)) },
+  #nop -> THUMB_OP[#nop],
+  #wfi -> THUMB_OP[#wfi],
+  #cpsid -> THUMB_OP[#cpsid],
+  #cpsie -> THUMB_OP[#cpsie],
+  other -> encode_thumb_alu(other),
+};
+
+/// Decodes a 16-bit Thumb-1 halfword into its canonical `ThumbInst`.
+local decode_thumb16(hw: int) -> ThumbInst | ThumbError {
+  if hw == THUMB_OP[#nop] { #nop } else if hw == THUMB_OP[#wfi] { #wfi } else if hw == THUMB_OP[#cpsid] {
+    #cpsid
+  } else if hw == THUMB_OP[#cpsie] { #cpsie } else {
+    top5 = shr(hw, 11);
+    rd3 = bitAnd(hw, THUMB_LIM[#mask3]);
+    rn3 = bitAnd(shr(hw, 3), THUMB_LIM[#mask3]);
+    imm5 = bitAnd(shr(hw, 6), THUMB_LIM[#mask5]);
+    imm8 = bitAnd(hw, THUMB_LIM[#mask8]);
+    r8 = bitAnd(shr(hw, 8), THUMB_LIM[#mask3]);
+    match top5 {
+      0 -> #lslImm(rd: rd3, rm: rn3, imm5:),
+      1 -> #lsrImm(rd: rd3, rm: rn3, imm5:),
+      2 -> #asrImm(rd: rd3, rm: rn3, imm5:),
+      3 -> if bitAnd(hw, 0xFE00) == THUMB_OP[#addReg] {
+        #addReg(rd: rd3, rn: rn3, rm: bitAnd(shr(hw, 6), THUMB_LIM[#mask3]))
+      } else if bitAnd(hw, 0xFE00) == THUMB_OP[#subReg] {
+        #subReg(rd: rd3, rn: rn3, rm: bitAnd(shr(hw, 6), THUMB_LIM[#mask3]))
+      } else { #invalidOpcode },
+      4 -> #movImm(rd: r8, imm8:),
+      5 -> #cmpImm(rn: r8, imm8:),
+      6 -> #addImm(rd: r8, imm8:),
+      7 -> #subImm(rd: r8, imm8:),
+      8 -> if bitAnd(hw, 0xFFC0) == THUMB_OP[#andReg] { #andReg(rdn: rd3, rm: rn3) } else if bitAnd(
+        hw,
+        0xFFC0,
+      )
+        == THUMB_OP[#eorReg] { #eorReg(rdn: rd3, rm: rn3) } else if bitAnd(hw, 0xFFC0) == THUMB_OP[#orrReg] {
+        #orrReg(rdn: rd3, rm: rn3)
+      } else if bitAnd(hw, 0xFF87) == THUMB_OP[#bx] { #bx(rm: bitAnd(shr(hw, 3), THUMB_LIM[#mask4])) } else {
+        #invalidOpcode
+      },
+      12 -> #strImm(rt: rd3, rn: rn3, word_off: imm5),
+      13 -> #ldrImm(rt: rd3, rn: rn3, word_off: imm5),
+      22 -> if bitAnd(hw, 0xFE00) == THUMB_OP[#push] {
+        #push(reg_mask: imm8, lr: bitAnd(hw, 256) != 0)
+      } else { #invalidOpcode },
+      23 -> if bitAnd(hw, 0xFE00) == THUMB_OP[#pop] { #pop(reg_mask: imm8, pc: bitAnd(hw, 256) != 0) } else {
+        #invalidOpcode
+      },
+      26 -> {
+        cond = bitAnd(shr(hw, 8), THUMB_LIM[#mask4]);
+        #bCond(cond:, byte_off: sign_ext(imm8, 8) * 2)
+      },
+      27 -> {
+        cond = bitAnd(shr(hw, 8), THUMB_LIM[#mask4]);
+        if cond > THUMB_LIM[#condMax] { #invalidOpcode } else {
+          #bCond(cond:, byte_off: sign_ext(imm8, 8) * 2)
+        }
+      },
+      28 -> #bUncond(byte_off: sign_ext(bitAnd(hw, THUMB_LIM[#mask11]), 11) * 2),
+      _ -> #invalidOpcode,
+    }
+  }
+}
+
+/// Decodes a packed scalar Thumb encoding produced by `encode_thumb_packed`.
+decode_thumb_packed(packed: int) -> ThumbInst | ThumbError {
+  if bitAnd(packed, THUMB_LIM[#wideFlag]) != 0 {
+    hw1 = bitAnd(shr(packed, 16), THUMB_LIM[#mask16]);
+    hw2 = bitAnd(packed, THUMB_LIM[#mask16]);
+    decode_thumb_bl_pair(hw1, hw2)
+  } else { decode_thumb16(bitAnd(packed, THUMB_LIM[#mask16])) }
+}
+
+/// Encodes [inst] into a slice of 16-bit Thumb halfwords (`[hw1]` for Thumb-1, `[hw1, hw2]` for 32-bit
+/// Thumb-2 `BL`).
+encode_thumb(inst: ThumbInst) -> [int] | ThumbError = match encode_thumb_packed(inst) {
+  #invalidReg -> #invalidReg,
+  #immOutOfRange -> #immOutOfRange,
+  #branchOutOfRange -> #branchOutOfRange,
+  #unalignedBranch -> #unalignedBranch,
+  #invalidOpcode -> #invalidOpcode,
+  p -> if bitAnd(p, THUMB_LIM[#wideFlag]) != 0 {
+    [bitAnd(shr(p, 16), THUMB_LIM[#mask16]), bitAnd(p, THUMB_LIM[#mask16])]
+  } else { [bitAnd(p, THUMB_LIM[#mask16])] },
+};
+
+/// Decodes a 1-halfword Thumb-1 or 2-halfword Thumb-2 slice back into its exact `ThumbInst`.
+decode_thumb(words: [int]) -> ThumbInst | ThumbError {
+  if words.len == 1 {
+    hw1 = words[0] else #outOfBounds -> 0;
+    decode_thumb16(hw1)
+  } else if words.len == 2 {
+    hw1 = words[0] else #outOfBounds -> 0;
+    hw2 = words[1] else #outOfBounds -> 0;
+    decode_thumb_bl_pair(hw1, hw2)
+  } else { #invalidOpcode }
+}
+
+/// Encodes a stream of Thumb-1/2 instructions into little-endian machine-code bytes (`0..255`).
+encode_thumb_bytes(insts: [ThumbInst]) -> [int] | ThumbError {
+  res = loop i {
+    initial .out: [int] = [];
+    initial .err = 0;
+    while i < insts.len && err == 0;
+    ins = insts[i] else #outOfBounds -> #nop;
+    match encode_thumb_packed(ins) {
+      #invalidReg -> {
+        err' = 1;
+      },
+      #immOutOfRange -> {
+        err' = 2;
+      },
+      #branchOutOfRange -> {
+        err' = 3;
+      },
+      #unalignedBranch -> {
+        err' = 4;
+      },
+      #invalidOpcode -> {
+        err' = 5;
+      },
+      p -> if bitAnd(p, THUMB_LIM[#wideFlag]) != 0 {
+        hw1 = bitAnd(shr(p, 16), THUMB_LIM[#mask16]);
+        hw2 = bitAnd(p, THUMB_LIM[#mask16]);
+        b0 = bitAnd(hw1, 255);
+        b1 = bitAnd(shr(hw1, 8), 255);
+        b2 = bitAnd(hw2, 255);
+        b3 = bitAnd(shr(hw2, 8), 255);
+        out' = out.push(b0).push(b1).push(b2).push(b3);
+      } else {
+        b0 = bitAnd(p, 255);
+        b1 = bitAnd(shr(p, 8), 255);
+        out' = out.push(b0).push(b1);
+      },
+    };
+  };
+  match res.err {
+    1 -> #invalidReg,
+    2 -> #immOutOfRange,
+    3 -> #branchOutOfRange,
+    4 -> #unalignedBranch,
+    5 -> #invalidOpcode,
+    _ -> res.out,
+  }
+}
+
+/// Scalar opcode and mask constants for zero-allocation Thumb-1 `ADD Rd, #imm8` round-trips.
+THUMB_SCALAR_ADD_IMM_OP = 0x3000;
+
+/// Scalar mask for 3-bit low register field.
+THUMB_SCALAR_REG3_MASK = 7;
+
+/// Scalar mask for 8-bit immediate field.
+THUMB_SCALAR_IMM8_MASK = 255;
+
+/// Zero-allocation scalar encoder for Thumb-1 `ADD Rd, #imm8` (`rd in 0..7, imm8 in 0..255`).
+encode_thumb_add_imm_scalar(rd: int, imm8: int) -> int {
+  if rd < 0 || rd > THUMB_SCALAR_REG3_MASK || imm8 < 0 || imm8 > THUMB_SCALAR_IMM8_MASK { -1 } else {
+    bitOr(bitOr(THUMB_SCALAR_ADD_IMM_OP, shl(rd, 8)), imm8)
+  }
+}
+
+/// Zero-allocation scalar decoder returning `rd + imm8` from a Thumb-1 `ADD Rd, #imm8` halfword.
+decode_thumb_add_imm_sum(hw: int) -> int {
+  rd = bitAnd(shr(hw, 8), THUMB_SCALAR_REG3_MASK);
+  imm8 = bitAnd(hw, THUMB_SCALAR_IMM8_MASK);
+  rd + imm8
+}

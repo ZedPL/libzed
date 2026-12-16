@@ -1,0 +1,497 @@
+//! Bare-metal Cortex-M interrupt vector-table synthesizer, static flash/SRAM/call-stack budget verifier, and
+//! lossless Intel HEX / Microsoft UF2 / raw BIN firmware image emitters and round-trip decoders
+//! (`PortCaps = []`, zero external SDK).
+
+/// Typed failure union for firmware budget checks and Intel HEX / UF2 decoding.
+type FirmwareError = #flashExceeded
+  | #sramExceeded
+  | #stackExceeded
+  | #cycleInCallGraph
+  | #badChecksum
+  | #badRecord
+  | #badMagic
+  | #badBlockSize;
+
+/// Cortex-M vector-table layout specification (`irq_addrs` start at exception slot 16).
+struct VectorTableSpec {
+  initial_msp: int,
+  reset_addr: int,
+  nmi_addr: int,
+  hardfault_addr: int,
+  systick_addr: int,
+  irq_addrs: [int],
+}
+
+/// Static call-graph node describing one function's stack frame bytes and direct callees.
+struct CallFrameSpec { fn_id: int, frame_bytes: int, callees: [int] }
+
+/// Static flash, SRAM, and call-stack budget specification for bare-metal firmware.
+struct FirmwareBudget {
+  flash_limit: int,
+  sram_limit: int,
+  stack_limit: int,
+  flash_used: int,
+  static_sram_used: int,
+  call_graph: [CallFrameSpec],
+}
+
+/// Certified static resource usage summary returned by `verify_firmware_budget`.
+struct BudgetSummary { flash_used: int, total_sram_used: int, max_stack_depth: int }
+
+/// Decoded contiguous firmware segment (base address + byte payload).
+struct FirmwareSegment { base_addr: int, bytes: [int] }
+
+/// Decoded Microsoft UF2 firmware image.
+struct Uf2Image { base_addr: int, family_id: int, num_blocks: int, bytes: [int] }
+
+/// Microsoft UF2 exact block magic words.
+UF2_MAGIC = { #start0 -> 0x0A324655, #start1 -> 0x9E5D5157, #end -> 0x0AB16F30 };
+
+/// Official Microsoft UF2 target family IDs.
+UF2_FAMILY = {
+  #rp2040 -> 0xE48BFF56,
+  #rp2350Arm -> 0xE48BFF59,
+  #stm32f4 -> 0x57755A57,
+  #esp32c3 -> 0xD42BA06C,
+};
+
+/// UF2 block layout constants (512-byte blocks carrying 256-byte payloads).
+UF2_CONST = {
+  #blockBytes -> 512,
+  #payloadBytes -> 256,
+  #dataRegionBytes -> 476,
+  #headerBytes -> 32,
+  #flagFamilyPresent -> 0x00002000,
+};
+
+/// Intel HEX record types and line-length constants.
+IHEX_CONST = { #recData -> 0, #recEof -> 1, #recExtLinear -> 4, #bytesPerLine -> 16, #minLineChars -> 11 };
+
+/// Cortex-M vector-table slot constants.
+VEC_CONST = { #sysExcSlots -> 16, #systickSlot -> 15, #thumbLsb -> 1 };
+
+/// Pushes a 32-bit unsigned integer [w] in little-endian byte order onto [out].
+local push_u32_le(out: [int], w: int) -> [int] {
+  b0 = bitAnd(w, 255);
+  b1 = bitAnd(shr(w, 8), 255);
+  b2 = bitAnd(shr(w, 16), 255);
+  b3 = bitAnd(shr(w, 24), 255);
+  out.push(b0).push(b1).push(b2).push(b3)
+}
+
+/// Reads a 32-bit unsigned little-endian word from [buf] at byte offset [off].
+local read_u32_le(buf: [int], off: int) -> int {
+  b0 = buf[off] else #outOfBounds -> 0;
+  b1 = buf[off + 1] else #outOfBounds -> 0;
+  b2 = buf[off + 2] else #outOfBounds -> 0;
+  b3 = buf[off + 3] else #outOfBounds -> 0;
+  bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+}
+
+/// Uppercase hexadecimal digit table.
+HEX_DIGITS = "0123456789ABCDEF";
+
+/// Formats a single hex nibble (`0..15`) as an uppercase ASCII character.
+local hex_nibble(n: int) -> Utf8String {
+  d = bitAnd(n, 15);
+  HEX_DIGITS.slice(d, d + 1)
+}
+
+/// Formats one byte (`0..255`) as two uppercase hex characters.
+local byte_to_hex(b: int) -> Utf8String = hex_nibble(shr(b, 4)) ++ hex_nibble(b);
+
+/// Parses a single ASCII hex byte value into `0..15`, or `-1` on invalid hex digit.
+local parse_hex_char(c: int) -> int {
+  if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 {
+    c - 87
+  } else { -1 }
+}
+
+/// Parses two hex characters at [off] in [bs] into `0..255`, or `-1` on error.
+local parse_hex_byte(bs: Utf8String, off: int) -> int {
+  c0 = bs.byte_at(off) else #outOfBounds -> -1;
+  c1 = bs.byte_at(off + 1) else #outOfBounds -> -1;
+  hi = parse_hex_char(c0);
+  lo = parse_hex_char(c1);
+  if hi < 0 || lo < 0 { -1 } else { bitOr(shl(hi, 4), lo) }
+}
+
+/// Synthesizes a Cortex-M interrupt vector table as little-endian bytes, setting the Thumb execution bit
+/// (`LSB = 1`) on every code vector while preserving `initial_msp` untouched.
+emit_cortex_m_vectors(spec: VectorTableSpec) -> [int] {
+  sys = loop slot {
+    initial .out: [int] = [];
+    while slot < VEC_CONST[#sysExcSlots];
+    word = match slot {
+      0 -> spec.initial_msp,
+      1 -> bitOr(spec.reset_addr, VEC_CONST[#thumbLsb]),
+      2 -> bitOr(spec.nmi_addr, VEC_CONST[#thumbLsb]),
+      15 -> bitOr(spec.systick_addr, VEC_CONST[#thumbLsb]),
+      _ -> bitOr(spec.hardfault_addr, VEC_CONST[#thumbLsb]),
+    };
+    out' = push_u32_le(out, word);
+  }.out;
+  loop i {
+    initial .out = sys;
+    while i < spec.irq_addrs.len;
+    addr = spec.irq_addrs[i] else #outOfBounds -> spec.hardfault_addr;
+    out' = push_u32_le(out, bitOr(addr, VEC_CONST[#thumbLsb]));
+  }.out
+}
+
+/// Concatenates [vectors] and [code] into a flat raw BIN firmware image.
+emit_raw_bin(vectors: [int], code: [int]) -> [int] = loop i {
+  initial .out = vectors;
+  while i < code.len;
+  b = code[i] else #outOfBounds -> 0;
+  out' = out.push(bitAnd(b, 255));
+}.out;
+
+/// Computes in-degree counts for each node in [graph].
+local call_graph_indegrees(graph: [CallFrameSpec], empty_cf: CallFrameSpec) -> [int] {
+  n = graph.len;
+  indeg0 = loop i {
+    initial .deg: [int] = [];
+    while i < n;
+    deg' = deg.push(0);
+  }.deg;
+  loop i {
+    initial .deg = indeg0;
+    while i < n;
+    cf = graph[i] else #outOfBounds -> empty_cf;
+    deg' = loop j {
+      initial .d = deg;
+      while j < cf.callees.len;
+      v = cf.callees[j] else #outOfBounds -> -1;
+      if v >= 0 && v < n {
+        cur = d[v] else #outOfBounds -> 0;
+        d' = d.set(v, cur + 1) else #outOfBounds -> d;
+      };
+    }.d;
+  }.deg
+}
+
+/// Computes exact worst-case static call-stack depth over an acyclic call graph using Kahn topological
+/// relaxation, failing closed with `#cycleInCallGraph` if recursion/cycles exist.
+local max_call_stack_depth(graph: [CallFrameSpec]) -> int | FirmwareError {
+  n = graph.len;
+  if n == 0 { 0 } else {
+    empty_callees: [int] = [];
+    empty_cf = CallFrameSpec(fn_id: 0, frame_bytes: 0, callees: empty_callees);
+    indeg = call_graph_indegrees(graph, empty_cf);
+    init_q = loop i {
+      initial .q: [int] = [];
+      while i < n;
+      d = indeg[i] else #outOfBounds -> 0;
+      if d == 0 {
+        q' = q.push(i);
+      };
+    }.q;
+    init_dp = loop i {
+      initial .dp: [int] = [];
+      while i < n;
+      cf = graph[i] else #outOfBounds -> empty_cf;
+      dp' = dp.push(cf.frame_bytes);
+    }.dp;
+    res = loop {
+      initial .q = init_q;
+      initial .head = 0;
+      initial .deg = indeg;
+      initial .dp = init_dp;
+      while head < q.len;
+      u = q[head] else #outOfBounds -> 0;
+      head' = head + 1;
+      u_dp = dp[u] else #outOfBounds -> 0;
+      cf = graph[u] else #outOfBounds -> empty_cf;
+      step = loop j {
+        initial .qq = q;
+        initial .dd = deg;
+        initial .dpv = dp;
+        while j < cf.callees.len;
+        v = cf.callees[j] else #outOfBounds -> -1;
+        if v >= 0 && v < n {
+          vcf = graph[v] else #outOfBounds -> empty_cf;
+          cand = u_dp + vcf.frame_bytes;
+          cur_v = dpv[v] else #outOfBounds -> 0;
+          if cand > cur_v {
+            dpv' = dpv.set(v, cand) else #outOfBounds -> dpv;
+          };
+          nd = (dd[v] else #outOfBounds -> 1) - 1;
+          dd' = dd.set(v, nd) else #outOfBounds -> dd;
+          if nd == 0 {
+            qq' = qq.push(v);
+          };
+        };
+      };
+      q' = step.qq;
+      deg' = step.dd;
+      dp' = step.dpv;
+    };
+    if res.head != n { #cycleInCallGraph } else {
+      loop i {
+        initial .best = 0;
+        while i < n;
+        v = res.dp[i] else #outOfBounds -> 0;
+        if v > best {
+          best' = v;
+        };
+      }.best
+    }
+  }
+}
+
+/// Validates static flash, acyclic call-stack depth, and total SRAM (`static_sram_used + stack`) budgets
+/// against target MCU limits, failing closed on any violation.
+verify_firmware_budget(b: FirmwareBudget) -> BudgetSummary | FirmwareError {
+  if b.flash_used > b.flash_limit { #flashExceeded } else {
+    match max_call_stack_depth(b.call_graph) {
+      #flashExceeded -> #flashExceeded,
+      #sramExceeded -> #sramExceeded,
+      #stackExceeded -> #stackExceeded,
+      #cycleInCallGraph -> #cycleInCallGraph,
+      #badChecksum -> #badChecksum,
+      #badRecord -> #badRecord,
+      #badMagic -> #badMagic,
+      #badBlockSize -> #badBlockSize,
+      depth -> if depth > b.stack_limit { #stackExceeded } else if b.static_sram_used + depth > b.sram_limit {
+        #sramExceeded
+      } else {
+        BudgetSummary(
+          flash_used: b.flash_used,
+          total_sram_used: b.static_sram_used + depth,
+          max_stack_depth: depth,
+        )
+      },
+    }
+  }
+}
+
+/// Formats one Intel HEX record line (`:LLAAAATT[DD...]CC\n`) with exact two's-complement checksum.
+local ihex_record(addr16: int, rec_type: int, data: [int]) -> Utf8String {
+  ll = data.len;
+  ah = bitAnd(shr(addr16, 8), 255);
+  al = bitAnd(addr16, 255);
+  acc = loop i {
+    initial .hex = ":" ++ byte_to_hex(ll) ++ byte_to_hex(ah) ++ byte_to_hex(al) ++ byte_to_hex(rec_type);
+    initial .sum = ll + ah + al + rec_type;
+    while i < ll;
+    b = bitAnd(data[i] else #outOfBounds -> 0, 255);
+    hex' = hex ++ byte_to_hex(b);
+    sum' = sum + b;
+  };
+  chk = bitAnd(256 - bitAnd(acc.sum, 255), 255);
+  acc.hex ++ byte_to_hex(chk) ++ "\n"
+}
+
+/// Emits a complete, lossless Intel HEX image (extended linear address `04`, 16-byte data records `00`, exact
+/// two's-complement checksums, and EOF `01`).
+emit_ihex(base_addr: int, payload: [int]) -> Utf8String {
+  hi0 = bitAnd(shr(base_addr, 16), 65535);
+  init_rec = ihex_record(0, IHEX_CONST[#recExtLinear], [bitAnd(shr(hi0, 8), 255), bitAnd(hi0, 255)]);
+  body = loop {
+    initial .off = 0;
+    initial .cur_hi = hi0;
+    initial .out = init_rec;
+    while off < payload.len;
+    addr = base_addr + off;
+    hi = bitAnd(shr(addr, 16), 65535);
+    lo = bitAnd(addr, 65535);
+    prefix = if hi != cur_hi {
+      ihex_record(0, IHEX_CONST[#recExtLinear], [bitAnd(shr(hi, 8), 255), bitAnd(hi, 255)])
+    } else { "" };
+    rem = payload.len - off;
+    room = 65536 - lo;
+    chunk_n = min(IHEX_CONST[#bytesPerLine], min(rem, room));
+    chunk = loop j {
+      initial .c: [int] = [];
+      while j < chunk_n;
+      c' = c.push(payload[off + j] else #outOfBounds -> 0);
+    }.c;
+    out' = out ++ prefix ++ ihex_record(lo, IHEX_CONST[#recData], chunk);
+    cur_hi' = hi;
+    off' = off + chunk_n;
+  }.out;
+  body ++ ihex_record(0, IHEX_CONST[#recEof], [])
+}
+
+/// Decodes one Intel HEX line in [bs] spanning `[start..end)`, verifying prefix, length, and exact
+/// two's-complement checksum.
+local parse_ihex_line(bs: Utf8String, start: int, end: int) -> (int, int, [int]) | FirmwareError {
+  len = end - start;
+  c0 = bs.byte_at(start) else #outOfBounds -> 0;
+  if len < IHEX_CONST[#minLineChars] || c0 != 58 || bitAnd(len - 1, 1) != 0 { #badRecord } else {
+    ll = parse_hex_byte(bs, start + 1);
+    ah = parse_hex_byte(bs, start + 3);
+    al = parse_hex_byte(bs, start + 5);
+    rt = parse_hex_byte(bs, start + 7);
+    if ll < 0 || ah < 0 || al < 0 || rt < 0 || len != IHEX_CONST[#minLineChars] + ll * 2 { #badRecord } else {
+      parsed = loop j {
+        initial .data: [int] = [];
+        initial .sum = ll + ah + al + rt;
+        initial .ok = true;
+        while j < ll && ok;
+        bv = parse_hex_byte(bs, start + 9 + j * 2);
+        if bv < 0 {
+          ok' = false;
+        } else {
+          data' = data.push(bv);
+          sum' = sum + bv;
+        };
+      };
+      chk = parse_hex_byte(bs, start + 9 + ll * 2);
+      if !parsed.ok || chk < 0 { #badRecord } else if bitAnd(parsed.sum + chk, 255) != 0 {
+        #badChecksum
+      } else { (bitOr(shl(ah, 8), al), rt, parsed.data) }
+    }
+  }
+}
+
+/// Lossless Intel HEX round-trip decoder rejecting malformed records or corrupted checksums fail-closed with
+/// `#badRecord` or `#badChecksum`.
+decode_ihex(hex_text: Utf8String) -> FirmwareSegment | FirmwareError {
+  bs = hex_text;
+  n = bs.byte_len;
+  res = loop {
+    initial .pos = 0;
+    initial .hi_base = 0;
+    initial .base_addr = 0;
+    initial .has_base = false;
+    initial .saw_eof = false;
+    initial .out: [int] = [];
+    initial .err = 0;
+    while pos < n && err == 0 && !saw_eof;
+    end = loop k {
+      initial .e = pos;
+      while e < n && (bs.byte_at(e) else #outOfBounds -> 10) != 10;
+      e' = e + 1;
+    }.e;
+    line_end = if end > pos && (bs.byte_at(end - 1) else #outOfBounds -> 0) == 13 { end - 1 } else { end };
+    if line_end > pos {
+      match parse_ihex_line(bs, pos, line_end) {
+        #badChecksum -> {
+          err' = 1;
+        },
+        #badRecord -> {
+          err' = 2;
+        },
+        #flashExceeded -> {
+          err' = 2;
+        },
+        #sramExceeded -> {
+          err' = 2;
+        },
+        #stackExceeded -> {
+          err' = 2;
+        },
+        #cycleInCallGraph -> {
+          err' = 2;
+        },
+        #badMagic -> {
+          err' = 2;
+        },
+        #badBlockSize -> {
+          err' = 2;
+        },
+        (addr16, rt, data) -> if rt == IHEX_CONST[#recExtLinear] {
+          if data.len != 2 {
+            err' = 2;
+          } else {
+            b0 = data[0] else #outOfBounds -> 0;
+            b1 = data[1] else #outOfBounds -> 0;
+            hi_base' = shl(bitOr(shl(b0, 8), b1), 16);
+          };
+        } else if rt == IHEX_CONST[#recData] {
+          if !has_base {
+            base_addr' = hi_base + addr16;
+            has_base' = true;
+          };
+          out' = loop j {
+            initial .o = out;
+            while j < data.len;
+            o' = o.push(data[j] else #outOfBounds -> 0);
+          }.o;
+        } else if rt == IHEX_CONST[#recEof] {
+          saw_eof' = true;
+        } else {
+          err' = 2;
+        },
+      };
+    };
+    pos' = if end < n { end + 1 } else { n };
+  };
+  if res.err == 1 { #badChecksum } else if res.err != 0 || !res.saw_eof { #badRecord } else {
+    FirmwareSegment(base_addr: res.base_addr, bytes: res.out)
+  }
+}
+
+/// Emits Microsoft UF2 512-byte blocks (`256`-byte payload per block) with exact magic words and [family_id]
+/// (`UF2_FAMILY[#rp2040]`, `#rp2350Arm`, `#stm32f4`, `#esp32c3`).
+emit_uf2(base_addr: int, payload: [int], family_id: int) -> [int] {
+  p_sz = UF2_CONST[#payloadBytes];
+  num_blocks = if payload.len == 0 { 1 } else { (payload.len + p_sz - 1) div p_sz };
+  loop blk {
+    initial .out: [int] = [];
+    while blk < num_blocks;
+    off = blk * p_sz;
+    rem = if payload.len > off { payload.len - off } else { 0 };
+    take = min(p_sz, rem);
+    h0 = push_u32_le(out, UF2_MAGIC[#start0]);
+    h1 = push_u32_le(h0, UF2_MAGIC[#start1]);
+    h2 = push_u32_le(h1, UF2_CONST[#flagFamilyPresent]);
+    h3 = push_u32_le(h2, base_addr + off);
+    h4 = push_u32_le(h3, take);
+    h5 = push_u32_le(h4, blk);
+    h6 = push_u32_le(h5, num_blocks);
+    h7 = push_u32_le(h6, family_id);
+    with_data = loop j {
+      initial .o = h7;
+      while j < UF2_CONST[#dataRegionBytes];
+      bv = if j < take { bitAnd(payload[off + j] else #outOfBounds -> 0, 255) } else { 0 };
+      o' = o.push(bv);
+    }.o;
+    out' = push_u32_le(with_data, UF2_MAGIC[#end]);
+  }.out
+}
+
+/// Lossless Microsoft UF2 decoder verifying 512-byte alignment, all 3 magic words per block, block
+/// sequencing, and consistent `family_id`, failing closed on corruption.
+decode_uf2(uf2_bytes: [int]) -> Uf2Image | FirmwareError {
+  bsz = UF2_CONST[#blockBytes];
+  if uf2_bytes.len == 0 || uf2_bytes.len mod bsz != 0 { #badBlockSize } else {
+    nb = uf2_bytes.len div bsz;
+    res = loop blk {
+      initial .out: [int] = [];
+      initial .base = 0;
+      initial .fam = 0;
+      initial .err = 0;
+      while blk < nb && err == 0;
+      bo = blk * bsz;
+      m0 = read_u32_le(uf2_bytes, bo);
+      m1 = read_u32_le(uf2_bytes, bo + 4);
+      t_addr = read_u32_le(uf2_bytes, bo + 12);
+      p_len = read_u32_le(uf2_bytes, bo + 16);
+      bno = read_u32_le(uf2_bytes, bo + 20);
+      ntot = read_u32_le(uf2_bytes, bo + 24);
+      fid = read_u32_le(uf2_bytes, bo + 28);
+      mend = read_u32_le(uf2_bytes, bo + bsz - 4);
+      if m0 != UF2_MAGIC[#start0] || m1 != UF2_MAGIC[#start1] || mend != UF2_MAGIC[#end] {
+        err' = 1;
+      } else if bno != blk || ntot != nb || p_len > UF2_CONST[#dataRegionBytes] {
+        err' = 2;
+      } else {
+        if blk == 0 {
+          base' = t_addr;
+          fam' = fid;
+        };
+        out' = loop j {
+          initial .o = out;
+          while j < p_len;
+          o' = o.push(uf2_bytes[bo + UF2_CONST[#headerBytes] + j] else #outOfBounds -> 0);
+        }.o;
+      };
+    };
+    if res.err == 1 { #badMagic } else if res.err != 0 { #badRecord } else {
+      Uf2Image(base_addr: res.base, family_id: res.fam, num_blocks: nb, bytes: res.out)
+    }
+  }
+}

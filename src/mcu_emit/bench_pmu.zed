@@ -1,0 +1,143 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmark suite for `libzed.mcu_emit` (`PortCaps = []`).
+//!
+//! Proves under live Linux `PERF_COUNT_HW_INSTRUCTIONS`
+//! (`ZED_BENCH_REQUIRE_PMU=1 zedc bench --dot-assign --require-pmu src/mcu_emit/bench_pmu.zed`):
+//! 1. `bench_alloc_isa_stream`: `O(n)` Thumb-1/2 + RV32IMAC + AVR8 encode+decode stream (`<= 9.0x`).
+//! 2. `bench_alloc_ihex_emit`: `O(n)` Intel HEX firmware emission (`<= 9.0x`).
+//! 3. `bench_alloc_uf2_emit`: `O(n)` Microsoft UF2 512-byte block emission (`<= 9.0x`).
+//! 4. `bench_o1_single_inst_roundtrip`: `O(1)` zero-alloc single instruction encode/decode (`<= 1.5x`,
+//!    `0 -> 0 B`).
+//! 5. `test_pmu_scaling_negative_controls`: verifies `bench_eval_scaling` fails closed on violations.
+
+import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
+
+import src.mcu_emit.thumb.{decode_thumb_add_imm_sum, encode_thumb_add_imm_scalar, encode_thumb_packed};
+
+import src.mcu_emit.rv32.{decode_rv32_addi_sum, encode_rv32, encode_rv32_addi_scalar};
+
+import src.mcu_emit.avr8.{decode_avr8_ldi_sum, encode_avr8, encode_avr8_ldi_scalar};
+
+import src.mcu_emit.firmware_image.{UF2_FAMILY, emit_ihex, emit_uf2};
+
+/// Benchmark sizing and payload stride constants.
+PMU_CFG = { #minN -> 64, #ihexChunk -> 16, #uf2Payload -> 256 };
+
+/// Fixed iteration count for zero-allocation `O(1)` scalar encode/decode benchmark.
+O1_SCALAR_ITERS = 32;
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): encodes `n` Thumb-1, RV32IM, and AVR8 instructions while materializing
+/// the encoded word stream.
+bench_alloc_isa_stream(n: int) -> int {
+  cnt = max(PMU_CFG[#minN], n);
+  outs = loop i {
+    initial .arr: [int] = [];
+    while i < cnt;
+    imm = bitAnd(i, 63);
+    tw = match encode_thumb_packed(#movImm(rd: bitAnd(i, 7), imm8: imm)) {
+      #invalidReg -> 0,
+      #immOutOfRange -> 0,
+      #branchOutOfRange -> 0,
+      #unalignedBranch -> 0,
+      #invalidOpcode -> 0,
+      v -> v,
+    };
+    rw = match encode_rv32(#addi(rd: 10, rs1: 11, imm12: imm)) {
+      #invalidReg -> 0,
+      #immOutOfRange -> 0,
+      #branchOutOfRange -> 0,
+      #unalignedBranch -> 0,
+      #invalidOpcode -> 0,
+      v -> v,
+    };
+    aw = match encode_avr8(#ldi(rd: 16 + bitAnd(i, 15), imm8: imm)) {
+      #invalidReg -> 0,
+      #invalidIoPort -> 0,
+      #invalidBit -> 0,
+      #immOutOfRange -> 0,
+      #branchOutOfRange -> 0,
+      #invalidOpcode -> 0,
+      v -> v,
+    };
+    arr' = arr.push(tw + rw + aw);
+  }.arr;
+  outs.len
+}
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): emits Intel HEX records for `n * 16` firmware bytes.
+bench_alloc_ihex_emit(n: int) -> int {
+  cnt = max(PMU_CFG[#minN], n);
+  total_bytes = cnt * PMU_CFG[#ihexChunk];
+  payload = loop i {
+    initial .bs: [int] = [];
+    while i < total_bytes;
+    bs' = bs.push(bitAnd(i * 13 + 7, 255));
+  }.bs;
+  emit_ihex(0x08000000, payload).len
+}
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): emits `n` 512-byte Microsoft UF2 blocks (`n * 256` payload).
+bench_alloc_uf2_emit(n: int) -> int {
+  cnt = max(PMU_CFG[#minN], n);
+  total_bytes = cnt * PMU_CFG[#uf2Payload];
+  payload = loop i {
+    initial .bs: [int] = [];
+    while i < total_bytes;
+    bs' = bs.push(bitAnd(i * 7 + 3, 255));
+  }.bs;
+  emit_uf2(0x10000000, payload, UF2_FAMILY[#rp2040]).len
+}
+
+/// `O(1)` `ExpectZero` (`<= 1.5x`, `0 -> 0 B`): zero-allocation scalar encode + decode round-trip across
+/// Thumb-1, RV32IM, and AVR8 independent of `n`.
+bench_o1_single_inst_roundtrip(n: int) -> int {
+  base = bitAnd(n, 15);
+  loop k {
+    initial .acc = 0;
+    while k < O1_SCALAR_ITERS;
+    imm = bitAnd(base + k, 63);
+    t = decode_thumb_add_imm_sum(encode_thumb_add_imm_scalar(2, imm));
+    r = decode_rv32_addi_sum(encode_rv32_addi_scalar(10, 11, imm));
+    a = decode_avr8_ldi_sum(encode_avr8_ldi_scalar(16, imm));
+    acc' = acc + t + r + a;
+  }.acc
+}
+
+/// Negative controls proving `bench_eval_scaling` fails closed on quadratic blowup, `O(1)` slowdown,
+/// unexpected `ExpectZero` heap allocation, and heap leak.
+test_pmu_scaling_negative_controls() -> bool {
+  quad_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(
+        small_work: 10000,
+        large_work: 640000,
+        small_bytes: 1024,
+        large_bytes: 8192,
+        live_after: 0,
+      ),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  o1_slow_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 1800, small_bytes: 0, large_bytes: 0, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  o1_alloc_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 64, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  leak_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 8000, small_bytes: 512, large_bytes: 4096, live_after: 128),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  quad_fail && o1_slow_fail && o1_alloc_fail && leak_fail
+}
