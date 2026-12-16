@@ -1,0 +1,165 @@
+//! Compiler-native AD objective derivatives `(g_i, h_i)` for `libzed.ml_unified.xgboost` (`PortCaps = []`,
+//! zero hand-coded backprop boilerplate).
+//!
+//! Uses Zed's built-in `grad(...)` and `hvp(...)` directly on smooth scalar loss functions (`#mse`,
+//! `#binaryLogistic`, `#huber`, `#poisson`) plus multiclass softmax cross-entropy.
+
+import src.ml_unified.common.{EPS_TINY, SIGMOID_CLAMP, clamp_f, get_f, get_i, get_row};
+
+/// Smooth Pseudo-Huber transition scale parameter `delta`.
+HUBER_DELTA = 1.0;
+
+/// Safe exponent clamp for Poisson log-link objective `exp(pred) - y * pred`.
+POISSON_CLAMP = 20.0;
+
+/// Lower bound on second-order Hessian diagonal `h_i` for Newton step numerical stability.
+HESS_FLOOR = 1.0e-6;
+
+/// Supported XGBoost training objectives.
+type XgbObjective = #mse | #binaryLogistic | #huber | #poisson | #multiSoftmax;
+
+/// Smooth squared-error loss `0.5 * (pred - target)^2` (differentiated via `grad`/`hvp`).
+loss_mse(pred: f64, target: f64) -> f64 {
+  r = pred - target;
+  0.5 * r * r
+}
+
+/// Smooth binary logistic loss for `z >= 0`: `z - z * target + log(1 + exp(-z))`.
+loss_binary_logistic_pos(z: f64, target: f64) -> f64 = z - z * target + log(1.0 + exp(-z));
+
+/// Smooth binary logistic loss for `z < 0`: `-z * target + log(1 + exp(z))`.
+loss_binary_logistic_neg(z: f64, target: f64) -> f64 = -z * target + log(1.0 + exp(z));
+
+/// Smooth binary logistic negative log-likelihood (clamped for numerical stability).
+loss_binary_logistic(pred: f64, target: f64) -> f64 {
+  z = clamp_f(pred, -SIGMOID_CLAMP, SIGMOID_CLAMP);
+  if z >= 0.0 then loss_binary_logistic_pos(z, target) else loss_binary_logistic_neg(z, target)
+}
+
+/// Smooth Pseudo-Huber loss `delta^2 * (sqrt(1 + (r / delta)^2) - 1)` (differentiated via `grad`/`hvp`).
+loss_huber(pred: f64, target: f64) -> f64 {
+  r = (pred - target) / HUBER_DELTA;
+  HUBER_DELTA * HUBER_DELTA * (sqrt(1.0 + r * r) - 1.0)
+}
+
+/// Smooth Poisson deviance loss `exp(z) - target * z` (differentiated via `grad`/`hvp`).
+loss_poisson(z: f64, target: f64) -> f64 = exp(z) - target * z;
+
+/// Computes exact `(g, h)` for `loss_mse` via Zed's built-in `grad` and `hvp`.
+local ad_gh_mse(pred: f64, target: f64) -> (f64, f64) {
+  (g, _) = grad(loss_mse, pred, target);
+  (h, _) = hvp(loss_mse, pred, target, 1.0, 0.0);
+  (g, if h < HESS_FLOOR then HESS_FLOOR else h)
+}
+
+/// Computes exact `(g, h)` for `loss_binary_logistic` via Zed's built-in `grad` and `hvp`.
+local ad_gh_logistic(pred: f64, target: f64) -> (f64, f64) {
+  z = clamp_f(pred, -SIGMOID_CLAMP, SIGMOID_CLAMP);
+  (g, h) = if z >= 0.0 {
+    (gp, _) = grad(loss_binary_logistic_pos, z, target);
+    (hp, _) = hvp(loss_binary_logistic_pos, z, target, 1.0, 0.0);
+    (gp, hp)
+  } else {
+    (gn, _) = grad(loss_binary_logistic_neg, z, target);
+    (hn, _) = hvp(loss_binary_logistic_neg, z, target, 1.0, 0.0);
+    (gn, hn)
+  };
+  (g, if h < HESS_FLOOR then HESS_FLOOR else h)
+}
+
+/// Computes exact `(g, h)` for `loss_huber` via Zed's built-in `grad` and `hvp`.
+local ad_gh_huber(pred: f64, target: f64) -> (f64, f64) {
+  (g, _) = grad(loss_huber, pred, target);
+  (h, _) = hvp(loss_huber, pred, target, 1.0, 0.0);
+  (g, if h < HESS_FLOOR then HESS_FLOOR else h)
+}
+
+/// Computes exact `(g, h)` for `loss_poisson` via Zed's built-in `grad` and `hvp`.
+local ad_gh_poisson(pred: f64, target: f64) -> (f64, f64) {
+  z = clamp_f(pred, -POISSON_CLAMP, POISSON_CLAMP);
+  (g, _) = grad(loss_poisson, z, target);
+  (h, _) = hvp(loss_poisson, z, target, 1.0, 0.0);
+  (g, if h < HESS_FLOOR then HESS_FLOOR else h)
+}
+
+/// Computes scalar `(g_i, h_i)` for a single `(pred, target)` pair using built-in `grad` + `hvp`.
+xgb_ad_grad_hess_scalar(obj: XgbObjective, pred: f64, target: f64) -> (f64, f64) = match obj {
+  #mse -> ad_gh_mse(pred, target),
+  #binaryLogistic -> ad_gh_logistic(pred, target),
+  #huber -> ad_gh_huber(pred, target),
+  #poisson -> ad_gh_poisson(pred, target),
+  #multiSoftmax -> ad_gh_logistic(pred, target),
+};
+
+/// Computes per-sample gradient and Hessian vectors `(gs, hs)` via built-in compiler AD.
+xgb_ad_grad_hess_batch(obj: XgbObjective, preds: [f64], targets: [f64]) -> ([f64], [f64]) {
+  n = min(preds.len, targets.len);
+  st = loop i {
+    initial .gs: [f64] = [];
+    initial .hs: [f64] = [];
+    while i < n;
+    (g, h) = xgb_ad_grad_hess_scalar(obj, get_f(preds, i), get_f(targets, i));
+    gs' = gs.push(g);
+    hs' = hs.push(h);
+  };
+  (st.gs, st.hs)
+}
+
+/// Computes numerically stable softmax probabilities over a row of class logits.
+softmax_row(logits: [f64]) -> [f64] {
+  k = logits.len;
+  if k == 0 { [] } else {
+    mx = loop c {
+      initial .m = get_f(logits, 0);
+      while c < k;
+      v = get_f(logits, c);
+      if v > m {
+        m' = v;
+      };
+    }.m;
+    exps = loop c {
+      initial .es: [f64] = [];
+      initial .tot = 0.0;
+      while c < k;
+      e = exp(get_f(logits, c) - mx);
+      es' = es.push(e);
+      tot' = tot + e;
+    };
+    inv = 1.0 / (if exps.tot <= EPS_TINY then 1.0 else exps.tot);
+    loop c {
+      initial .out: [f64] = [];
+      while c < k;
+      out' = out.push(get_f(exps.es, c) * inv);
+    }.out
+  }
+}
+
+/// Computes per-class gradient and Hessian arrays `(gs_by_class, hs_by_class)` for multiclass softmax.
+xgb_softmax_grad_hess(logits: [[f64]], y_cls: [int], n_classes: int) -> ([[f64]], [[f64]]) {
+  n = logits.len;
+  probs = loop i {
+    initial .ps: [[f64]] = [];
+    while i < n;
+    ps' = ps.push(softmax_row(get_row(logits, i)));
+  }.ps;
+  st = loop c {
+    initial .g_all: [[f64]] = [];
+    initial .h_all: [[f64]] = [];
+    while c < n_classes;
+    gh = loop i {
+      initial .gs: [f64] = [];
+      initial .hs: [f64] = [];
+      while i < n;
+      p = get_f(get_row(probs, i), c);
+      yc = if get_i(y_cls, i) == c then 1.0 else 0.0;
+      g = p - yc;
+      h_raw = 2.0 * p * (1.0 - p);
+      h = if h_raw < HESS_FLOOR then HESS_FLOOR else h_raw;
+      gs' = gs.push(g);
+      hs' = hs.push(h);
+    };
+    g_all' = g_all.push(gh.gs);
+    h_all' = h_all.push(gh.hs);
+  };
+  (st.g_all, st.h_all)
+}

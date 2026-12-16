@@ -1,0 +1,396 @@
+//! CART Decision Trees (Gini / Entropy / MSE) for `libzed.ml_unified.sklearn` (`PortCaps = []`, flat node
+//! arena, strictly iterative).
+
+import src.ml_unified.common.{EPS_TINY, argsort_f64, get_f, get_i, get_row, range_i, to_f64, validate_matrix};
+
+/// CART impurity split criterion (`#gini`, `#entropy`, or `#mse`).
+type SplitCriterion = #gini | #entropy | #mse;
+
+/// Sentinel child index indicating a leaf node in a flat `CartNode` arena.
+CART_NO_CHILD = -1;
+
+/// Natural log of `2.0` used to convert natural log to base-2 entropy bits.
+LN_TWO = 0.6931471805599453;
+
+/// Single node in a flat-arena CART decision tree.
+struct CartNode {
+  is_leaf: bool,
+  feature: int,
+  threshold: f64,
+  left: int,
+  right: int,
+  value: f64,
+  class_label: int,
+}
+
+/// Fitted CART decision tree (classifier or regressor).
+struct DecisionTree { nodes: [CartNode], criterion: SplitCriterion, n_features: int }
+
+/// Internal pending split task on the iterative tree-construction stack.
+local struct BuildTask { node_id: int, idxs: [int], depth: int }
+
+/// Best split candidate discovered across candidate features.
+local struct BestSplit { found: bool, feature: int, threshold: f64, score: f64 }
+
+/// Constructs a leaf `CartNode` with continuous `value` and discrete `class_label`.
+local mk_leaf(value: f64, class_label: int) -> CartNode = CartNode(
+  is_leaf: true,
+  feature: 0,
+  threshold: 0.0,
+  left: CART_NO_CHILD,
+  right: CART_NO_CHILD,
+  value:,
+  class_label:,
+);
+
+/// Safe total read of a `CartNode` from flat arena `nodes`.
+local get_node(nodes: [CartNode], idx: int) -> CartNode = nodes[idx] else #outOfBounds -> mk_leaf(0.0, 0);
+
+/// Perceus `RC=1`-safe in-place `CartNode` update in flat arena `nodes`.
+local set_node(nodes: [CartNode], idx: int, nd: CartNode) -> [CartNode] = if idx >= 0 && idx < nodes.len {
+  nodes.set(idx, nd) else #outOfBounds -> []
+} else { nodes };
+
+/// Computes majority class label (tie-broken by smallest label) and Gini/Entropy impurity.
+local class_stats(y: [int], idxs: [int], crit: SplitCriterion) -> (int, f64) {
+  n = idxs.len;
+  if n == 0 { (0, 0.0) } else {
+    st = loop i {
+      initial .cnts: int ->? int = Map();
+      initial .keys: [int] = [];
+      initial .best_lbl = get_i(y, get_i(idxs, 0));
+      initial .best_cnt = 0;
+      while i < n;
+      lbl = get_i(y, get_i(idxs, i));
+      prev = cnts.get(lbl) else #notFound -> 0;
+      c_new = prev + 1;
+      cnts' = cnts.set(lbl, c_new);
+      if prev == 0 {
+        keys' = keys.push(lbl);
+      };
+      if c_new > best_cnt || c_new == best_cnt && lbl < best_lbl {
+        best_lbl' = lbl;
+        best_cnt' = c_new;
+      };
+    };
+    inv_n = 1.0 / to_f64(n);
+    imp = match crit {
+      #gini -> 1.0
+        - loop k {
+          initial acc = 0.0;
+          while k < st.keys.len;
+          p = to_f64(st.cnts.get(get_i(st.keys, k)) else #notFound -> 0) * inv_n;
+          acc' = acc + p * p;
+          acc'
+        },
+      #entropy -> loop k {
+        initial acc = 0.0;
+        while k < st.keys.len;
+        p = to_f64(st.cnts.get(get_i(st.keys, k)) else #notFound -> 0) * inv_n;
+        if p > EPS_TINY {
+          acc' = acc - p * (log(p) / LN_TWO);
+        };
+        acc'
+      },
+      #mse -> 0.0,
+    };
+    (st.best_lbl, imp)
+  }
+}
+
+/// Computes target mean and variance (`MSE`) over `idxs`.
+local reg_stats(y: [f64], idxs: [int]) -> (f64, f64) {
+  n = idxs.len;
+  if n == 0 { (0.0, 0.0) } else {
+    inv_n = 1.0 / to_f64(n);
+    mu = loop i {
+      initial acc = 0.0;
+      while i < n;
+      acc' = acc + get_f(y, get_i(idxs, i));
+      acc'
+    }
+      * inv_n;
+    var = loop i {
+      initial acc = 0.0;
+      while i < n;
+      d = get_f(y, get_i(idxs, i)) - mu;
+      acc' = acc + d * d;
+      acc'
+    }
+      * inv_n;
+    (mu, var)
+  }
+}
+
+/// Partitions `idxs` into `(left, right)` by `x[idx][feat] <= thresh`.
+local partition_idxs(x: [[f64]], idxs: [int], feat: int, thresh: f64) -> ([int], [int]) {
+  st = loop i {
+    initial .lt: [int] = [];
+    initial .rt: [int] = [];
+    while i < idxs.len;
+    idx = get_i(idxs, i);
+    if get_f(get_row(x, idx), feat) <= thresh {
+      lt' = lt.push(idx);
+    } else {
+      rt' = rt.push(idx);
+    };
+  };
+  (st.lt, st.rt)
+}
+
+/// Searches candidate features for the best CART classification split (Gini or Entropy).
+local best_class_split(
+  x: [[f64]],
+  y: [int],
+  idxs: [int],
+  feats: [int],
+  crit: SplitCriterion,
+  parent_imp: f64,
+) -> BestSplit {
+  n = idxs.len;
+  inv_n = 1.0 / to_f64(n);
+  loop fi {
+    initial .best = BestSplit(found: false, feature: 0, threshold: 0.0, score: 0.0);
+    while fi < feats.len;
+    f = get_i(feats, fi);
+    col = loop i {
+      initial .c: [f64] = [];
+      while i < n;
+      c' = c.push(get_f(get_row(x, get_i(idxs, i)), f));
+    }.c;
+    ord = argsort_f64(col);
+    best' = loop k {
+      initial .cur = best;
+      while k < n - 1;
+      v0 = get_f(col, get_i(ord, k));
+      v1 = get_f(col, get_i(ord, k + 1));
+      if v1 - v0 > EPS_TINY {
+        th = 0.5 * (v0 + v1);
+        (lt, rt) = partition_idxs(x, idxs, f, th);
+        if lt.len > 0 && rt.len > 0 {
+          (_, il) = class_stats(y, lt, crit);
+          (_, ir) = class_stats(y, rt, crit);
+          gain = parent_imp - (to_f64(lt.len) * il + to_f64(rt.len) * ir) * inv_n;
+          if gain > cur.score + EPS_TINY {
+            cur' = BestSplit(found: true, feature: f, threshold: th, score: gain);
+          };
+        };
+      };
+    }.cur;
+  }.best
+}
+
+/// Searches candidate features for the best CART regression split (`O(n log n)` prefix sums).
+local best_reg_split(x: [[f64]], y: [f64], idxs: [int], feats: [int], parent_mse: f64) -> BestSplit {
+  n = idxs.len;
+  nf = to_f64(n);
+  tot_y = loop i {
+    initial acc = 0.0;
+    while i < n;
+    acc' = acc + get_f(y, get_i(idxs, i));
+    acc'
+  };
+  tot_y2 = loop i {
+    initial acc = 0.0;
+    while i < n;
+    yi = get_f(y, get_i(idxs, i));
+    acc' = acc + yi * yi;
+    acc'
+  };
+  loop fi {
+    initial .best = BestSplit(found: false, feature: 0, threshold: 0.0, score: 0.0);
+    while fi < feats.len;
+    f = get_i(feats, fi);
+    col = loop i {
+      initial .c: [f64] = [];
+      while i < n;
+      c' = c.push(get_f(get_row(x, get_i(idxs, i)), f));
+    }.c;
+    ord = argsort_f64(col);
+    best' = loop k {
+      initial .cur = best;
+      initial ls = 0.0;
+      initial ls2 = 0.0;
+      while k < n - 1;
+      yi = get_f(y, get_i(idxs, get_i(ord, k)));
+      ls' = ls + yi;
+      ls2' = ls2 + yi * yi;
+      v0 = get_f(col, get_i(ord, k));
+      v1 = get_f(col, get_i(ord, k + 1));
+      if v1 - v0 > EPS_TINY {
+        nl = to_f64(k + 1);
+        nr = nf - nl;
+        rs = tot_y - ls';
+        rs2 = tot_y2 - ls2';
+        mse_l = (ls2' - ls' * ls' / nl) / nl;
+        mse_r = (rs2 - rs * rs / nr) / nr;
+        gain = parent_mse - (nl * mse_l + nr * mse_r) / nf;
+        if gain > cur.score + EPS_TINY {
+          cur' = BestSplit(found: true, feature: f, threshold: 0.5 * (v0 + v1), score: gain);
+        };
+      };
+    }.cur;
+  }.best
+}
+
+/// Core iterative CART classification tree builder over explicit feature subset `feats`.
+build_cart_classifier(
+  x: [[f64]],
+  y: [int],
+  idxs0: [int],
+  feats: [int],
+  crit: SplitCriterion,
+  max_depth: int,
+  min_split: int,
+  d: int,
+) -> DecisionTree {
+  stub = mk_leaf(0.0, 0);
+  nodes = loop {
+    initial .arena: [CartNode] = [stub];
+    initial .stack: [BuildTask] = [BuildTask(node_id: 0, idxs: idxs0, depth: 0)];
+    while stack.len > 0;
+    top = stack[stack.len - 1] else #outOfBounds -> BuildTask(node_id: 0, idxs: [], depth: 0);
+    rest = stack.slice(0, stack.len - 1);
+    (maj, imp) = class_stats(y, top.idxs, crit);
+    can_split = top.depth < max_depth && top.idxs.len >= min_split && imp > EPS_TINY;
+    sp = if can_split { best_class_split(x, y, top.idxs, feats, crit, imp) } else {
+      BestSplit(found: false, feature: 0, threshold: 0.0, score: 0.0)
+    };
+    if !sp.found {
+      arena' = set_node(arena, top.node_id, mk_leaf(to_f64(maj), maj));
+      stack' = rest;
+    } else {
+      (lt, rt) = partition_idxs(x, top.idxs, sp.feature, sp.threshold);
+      l_id = arena.len;
+      r_id = arena.len + 1;
+      nd = CartNode(
+        is_leaf: false,
+        feature: sp.feature,
+        threshold: sp.threshold,
+        left: l_id,
+        right: r_id,
+        value: to_f64(maj),
+        class_label: maj,
+      );
+      arena' = set_node(arena.push(stub).push(stub), top.node_id, nd);
+      stack' = rest
+        .push(BuildTask(node_id: r_id, idxs: rt, depth: top.depth + 1))
+        .push(BuildTask(node_id: l_id, idxs: lt, depth: top.depth + 1));
+    };
+  }.arena;
+  DecisionTree(nodes:, criterion: crit, n_features: d)
+}
+
+/// Core iterative CART regression tree builder (`#mse`) over explicit feature subset `feats`.
+build_cart_regressor(
+  x: [[f64]],
+  y: [f64],
+  idxs0: [int],
+  feats: [int],
+  max_depth: int,
+  min_split: int,
+  d: int,
+) -> DecisionTree {
+  stub = mk_leaf(0.0, 0);
+  nodes = loop {
+    initial .arena: [CartNode] = [stub];
+    initial .stack: [BuildTask] = [BuildTask(node_id: 0, idxs: idxs0, depth: 0)];
+    while stack.len > 0;
+    top = stack[stack.len - 1] else #outOfBounds -> BuildTask(node_id: 0, idxs: [], depth: 0);
+    rest = stack.slice(0, stack.len - 1);
+    (mu, cur_mse) = reg_stats(y, top.idxs);
+    can_split = top.depth < max_depth && top.idxs.len >= min_split && cur_mse > EPS_TINY;
+    sp = if can_split { best_reg_split(x, y, top.idxs, feats, cur_mse) } else {
+      BestSplit(found: false, feature: 0, threshold: 0.0, score: 0.0)
+    };
+    if !sp.found {
+      arena' = set_node(arena, top.node_id, mk_leaf(mu, 0));
+      stack' = rest;
+    } else {
+      (lt, rt) = partition_idxs(x, top.idxs, sp.feature, sp.threshold);
+      l_id = arena.len;
+      r_id = arena.len + 1;
+      nd = CartNode(
+        is_leaf: false,
+        feature: sp.feature,
+        threshold: sp.threshold,
+        left: l_id,
+        right: r_id,
+        value: mu,
+        class_label: 0,
+      );
+      arena' = set_node(arena.push(stub).push(stub), top.node_id, nd);
+      stack' = rest
+        .push(BuildTask(node_id: r_id, idxs: rt, depth: top.depth + 1))
+        .push(BuildTask(node_id: l_id, idxs: lt, depth: top.depth + 1));
+    };
+  }.arena;
+  DecisionTree(nodes:, criterion: #mse, n_features: d)
+}
+
+/// Fits a CART classification tree (`#gini` or `#entropy`).
+cart_fit_classifier(
+  x: [[f64]],
+  y: [int],
+  criterion: SplitCriterion,
+  max_depth: int,
+  min_samples_split: int,
+) -> DecisionTree | #emptyInput | #badShape | #badParam {
+  if max_depth <= 0 || min_samples_split < 2 || criterion is #mse { #badParam } else {
+    match validate_matrix(x) {
+      #emptyInput -> #emptyInput,
+      #badShape -> #badShape,
+      (n, d) -> if y.len != n { #badShape } else {
+        build_cart_classifier(x, y, range_i(n), range_i(d), criterion, max_depth, min_samples_split, d)
+      },
+    }
+  }
+}
+
+/// Fits a CART regression tree minimizing mean squared error (`#mse`).
+cart_fit_regressor(x: [[f64]], y: [f64], max_depth: int, min_samples_split: int) -> DecisionTree
+  | #emptyInput
+  | #badShape
+  | #badParam {
+  if max_depth <= 0 || min_samples_split < 2 { #badParam } else {
+    match validate_matrix(x) {
+      #emptyInput -> #emptyInput,
+      #badShape -> #badShape,
+      (n, d) -> if y.len != n { #badShape } else {
+        build_cart_regressor(x, y, range_i(n), range_i(d), max_depth, min_samples_split, d)
+      },
+    }
+  }
+}
+
+/// Traverses `t` iteratively for a single feature vector `row` and returns the reached leaf `CartNode`.
+cart_traverse_leaf(t: DecisionTree, row: [f64]) -> CartNode {
+  leaf_id = loop {
+    initial .cur = 0;
+    initial .done = false;
+    while !done;
+    nd = get_node(t.nodes, cur);
+    if nd.is_leaf {
+      done' = true;
+    } else if get_f(row, nd.feature) <= nd.threshold {
+      cur' = nd.left;
+    } else {
+      cur' = nd.right;
+    };
+  }.cur;
+  get_node(t.nodes, leaf_id)
+}
+
+/// Predicts class labels for `x` using fitted classification `DecisionTree`.
+cart_predict_class(t: DecisionTree, x: [[f64]]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < x.len;
+  out' = out.push(cart_traverse_leaf(t, get_row(x, i)).class_label);
+}.out;
+
+/// Predicts continuous values for `x` using fitted regression `DecisionTree`.
+cart_predict_reg(t: DecisionTree, x: [[f64]]) -> [f64] = loop i {
+  initial .out: [f64] = [];
+  while i < x.len;
+  out' = out.push(cart_traverse_leaf(t, get_row(x, i)).value);
+}.out;

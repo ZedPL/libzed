@@ -1,0 +1,258 @@
+//! Pure forward-only deep learning layers for `libzed.ml_unified.nn` (`PortCaps = []`).
+//!
+//! Provides `LinearLayer`, `LayerNormLayer`, `RmsNormLayer`, two-layer `MlpNet` (SiLU), and Scaled
+//! Dot-Product Attention (`sdpa_forward`). Zero manual backprop or Wengert tape: `nn.optim` differentiates
+//! these forward functions directly via Zed's built-in `grad`/`vjp`.
+
+import src.ml_unified.common.{
+  EPS_TINY,
+  dot,
+  fill_f,
+  get_f,
+  get_row,
+  rng_next_f64,
+  seeded_rng,
+  to_f64,
+  zeros_f,
+};
+
+/// Default normalization stability epsilon (`1e-5`).
+NORM_EPS_DEFAULT = 1.0e-5;
+
+/// Large negative mask logit applied to future keys in causal SDPA attention.
+CAUSAL_MASK_BIAS = -1.0e9;
+
+/// Forward-only affine linear projection `y = W x + b` (`weight` row-major `[out_dim * in_dim]`).
+struct LinearLayer { in_dim: int, out_dim: int, weight: [f64], bias: [f64] }
+
+/// Forward-only LayerNorm parameters (`gamma`, `beta`, `eps`).
+struct LayerNormLayer { gamma: [f64], beta: [f64], eps: f64 }
+
+/// Forward-only RMSNorm parameters (`weight`, `eps`).
+struct RmsNormLayer { weight: [f64], eps: f64 }
+
+/// Pure forward-only two-layer MLP (`Linear -> SiLU -> Linear`).
+struct MlpNet { l1: LinearLayer, l2: LinearLayer }
+
+/// Smooth SiLU activation `x / (1 + exp(-x))` (continuously differentiable for built-in AD).
+silu(x: f64) -> f64 = x / (1.0 + exp(-x));
+
+/// Deterministically initializes a `LinearLayer` with Xavier-scaled uniform weights (`seededRandom`).
+linear_init(in_dim: int, out_dim: int, seed: int) -> LinearLayer {
+  scale = sqrt(6.0 / to_f64(max(1, in_dim + out_dim)));
+  n_w = max(0, in_dim * out_dim);
+  w = loop i {
+    initial .rng = seeded_rng(seed);
+    initial .out: [f64] = [];
+    while i < n_w;
+    (r2, u) = rng_next_f64(rng);
+    rng' = r2;
+    out' = out.push((u * 2.0 - 1.0) * scale);
+  }.out;
+  LinearLayer(in_dim:, out_dim:, weight: w, bias: zeros_f(out_dim))
+}
+
+/// Pure forward pass of `LinearLayer` on a single input vector `x` (`y = W x + b`).
+linear_forward(layer: LinearLayer, x: [f64]) -> [f64] = loop o {
+  initial .out: [f64] = [];
+  while o < layer.out_dim;
+  base = o * layer.in_dim;
+  acc = loop j {
+    initial s = get_f(layer.bias, o);
+    while j < layer.in_dim;
+    s' = s + get_f(layer.weight, base + j) * get_f(x, j);
+    s'
+  };
+  out' = out.push(acc);
+}.out;
+
+/// Pure forward pass of `LinearLayer` over a batch `xs: [[f64]]`.
+linear_forward_batch(layer: LinearLayer, xs: [[f64]]) -> [[f64]] = loop i {
+  initial .out: [[f64]] = [];
+  while i < xs.len;
+  out' = out.push(linear_forward(layer, get_row(xs, i)));
+}.out;
+
+/// Initializes `LayerNormLayer` with unit `gamma`, zero `beta`, and `eps`.
+layernorm_init(dim: int, eps: f64 = NORM_EPS_DEFAULT) -> LayerNormLayer = LayerNormLayer(
+  gamma: fill_f(dim, 1.0),
+  beta: zeros_f(dim),
+  eps:,
+);
+
+/// Pure forward pass of `LayerNormLayer`: `gamma * (x - mean) / sqrt(var + eps) + beta`.
+layernorm_forward(ln: LayerNormLayer, x: [f64]) -> [f64] {
+  d = x.len;
+  if d == 0 { [] } else {
+    inv_d = 1.0 / to_f64(d);
+    mu = loop i {
+      initial acc = 0.0;
+      while i < d;
+      acc' = acc + get_f(x, i);
+      acc'
+    }
+      * inv_d;
+    var = loop i {
+      initial acc = 0.0;
+      while i < d;
+      diff = get_f(x, i) - mu;
+      acc' = acc + diff * diff;
+      acc'
+    }
+      * inv_d;
+    inv_std = 1.0 / sqrt(var + ln.eps);
+    loop i {
+      initial .out: [f64] = [];
+      while i < d;
+      normed = (get_f(x, i) - mu) * inv_std;
+      out' = out.push(get_f(ln.gamma, i) * normed + get_f(ln.beta, i));
+    }.out
+  }
+}
+
+/// Initializes `RmsNormLayer` with unit `weight` and `eps`.
+rmsnorm_init(dim: int, eps: f64 = NORM_EPS_DEFAULT) -> RmsNormLayer = RmsNormLayer(
+  weight: fill_f(dim, 1.0),
+  eps:,
+);
+
+/// Pure forward pass of `RmsNormLayer`: `weight * x / sqrt(mean(x^2) + eps)`.
+rmsnorm_forward(rn: RmsNormLayer, x: [f64]) -> [f64] {
+  d = x.len;
+  if d == 0 { [] } else {
+    ms = loop i {
+      initial acc = 0.0;
+      while i < d;
+      xi = get_f(x, i);
+      acc' = acc + xi * xi;
+      acc'
+    }
+      / to_f64(d);
+    inv_rms = 1.0 / sqrt(ms + rn.eps);
+    loop i {
+      initial .out: [f64] = [];
+      while i < d;
+      out' = out.push(get_f(rn.weight, i) * get_f(x, i) * inv_rms);
+    }.out
+  }
+}
+
+/// Deterministically initializes a two-layer `MlpNet` (`in_dim -> hidden_dim -> out_dim`).
+mlp_init(in_dim: int, hidden_dim: int, out_dim: int, seed: int) -> MlpNet = MlpNet(
+  l1: linear_init(in_dim, hidden_dim, seed),
+  l2: linear_init(hidden_dim, out_dim, seed + 17),
+);
+
+/// Pure forward pass of `MlpNet`: `l2(silu(l1(x)))`.
+mlp_forward(net: MlpNet, x: [f64]) -> [f64] {
+  h_pre = linear_forward(net.l1, x);
+  h_act = loop i {
+    initial .out: [f64] = [];
+    while i < h_pre.len;
+    out' = out.push(silu(get_f(h_pre, i)));
+  }.out;
+  linear_forward(net.l2, h_act)
+}
+
+/// Pure forward MSE loss for `LinearLayer` over batch `(xs, ys)` (for built-in `grad`/`vjp`).
+linear_mse_loss(layer: LinearLayer, xs: [[f64]], ys: [[f64]]) -> f64 {
+  n = min(xs.len, ys.len);
+  if n == 0 { 0.0 } else {
+    st = loop i {
+      initial .acc = 0.0;
+      initial .cnt = 0.0;
+      while i < n;
+      pred = linear_forward(layer, get_row(xs, i));
+      tgt = get_row(ys, i);
+      row_st = loop j {
+        initial .rs = 0.0;
+        initial .rc = 0.0;
+        while j < pred.len;
+        d = get_f(pred, j) - get_f(tgt, j);
+        rs' = rs + d * d;
+        rc' = rc + 1.0;
+      };
+      acc' = acc + row_st.rs;
+      cnt' = cnt + row_st.rc;
+    };
+    if st.cnt <= 0.0 then 0.0 else st.acc / st.cnt
+  }
+}
+
+/// Pure forward MSE loss for `MlpNet` over batch `(xs, ys)` (differentiated via built-in `vjp`).
+mlp_mse_loss(net: MlpNet, xs: [[f64]], ys: [[f64]]) -> f64 {
+  n = min(xs.len, ys.len);
+  if n == 0 { 0.0 } else {
+    st = loop i {
+      initial .acc = 0.0;
+      initial .cnt = 0.0;
+      while i < n;
+      pred = mlp_forward(net, get_row(xs, i));
+      tgt = get_row(ys, i);
+      row_st = loop j {
+        initial .rs = 0.0;
+        initial .rc = 0.0;
+        while j < pred.len;
+        d = get_f(pred, j) - get_f(tgt, j);
+        rs' = rs + d * d;
+        rc' = rc + 1.0;
+      };
+      acc' = acc + row_st.rs;
+      cnt' = cnt + row_st.rc;
+    };
+    if st.cnt <= 0.0 then 0.0 else st.acc / st.cnt
+  }
+}
+
+/// Pure forward Scaled Dot-Product Attention `softmax(Q K^T / sqrt(d) + mask) V` over `[seq, d]`.
+sdpa_forward(q: [[f64]], k: [[f64]], v: [[f64]], causal: bool) -> [[f64]] {
+  seq_q = q.len;
+  seq_k = min(k.len, v.len);
+  if seq_q == 0 || seq_k == 0 { [] } else {
+    d_k = max(1, get_row(q, 0).len);
+    d_v = get_row(v, 0).len;
+    inv_sqrt = 1.0 / sqrt(to_f64(d_k));
+    loop i {
+      initial .out: [[f64]] = [];
+      while i < seq_q;
+      qi = get_row(q, i);
+      scores = loop j {
+        initial .sc: [f64] = [];
+        while j < seq_k;
+        raw = dot(qi, get_row(k, j)) * inv_sqrt;
+        val = if causal && j > i then CAUSAL_MASK_BIAS else raw;
+        sc' = sc.push(val);
+      }.sc;
+      mx = loop j {
+        initial .m = get_f(scores, 0);
+        while j < seq_k;
+        s = get_f(scores, j);
+        if s > m {
+          m' = s;
+        };
+      }.m;
+      exps = loop j {
+        initial .es: [f64] = [];
+        initial .tot = 0.0;
+        while j < seq_k;
+        e = exp(get_f(scores, j) - mx);
+        es' = es.push(e);
+        tot' = tot + e;
+      };
+      inv_tot = 1.0 / (if exps.tot <= EPS_TINY then 1.0 else exps.tot);
+      ctx = loop c {
+        initial .row: [f64] = [];
+        while c < d_v;
+        val = loop j {
+          initial acc = 0.0;
+          while j < seq_k;
+          w = get_f(exps.es, j) * inv_tot;
+          acc' = acc + w * get_f(get_row(v, j), c);
+          acc'
+        };
+        row' = row.push(val);
+      }.row;
+      out' = out.push(ctx);
+    }.out
+  }
+}

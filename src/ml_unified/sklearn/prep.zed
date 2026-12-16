@@ -1,0 +1,392 @@
+//! Preprocessing, encoding, stratified k-fold cross-validation, and composable pipelines for
+//! `libzed.ml_unified.sklearn` (`PortCaps = []`).
+
+import src.ml_unified.common.{
+  EPS_TINY,
+  get_f,
+  get_i,
+  get_row,
+  rng_shuffle_indices,
+  seeded_rng,
+  set_f,
+  to_f64,
+  validate_matrix,
+  zeros_f,
+};
+
+import src.ml_unified.sklearn.linear.{
+  DEFAULT_PROB_THRESHOLD,
+  LinearModel,
+  LogisticModel,
+  linear_predict,
+  logistic_fit,
+  logistic_predict,
+  logistic_predict_proba,
+  ridge_fit,
+};
+
+/// Discriminant for pipeline preprocessing scaler stage.
+type ScalerKind = #none | #standard | #minmax;
+
+/// Fitted z-score standardizer (`(x - mean) / std`; constant columns use `std = 1.0`).
+struct StandardScaler { means: [f64], stds: [f64] }
+
+/// Fitted min-max feature scaler mapping `[min, max]` into `[0.0, 1.0]`.
+struct MinMaxScaler { mins: [f64], spans: [f64] }
+
+/// Fitted deterministic sorted-category one-hot encoder for discrete integer labels.
+struct OneHotEncoder { categories: [int] }
+
+/// Train/validation index split for one fold of stratified k-fold cross-validation.
+struct FoldSplit { train_idx: [int], val_idx: [int] }
+
+/// Composable preprocessing + linear regression pipeline.
+struct LinearPipeline {
+  scaler_kind: ScalerKind,
+  std_scaler: StandardScaler,
+  mm_scaler: MinMaxScaler,
+  model: LinearModel,
+}
+
+/// Composable preprocessing + binary logistic regression pipeline.
+struct LogisticPipeline {
+  scaler_kind: ScalerKind,
+  std_scaler: StandardScaler,
+  mm_scaler: MinMaxScaler,
+  model: LogisticModel,
+}
+
+/// Fits column-wise mean and population standard deviation on `x`.
+standard_scaler_fit(x: [[f64]]) -> StandardScaler | #emptyInput | #badShape {
+  match validate_matrix(x) {
+    #emptyInput -> #emptyInput,
+    #badShape -> #badShape,
+    (n, d) -> {
+      inv_n = 1.0 / to_f64(n);
+      sums = loop i {
+        initial .acc = zeros_f(d);
+        while i < n;
+        row = get_row(x, i);
+        acc' = loop j {
+          initial .cur = acc;
+          while j < d;
+          cur' = set_f(cur, j, get_f(cur, j) + get_f(row, j));
+        }.cur;
+      }.acc;
+      means = loop j {
+        initial .out: [f64] = [];
+        while j < d;
+        out' = out.push(get_f(sums, j) * inv_n);
+      }.out;
+      var_sums = loop i {
+        initial .acc = zeros_f(d);
+        while i < n;
+        row = get_row(x, i);
+        acc' = loop j {
+          initial .cur = acc;
+          while j < d;
+          diff = get_f(row, j) - get_f(means, j);
+          cur' = set_f(cur, j, get_f(cur, j) + diff * diff);
+        }.cur;
+      }.acc;
+      stds = loop j {
+        initial .out: [f64] = [];
+        while j < d;
+        sd = sqrt(get_f(var_sums, j) * inv_n);
+        out' = out.push(if sd <= EPS_TINY then 1.0 else sd);
+      }.out;
+      StandardScaler(means:, stds:)
+    },
+  }
+}
+
+/// Transforms `x` using fitted `StandardScaler`.
+standard_scaler_transform(sc: StandardScaler, x: [[f64]]) -> [[f64]] = loop i {
+  initial .out: [[f64]] = [];
+  while i < x.len;
+  row = get_row(x, i);
+  trow = loop j {
+    initial .cur: [f64] = [];
+    while j < row.len;
+    cur' = cur.push((get_f(row, j) - get_f(sc.means, j)) / get_f(sc.stds, j));
+  }.cur;
+  out' = out.push(trow);
+}.out;
+
+/// Fits `StandardScaler` on `x` and returns `(scaler, transformed_x)`.
+standard_scaler_fit_transform(x: [[f64]]) -> (StandardScaler, [[f64]])
+  | #emptyInput
+  | #badShape = match standard_scaler_fit(x) {
+  #emptyInput -> #emptyInput,
+  #badShape -> #badShape,
+  sc -> (sc, standard_scaler_transform(sc, x)),
+};
+
+/// Fits column-wise `[min, max]` range on `x` (`span = 1.0` for constant columns).
+minmax_scaler_fit(x: [[f64]]) -> MinMaxScaler | #emptyInput | #badShape {
+  match validate_matrix(x) {
+    #emptyInput -> #emptyInput,
+    #badShape -> #badShape,
+    (n, d) -> {
+      r0 = get_row(x, 0);
+      st = loop i {
+        initial .lo = r0;
+        initial .hi = r0;
+        while i < n;
+        row = get_row(x, i);
+        lo' = loop j {
+          initial .cur = lo;
+          while j < d;
+          v = get_f(row, j);
+          if v < get_f(cur, j) {
+            cur' = set_f(cur, j, v);
+          };
+        }.cur;
+        hi' = loop j {
+          initial .cur = hi;
+          while j < d;
+          v = get_f(row, j);
+          if v > get_f(cur, j) {
+            cur' = set_f(cur, j, v);
+          };
+        }.cur;
+      };
+      spans = loop j {
+        initial .out: [f64] = [];
+        while j < d;
+        sp = get_f(st.hi, j) - get_f(st.lo, j);
+        out' = out.push(if sp <= EPS_TINY then 1.0 else sp);
+      }.out;
+      MinMaxScaler(mins: st.lo, spans:)
+    },
+  }
+}
+
+/// Transforms `x` into `[0.0, 1.0]` using fitted `MinMaxScaler`.
+minmax_scaler_transform(sc: MinMaxScaler, x: [[f64]]) -> [[f64]] = loop i {
+  initial .out: [[f64]] = [];
+  while i < x.len;
+  row = get_row(x, i);
+  trow = loop j {
+    initial .cur: [f64] = [];
+    while j < row.len;
+    cur' = cur.push((get_f(row, j) - get_f(sc.mins, j)) / get_f(sc.spans, j));
+  }.cur;
+  out' = out.push(trow);
+}.out;
+
+/// Inserts integer `val` into sorted unique array `cats` preserving ascending order.
+local insert_unique_sorted(cats: [int], val: int) -> [int] {
+  st = loop i {
+    initial .out: [int] = [];
+    initial .placed = false;
+    while i < cats.len;
+    cur = get_i(cats, i);
+    if !placed && val == cur {
+      placed' = true;
+      out' = out.push(cur);
+    } else if !placed && val < cur {
+      placed' = true;
+      out' = out.push(val).push(cur);
+    } else {
+      out' = out.push(cur);
+    };
+  };
+  if st.placed then st.out else st.out.push(val)
+}
+
+/// Fits a deterministic sorted-category `OneHotEncoder` over integer category vector `labels`.
+onehot_fit(labels: [int]) -> OneHotEncoder | #emptyInput {
+  if labels.len == 0 { #emptyInput } else {
+    cats = loop i {
+      initial .acc: [int] = [];
+      while i < labels.len;
+      acc' = insert_unique_sorted(acc, get_i(labels, i));
+    }.acc;
+    OneHotEncoder(categories: cats)
+  }
+}
+
+/// Transforms integer `labels` into a dense one-hot `[[f64]]` indicator matrix.
+onehot_transform(enc: OneHotEncoder, labels: [int]) -> [[f64]] {
+  k = enc.categories.len;
+  loop i {
+    initial .out: [[f64]] = [];
+    while i < labels.len;
+    v = get_i(labels, i);
+    row = loop c {
+      initial .r: [f64] = [];
+      while c < k;
+      r' = r.push(if get_i(enc.categories, c) == v then 1.0 else 0.0);
+    }.r;
+    out' = out.push(row);
+  }.out
+}
+
+/// Deterministic stratified `k`-fold cross-validation split preserving class proportions per fold.
+stratified_kfold_split(y: [int], k: int, seed: int) -> [FoldSplit] | #emptyInput | #badParam {
+  n = y.len;
+  if n == 0 { #emptyInput } else if k < 2 || k > n { #badParam } else {
+    cats = loop i {
+      initial .acc: [int] = [];
+      while i < n;
+      acc' = insert_unique_sorted(acc, get_i(y, i));
+    }.acc;
+    // Assign each sample to a fold `0..<k` round-robin within each deterministically shuffled class.
+    fold_of = loop ci {
+      initial .rng = seeded_rng(seed);
+      initial .fmap: int ->? int = Map();
+      initial .cursor = 0;
+      while ci < cats.len;
+      cls = get_i(cats, ci);
+      members = loop i {
+        initial .m: [int] = [];
+        while i < n;
+        if get_i(y, i) == cls {
+          m' = m.push(i);
+        };
+      }.m;
+      (rng2, perm) = rng_shuffle_indices(rng, members.len);
+      up = loop j {
+        initial .fm = fmap;
+        initial .cur = cursor;
+        while j < perm.len;
+        sample_id = get_i(members, get_i(perm, j));
+        fold_id = cur mod k;
+        fm' = fm.set(sample_id, fold_id);
+        cur' = cur + 1;
+      };
+      rng' = rng2;
+      fmap' = up.fm;
+      cursor' = up.cur;
+    }.fmap;
+    loop f {
+      initial .splits: [FoldSplit] = [];
+      while f < k;
+      sp = loop i {
+        initial .tr: [int] = [];
+        initial .va: [int] = [];
+        while i < n;
+        fid = fold_of.get(i) else #notFound -> 0;
+        if fid == f {
+          va' = va.push(i);
+        } else {
+          tr' = tr.push(i);
+        };
+      };
+      splits' = splits.push(FoldSplit(train_idx: sp.tr, val_idx: sp.va));
+    }.splits
+  }
+}
+
+/// Applies the configured scaler (`#none | #standard | #minmax`) to `x`.
+local apply_scaler(
+  kind: ScalerKind,
+  std_sc: StandardScaler,
+  mm_sc: MinMaxScaler,
+  x: [[f64]],
+) -> [[f64]] = match kind {
+  #none -> x,
+  #standard -> standard_scaler_transform(std_sc, x),
+  #minmax -> minmax_scaler_transform(mm_sc, x),
+};
+
+/// Fits a composable `LinearPipeline` (scaler + Ridge regression) end-to-end.
+pipeline_fit_linear(scaler_kind: ScalerKind, x: [[f64]], y: [f64], alpha: f64) -> LinearPipeline
+  | #emptyInput
+  | #badShape
+  | #badParam
+  | #singular {
+  empty_std = StandardScaler(means: [], stds: []);
+  empty_mm = MinMaxScaler(mins: [], spans: []);
+  match scaler_kind {
+    #none -> match ridge_fit(x, y, alpha) {
+      #emptyInput -> #emptyInput,
+      #badShape -> #badShape,
+      #badParam -> #badParam,
+      #singular -> #singular,
+      model -> LinearPipeline(scaler_kind:, std_scaler: empty_std, mm_scaler: empty_mm, model:),
+    },
+    #standard -> match standard_scaler_fit_transform(x) {
+      #emptyInput -> #emptyInput,
+      #badShape -> #badShape,
+      (sc, xt) -> match ridge_fit(xt, y, alpha) {
+        #emptyInput -> #emptyInput,
+        #badShape -> #badShape,
+        #badParam -> #badParam,
+        #singular -> #singular,
+        model -> LinearPipeline(scaler_kind:, std_scaler: sc, mm_scaler: empty_mm, model:),
+      },
+    },
+    #minmax -> match minmax_scaler_fit(x) {
+      #emptyInput -> #emptyInput,
+      #badShape -> #badShape,
+      sc -> match ridge_fit(minmax_scaler_transform(sc, x), y, alpha) {
+        #emptyInput -> #emptyInput,
+        #badShape -> #badShape,
+        #badParam -> #badParam,
+        #singular -> #singular,
+        model -> LinearPipeline(scaler_kind:, std_scaler: empty_std, mm_scaler: sc, model:),
+      },
+    },
+  }
+}
+
+/// Runs `LinearPipeline` (transform + linear prediction) on new feature matrix `x`.
+pipeline_predict_linear(p: LinearPipeline, x: [[f64]]) -> [f64] {
+  xt = apply_scaler(p.scaler_kind, p.std_scaler, p.mm_scaler, x);
+  linear_predict(p.model, xt)
+}
+
+/// Fits a composable `LogisticPipeline` (scaler + AD-trained LogisticRegression) end-to-end.
+pipeline_fit_logistic(
+  scaler_kind: ScalerKind,
+  x: [[f64]],
+  y: [int],
+  l2: f64,
+  lr: f64,
+  epochs: int,
+) -> LogisticPipeline | #emptyInput | #badShape | #badParam {
+  empty_std = StandardScaler(means: [], stds: []);
+  empty_mm = MinMaxScaler(mins: [], spans: []);
+  match scaler_kind {
+    #none -> match logistic_fit(x, y, l2, lr, epochs) {
+      #emptyInput -> #emptyInput,
+      #badShape -> #badShape,
+      #badParam -> #badParam,
+      model -> LogisticPipeline(scaler_kind:, std_scaler: empty_std, mm_scaler: empty_mm, model:),
+    },
+    #standard -> match standard_scaler_fit_transform(x) {
+      #emptyInput -> #emptyInput,
+      #badShape -> #badShape,
+      (sc, xt) -> match logistic_fit(xt, y, l2, lr, epochs) {
+        #emptyInput -> #emptyInput,
+        #badShape -> #badShape,
+        #badParam -> #badParam,
+        model -> LogisticPipeline(scaler_kind:, std_scaler: sc, mm_scaler: empty_mm, model:),
+      },
+    },
+    #minmax -> match minmax_scaler_fit(x) {
+      #emptyInput -> #emptyInput,
+      #badShape -> #badShape,
+      sc -> match logistic_fit(minmax_scaler_transform(sc, x), y, l2, lr, epochs) {
+        #emptyInput -> #emptyInput,
+        #badShape -> #badShape,
+        #badParam -> #badParam,
+        model -> LogisticPipeline(scaler_kind:, std_scaler: empty_std, mm_scaler: sc, model:),
+      },
+    },
+  }
+}
+
+/// Runs `LogisticPipeline` probability prediction on `x`.
+pipeline_predict_proba(p: LogisticPipeline, x: [[f64]]) -> [f64] {
+  xt = apply_scaler(p.scaler_kind, p.std_scaler, p.mm_scaler, x);
+  logistic_predict_proba(p.model, xt)
+}
+
+/// Runs `LogisticPipeline` class prediction on `x`.
+pipeline_predict_logistic(p: LogisticPipeline, x: [[f64]], threshold: f64 = DEFAULT_PROB_THRESHOLD) -> [int] {
+  xt = apply_scaler(p.scaler_kind, p.std_scaler, p.mm_scaler, x);
+  logistic_predict(p.model, xt, threshold:)
+}
