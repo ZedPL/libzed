@@ -1,0 +1,220 @@
+// Capability-typed Arduino peripheral HAL ergonomics (`PortCaps = []`): GPIO digital_read/digital_write, PWM,
+// calibrated ADC, servo pulse width, pure-value debounce, and linear-time WS2812B NeoPixel GRB frame
+// encoding.
+
+import src.arduino.boards.{PIN_MASK_SPLIT, board_spec, pin_mask_get, pin_mask_set};
+
+import src.arduino.buses.{BYTE_MASK, MockBoardBus, bus_require_mode};
+
+import src.arduino.units.{adc_count_to_mv};
+
+/// Maximum 8-bit Arduino `analogWrite` PWM duty cycle (`255`).
+PWM_MAX_8BIT = 255;
+
+/// Minimum servo angle in degrees (`0.0`).
+SERVO_MIN_DEG = 0.0;
+
+/// Maximum servo angle in degrees (`180.0`).
+SERVO_MAX_DEG = 180.0;
+
+/// Minimum standard RC servo pulse width in microseconds (`500 us`).
+SERVO_MIN_US = 500.0;
+
+/// Servo pulse-width span across `0..180` degrees in microseconds (`2000 us`).
+SERVO_SPAN_US = 2000.0;
+
+/// Number of bits per WS2812B NeoPixel color channel (`8`).
+NEOPIXEL_BITS_PER_CH = 8;
+
+/// Highest bit index in an 8-bit NeoPixel channel (`7`, MSB first).
+NEOPIXEL_MSB_SHIFT = 7;
+
+/// Number of color channels per RGB NeoPixel (`3`).
+NEOPIXEL_CHANNELS = 3;
+
+/// Pure value-type state for glitch-free button debouncing.
+struct DebounceState { stable: bool, candidate: bool, stable_ms: int, threshold_ms: int }
+
+/// Zero-allocation `O(1)` GPIO output register bitmask update for single-word ports (`0..62`).
+bitmask_write_pin(mask: int, pin: int, high: bool) -> int {
+  if pin < 0 || pin >= PIN_MASK_SPLIT { mask } else {
+    bit = shl(1, pin);
+    if high { bitOr(mask, bit) } else { bitAnd(mask, bitXor(bit, -1)) }
+  }
+}
+
+/// Writes a logic level to a claimed `#digitalOut` pin on `bus`.
+digital_write(bus: MockBoardBus, pin: int, high: bool) -> MockBoardBus
+  | #pinNotClaimed
+  | #unsupportedMode = match bus_require_mode(bus, pin, #digitalOut) {
+  #pinNotClaimed -> #pinNotClaimed,
+  #unsupportedMode -> #unsupportedMode,
+  _ -> {
+    (lo, hi) = pin_mask_set(bus.digital_out_lo, bus.digital_out_hi, pin, high);
+    MockBoardBus(
+      board: bus.board,
+      claims: bus.claims,
+      digital_out_lo: lo,
+      digital_out_hi: hi,
+      digital_in_lo: bus.digital_in_lo,
+      digital_in_hi: bus.digital_in_hi,
+      pwm_duty: bus.pwm_duty,
+      adc_raw: bus.adc_raw,
+      uart_tx: bus.uart_tx,
+      uart_rx: bus.uart_rx,
+      i2c_devs: bus.i2c_devs,
+      spi_miso: bus.spi_miso,
+      spi_mosi: bus.spi_mosi,
+      tick_us: bus.tick_us,
+    )
+  },
+};
+
+/// Reads the current logic level from a claimed `#digitalIn` pin on `bus`.
+digital_read(bus: MockBoardBus, pin: int) -> bool
+  | #pinNotClaimed
+  | #unsupportedMode = match bus_require_mode(bus, pin, #digitalIn) {
+  #pinNotClaimed -> #pinNotClaimed,
+  #unsupportedMode -> #unsupportedMode,
+  _ -> pin_mask_get(bus.digital_in_lo, bus.digital_in_hi, pin),
+};
+
+/// Reads back the latched output level of a `#digitalOut` pin for verification.
+digital_out_level(bus: MockBoardBus, pin: int) -> bool = pin_mask_get(
+  bus.digital_out_lo,
+  bus.digital_out_hi,
+  pin,
+);
+
+/// Sets an 8-bit PWM duty cycle (`0..255`) on a claimed `#pwm` pin.
+pwm_write(bus: MockBoardBus, pin: int, duty_8bit: int) -> MockBoardBus
+  | #pinNotClaimed
+  | #unsupportedMode
+  | #invalidDuty = match bus_require_mode(bus, pin, #pwm) {
+  #pinNotClaimed -> #pinNotClaimed,
+  #unsupportedMode -> #unsupportedMode,
+  _ -> if duty_8bit < 0 || duty_8bit > PWM_MAX_8BIT { #invalidDuty } else {
+    next_pwm = bus.pwm_duty.set(pin, duty_8bit) else #outOfBounds -> bus.pwm_duty;
+    MockBoardBus(
+      board: bus.board,
+      claims: bus.claims,
+      digital_out_lo: bus.digital_out_lo,
+      digital_out_hi: bus.digital_out_hi,
+      digital_in_lo: bus.digital_in_lo,
+      digital_in_hi: bus.digital_in_hi,
+      pwm_duty: next_pwm,
+      adc_raw: bus.adc_raw,
+      uart_tx: bus.uart_tx,
+      uart_rx: bus.uart_rx,
+      i2c_devs: bus.i2c_devs,
+      spi_miso: bus.spi_miso,
+      spi_mosi: bus.spi_mosi,
+      tick_us: bus.tick_us,
+    )
+  },
+};
+
+/// Reads raw ADC counts and calibrated millivolts from a claimed `#adc` pin.
+analog_read(bus: MockBoardBus, pin: int) -> (int, f64 with units("mV"))
+  | #pinNotClaimed
+  | #unsupportedMode
+  | #invalidAdc = match bus_require_mode(bus, pin, #adc) {
+  #pinNotClaimed -> #pinNotClaimed,
+  #unsupportedMode -> #unsupportedMode,
+  _ -> {
+    spec = board_spec(bus.board);
+    raw = bus.adc_raw[pin] else #outOfBounds -> 0;
+    match adc_count_to_mv(raw, spec.adc_bits, spec.vref) { #invalidAdc -> #invalidAdc, mv -> (raw, mv) }
+  },
+};
+
+/// Computes standard RC servo pulse width in microseconds (`500..2500 us`) for `0..180` degrees.
+servo_pulse_us(angle_deg: f64) -> (f64 with units("us")) | #invalidAngle = if angle_deg < SERVO_MIN_DEG
+  || angle_deg > SERVO_MAX_DEG { #invalidAngle } else {
+  us = SERVO_MIN_US + angle_deg / SERVO_MAX_DEG * SERVO_SPAN_US;
+  us with units("us")
+};
+
+/// Initializes a pure-value `DebounceState` with minimum stability time `threshold_ms`.
+debounce_new(initial_level: bool, threshold_ms: int) -> DebounceState {
+  thr = if threshold_ms < 1 { 1 } else { threshold_ms };
+  DebounceState(stable: initial_level, candidate: initial_level, stable_ms: 0, threshold_ms: thr)
+}
+
+/// Advances the debouncer by `dt_ms` for `raw_level`, returning `(next_state, edge_changed)`.
+debounce_step(st: DebounceState, raw_level: bool, dt_ms: int) -> (DebounceState, bool) {
+  step_dt = if dt_ms < 0 { 0 } else { dt_ms };
+  if raw_level == st.stable {
+    (
+      DebounceState(stable: st.stable, candidate: st.stable, stable_ms: 0, threshold_ms: st.threshold_ms),
+      false,
+    )
+  } else if raw_level != st.candidate {
+    (
+      DebounceState(
+        stable: st.stable,
+        candidate: raw_level,
+        stable_ms: step_dt,
+        threshold_ms: st.threshold_ms,
+      ),
+      false,
+    )
+  } else {
+    elapsed = st.stable_ms + step_dt;
+    if elapsed >= st.threshold_ms {
+      (
+        DebounceState(stable: raw_level, candidate: raw_level, stable_ms: 0, threshold_ms: st.threshold_ms),
+        true,
+      )
+    } else {
+      (
+        DebounceState(
+          stable: st.stable,
+          candidate: raw_level,
+          stable_ms: elapsed,
+          threshold_ms: st.threshold_ms,
+        ),
+        false,
+      )
+    }
+  }
+}
+
+/// Clamps an integer color channel into `[0, 255]`.
+local clamp_byte(v: int) -> int = if v < 0 { 0 } else if v > BYTE_MASK { BYTE_MASK } else { v };
+
+/// Appends 8 MSB-first wire bits (`0` or `1`) of `byte_val` onto `acc`.
+local push_byte_bits_msb(acc: [int], byte_val: int) -> [int] = loop {
+  initial b = 0;
+  initial .out = acc;
+  while b < NEOPIXEL_BITS_PER_CH;
+  shift = NEOPIXEL_MSB_SHIFT - b;
+  bit = if shift < 0 { 0 } else { bitAnd(shr(byte_val, shift), 1) };
+  out' = out.push(bit);
+  b' = b + 1;
+}.out;
+
+/// Encodes a single `(r, g, b)` LED pixel into 24 MSB-first WS2812B GRB wire bits.
+neopixel_encode_grb(r: int, g: int, b: int) -> [int] {
+  g_bits = push_byte_bits_msb([], clamp_byte(g));
+  gr_bits = push_byte_bits_msb(g_bits, clamp_byte(r));
+  push_byte_bits_msb(gr_bits, clamp_byte(b))
+}
+
+/// Encodes an entire strip of flat `[r0, g0, b0, r1, g1, b1, ...]` triples in `O(n)` time.
+neopixel_encode_strip(rgb_triples: [int]) -> [int] {
+  n_leds = rgb_triples.len / NEOPIXEL_CHANNELS;
+  loop {
+    initial i = 0;
+    initial .out: [int] = [];
+    while i < n_leds;
+    base = i * NEOPIXEL_CHANNELS;
+    r = clamp_byte(rgb_triples[base] else #outOfBounds -> 0);
+    g = clamp_byte(rgb_triples[base + 1] else #outOfBounds -> 0);
+    b = clamp_byte(rgb_triples[base + 2] else #outOfBounds -> 0);
+    out1 = push_byte_bits_msb(out, g);
+    out2 = push_byte_bits_msb(out1, r);
+    out' = push_byte_bits_msb(out2, b);
+    i' = i + 1;
+  }.out
+}

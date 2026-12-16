@@ -1,0 +1,162 @@
+// End-to-end 4-way differential parity driver for `libzed.arduino` (`PortCaps = []`). Exercises physical
+// units, 6-board pin allocation, GPIO/PWM/ADC/servo/debounce/NeoPixel HAL, UART/I2C/SPI deterministic bus
+// simulation, and bounded IRQ ring sketch loops across all 4 tiers: zed-kernel (`--interp`), Pre-PE JIT
+// (`--opt off`), Post-PE JIT (`--opt release`), and stripped AOT ELF.
+
+import src.arduino.boards.{PinMode, board_spec, pin_claim, pin_table_new};
+
+import src.arduino.buses.{
+  MockBoardBus,
+  bus_attach_i2c_device,
+  bus_claim_pin,
+  bus_inject_uart_rx,
+  bus_new,
+  bus_set_adc_raw,
+  bus_set_spi_miso,
+  i2c_transfer,
+  serial_read,
+  spi_transfer,
+};
+
+import src.arduino.hal.{
+  analog_read,
+  debounce_new,
+  debounce_step,
+  digital_out_level,
+  neopixel_encode_grb,
+  pwm_write,
+  servo_pulse_us,
+};
+
+import src.arduino.sketch_loop.{irq_push, irq_ring_new, sketch_run_ticks, sketch_setup};
+
+import src.arduino.units.{ohms_voltage_mv, timer_prescaler, uart_baud_verify, voltage_divider_mv};
+
+/// Tolerance for floating-point parity checks.
+PARITY_EPS = 0.05;
+
+/// Helper claiming a pin on `bus` or returning `bus` unchanged on failure.
+local claim_or_keep(bus: MockBoardBus, pin: int, mode: PinMode) -> MockBoardBus = match bus_claim_pin(
+  bus,
+  pin,
+  mode,
+) {
+  #pinOutOfRange -> bus,
+  #pinConflict -> bus,
+  #unsupportedMode -> bus,
+  next_bus -> next_bus,
+};
+
+/// Verifies physical-unit calculations and board pin-conflict guards.
+local parity_units_and_boards() -> bool {
+  presc_ok = match timer_prescaler(16000000.0 with units("Hz"), 1000.0 with units("Hz"), 255) {
+    #invalidFreq -> false,
+    #unachievableRate -> false,
+    cfg -> cfg.prescaler == 64 && cfg.top == 249,
+  };
+  ohm_ok = fabs(
+    (ohms_voltage_mv(20.0 with units("mA"), 100.0 with units("Ohm")) without units("mV")) - 2000.0,
+  )
+    < PARITY_EPS;
+  div_ok = match voltage_divider_mv(5.0 with units("V"), 1000.0 with units("Ohm"), 1000.0 with units("Ohm")) {
+    #invalidResistance -> false,
+    mv -> fabs((mv without units("mV")) - 2500.0) < PARITY_EPS,
+  };
+  baud_ok = uart_baud_verify(
+    16000000.0 with units("Hz"),
+    115200.0 with units("Hz"),
+    2.0,
+  ) is #baudErrorTooHigh;
+  t0 = pin_table_new(#uno);
+  pin_ok = match pin_claim(t0, 3, #pwm) {
+    #pinOutOfRange -> false,
+    #pinConflict -> false,
+    #unsupportedMode -> false,
+    t1 -> pin_claim(t1, 3, #digitalOut) is #pinConflict && board_spec(#teensy4).sram_bytes == 1048576,
+  };
+  presc_ok && ohm_ok && div_ok && baud_ok && pin_ok
+}
+
+/// Verifies PWM, ADC, UART, I2C, and SPI deterministic simulation on `MockBoardBus`.
+local parity_hal_and_buses() -> bool {
+  b0 = claim_or_keep(bus_new(#uno), 0, #uart);
+  b1 = claim_or_keep(claim_or_keep(b0, 9, #pwm), 14, #adc);
+  b2 = claim_or_keep(claim_or_keep(b1, 18, #i2c), 19, #i2c);
+  b3 = claim_or_keep(claim_or_keep(claim_or_keep(b2, 11, #spi), 12, #spi), 13, #spi);
+  b4 = match pwm_write(b3, 9, 128) {
+    #pinNotClaimed -> b3,
+    #unsupportedMode -> b3,
+    #invalidDuty -> b3,
+    b -> b,
+  };
+  b5 = match bus_set_adc_raw(b4, 14, 512) { #pinOutOfRange -> b4, #invalidAdc -> b4, b -> b };
+  adc_ok = match analog_read(b5, 14) {
+    #pinNotClaimed -> false,
+    #unsupportedMode -> false,
+    #invalidAdc -> false,
+    (raw, _mv) -> raw == 512,
+  };
+  b6 = bus_inject_uart_rx(b5, [90]);
+  uart_ok = match serial_read(b6, 0, 1) {
+    #pinNotClaimed -> false,
+    #unsupportedMode -> false,
+    (rx, _b) -> rx.len == 1 && (rx[0] else #outOfBounds -> 0) == 90,
+  };
+  b7 = bus_attach_i2c_device(b6, 72, [0, 0]) else #invalidAddress -> b6;
+  i2c_ok = match i2c_transfer(b7, 18, 19, 72, 0, [77], 1) {
+    #pinNotClaimed -> false,
+    #unsupportedMode -> false,
+    #i2cNack -> false,
+    #invalidAddress -> false,
+    (rx, _b) -> rx.len == 1 && (rx[0] else #outOfBounds -> 0) == 77,
+  };
+  b8 = bus_set_spi_miso(b7, [165]);
+  spi_ok = match spi_transfer(b8, 11, 12, 13, [5]) {
+    #pinNotClaimed -> false,
+    #unsupportedMode -> false,
+    (rx, _b) -> rx.len == 1 && (rx[0] else #outOfBounds -> 0) == 165,
+  };
+  adc_ok && uart_ok && i2c_ok && spi_ok
+}
+
+/// Verifies debounce, NeoPixel, servo, IRQ ring overflow policy, and sketch loop ticks.
+local parity_sketch_and_ring() -> bool {
+  (d1, chg) = debounce_step(debounce_new(false, 10), true, 10);
+  (d2, chg2) = debounce_step(d1, true, 10);
+  misc_ok = !chg
+    && chg2
+    && d2.stable
+    && neopixel_encode_grb(1, 2, 3).len == 24
+    && servo_pulse_us(90.0) is not #invalidAngle;
+  ring_ok = match irq_ring_new(1, #rejectFull) {
+    #invalidCapacity -> false,
+    r0 -> {
+      r1 = irq_push(r0, #spiDone(len: 1)) else #ringFull -> r0;
+      irq_push(r1, #spiDone(len: 2)) is #ringFull
+    },
+  };
+  sketch_ok = match sketch_setup(#uno, 13, 4, #dropOldest) {
+    #pinOutOfRange -> false,
+    #pinConflict -> false,
+    #unsupportedMode -> false,
+    #invalidCapacity -> false,
+    st0 -> {
+      st1 = sketch_run_ticks(st0, 3, 500);
+      st1.ticks == 3 && st1.led_state && digital_out_level(st1.bus, 13)
+    },
+  };
+  misc_ok && ring_ok && sketch_ok
+}
+
+/// Deterministic 4-way parity test (`zedc test`).
+test_arduino_parity_driver() -> bool = parity_units_and_boards()
+  && parity_hal_and_buses()
+  && parity_sketch_and_ring();
+
+/// Deterministic 4-way differential parity entry point (`3` passing stages -> `3`, `0` leaks).
+main() -> int {
+  s1 = if parity_units_and_boards() { 1 } else { 0 };
+  s2 = if parity_hal_and_buses() { 1 } else { 0 };
+  s3 = if parity_sketch_and_ring() { 1 } else { 0 };
+  s1 + s2 + s3
+}

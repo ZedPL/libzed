@@ -1,0 +1,396 @@
+// Exhaustive unit tests and negative controls for `libzed.arduino` (`PortCaps = []`). Covers physical-unit
+// safety, 6-board pin-conflict & unsupported-mode checks, GPIO/PWM/ADC/ servo/debounce/NeoPixel HAL,
+// UART/I2C/SPI deterministic bus simulation, and bounded IRQ rings.
+
+import src.arduino.boards.{BoardId, board_spec, pin_claim, pin_mode_of, pin_release, pin_table_new};
+
+import src.arduino.buses.{
+  bus_attach_i2c_device,
+  bus_claim_pin,
+  bus_inject_uart_rx,
+  bus_new,
+  bus_set_adc_raw,
+  bus_set_input_pin,
+  bus_set_spi_miso,
+  i2c_transfer,
+  serial_read,
+  serial_write,
+  spi_transfer,
+};
+
+import src.arduino.hal.{
+  analog_read,
+  bitmask_write_pin,
+  debounce_new,
+  debounce_step,
+  digital_out_level,
+  digital_read,
+  digital_write,
+  neopixel_encode_grb,
+  neopixel_encode_strip,
+  pwm_write,
+  servo_pulse_us,
+};
+
+import src.arduino.sketch_loop.{
+  SketchState,
+  irq_pop,
+  irq_push,
+  irq_ring_new,
+  sketch_loop_step,
+  sketch_run_ticks,
+  sketch_setup,
+};
+
+import src.arduino.units.{
+  adc_count_to_mv,
+  freq_to_period_us,
+  micros_to_millis,
+  millis_to_micros,
+  mv_to_adc_count,
+  mv_to_volts,
+  ohms_current_ma,
+  ohms_voltage_mv,
+  period_us_to_freq,
+  prescaler_divisor_fast,
+  pwm_duty_ticks,
+  pwm_high_time_us,
+  timer_prescaler,
+  uart_baud_verify,
+  voltage_divider_mv,
+  volts_to_mv,
+};
+
+/// Tolerance for floating-point unit conversion checks.
+TEST_EPS = 0.05;
+
+/// AVR Uno 16 MHz clock constant for tests.
+TEST_CLK_16M = 16000000.0;
+
+/// Tests dimensional unit conversions, timer prescalers, PWM, Ohm's law, ADC, and UART baud checks.
+test_units_and_calculations() -> bool {
+  us = millis_to_micros(2.5 with units("ms")) without units("us");
+  ms = micros_to_millis(2500.0 with units("us")) without units("ms");
+  mv = volts_to_mv(3.3 with units("V")) without units("mV");
+  v = mv_to_volts(3300.0 with units("mV")) without units("V");
+  per = match freq_to_period_us(1000.0 with units("Hz")) { #invalidFreq -> 0.0, p -> p without units("us") };
+  freq = match period_us_to_freq(1000.0 with units("us")) {
+    #invalidPeriod -> 0.0,
+    f -> f without units("Hz"),
+  };
+  presc_ok = match timer_prescaler(TEST_CLK_16M with units("Hz"), 1000.0 with units("Hz"), 255) {
+    #invalidFreq -> false,
+    #unachievableRate -> false,
+    cfg -> cfg.prescaler == 64
+      && cfg.top == 249
+      && fabs((cfg.actual_hz without units("Hz")) - 1000.0) < TEST_EPS,
+  };
+  fast_p = prescaler_divisor_fast(16000000, 1000, 255) == 64;
+  duty_ok = match pwm_duty_ticks(255, 50.0) { #invalidDuty -> false, t -> t == 128 };
+  bad_duty = pwm_duty_ticks(255, 120.0) is #invalidDuty;
+  hi_us = match pwm_high_time_us(1000.0 with units("Hz"), 25.0) {
+    #invalidFreq -> 0.0,
+    #invalidDuty -> 0.0,
+    u -> u without units("us"),
+  };
+  ohm_v = ohms_voltage_mv(20.0 with units("mA"), 100.0 with units("Ohm")) without units("mV");
+  ohm_i = match ohms_current_ma(5.0 with units("V"), 250.0 with units("Ohm")) {
+    #invalidResistance -> 0.0,
+    ma -> ma without units("mA"),
+  };
+  div_mv = match voltage_divider_mv(5.0 with units("V"), 1000.0 with units("Ohm"), 1000.0 with units("Ohm")) {
+    #invalidResistance -> 0.0,
+    out_mv -> out_mv without units("mV"),
+  };
+  adc_mv = match adc_count_to_mv(512, 10, 5.0 with units("V")) {
+    #invalidAdc -> 0.0,
+    m -> m without units("mV"),
+  };
+  adc_back = match mv_to_adc_count(2500.0 with units("mV"), 10, 5.0 with units("V")) {
+    #invalidAdc -> -1,
+    c -> c,
+  };
+  baud_ok = match uart_baud_verify(TEST_CLK_16M with units("Hz"), 9600.0 with units("Hz"), 2.0) {
+    #invalidFreq -> false,
+    #baudErrorTooHigh -> false,
+    chk -> chk.divider == 103 && chk.error_pct < 0.25,
+  };
+  baud_fail = uart_baud_verify(
+    TEST_CLK_16M with units("Hz"),
+    115200.0 with units("Hz"),
+    2.0,
+  ) is #baudErrorTooHigh;
+  fabs(us - 2500.0) < TEST_EPS
+    && fabs(ms - 2.5) < TEST_EPS
+    && fabs(mv - 3300.0) < TEST_EPS
+    && fabs(v - 3.3) < TEST_EPS
+    && fabs(per - 1000.0) < TEST_EPS
+    && fabs(freq - 1000.0) < TEST_EPS
+    && presc_ok
+    && fast_p
+    && duty_ok
+    && bad_duty
+    && fabs(hi_us - 250.0) < TEST_EPS
+    && fabs(ohm_v - 2000.0) < TEST_EPS
+    && fabs(ohm_i - 20.0) < TEST_EPS
+    && fabs(div_mv - 2500.0) < TEST_EPS
+    && fabs(adc_mv - 2502.44) < 1.0
+    && adc_back == 512
+    && baud_ok
+    && baud_fail
+}
+
+/// Checks one board spec for non-empty hardware parameters and valid + conflict pin allocation.
+local check_board_entry(id: BoardId, pwm_pin: int, bad_adc_pin: int) -> bool {
+  spec = board_spec(id);
+  t0 = pin_table_new(id);
+  claim_ok = match pin_claim(t0, pwm_pin, #pwm) {
+    #pinOutOfRange -> false,
+    #pinConflict -> false,
+    #unsupportedMode -> false,
+    t1 -> {
+      conflict = pin_claim(t1, pwm_pin, #digitalOut) is #pinConflict;
+      mode_ok = match pin_mode_of(t1, pwm_pin) { #pinNotClaimed -> false, m -> m == #pwm };
+      rel_ok = match pin_release(t1, pwm_pin) {
+        #pinNotClaimed -> false,
+        t2 -> pin_claim(t2, pwm_pin, #digitalOut) is not #pinConflict,
+      };
+      conflict && mode_ok && rel_ok
+    },
+  };
+  bad_mode = pin_claim(t0, bad_adc_pin, #adc) is #unsupportedMode;
+  bad_range = pin_claim(t0, spec.digital_pins + 5, #digitalOut) is #pinOutOfRange;
+  spec.sram_bytes > 0 && spec.flash_bytes > 0 && claim_ok && bad_mode && bad_range
+}
+
+/// Tests all 6 declarative board specifications plus pin conflict and unsupported mode controls.
+test_boards_and_pin_conflicts() -> bool {
+  check_board_entry(#uno, 3, 2)
+    && check_board_entry(#mega, 44, 2)
+    && check_board_entry(#rp2040, 0, 2)
+    && check_board_entry(#esp32c3, 2, 10)
+    && check_board_entry(#stm32f4, 0, 12)
+    && check_board_entry(#teensy4, 0, 2)
+}
+
+/// Tests GPIO, PWM, ADC, servo pulse width, glitch-free debouncing, and WS2812B GRB encoding.
+test_hal_gpio_pwm_adc_servo_debounce_neopixel() -> bool {
+  b0 = bus_new(#uno);
+  b1 = match bus_claim_pin(b0, 13, #digitalOut) {
+    #pinOutOfRange -> b0,
+    #pinConflict -> b0,
+    #unsupportedMode -> b0,
+    b -> b,
+  };
+  b2 = match bus_claim_pin(b1, 2, #digitalIn) {
+    #pinOutOfRange -> b1,
+    #pinConflict -> b1,
+    #unsupportedMode -> b1,
+    b -> b,
+  };
+  b3 = match bus_claim_pin(b2, 9, #pwm) {
+    #pinOutOfRange -> b2,
+    #pinConflict -> b2,
+    #unsupportedMode -> b2,
+    b -> b,
+  };
+  b4 = match bus_claim_pin(b3, 14, #adc) {
+    #pinOutOfRange -> b3,
+    #pinConflict -> b3,
+    #unsupportedMode -> b3,
+    b -> b,
+  };
+  b5 = match digital_write(b4, 13, true) { #pinNotClaimed -> b4, #unsupportedMode -> b4, b -> b };
+  b6 = bus_set_input_pin(b5, 2, true) else #pinOutOfRange -> b5;
+  b7 = match pwm_write(b6, 9, 192) {
+    #pinNotClaimed -> b6,
+    #unsupportedMode -> b6,
+    #invalidDuty -> b6,
+    b -> b,
+  };
+  b8 = match bus_set_adc_raw(b7, 14, 1023) { #pinOutOfRange -> b7, #invalidAdc -> b7, b -> b };
+  gpio_ok = digital_out_level(b8, 13)
+    && match digital_read(b8, 2) { #pinNotClaimed -> false, #unsupportedMode -> false, lvl -> lvl };
+  pwm_ok = (b8.pwm_duty[9] else #outOfBounds -> 0) == 192 && pwm_write(b8, 9, 300) is #invalidDuty;
+  adc_ok = match analog_read(b8, 14) {
+    #pinNotClaimed -> false,
+    #unsupportedMode -> false,
+    #invalidAdc -> false,
+    (raw, mv) -> raw == 1023 && fabs((mv without units("mV")) - 5000.0) < TEST_EPS,
+  };
+  servo_ok = match servo_pulse_us(90.0) {
+    #invalidAngle -> false,
+    us -> fabs((us without units("us")) - 1500.0) < TEST_EPS,
+  }
+    && servo_pulse_us(200.0) is #invalidAngle;
+  d0 = debounce_new(false, 20);
+  (d1, e1) = debounce_step(d0, true, 10);
+  (d2, e2) = debounce_step(d1, false, 5);
+  (d3, e3) = debounce_step(d2, true, 12);
+  (d4, e4) = debounce_step(d3, true, 10);
+  deb_ok = !e1 && !e2 && !e3 && e4 && d4.stable;
+  grb = neopixel_encode_grb(128, 255, 1);
+  strip = neopixel_encode_strip([255, 0, 0, 0, 255, 0]);
+  neo_ok = grb.len == 24
+    && (grb[0] else #outOfBounds -> 0) == 1
+    && (grb[8] else #outOfBounds -> 0) == 1
+    && (grb[9] else #outOfBounds -> 1) == 0
+    && (grb[23] else #outOfBounds -> 0) == 1
+    && strip.len == 48
+    && bitmask_write_pin(0, 5, true) == 32;
+  gpio_ok && pwm_ok && adc_ok && servo_ok && deb_ok && neo_ok
+}
+
+/// Tests deterministic UART, I2C (including `#i2cNack` negative control), and SPI bus transfers.
+test_buses_uart_i2c_spi() -> bool {
+  b0 = bus_new(#uno);
+  b1 = match bus_claim_pin(b0, 0, #uart) {
+    #pinOutOfRange -> b0,
+    #pinConflict -> b0,
+    #unsupportedMode -> b0,
+    b -> b,
+  };
+  b2 = match bus_claim_pin(b1, 1, #uart) {
+    #pinOutOfRange -> b1,
+    #pinConflict -> b1,
+    #unsupportedMode -> b1,
+    b -> b,
+  };
+  b3 = match bus_claim_pin(b2, 18, #i2c) {
+    #pinOutOfRange -> b2,
+    #pinConflict -> b2,
+    #unsupportedMode -> b2,
+    b -> b,
+  };
+  b4 = match bus_claim_pin(b3, 19, #i2c) {
+    #pinOutOfRange -> b3,
+    #pinConflict -> b3,
+    #unsupportedMode -> b3,
+    b -> b,
+  };
+  b5 = match bus_claim_pin(b4, 11, #spi) {
+    #pinOutOfRange -> b4,
+    #pinConflict -> b4,
+    #unsupportedMode -> b4,
+    b -> b,
+  };
+  b6 = match bus_claim_pin(b5, 12, #spi) {
+    #pinOutOfRange -> b5,
+    #pinConflict -> b5,
+    #unsupportedMode -> b5,
+    b -> b,
+  };
+  b7 = match bus_claim_pin(b6, 13, #spi) {
+    #pinOutOfRange -> b6,
+    #pinConflict -> b6,
+    #unsupportedMode -> b6,
+    b -> b,
+  };
+  b8 = bus_inject_uart_rx(b7, [65, 66, 67]);
+  b9 = match serial_write(b8, 1, [72, 105]) { #pinNotClaimed -> b8, #unsupportedMode -> b8, b -> b };
+  uart_ok = match serial_read(b9, 0, 2) {
+    #pinNotClaimed -> false,
+    #unsupportedMode -> false,
+    (rx, b_rem) -> rx.len == 2
+      && (rx[0] else #outOfBounds -> 0) == 65
+      && b_rem.uart_rx.len == 1
+      && b_rem.uart_tx.len == 2,
+  };
+  b10 = bus_attach_i2c_device(b9, 72, [0, 0, 0, 0]) else #invalidAddress -> b9;
+  i2c_ok = match i2c_transfer(b10, 18, 19, 72, 1, [42, 99], 2) {
+    #pinNotClaimed -> false,
+    #unsupportedMode -> false,
+    #i2cNack -> false,
+    #invalidAddress -> false,
+    (rx, _b_next) -> rx.len == 2
+      && (rx[0] else #outOfBounds -> 0) == 42
+      && (rx[1] else #outOfBounds -> 0) == 99,
+  };
+  i2c_nack = i2c_transfer(b10, 18, 19, 80, 0, [], 1) is #i2cNack;
+  b11 = bus_set_spi_miso(b10, [170, 85]);
+  spi_ok = match spi_transfer(b11, 11, 12, 13, [1, 2, 3]) {
+    #pinNotClaimed -> false,
+    #unsupportedMode -> false,
+    (rx, b_next) -> rx.len == 3
+      && (rx[0] else #outOfBounds -> 0) == 170
+      && (rx[1] else #outOfBounds -> 0) == 85
+      && (rx[2] else #outOfBounds -> 0) == 255
+      && b_next.spi_mosi.len == 3,
+  };
+  uart_ok && i2c_ok && i2c_nack && spi_ok
+}
+
+/// Tests bounded IRQ ring wraparound, all 3 overflow policies, and deterministic sketch ticks.
+test_sketch_ring_overflow_and_loop() -> bool {
+  rej_ok = match irq_ring_new(2, #rejectFull) {
+    #invalidCapacity -> false,
+    r0 -> {
+      r1 = irq_push(r0, #uartRx(byte: 1)) else #ringFull -> r0;
+      r2 = irq_push(r1, #uartRx(byte: 2)) else #ringFull -> r1;
+      irq_push(r2, #uartRx(byte: 3)) is #ringFull
+    },
+  };
+  drop_new_ok = match irq_ring_new(2, #dropNewest) {
+    #invalidCapacity -> false,
+    r0 -> {
+      r1 = irq_push(r0, #uartRx(byte: 10)) else #ringFull -> r0;
+      r2 = irq_push(r1, #uartRx(byte: 20)) else #ringFull -> r1;
+      r3 = irq_push(r2, #uartRx(byte: 30)) else #ringFull -> r2;
+      r3.dropped == 1
+        && match irq_pop(r3) {
+          #ringEmpty -> false,
+          (ev, _r4) -> match ev { #uartRx(byte) -> byte == 10, _ -> false },
+        }
+    },
+  };
+  drop_old_ok = match irq_ring_new(2, #dropOldest) {
+    #invalidCapacity -> false,
+    r0 -> {
+      r1 = irq_push(r0, #uartRx(byte: 10)) else #ringFull -> r0;
+      r2 = irq_push(r1, #uartRx(byte: 20)) else #ringFull -> r1;
+      r3 = irq_push(r2, #uartRx(byte: 30)) else #ringFull -> r2;
+      r3.dropped == 1
+        && match irq_pop(r3) {
+          #ringEmpty -> false,
+          (ev, _r4) -> match ev { #uartRx(byte) -> byte == 20, _ -> false },
+        }
+    },
+  };
+  sketch_ok = match sketch_setup(#rp2040, 25, 8, #dropOldest) {
+    #pinOutOfRange -> false,
+    #pinConflict -> false,
+    #unsupportedMode -> false,
+    #invalidCapacity -> false,
+    st0 -> {
+      st1 = sketch_run_ticks(st0, 5, 1000);
+      r_ev = irq_push(st1.ring, #pinChangeIrq(pin: 2, high: true)) else #ringFull -> st1.ring;
+      st_q = SketchState(
+        bus: st1.bus,
+        ring: r_ev,
+        ticks: st1.ticks,
+        pin_edges: st1.pin_edges,
+        uart_rx_count: st1.uart_rx_count,
+        bus_completions: st1.bus_completions,
+        led_state: st1.led_state,
+        led_pin: st1.led_pin,
+      );
+      st2 = sketch_loop_step(st_q);
+      st1.ticks == 5
+        && st1.led_state
+        && digital_out_level(st1.bus, 25)
+        && st1.bus.tick_us == 5000
+        && st2.pin_edges == 1
+    },
+  };
+  rej_ok && drop_new_ok && drop_old_ok && sketch_ok
+}
+
+/// Entry point summarizing all 5 `libzed.arduino` test suites (`5` on full pass).
+main() -> int {
+  c1 = if test_units_and_calculations() { 1 } else { 0 };
+  c2 = if test_boards_and_pin_conflicts() { 1 } else { 0 };
+  c3 = if test_hal_gpio_pwm_adc_servo_debounce_neopixel() { 1 } else { 0 };
+  c4 = if test_buses_uart_i2c_spi() { 1 } else { 0 };
+  c5 = if test_sketch_ring_overflow_and_loop() { 1 } else { 0 };
+  c1 + c2 + c3 + c4 + c5
+}

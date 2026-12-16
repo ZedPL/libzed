@@ -1,0 +1,142 @@
+// Pure-Zed hardware-PMU `1x -> 8x` scaling benchmarks and fail-closed negative controls for `libzed.arduino`
+// (`ZED_BENCH_REQUIRE_PMU=1 zedc bench --require-pmu`, `PortCaps = []`).
+
+import src.arduino.buses.{bus_claim_pin, bus_new, bus_set_spi_miso, spi_transfer};
+
+import src.arduino.hal.{bitmask_write_pin, neopixel_encode_strip};
+
+import src.arduino.sketch_loop.{sketch_run_ticks, sketch_setup};
+
+import src.arduino.units.{prescaler_divisor_fast, pwm_duty_ticks};
+
+import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
+
+/// Clock rate for `O(1)` prescaler benchmark (`16 MHz`).
+BENCH_CPU_HZ = 16000000;
+
+/// Target PWM/timer frequency for `O(1)` prescaler benchmark (`1 kHz`).
+BENCH_TARGET_HZ = 1000;
+
+/// 8-bit timer top count (`255`).
+BENCH_TIMER_TOP = 255;
+
+/// Fixed ISR ring capacity for steady-state sketch tick benchmark.
+BENCH_RING_CAP = 16;
+
+/// Timer tick period in microseconds for sketch ISR benchmark.
+BENCH_TICK_US = 1000;
+
+/// Synthesizes `n` deterministic RGB triples (`3 * n` ints) for NeoPixel frame encoding.
+local synth_rgb_triples(n: int) -> [int] = loop {
+  initial i = 0;
+  initial .acc: [int] = [];
+  while i < n;
+  a1 = acc.push(i * 13 mod 256);
+  a2 = a1.push((i * 29 + 7) mod 256);
+  acc' = a2.push((i * 47 + 19) mod 256);
+  i' = i + 1;
+}.acc;
+
+/// Synthesizes `n` deterministic SPI payload bytes.
+local synth_spi_bytes(n: int) -> [int] = loop {
+  initial i = 0;
+  initial .acc: [int] = [];
+  while i < n;
+  acc' = acc.push((i * 37 + 11) mod 256);
+  i' = i + 1;
+}.acc;
+
+/// `O(1)` `ExpectZero` hardware-PMU benchmark for single-pin `bitmask_write_pin`, `pwm_duty_ticks`, and
+/// `prescaler_divisor_fast` (`<= 1.5x`, `0 -> 0 B`).
+bench_o1_hal_step(n: int) -> int {
+  m1 = bitmask_write_pin(0, 13, true);
+  m2 = bitmask_write_pin(m1, 5, true);
+  m3 = bitmask_write_pin(m2, 13, false);
+  duty = pwm_duty_ticks(BENCH_TIMER_TOP, 50.0) else #invalidDuty -> 0;
+  presc = prescaler_divisor_fast(BENCH_CPU_HZ, BENCH_TARGET_HZ, BENCH_TIMER_TOP);
+  m3 + duty + presc + (n - n)
+}
+
+/// `O(n)` `MustAllocate` hardware-PMU benchmark for deterministic sketch ISR ring-buffer ticks.
+bench_alloc_sketch_isr_ticks(n: int) -> int {
+  ticks = max(16, n);
+  match sketch_setup(#uno, 13, BENCH_RING_CAP, #dropOldest) {
+    #pinOutOfRange -> 0,
+    #pinConflict -> 0,
+    #unsupportedMode -> 0,
+    #invalidCapacity -> 0,
+    st0 -> sketch_run_ticks(st0, ticks, BENCH_TICK_US).ticks,
+  }
+}
+
+/// `O(n)` `MustAllocate` hardware-PMU benchmark for WS2812B NeoPixel GRB strip encoding.
+bench_alloc_neopixel_encode(n: int) -> int {
+  count = max(16, n);
+  triples = synth_rgb_triples(count);
+  neopixel_encode_strip(triples).len
+}
+
+/// `O(n)` `MustAllocate` hardware-PMU benchmark for full-duplex SPI frame transfer.
+bench_alloc_spi_frame(n: int) -> int {
+  count = max(16, n);
+  tx = synth_spi_bytes(count);
+  b0 = bus_new(#uno);
+  b1 = match bus_claim_pin(b0, 11, #spi) {
+    #pinOutOfRange -> b0,
+    #pinConflict -> b0,
+    #unsupportedMode -> b0,
+    b -> b,
+  };
+  b2 = match bus_claim_pin(b1, 12, #spi) {
+    #pinOutOfRange -> b1,
+    #pinConflict -> b1,
+    #unsupportedMode -> b1,
+    b -> b,
+  };
+  b3 = match bus_claim_pin(b2, 13, #spi) {
+    #pinOutOfRange -> b2,
+    #pinConflict -> b2,
+    #unsupportedMode -> b2,
+    b -> b,
+  };
+  b4 = bus_set_spi_miso(b3, tx);
+  match spi_transfer(b4, 11, 12, 13, tx) { #pinNotClaimed -> 0, #unsupportedMode -> 0, (rx, _b) -> rx.len }
+}
+
+/// Fail-closed negative controls verifying `bench_eval_scaling` rejects O(n^2) work regressions, O(1) drift,
+/// unexpected heap allocation on ExpectZero kernels, and live-object leaks.
+test_pmu_scaling_negative_controls() -> bool {
+  pass_lin = bench_eval_scaling(
+    ScalingInput(small_work: 10000, large_work: 81000, small_bytes: 1024, large_bytes: 8192, live_after: 0),
+    #linear,
+    #mustAllocate,
+  );
+  fail_quad = bench_eval_scaling(
+    ScalingInput(small_work: 10000, large_work: 640000, small_bytes: 1024, large_bytes: 8192, live_after: 0),
+    #linear,
+    #mustAllocate,
+  );
+  fail_o1_work = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 2500, small_bytes: 0, large_bytes: 0, live_after: 0),
+    #o1,
+    #expectZero,
+  );
+  fail_o1_alloc = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 64, large_bytes: 64, live_after: 0),
+    #o1,
+    #expectZero,
+  );
+  fail_leak = bench_eval_scaling(
+    ScalingInput(small_work: 10000, large_work: 80000, small_bytes: 1024, large_bytes: 8192, live_after: 1),
+    #linear,
+    #mustAllocate,
+  );
+  bench_verdict_passed(pass_lin)
+    && fail_quad is #failWorkRegression
+    && fail_o1_work is #failWorkRegression
+    && fail_o1_alloc is #failUnexpectedAlloc
+    && fail_leak is #failHeapLeak
+}
+
+/// Entry point verifying PMU scaling negative controls (`1` on pass).
+main() -> int = if test_pmu_scaling_negative_controls() { 1 } else { 0 };
