@@ -1,7 +1,19 @@
 //! CART Decision Trees (Gini / Entropy / MSE) for `libzed.ml_unified.sklearn` (`PortCaps = []`, flat node
 //! arena, strictly iterative).
 
-import src.ml_unified.common.{EPS_TINY, argsort_f64, get_f, get_i, get_row, range_i, to_f64, validate_matrix};
+import src.ml_unified.common.{
+  EPS_TINY,
+  all_finite_f64,
+  argsort_f64,
+  fill_i,
+  get_f,
+  get_i,
+  get_row,
+  range_i,
+  set_i,
+  to_f64,
+  validate_matrix,
+};
 
 /// CART impurity split criterion (`#gini`, `#entropy`, or `#mse`).
 type SplitCriterion = #gini | #entropy | #mse;
@@ -138,7 +150,56 @@ local partition_idxs(x: [[f64]], idxs: [int], feat: int, thresh: f64) -> ([int],
   (st.lt, st.rt)
 }
 
-/// Searches candidate features for the best CART classification split (Gini or Entropy).
+/// Evaluates Gini or base-2 Entropy impurity directly from class count histogram `cnts` of total `tot`.
+local impurity_from_counts(cnts: [int], tot: int, crit: SplitCriterion) -> f64 {
+  if tot <= 0 { 0.0 } else {
+    inv_n = 1.0 / to_f64(tot);
+    match crit {
+      #gini -> 1.0
+        - loop i {
+          initial acc = 0.0;
+          while i < cnts.len;
+          p = to_f64(get_i(cnts, i)) * inv_n;
+          acc' = acc + p * p;
+          acc'
+        },
+      #entropy -> loop i {
+        initial acc = 0.0;
+        while i < cnts.len;
+        p = to_f64(get_i(cnts, i)) * inv_n;
+        acc' = if p > EPS_TINY then acc - p * log(p) / LN_TWO else acc;
+        acc'
+      },
+      #mse -> 0.0,
+    }
+  }
+}
+
+/// Builds distinct class labels and total counts over `idxs` for `O(n log n)` incremental splits.
+local collect_class_hist(y: [int], idxs: [int]) -> ([int], [int]) {
+  st = loop i {
+    initial .cls: [int] = [];
+    initial .cnt: [int] = [];
+    while i < idxs.len;
+    lbl = get_i(y, get_i(idxs, i));
+    pos = loop j {
+      initial .found = -1;
+      while j < cls.len && found < 0;
+      if get_i(cls, j) == lbl {
+        found' = j;
+      };
+    }.found;
+    if pos < 0 {
+      cls' = cls.push(lbl);
+      cnt' = cnt.push(1);
+    } else {
+      cnt' = set_i(cnt, pos, get_i(cnt, pos) + 1);
+    };
+  };
+  (st.cls, st.cnt)
+}
+
+/// Searches candidate features for the best CART classification split (`O(n log n)` incremental scan).
 local best_class_split(
   x: [[f64]],
   y: [int],
@@ -149,6 +210,7 @@ local best_class_split(
 ) -> BestSplit {
   n = idxs.len;
   inv_n = 1.0 / to_f64(n);
+  (cls, tot_cnt) = collect_class_hist(y, idxs);
   loop fi {
     initial .best = BestSplit(found: false, feature: 0, threshold: 0.0, score: 0.0);
     while fi < feats.len;
@@ -161,40 +223,49 @@ local best_class_split(
     ord = argsort_f64(col);
     best' = loop k {
       initial .cur = best;
+      initial lc = fill_i(cls.len, 0);
+      initial rc = tot_cnt;
       while k < n - 1;
+      lbl = get_i(y, get_i(idxs, get_i(ord, k)));
+      ci = loop j {
+        initial .found = 0;
+        while j < cls.len;
+        if get_i(cls, j) == lbl {
+          found' = j;
+        };
+      }.found;
+      lc' = set_i(lc, ci, get_i(lc, ci) + 1);
+      rc' = set_i(rc, ci, get_i(rc, ci) - 1);
       v0 = get_f(col, get_i(ord, k));
       v1 = get_f(col, get_i(ord, k + 1));
       if v1 - v0 > EPS_TINY {
-        th = 0.5 * (v0 + v1);
-        (lt, rt) = partition_idxs(x, idxs, f, th);
-        if lt.len > 0 && rt.len > 0 {
-          (_, il) = class_stats(y, lt, crit);
-          (_, ir) = class_stats(y, rt, crit);
-          gain = parent_imp - (to_f64(lt.len) * il + to_f64(rt.len) * ir) * inv_n;
-          if gain > cur.score + EPS_TINY {
-            cur' = BestSplit(found: true, feature: f, threshold: th, score: gain);
-          };
+        il = impurity_from_counts(lc', k + 1, crit);
+        ir = impurity_from_counts(rc', n - k - 1, crit);
+        gain = parent_imp - (to_f64(k + 1) * il + to_f64(n - k - 1) * ir) * inv_n;
+        if gain > cur.score + EPS_TINY {
+          cur' = BestSplit(found: true, feature: f, threshold: 0.5 * (v0 + v1), score: gain);
         };
       };
     }.cur;
   }.best
 }
 
-/// Searches candidate features for the best CART regression split (`O(n log n)` prefix sums).
+/// Searches candidate features for the best CART regression split (`O(n log n)` mean-shifted prefix sums).
 local best_reg_split(x: [[f64]], y: [f64], idxs: [int], feats: [int], parent_mse: f64) -> BestSplit {
   n = idxs.len;
   nf = to_f64(n);
-  tot_y = loop i {
+  mu = loop i {
     initial acc = 0.0;
     while i < n;
     acc' = acc + get_f(y, get_i(idxs, i));
     acc'
-  };
-  tot_y2 = loop i {
+  }
+    / nf;
+  tot_d2 = loop i {
     initial acc = 0.0;
     while i < n;
-    yi = get_f(y, get_i(idxs, i));
-    acc' = acc + yi * yi;
+    di = get_f(y, get_i(idxs, i)) - mu;
+    acc' = acc + di * di;
     acc'
   };
   loop fi {
@@ -212,18 +283,20 @@ local best_reg_split(x: [[f64]], y: [f64], idxs: [int], feats: [int], parent_mse
       initial ls = 0.0;
       initial ls2 = 0.0;
       while k < n - 1;
-      yi = get_f(y, get_i(idxs, get_i(ord, k)));
-      ls' = ls + yi;
-      ls2' = ls2 + yi * yi;
+      di = get_f(y, get_i(idxs, get_i(ord, k))) - mu;
+      ls' = ls + di;
+      ls2' = ls2 + di * di;
       v0 = get_f(col, get_i(ord, k));
       v1 = get_f(col, get_i(ord, k + 1));
       if v1 - v0 > EPS_TINY {
         nl = to_f64(k + 1);
         nr = nf - nl;
-        rs = tot_y - ls';
-        rs2 = tot_y2 - ls2';
-        mse_l = (ls2' - ls' * ls' / nl) / nl;
-        mse_r = (rs2 - rs * rs / nr) / nr;
+        rs = -ls';
+        rs2 = tot_d2 - ls2';
+        raw_l = (ls2' - ls' * ls' / nl) / nl;
+        raw_r = (rs2 - rs * rs / nr) / nr;
+        mse_l = if raw_l < 0.0 then 0.0 else raw_l;
+        mse_r = if raw_r < 0.0 then 0.0 else raw_r;
         gain = parent_mse - (nl * mse_l + nr * mse_r) / nf;
         if gain > cur.score + EPS_TINY {
           cur' = BestSplit(found: true, feature: f, threshold: 0.5 * (v0 + v1), score: gain);
@@ -356,7 +429,7 @@ cart_fit_regressor(x: [[f64]], y: [f64], max_depth: int, min_samples_split: int)
     match validate_matrix(x) {
       #emptyInput -> #emptyInput,
       #badShape -> #badShape,
-      (n, d) -> if y.len != n { #badShape } else {
+      (n, d) -> if y.len != n || !all_finite_f64(y) { #badShape } else {
         build_cart_regressor(x, y, range_i(n), range_i(d), max_depth, min_samples_split, d)
       },
     }

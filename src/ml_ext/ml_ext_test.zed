@@ -11,7 +11,7 @@ import src.ml_ext.gguf.{
   gguf_encode,
 };
 
-import src.ml_ext.gguf_bits.{bytes_eq};
+import src.ml_ext.gguf_bits.{bytes_eq, read_gguf_str, read_le_raw};
 
 import src.ml_ext.gguf_kv.{GgufScalar, gguf_kv_array, gguf_kv_float, gguf_kv_int, gguf_kv_str};
 
@@ -32,7 +32,17 @@ import src.ml_ext.llama.{
   rms_norm,
 };
 
-import src.ml_ext.llama_tok.{BpeMerge, BpeVocab, bpe_decode, bpe_encode, sample_greedy, sample_top_k_top_p};
+import src.ml_ext.llama_tok.{
+  BpeMerge,
+  BpeVocab,
+  bpe_decode,
+  bpe_encode,
+  online_softmax,
+  prng_next,
+  sample_greedy,
+  sample_top_k_top_p,
+  silu_f64,
+};
 
 import src.tensor.core.{get_f64, get_int};
 
@@ -199,7 +209,7 @@ test_gguf_tensors_and_alignment() -> bool {
   al = 64;
   payload = loop i {
     initial .out: [int] = [];
-    while i < 384;
+    while i < 448;
     out' = out.push(bitAnd(i * 13 + 7, 255));
   }.out;
   ts = [
@@ -377,4 +387,37 @@ test_bpe_and_sampling_determinism() -> bool {
   greedy_ok = sample_greedy(logits) == 1;
   samp_ok = s1.token_id == s2.token_id && s1.next_seed == s2.next_seed && s1.token_id >= 0 && s1.token_id < 5;
   bpe_ok && greedy_ok && samp_ok
+}
+
+/// Verifies audit regressions: GGUF overflow/payload bounds, RMSNorm scaling, online_softmax, SiLU, merge
+/// sort, BPE.
+test_ml_ext_audit_regressions() -> bool {
+  i64_max = 9223372036854775807;
+  i64_min = -9223372036854775807 - 1;
+  ovf_raw = read_le_raw([1, 2, 3, 4], 2, i64_max) is #truncated;
+  huge_len_buf = [255, 255, 255, 255, 255, 255, 255, 127, 65, 66];
+  ovf_str = read_gguf_str(huge_len_buf, 0) is #truncated;
+  trunc_tensor = GgufFile(
+    version: GGUF_SPEC[#version3],
+    alignment: 32,
+    kv: [],
+    tensors: [GgufTensorInfo(name: [119], dims: [8], ggml_type: #f32, offset: 0)],
+    tensor_data: [0, 0, 0, 0],
+  );
+  trunc_rej = gguf_encode(trunc_tensor) is #alignmentViolation;
+  r_huge = rms_norm([3.0e200, 4.0e200, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0], 1.0e-5);
+  r_tiny = rms_norm([1.0e-160, 2.0e-160], [1.0, 1.0], 1.0e-5);
+  r_zero = rms_norm([0.0, 0.0], [1.0, 1.0], 0.0);
+  rms_ok = fabs(get_f64(r_huge, 0) - 1.2) < 1.0e-9
+    && fabs(get_f64(r_huge, 1) - 1.6) < 1.0e-9
+    && get_f64(r_tiny, 1) > 0.0
+    && get_f64(r_zero, 0) == 0.0;
+  sm_neg = online_softmax([-1.0e305, -1.0e305]);
+  sm_ok = fabs(get_f64(sm_neg, 0) - 0.5) < 1.0e-9 && fabs(get_f64(sm_neg, 1) - 0.5) < 1.0e-9;
+  silu_ok = silu_f64(-1000.0) == 0.0;
+  prng_ok = prng_next(i64_min).next_seed > 0;
+  samp = sample_top_k_top_p([1.0, 5.0, 5.0, 2.0], 1.0, 1, 1.0, 42);
+  v = BpeVocab(merges: [BpeMerge(left: 97, right: 98, merged: 256)], tokens: [[97], [98]]);
+  bpe_ok = bpe_encode(v, [97, 98, 97, 98]) == [256, 256];
+  ovf_raw && ovf_str && trunc_rej && rms_ok && sm_ok && silu_ok && prng_ok && samp.token_id == 1 && bpe_ok
 }

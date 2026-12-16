@@ -60,43 +60,29 @@ rmsnorm(x: [f64], weight: [f64], eps: f64) -> [f64] | LlamaError = if x.len == 0
 } else if !is_finite_f64(eps) || eps <= 0.0 || !all_finite_f64(x) || !all_finite_f64(weight) {
   #nonFinite
 } else {
-  mx = loop {
-    initial i = 0;
+  mx = loop i {
     initial .m = 0.0;
     while i < x.len;
     a = fabs(x[i] else #outOfBounds -> 0.0);
     m' = if a > m { a } else { m };
-    i' = i + 1;
   }.m;
-  if mx == 0.0 {
-    loop {
-      initial i = 0;
-      initial .out = [];
-      while i < x.len;
-      out' = out.push(0.0);
-      i' = i + 1;
-    }.out
-  } else {
-    ss = loop {
-      initial i = 0;
-      initial .s = 0.0;
-      while i < x.len;
-      r = (x[i] else #outOfBounds -> 0.0) / mx;
-      s' = s + r * r;
-      i' = i + 1;
-    }.s;
-    eps_scaled = eps / mx / mx;
-    denom = sqrt(ss / int_to_f64(x.len) + eps_scaled);
-    res = loop {
-      initial i = 0;
-      initial .out = [];
-      while i < x.len;
-      norm = (x[i] else #outOfBounds -> 0.0) / mx / denom;
-      out' = out.push(norm * (weight[i] else #outOfBounds -> 0.0));
-      i' = i + 1;
-    }.out;
-    if !all_finite_f64(res) { #nonFinite } else { res }
-  }
+  sqrt_eps = sqrt(eps);
+  scale = if mx > sqrt_eps { mx } else { sqrt_eps };
+  ss = loop i {
+    initial .s = 0.0;
+    while i < x.len;
+    r = (x[i] else #outOfBounds -> 0.0) / scale;
+    s' = s + r * r;
+  }.s;
+  e_ratio = sqrt_eps / scale;
+  denom = sqrt(ss / int_to_f64(x.len) + e_ratio * e_ratio);
+  res = loop i {
+    initial .out: [f64] = [];
+    while i < x.len;
+    norm = (x[i] else #outOfBounds -> 0.0) / scale / denom;
+    out' = out.push(norm * (weight[i] else #outOfBounds -> 0.0));
+  }.out;
+  if !all_finite_f64(res) { #nonFinite } else { res }
 };
 
 /// Applies Rotary Position Embeddings (RoPE) pairwise across each head of `x` at token `pos`.
@@ -309,7 +295,44 @@ sample_greedy(logits: [f64]) -> int | LlamaError = if logits.len == 0 { #emptyIn
   }.best
 };
 
-/// Deterministic top-`k` temperature sampler given uniform draw `u01` in `[0.0, 1.0)`.
+/// Stable `O(V log V)` descending argsort of `logits` (lowest index wins exact ties).
+local argsort_desc_logits(logits: [f64]) -> [int] {
+  n = logits.len;
+  init = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(i);
+  }.out;
+  loop {
+    initial .cur = init;
+    initial .width = 1;
+    while width < n;
+    cur' = loop {
+      initial .pos = 0;
+      initial .nxt: [int] = [];
+      while pos < n;
+      mid = min(pos + width, n);
+      end = min(pos + width * 2, n);
+      nxt' = loop {
+        initial li = pos;
+        initial ri = mid;
+        initial .acc = nxt;
+        while li < mid || ri < end;
+        take_l = ri >= end
+          || li < mid
+            && (logits[cur[li] else #outOfBounds -> 0] else #outOfBounds -> 0.0)
+              >= (logits[cur[ri] else #outOfBounds -> 0] else #outOfBounds -> 0.0);
+        acc' = acc.push(if take_l { cur[li] else #outOfBounds -> 0 } else { cur[ri] else #outOfBounds -> 0 });
+        li' = if take_l { li + 1 } else { li };
+        ri' = if take_l { ri } else { ri + 1 };
+      }.acc;
+      pos' = end;
+    }.nxt;
+    width' = width * 2;
+  }.cur
+}
+
+/// Deterministic `O(V log V)` top-`k` temperature sampler given uniform draw `u01` in `[0.0, 1.0)`.
 sample_topk_temp(logits: [f64], k: int, temp: f64, u01: f64) -> int | LlamaError = if logits.len == 0 {
   #emptyInput
 } else if !all_finite_f64(logits) || !is_finite_f64(temp) || !is_finite_f64(u01) { #nonFinite } else if k <= 0
@@ -317,40 +340,21 @@ sample_topk_temp(logits: [f64], k: int, temp: f64, u01: f64) -> int | LlamaError
   || u01 < 0.0
   || u01 >= 1.0 { #badParam } else {
   top_k = min(k, logits.len);
-  picked = loop {
-    initial step = 0;
-    initial .idxs = [];
-    initial .vals = [];
+  order = argsort_desc_logits(logits);
+  picked = loop step {
+    initial .idxs: [int] = [];
+    initial .vals: [f64] = [];
     while step < top_k;
-    best = loop {
-      initial i = 0;
-      initial .bi = -1;
-      initial .bv = -1.0e308;
-      while i < logits.len;
-      used = loop {
-        initial j = 0;
-        initial .seen = false;
-        while j < idxs.len && !seen;
-        seen' = (idxs[j] else #outOfBounds -> -1) == i;
-        j' = j + 1;
-      }.seen;
-      v = logits[i] else #outOfBounds -> 0.0;
-      take = !used && (bi < 0 || v > bv);
-      bi' = if take { i } else { bi };
-      bv' = if take { v } else { bv };
-      i' = i + 1;
-    };
-    idxs' = idxs.push(best.bi);
-    vals' = vals.push(best.bv / temp);
-    step' = step + 1;
+    ti = order[step] else #outOfBounds -> 0;
+    idxs' = idxs.push(ti);
+    vals' = vals.push((logits[ti] else #outOfBounds -> 0.0) / temp);
   };
   match softmax_stable(picked.vals) {
     #badShape -> #badShape,
     #emptyInput -> #emptyInput,
     #nonFinite -> #nonFinite,
     #badParam -> #badParam,
-    probs -> loop {
-      initial i = 0;
+    probs -> loop i {
       initial .cdf = 0.0;
       initial .chosen = picked.idxs[0] else #outOfBounds -> 0;
       initial .done = false;
@@ -359,35 +363,28 @@ sample_topk_temp(logits: [f64], k: int, temp: f64, u01: f64) -> int | LlamaError
       hit = u01 < cdf' || i + 1 == probs.len;
       chosen' = if hit { picked.idxs[i] else #outOfBounds -> chosen } else { chosen };
       done' = hit;
-      i' = i + 1;
     }.chosen,
   }
 };
 
 /// Dense matrix-vector product `y = W * x` for `TinyLlamaLayer` projections.
-local dense_matvec(w: [[f64]], x: [f64]) -> [f64] = loop {
-  initial r = 0;
-  initial .out = [];
+local dense_matvec(w: [[f64]], x: [f64]) -> [f64] = loop r {
+  initial .out: [f64] = [];
   while r < w.len;
   row: [f64] = w[r] else #outOfBounds -> [];
-  dot = loop {
-    initial c = 0;
+  dot = loop c {
     initial .s = 0.0;
     while c < x.len;
     s' = s + (row[c] else #outOfBounds -> 0.0) * (x[c] else #outOfBounds -> 0.0);
-    c' = c + 1;
   }.s;
   out' = out.push(dot);
-  r' = r + 1;
 }.out;
 
 /// Elementwise vector residual addition `a + b`.
-local vec_add(a: [f64], b: [f64]) -> [f64] = loop {
-  initial i = 0;
-  initial .out = [];
+local vec_add(a: [f64], b: [f64]) -> [f64] = loop i {
+  initial .out: [f64] = [];
   while i < a.len;
   out' = out.push((a[i] else #outOfBounds -> 0.0) + (b[i] else #outOfBounds -> 0.0));
-  i' = i + 1;
 }.out;
 
 /// Executes the post-attention SwiGLU FFN sub-block of `TinyLlamaLayer`.

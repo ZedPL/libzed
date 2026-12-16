@@ -19,8 +19,8 @@ import src.ml_unified.common.{
 /// Default normalization stability epsilon (`1e-5`).
 NORM_EPS_DEFAULT = 1.0e-5;
 
-/// Large negative mask logit applied to future keys in causal SDPA attention.
-CAUSAL_MASK_BIAS = -1.0e9;
+/// Minimum safe positive normalization epsilon when user passes non-positive `eps`.
+NORM_EPS_FLOOR = 1.0e-12;
 
 /// Forward-only affine linear projection `y = W x + b` (`weight` row-major `[out_dim * in_dim]`).
 struct LinearLayer { in_dim: int, out_dim: int, weight: [f64], bias: [f64] }
@@ -84,27 +84,38 @@ layernorm_init(dim: int, eps: f64 = NORM_EPS_DEFAULT) -> LayerNormLayer = LayerN
 layernorm_forward(ln: LayerNormLayer, x: [f64]) -> [f64] {
   d = x.len;
   if d == 0 { [] } else {
+    eps_eff = if ln.eps > 0.0 && ln.eps - ln.eps == 0.0 then ln.eps else NORM_EPS_FLOOR;
     inv_d = 1.0 / to_f64(d);
     mu = loop i {
       initial acc = 0.0;
       while i < d;
-      acc' = acc + get_f(x, i);
+      acc' = acc + get_f(x, i) * inv_d;
       acc'
-    }
-      * inv_d;
-    var = loop i {
+    };
+    mx = loop i {
+      initial .m = 0.0;
+      while i < d;
+      a = fabs(get_f(x, i) - mu);
+      if a > m {
+        m' = a;
+      };
+    }.m;
+    sqrt_eps = sqrt(eps_eff);
+    scale = if mx > sqrt_eps then mx else sqrt_eps;
+    svar = loop i {
       initial acc = 0.0;
       while i < d;
-      diff = get_f(x, i) - mu;
-      acc' = acc + diff * diff;
+      r = (get_f(x, i) - mu) / scale;
+      acc' = acc + r * r;
       acc'
     }
       * inv_d;
-    inv_std = 1.0 / sqrt(var + ln.eps);
+    er = sqrt_eps / scale;
+    denom = sqrt(svar + er * er);
     loop i {
       initial .out: [f64] = [];
       while i < d;
-      normed = (get_f(x, i) - mu) * inv_std;
+      normed = (get_f(x, i) - mu) / scale / denom;
       out' = out.push(get_f(ln.gamma, i) * normed + get_f(ln.beta, i));
     }.out
   }
@@ -120,19 +131,31 @@ rmsnorm_init(dim: int, eps: f64 = NORM_EPS_DEFAULT) -> RmsNormLayer = RmsNormLay
 rmsnorm_forward(rn: RmsNormLayer, x: [f64]) -> [f64] {
   d = x.len;
   if d == 0 { [] } else {
-    ms = loop i {
+    eps_eff = if rn.eps > 0.0 && rn.eps - rn.eps == 0.0 then rn.eps else NORM_EPS_FLOOR;
+    mx = loop i {
+      initial .m = 0.0;
+      while i < d;
+      a = fabs(get_f(x, i));
+      if a > m {
+        m' = a;
+      };
+    }.m;
+    sqrt_eps = sqrt(eps_eff);
+    scale = if mx > sqrt_eps then mx else sqrt_eps;
+    sms = loop i {
       initial acc = 0.0;
       while i < d;
-      xi = get_f(x, i);
-      acc' = acc + xi * xi;
+      r = get_f(x, i) / scale;
+      acc' = acc + r * r;
       acc'
     }
       / to_f64(d);
-    inv_rms = 1.0 / sqrt(ms + rn.eps);
+    er = sqrt_eps / scale;
+    denom = sqrt(sms + er * er);
     loop i {
       initial .out: [f64] = [];
       while i < d;
-      out' = out.push(get_f(rn.weight, i) * get_f(x, i) * inv_rms);
+      out' = out.push(get_f(rn.weight, i) * (get_f(x, i) / scale / denom));
     }.out
   }
 }
@@ -216,16 +239,15 @@ sdpa_forward(q: [[f64]], k: [[f64]], v: [[f64]], causal: bool) -> [[f64]] {
       initial .out: [[f64]] = [];
       while i < seq_q;
       qi = get_row(q, i);
+      lim = if causal then min(seq_k, i + 1) else seq_k;
       scores = loop j {
         initial .sc: [f64] = [];
-        while j < seq_k;
-        raw = dot(qi, get_row(k, j)) * inv_sqrt;
-        val = if causal && j > i then CAUSAL_MASK_BIAS else raw;
-        sc' = sc.push(val);
+        while j < lim;
+        sc' = sc.push(dot(qi, get_row(k, j)) * inv_sqrt);
       }.sc;
       mx = loop j {
         initial .m = get_f(scores, 0);
-        while j < seq_k;
+        while j < lim;
         s = get_f(scores, j);
         if s > m {
           m' = s;
@@ -234,7 +256,7 @@ sdpa_forward(q: [[f64]], k: [[f64]], v: [[f64]], causal: bool) -> [[f64]] {
       exps = loop j {
         initial .es: [f64] = [];
         initial .tot = 0.0;
-        while j < seq_k;
+        while j < lim;
         e = exp(get_f(scores, j) - mx);
         es' = es.push(e);
         tot' = tot + e;
@@ -245,7 +267,7 @@ sdpa_forward(q: [[f64]], k: [[f64]], v: [[f64]], causal: bool) -> [[f64]] {
         while c < d_v;
         val = loop j {
           initial acc = 0.0;
-          while j < seq_k;
+          while j < lim;
           w = get_f(exps.es, j) * inv_tot;
           acc' = acc + w * get_f(get_row(v, j), c);
           acc'

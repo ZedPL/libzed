@@ -55,8 +55,8 @@ prng_next(seed: int) -> PrngDraw {
   PrngDraw(u: f64(next_seed) / TOK_FLOAT[#invMod], next_seed:)
 }
 
-/// Non-negative magnitude of signed integer [x] without signed overflow on normal seeds.
-local fabs_int(x: int) -> int = if x < 0 then -x else x;
+/// Non-negative magnitude of signed integer [x] safe even on `i64::MIN`.
+local fabs_int(x: int) -> int = if x < 0 { bitAnd(x, PRNG_SPEC[#mask31]) } else { x };
 
 /// Computes the exact RoPE rotation angle `pos * theta^(-2 * pair_idx / head_dim)` in `O(1)` with `0 B`
 /// alloc.
@@ -69,15 +69,16 @@ rope_angle_o1(pos: int, pair_idx: int, head_dim: int, theta: f64) -> f64 {
 /// Applies a single scalar RMSNorm step `x * w / sqrt(mean_sq + eps)` in `O(1)` with `0 B` alloc.
 rms_norm_scalar_o1(x: f64, w: f64, mean_sq: f64, eps: f64) -> f64 = x * w / sqrt(mean_sq + eps);
 
-/// Evaluates the SiLU (Swish) activation `x / (1 + exp(-x))`.
-silu_f64(x: f64) -> f64 = x / (1.0 + exp(-x));
+/// Evaluates the SiLU (Swish) activation `x / (1 + exp(-x))` without `exp(-x)` overflow.
+silu_f64(x: f64) -> f64 = if x < -700.0 then 0.0 else x / (1.0 + exp(-x));
 
 /// Numerically stable online max-shifted softmax over [xs] (returns empty array for empty input).
 online_softmax(xs: [f64]) -> [f64] {
   if xs.len == 0 { [] } else {
-    st = loop i {
-      initial .m = TOK_FLOAT[#negInfSentinel];
-      initial .d = 0.0;
+    st = loop {
+      initial i = 1;
+      initial .m = get_f64(xs, 0);
+      initial .d = 1.0;
       while i < xs.len;
       v = get_f64(xs, i);
       if v > m {
@@ -86,6 +87,7 @@ online_softmax(xs: [f64]) -> [f64] {
       } else {
         d' = d + exp(v - m);
       };
+      i' = i + 1;
     };
     denom = if st.d <= TOK_FLOAT[#tinyEps] then 1.0 else st.d;
     loop i {
@@ -112,27 +114,39 @@ sample_greedy(logits: [f64]) -> int {
   }
 }
 
-/// Returns indices of [probs] sorted in descending probability order via insertion sort (`<= O(V^2)`).
+/// Returns indices of [probs] sorted in descending probability order via stable `O(V log V)` merge sort.
 local argsort_desc(probs: [f64]) -> [int] {
+  n = probs.len;
   init = loop i {
     initial .idx: [int] = [];
-    while i < probs.len;
+    while i < n;
     idx' = idx.push(i);
   }.idx;
-  loop i {
-    initial .arr = init;
-    while i < arr.len;
-    key_id = get_int(arr, i);
-    key_p = get_f64(probs, key_id);
-    st = loop {
-      initial .j = i - 1;
-      initial .a = arr;
-      while j >= 0 && get_f64(probs, get_int(a, j)) < key_p;
-      a' = set_int(a, j + 1, get_int(a, j));
-      j' = j - 1;
-    };
-    arr' = set_int(st.a, st.j + 1, key_id);
-  }.arr
+  loop {
+    initial .cur = init;
+    initial .width = 1;
+    while width < n;
+    cur' = loop {
+      initial .pos = 0;
+      initial .nxt: [int] = [];
+      while pos < n;
+      mid = min(pos + width, n);
+      end = min(pos + width * 2, n);
+      nxt' = loop {
+        initial li = pos;
+        initial ri = mid;
+        initial .acc = nxt;
+        while li < mid || ri < end;
+        take_l = ri >= end
+          || li < mid && get_f64(probs, get_int(cur, li)) >= get_f64(probs, get_int(cur, ri));
+        acc' = acc.push(if take_l then get_int(cur, li) else get_int(cur, ri));
+        li' = if take_l then li + 1 else li;
+        ri' = if take_l then ri else ri + 1;
+      }.acc;
+      pos' = end;
+    }.nxt;
+    width' = width * 2;
+  }.cur
 }
 
 /// Deterministic temperature + top-k + top-p nucleus sampling via keyed PRNG [seed].
@@ -218,13 +232,18 @@ bpe_encode(vocab: BpeVocab, input: [int]) -> [int] {
       if best.bpos < 0 {
         changed' = false;
       } else {
-        cur' = loop i {
+        wl = get_int(cur, best.bpos);
+        wr = get_int(cur, best.bpos + 1);
+        cur' = loop {
+          initial i = 0;
           initial .out: [int] = [];
           while i < cur.len;
-          if i == best.bpos {
+          if i + 1 < cur.len && get_int(cur, i) == wl && get_int(cur, i + 1) == wr {
             out' = out.push(best.bmid);
-          } else if i != best.bpos + 1 {
+            i' = i + 2;
+          } else {
             out' = out.push(get_int(cur, i));
+            i' = i + 1;
           };
         }.out;
       };
