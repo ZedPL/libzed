@@ -1,0 +1,280 @@
+// Server construction, lifecycle supervision, slowloris timeout ticking, `#keepChannels` hot-restart
+// handover, and graceful drain for the sharded multi-loop HttpArena web server
+// (`libzed::http_arena_server::shard_lifecycle`, `PortCaps = []`).
+
+import src.http_arena_server.endpoints.{default_static_assets};
+
+import src.http_arena_server.shard_engine.{
+  ConnSlot,
+  DEFAULT_PER_KEY_QUEUE,
+  DEFAULT_RESTART_DELAY_MS,
+  ServerInitError,
+  ShardServer,
+  ShardServerConfig,
+  loop_err_sentinel,
+  set_conn,
+  set_loop,
+  unwrap_el,
+};
+
+import src.http_arena_server.store_kv.{KV_DEFAULT_ROWS, kv_new};
+
+import src.net_server.conn.{conn_new, conn_tick};
+
+import src.sys.event_loop.bichannel.{BiChannel, bichan_attach_a, bichan_attach_b, bichan_new};
+
+import src.sys.event_loop.channel.{
+  Channel,
+  chan_attach_reader,
+  chan_attach_writer,
+  chan_new,
+  default_channel_policy,
+};
+
+import src.sys.event_loop.loop_group.{
+  ChannelEdge,
+  LoopGroup,
+  LoopNodeSpec,
+  lg_add_edge,
+  lg_add_loop,
+  lg_new,
+  lg_on_loop_crash,
+  lg_tick_restarts,
+  lg_verify_topology,
+};
+
+import src.sys.event_loop.reactor.{EventLoop, el_detach, el_new};
+
+import src.sys.event_loop.reactor_lifecycle.{el_advance_time, el_apply_cmds};
+
+import src.sys.event_loop.types.{DEFAULT_MAX_IN_FLIGHT, LoopConfig, SourceId};
+
+/// Internal resource bundle returned by `init_worker_shards`.
+local struct ShardResources { chs: [Channel], bcs: [BiChannel], lps: [EventLoop], ok: bool }
+
+/// Fallback inactive `ConnSlot` used strictly inside unreachable `#outOfBounds` branches.
+local fallback_conn_slot() -> ConnSlot = ConnSlot(
+  conn_id: 0,
+  shard_idx: 0,
+  source_id: SourceId(raw: 0),
+  fsm: conn_new(0),
+  active: false,
+);
+
+// --- 1. Construction: `#perCore` `LoopGroup` + Channels + `#keyed` Worker Loops ---
+
+/// Builds the `#perCore` `LoopGroup` (loop 0 = listener, loops `1..=num_shards` = workers) and verifies its
+/// static DAG topology via `lg_verify_topology`.
+local build_shard_group(cfg: ShardServerConfig, now_ms: int[0..]) -> LoopGroup | ServerInitError {
+  n = cfg.num_shards;
+  g0 = lg_new(#cancelSiblingsOnError, cfg.drain_grace_ms, n);
+  listener_w = loop i {
+    initial .ws: [int] = [];
+    while i < n;
+    ws' = ws.push(i);
+  }.ws;
+  listener_spec = LoopNodeSpec(
+    name: "listener",
+    restart: #onError(reopen: cfg.reopen, handover: #keepChannels),
+    drain_grace_ms: cfg.drain_grace_ms,
+    owned_read_channels: [],
+    owned_write_channels: listener_w,
+  );
+  (g1, listener_idx) = lg_add_loop(g0, listener_spec, cfg.seed, now_ms);
+  g_full = loop i {
+    initial .g = g1;
+    while i < n;
+    w_spec = LoopNodeSpec(
+      name: "worker",
+      restart: #onError(reopen: cfg.reopen, handover: #keepChannels),
+      drain_grace_ms: cfg.drain_grace_ms,
+      owned_read_channels: [i],
+      owned_write_channels: [],
+    );
+    (g2, w_idx) = lg_add_loop(g, w_spec, cfg.seed + i + 1, now_ms);
+    g' = lg_add_edge(
+      g2,
+      ChannelEdge(from_loop: listener_idx, to_loop: w_idx, channel_id: i, blocking_send: true),
+    );
+  }.g;
+  match lg_verify_topology(g_full) { #acyclic -> g_full, #cyclicSafe -> g_full, _ -> #topologyError }
+}
+
+/// Allocates per-shard accept `Channel`s, duplex store `BiChannel`s, and `#keyed(conn_id)` worker
+/// `EventLoop`s.
+local init_worker_shards(cfg: ShardServerConfig, now_ms: int[0..]) -> ShardResources {
+  ch_pol = default_channel_policy(#spsc) with { queue = cfg.queue_bounds };
+  in_flight_cap = max(1, min(DEFAULT_MAX_IN_FLIGHT, cfg.loop_bounds.max_total_events));
+  fb_lp = loop_err_sentinel();
+  run = loop i {
+    initial .chs: [Channel] = [];
+    initial .bcs: [BiChannel] = [];
+    initial .lps: [EventLoop] = [];
+    initial .ok = true;
+    while i < cfg.num_shards && ok;
+    c_res = chan_new(ch_pol, now_ms);
+    bc_res = bichan_new(ch_pol, ch_pol, now_ms);
+    l_cfg = LoopConfig(
+      dispatch: #keyed(
+        max_in_flight: in_flight_cap,
+        per_key_max_queue: DEFAULT_PER_KEY_QUEUE,
+        output_order: #arrival,
+      ),
+      bounds: cfg.loop_bounds,
+      on_empty: #wait,
+      allow_threads: true,
+    );
+    (lp_val, lp_ok) = unwrap_el(el_new(l_cfg, now_ms, cfg.seed + i), fb_lp);
+    match c_res {
+      #invalidQueueBounds -> {
+        ok' = false;
+      },
+      ch -> match bc_res {
+        #invalidQueueBounds -> {
+          ok' = false;
+        },
+        bc -> if !lp_ok {
+          ok' = false;
+        } else {
+          chs' = chs.push(chan_attach_reader(chan_attach_writer(ch)));
+          bcs' = bcs.push(bichan_attach_b(bichan_attach_a(bc)));
+          lps' = lps.push(lp_val);
+        },
+      },
+    };
+  };
+  ShardResources(chs: run.chs, bcs: run.bcs, lps: run.lps, ok: run.ok)
+}
+
+/// Initializes a `ShardServer` with `cfg.num_shards` `#keyed(conn_id)` worker `EventLoop`s, bounded accept
+/// `Channel`s, duplex KV store `BiChannel`s, and a topology-verified `LoopGroup`.
+server_new(cfg: ShardServerConfig, now_ms: int[0..]) -> ShardServer | ServerInitError {
+  match build_shard_group(cfg, now_ms) {
+    (#invalidConfig | #topologyError | #channelError | #loopError) -> #topologyError,
+    grp -> {
+      built = init_worker_shards(cfg, now_ms);
+      if !built.ok { #channelError } else {
+        ShardServer(
+          config: cfg,
+          group: grp,
+          accept_channels: built.chs,
+          store_bichans: built.bcs,
+          worker_loops: built.lps,
+          conns: [],
+          store: kv_new(KV_DEFAULT_ROWS),
+          assets: default_static_assets(),
+          now_ms:,
+          accepted_conns: 0,
+          served_requests: 0,
+          shed_503_count: 0,
+          bad_400_count: 0,
+          slowloris_closed: 0,
+          handover_restarts: 0,
+          drained: false,
+        )
+      }
+    },
+  }
+}
+
+// --- 2. Tick Supervision, `#keepChannels` Hot-Restart Handover, & Graceful Drain ---
+
+/// Advances virtual clock by `delta_ms` across all worker shards and connections, closing slowloris or
+/// keep-alive timed-out sockets cleanly.
+server_tick(srv: ShardServer, delta_ms: int[0..]) -> ShardServer {
+  next_ms = srv.now_ms + delta_ms;
+  lps2 = loop i {
+    initial .ls = srv.worker_loops;
+    while i < ls.len;
+    lp = ls[i] else #outOfBounds -> loop_err_sentinel();
+    ls' = set_loop(ls, i, el_advance_time(lp, delta_ms, true));
+  }.ls;
+  res = loop i {
+    initial .cs = srv.conns;
+    initial .closed = srv.slowloris_closed;
+    while i < cs.len;
+    sl = cs[i] else #outOfBounds -> fallback_conn_slot();
+    if sl.active {
+      match conn_tick(sl.fsm, srv.config.slowloris_max_ticks) {
+        (#headerTooLarge | #tooManyHeaders | #bodyTooLarge | #requestTimeout | #malformedRequest) -> {
+          cs' = set_conn(cs, i, sl with { active = false });
+          closed' = closed + 1;
+        },
+        fsm2 -> {
+          cs' = set_conn(cs, i, sl with { fsm = fsm2 });
+        },
+      };
+    };
+  };
+  g2 = lg_tick_restarts(srv.group, next_ms);
+  srv with {
+    group = g2,
+    worker_loops = lps2,
+    conns = res.cs,
+    now_ms = next_ms,
+    slowloris_closed = max(0, res.closed),
+  }
+}
+
+/// Simulates a worker shard crash & hot-restart handover (`#keepChannels`) via `lg_on_loop_crash`, preserving
+/// bounded accept channels across restart and completing restart once backoff elapses.
+server_hot_restart_shard(srv: ShardServer, shard_idx: int[0..], now_ms: int[0..]) -> ShardServer {
+  loop_idx = shard_idx + 1;
+  err_io = #ioError(op: "shard", path: "worker", why: #lost, text: "worker restart");
+  (g1, chs1) = lg_on_loop_crash(srv.group, loop_idx, err_io, 1, now_ms, srv.accept_channels);
+  g2 = lg_tick_restarts(g1, now_ms + DEFAULT_RESTART_DELAY_MS);
+  srv with {
+    group = g2,
+    accept_channels = chs1,
+    now_ms = max(srv.now_ms, now_ms + DEFAULT_RESTART_DELAY_MS),
+    handover_restarts = srv.handover_restarts + 1,
+  }
+}
+
+/// Detaches all active connection sources from their worker `EventLoop`s with `drain = true`.
+local detach_active_sources(conns: [ConnSlot], loops: [EventLoop]) -> [EventLoop] = loop i {
+  initial .ls = loops;
+  while i < conns.len;
+  sl = conns[i] else #outOfBounds -> fallback_conn_slot();
+  if sl.active && sl.shard_idx < ls.len {
+    lp = ls[sl.shard_idx] else #outOfBounds -> loop_err_sentinel();
+    (lp2, _) = unwrap_el(el_detach(lp, sl.source_id, true), lp);
+    ls' = set_loop(ls, sl.shard_idx, lp2);
+  };
+}.ls;
+
+/// Issues `#stop` with `drain_grace_ms` across every worker `EventLoop`.
+local stop_worker_loops(loops: [EventLoop], drain_grace_ms: int[0..]) -> [EventLoop] = loop i {
+  initial .ls = loops;
+  while i < ls.len;
+  lp = ls[i] else #outOfBounds -> loop_err_sentinel();
+  (lp2, _) = unwrap_el(el_apply_cmds(lp, [#stop(exit: 0, drain_grace_ms:)]), lp);
+  ls' = set_loop(ls, i, lp2);
+}.ls;
+
+/// Performs graceful drain across all worker shards, completing in-flight responses and closing all active
+/// keep-alive sockets.
+server_graceful_drain(srv: ShardServer) -> ShardServer {
+  lps1 = detach_active_sources(srv.conns, srv.worker_loops);
+  lps2 = stop_worker_loops(lps1, srv.config.drain_grace_ms);
+  cs2 = loop i {
+    initial .cs = srv.conns;
+    while i < cs.len;
+    sl = cs[i] else #outOfBounds -> fallback_conn_slot();
+    cs' = set_conn(cs, i, sl with { active = false });
+  }.cs;
+  srv with { worker_loops = lps2, conns = cs2, drained = true }
+}
+
+/// Counts currently active open connections across all shards (`O(C)`).
+server_active_conns(srv: ShardServer) -> int[0..] = max(
+  0,
+  loop i {
+    initial .cnt = 0;
+    while i < srv.conns.len;
+    sl = srv.conns[i] else #outOfBounds -> fallback_conn_slot();
+    if sl.active {
+      cnt' = cnt + 1;
+    };
+  }.cnt,
+);

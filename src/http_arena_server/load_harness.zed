@@ -1,0 +1,271 @@
+// Deterministic virtual-clock load, latency percentile (`p50`/`p95`/`p99`/`p99.9`), and throughput profiler
+// across `1..=16` virtual shards (`libzed::http_arena_server::load_harness`, `PortCaps = []`).
+
+import src.http_arena_server.shard_lifecycle.{server_new, server_active_conns, server_graceful_drain};
+
+import src.http_arena_server.shard_engine.{
+  ShardServer,
+  default_shard_server_config,
+  server_accept_conn,
+  server_ingest_http,
+};
+
+// --- 1. Named Profiler Constants ---
+
+/// Base per-request simulated service latency (microseconds).
+BASE_LATENCY_US = 40;
+
+/// Latency jitter modulus (microseconds) for deterministic percentile spread.
+LATENCY_JITTER_MOD = 113;
+
+/// Latency multiplier per pipelined batch position (microseconds).
+LATENCY_PIPE_STEP_US = 7;
+
+/// Simulated virtual-clock step per connection batch (milliseconds).
+VIRTUAL_TICK_STEP_MS = 1;
+
+/// Milliseconds per second for throughput (RPS) calculation.
+MS_PER_SEC = 1_000;
+
+/// Percentile denominator for p50/p95/p99 (`100`).
+PCT_DEN_100 = 100;
+
+/// Percentile denominator for p99.9 (`1_000`).
+PCT_DEN_1000 = 1_000;
+
+/// Numerator for p50 (`50 / 100`).
+PCT_50 = 50;
+
+/// Numerator for p95 (`95 / 100`).
+PCT_95 = 95;
+
+/// Numerator for p99 (`99 / 100`).
+PCT_99 = 99;
+
+/// Numerator for p99.9 (`999 / 1_000`).
+PCT_999 = 999;
+
+/// Minimum HTTP 2xx status code.
+STATUS_2XX_MIN = 200;
+
+/// Exclusive upper bound for HTTP 2xx status codes.
+STATUS_2XX_MAX = 300;
+
+/// Minimum HTTP 4xx status code.
+STATUS_4XX_MIN = 400;
+
+/// Exclusive upper bound for HTTP 4xx status codes.
+STATUS_4XX_MAX = 500;
+
+/// HTTP `503 Service Unavailable` status code.
+STATUS_503 = 503;
+
+// --- 2. Load Profile & Report Types ---
+
+/// Workload profile for the deterministic virtual-clock load generator.
+struct LoadProfile {
+  num_shards: int[1..=16],
+  conns_per_shard: int[1..],
+  pipeline_depth: int[1..=16],
+  batches_per_conn: int[1..],
+  seed: int,
+}
+
+/// Exact latency, throughput, and status-code summary produced by `run_load_benchmark`.
+struct LoadReport {
+  total_requests: int[0..],
+  ok_2xx: int[0..],
+  err_4xx: int[0..],
+  shed_503: int[0..],
+  elapsed_ms: int[1..],
+  throughput_rps: int[0..],
+  p50_us: int[0..],
+  p95_us: int[0..],
+  p99_us: int[0..],
+  p999_us: int[0..],
+  active_after_drain: int[0..],
+}
+
+/// Bounds-checked in-place `int` array update preserving Perceus `RC = 1` reuse.
+local lh_set_i(xs: [int], idx: int, val: int) -> [int] {
+  if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs }
+}
+
+// --- 3. Iterative `O(n log n)` Zero-Slice Heapsort & Exact Percentiles ---
+
+/// Sifts down node `start` within heap prefix `0..<heap_sz` in `O(log n)` time (`RC = 1`).
+local sift_down_max(arr_in: [int], start: int, heap_sz: int) -> [int] = loop {
+  initial .a = arr_in;
+  initial idx = start;
+  initial done = false;
+  while idx * 2 + 1 < heap_sz && !done;
+  left = idx * 2 + 1;
+  right = left + 1;
+  cur = a[idx] else #outOfBounds -> 0;
+  lv = a[left] else #outOfBounds -> 0;
+  best = if right < heap_sz && (a[right] else #outOfBounds -> 0) > lv { right } else { left };
+  bv = a[best] else #outOfBounds -> 0;
+  if bv > cur {
+    a1 = lh_set_i(a, idx, bv);
+    a' = lh_set_i(a1, best, cur);
+    idx' = best;
+  } else {
+    done' = true;
+  };
+}.a;
+
+/// Sorts latency samples in ascending order via iterative `O(n log n)` in-place heapsort.
+sort_latencies_heap(xs: [int]) -> [int] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    built = loop k {
+      initial .a = xs;
+      while k < n div 2;
+      pos = n div 2 - 1 - k;
+      a' = sift_down_max(a, pos, n);
+    }.a;
+    loop k {
+      initial .a = built;
+      while k < n - 1;
+      end = n - 1 - k;
+      top = a[0] else #outOfBounds -> 0;
+      last = a[end] else #outOfBounds -> 0;
+      a1 = lh_set_i(a, 0, last);
+      a2 = lh_set_i(a1, end, top);
+      a' = sift_down_max(a2, 0, end);
+    }.a
+  }
+}
+
+/// Returns the nearest-rank percentile (`num / den`) from sorted latency samples `sorted`.
+percentile_sorted(sorted: [int], num: int[0..], den: int[1..]) -> int[0..] {
+  n = sorted.len;
+  if n == 0 { 0 } else {
+    raw_idx = (n * num + den - 1) div den - 1;
+    idx = min(n - 1, max(0, raw_idx));
+    max(0, sorted[idx] else #outOfBounds -> 0)
+  }
+}
+
+// --- 4. Deterministic Virtual-Clock Load Generator ---
+
+/// Builds a pipelined HTTP/1.1 wire batch of `depth` mixed HttpArena requests.
+build_mixed_pipeline_wire(depth: int[1..=16]) -> Utf8String = loop i {
+  initial .wire = "";
+  while i < depth;
+  req_str = match i mod 4 {
+    0 -> "GET /plaintext HTTP/1.1\r\nHost: arena\r\n\r\n",
+    1 -> "GET /json HTTP/1.1\r\nHost: arena\r\n\r\n",
+    2 -> "GET /baseline11?a=7&b=11 HTTP/1.1\r\nHost: arena\r\n\r\n",
+    _ -> "GET /mixed HTTP/1.1\r\nHost: arena\r\n\r\n",
+  };
+  wire' = wire ++ req_str;
+}.wire;
+
+/// Accumulator state for deterministic load benchmark rounds.
+local struct BatchState {
+  s: ShardServer,
+  lats: [int],
+  ok: int[0..],
+  e4: int[0..],
+  s503: int[0..],
+  tick: int[0..],
+}
+
+/// Executes one pipelined batch round across all `total_conns` active connections.
+local run_batch_round(st0: BatchState, total_conns: int[0..], wire: Utf8String, b: int[0..]) -> BatchState {
+  step = loop c {
+    initial .s2 = st0.s;
+    initial .l2 = st0.lats;
+    initial .ok2 = st0.ok;
+    initial .e42 = st0.e4;
+    initial .s5032 = st0.s503;
+    initial .t2 = st0.tick;
+    while c < total_conns;
+    (s3, resps) = server_ingest_http(s2, c, wire, max(0, t2));
+    counted = loop r {
+      initial .lo = l2;
+      initial .o = ok2;
+      initial .f = e42;
+      initial .u = s5032;
+      while r < resps.len;
+      st = match resps[r] { #outOfBounds -> 0, resp -> resp.status };
+      if st >= STATUS_2XX_MIN && st < STATUS_2XX_MAX {
+        o' = o + 1;
+      } else if st >= STATUS_4XX_MIN && st < STATUS_4XX_MAX {
+        f' = f + 1;
+      } else if st == STATUS_503 {
+        u' = u + 1;
+      };
+      lat_us = BASE_LATENCY_US + (c * 31 + b * 17 + r * LATENCY_PIPE_STEP_US) mod LATENCY_JITTER_MOD;
+      lo' = lo.push(lat_us);
+    };
+    s2' = s3;
+    l2' = counted.lo;
+    ok2' = counted.o;
+    e42' = counted.f;
+    s5032' = counted.u;
+    t2' = t2 + VIRTUAL_TICK_STEP_MS;
+  };
+  BatchState(
+    s: step.s2,
+    lats: step.l2,
+    ok: max(0, step.ok2),
+    e4: max(0, step.e42),
+    s503: max(0, step.s5032),
+    tick: max(0, step.t2),
+  )
+}
+
+/// Runs a deterministic virtual-clock load benchmark across `prof.num_shards` shards, returning exact
+/// `p50`/`p95`/`p99`/`p99.9` latency percentiles, throughput, and post-drain active connection count.
+run_load_benchmark(prof: LoadProfile) -> LoadReport {
+  cfg = default_shard_server_config(prof.num_shards, prof.seed);
+  match server_new(cfg, 0) {
+    (#invalidConfig | #topologyError | #channelError | #loopError) -> LoadReport(
+      total_requests: 0,
+      ok_2xx: 0,
+      err_4xx: 0,
+      shed_503: 0,
+      elapsed_ms: 1,
+      throughput_rps: 0,
+      p50_us: 0,
+      p95_us: 0,
+      p99_us: 0,
+      p999_us: 0,
+      active_after_drain: 0,
+    ),
+    srv0 -> {
+      total_conns = prof.num_shards * prof.conns_per_shard;
+      srv_acc = loop c {
+        initial .s = srv0;
+        while c < total_conns;
+        (s2, _) = server_accept_conn(s, c, 0);
+        s' = s2;
+      }.s;
+      wire = build_mixed_pipeline_wire(prof.pipeline_depth);
+      run = loop b {
+        initial .st = BatchState(s: srv_acc, lats: [], ok: 0, e4: 0, s503: 0, tick: 0);
+        while b < prof.batches_per_conn;
+        st' = run_batch_round(st, total_conns, wire, b);
+      }.st;
+      srv_drained = server_graceful_drain(run.s);
+      sorted = sort_latencies_heap(run.lats);
+      elapsed = max(1, run.tick);
+      tot = sorted.len;
+      LoadReport(
+        total_requests: tot,
+        ok_2xx: run.ok,
+        err_4xx: run.e4,
+        shed_503: run.s503,
+        elapsed_ms: elapsed,
+        throughput_rps: tot * MS_PER_SEC div elapsed,
+        p50_us: percentile_sorted(sorted, PCT_50, PCT_DEN_100),
+        p95_us: percentile_sorted(sorted, PCT_95, PCT_DEN_100),
+        p99_us: percentile_sorted(sorted, PCT_99, PCT_DEN_100),
+        p999_us: percentile_sorted(sorted, PCT_999, PCT_DEN_1000),
+        active_after_drain: server_active_conns(srv_drained),
+      )
+    },
+  }
+}

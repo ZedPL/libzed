@@ -1,0 +1,251 @@
+// Hardware-PMU `1x -> 8x` scaling benchmark suite & fail-closed negative controls for
+// `libzed::http_arena_server` (`PortCaps = []`,
+// `ZED_BENCH_REQUIRE_PMU=1 zedc bench --dot-assign --require-pmu`).
+
+import src.http_arena_server.endpoints.{
+  DEFAULT_MAX_UPLOAD_BYTES,
+  METHOD_TAG_GET,
+  METHOD_TAG_POST,
+  arena_keepalive_fast_ok,
+  arena_route_fast_id,
+  default_static_assets,
+  dispatch_arena_endpoint,
+};
+
+import src.http_arena_server.store_kv.{KV_DEFAULT_ROWS, kv_bichan_roundtrip, kv_new, kv_query_json};
+
+import src.net_server.conn.{conn_feed_bytes, conn_new, conn_parse_pipeline};
+
+import src.sys.event_loop.bichannel.{bichan_attach_a, bichan_attach_b, bichan_new};
+
+import src.sys.event_loop.channel.{default_channel_policy};
+
+import src.sys.pmu.{ScalingInput, bench_eval_scaling};
+
+// --- 1. Named Benchmark Constants ---
+
+/// Minimum iteration count for linear scaling benchmarks.
+BENCH_MIN_N = 8;
+
+/// Fixed iteration count for `O(1)` and `O(log n)` zero-allocation fast-path benchmarks.
+BENCH_FAST_ITERS = 256;
+
+/// Path-tag modulus spanning the 10 HttpArena routes.
+BENCH_ROUTE_MOD = 11;
+
+/// Idle keep-alive timeout ceiling (ms) for fast-path benchmark.
+BENCH_KA_MAX_IDLE_MS = 5_000;
+
+/// Fixed query batch width for `bench_alloc_kv_json_batch`.
+BENCH_KV_BATCH_WIDTH = 4;
+
+/// Maximum shard key bound for `O(log n)` binary search benchmark.
+BENCH_LOG_KEY_BASE = 64;
+
+/// Negative-control baseline work sample.
+NEG_SMALL_WORK = 1_000;
+
+/// Negative-control quadratic work sample (`64x`).
+NEG_QUAD_WORK = 64_000;
+
+/// Negative-control linear work sample (`8.2x`).
+NEG_LIN_WORK = 8_200;
+
+/// Negative-control baseline heap bytes sample.
+NEG_SMALL_BYTES = 1_024;
+
+/// Negative-control quadratic heap bytes sample (`64x`).
+NEG_QUAD_BYTES = 65_536;
+
+/// Negative-control linear heap bytes sample (`8.0x`).
+NEG_LIN_BYTES = 8_192;
+
+// --- 2. Hardware-PMU `1x -> 8x` Scaling Benchmarks ---
+
+/// `O(n)` `MustAllocate`: parses and serves `n` pipelined HTTP/1.1 `GET /plaintext` + `GET /json` requests
+/// through `ConnFsm` and `dispatch_arena_endpoint`.
+bench_alloc_http1_pipeline(n: int) -> int {
+  cnt = max(BENCH_MIN_N, n);
+  pol = default_channel_policy(#spsc);
+  match bichan_new(pol, pol, 0) {
+    #invalidQueueBounds -> -1,
+    raw_bc -> {
+      bc0 = bichan_attach_b(bichan_attach_a(raw_bc));
+      st0 = kv_new(KV_DEFAULT_ROWS);
+      assets = default_static_assets();
+      req_plain = "GET /plaintext HTTP/1.1\r\nHost: arena\r\n\r\n";
+      req_json = "GET /json HTTP/1.1\r\nHost: arena\r\n\r\n";
+      loop i {
+        initial .bc = bc0;
+        initial .st = st0;
+        initial .acc = 0;
+        while i < cnt;
+        wire = if i mod 2 == 0 { req_plain } else { req_json };
+        c1 = conn_feed_bytes(conn_new(i), wire);
+        (bc2, st2, delta) = match conn_parse_pipeline(c1) {
+          (#headerTooLarge | #tooManyHeaders | #bodyTooLarge | #requestTimeout | #malformedRequest) -> (
+            bc,
+            st,
+            0,
+          ),
+          (_, reqs) -> match reqs[0] {
+            #outOfBounds -> (bc, st, 0),
+            req -> {
+              (bc_n, st_n, resp) = dispatch_arena_endpoint(
+                bc,
+                st,
+                assets,
+                req,
+                i,
+                DEFAULT_MAX_UPLOAD_BYTES,
+                i,
+              );
+              (bc_n, st_n, resp.status + resp.body.byte_len)
+            },
+          },
+        };
+        bc' = bc2;
+        st' = st2;
+        acc' = acc + delta;
+      }.acc
+    },
+  }
+}
+
+/// `O(n)` `MustAllocate`: executes `n` multi-shard `BiChannel` KV store round-trips (`#getDb` /
+/// `#postUpdate`).
+bench_alloc_shard_bichannel(n: int) -> int {
+  cnt = max(BENCH_MIN_N, n);
+  pol = default_channel_policy(#spsc);
+  match bichan_new(pol, pol, 0) {
+    #invalidQueueBounds -> -1,
+    raw_bc -> {
+      bc0 = bichan_attach_b(bichan_attach_a(raw_bc));
+      st0 = kv_new(KV_DEFAULT_ROWS);
+      loop i {
+        initial .bc = bc0;
+        initial .st = st0;
+        initial .acc = 0;
+        while i < cnt;
+        op = if i mod 4 == 0 { #postUpdate(count: 1) } else { #getDb(row_idx: i) };
+        (bc2, st2, body, ok) = kv_bichan_roundtrip(bc, st, op, i, i);
+        bc' = bc2;
+        st' = st2;
+        acc' = acc + body.byte_len + if ok { 1 } else { 0 };
+      }.acc
+    },
+  }
+}
+
+/// `O(n)` `MustAllocate`: executes `n` deterministic KV query + RFC 8259 JSON serialization batches.
+bench_alloc_kv_json_batch(n: int) -> int {
+  cnt = max(BENCH_MIN_N, n);
+  st = kv_new(KV_DEFAULT_ROWS);
+  loop i {
+    initial .acc = 0;
+    while i < cnt;
+    js = kv_query_json(st, BENCH_KV_BATCH_WIDTH, i);
+    acc' = acc + js.byte_len;
+  }.acc
+}
+
+/// `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`): pure scalar route classification + keep-alive admission.
+bench_o1_route_keepalive_fastpath(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < BENCH_FAST_ITERS;
+  mtag = if (n + i) mod 3 == 0 { METHOD_TAG_POST } else { METHOD_TAG_GET };
+  ptag = (n + i) mod BENCH_ROUTE_MOD;
+  rid = arena_route_fast_id(mtag, ptag);
+  ok = arena_keepalive_fast_ok(true, (n + i) mod BENCH_KA_MAX_IDLE_MS, BENCH_KA_MAX_IDLE_MS, false);
+  acc' = acc + rid + if ok { 1 } else { 0 };
+}.acc;
+
+/// `O(log n)` `ExpectZero` (`0 -> 0 B`, `<= 2.0x`): binary search over `n` shard key partitions.
+bench_ologn_zero_shard_probe(n: int) -> int {
+  hi_bound = max(BENCH_LOG_KEY_BASE, n);
+  loop i {
+    initial .acc = 0;
+    while i < BENCH_FAST_ITERS;
+    target = (i * 37 + 13) mod hi_bound;
+    steps = loop {
+      initial lo = 0;
+      initial hi = hi_bound;
+      initial .k = 0;
+      while lo < hi;
+      mid = lo + (hi - lo) div 2;
+      if mid < target {
+        lo' = mid + 1;
+      } else {
+        hi' = mid;
+      };
+      k' = k + 1;
+    }.k;
+    acc' = acc + steps;
+  }.acc
+}
+
+// --- 3. Fail-Closed Negative Controls (`src.sys.pmu`) ---
+
+/// Verifies `src.sys.pmu.bench_eval_scaling` rejects quadratic work/bytes, unexpected allocations, and leaks.
+test_pmu_negative_controls() -> bool {
+  quad = bench_eval_scaling(
+    ScalingInput(
+      small_work: NEG_SMALL_WORK,
+      large_work: NEG_QUAD_WORK,
+      small_bytes: NEG_SMALL_BYTES,
+      large_bytes: NEG_QUAD_BYTES,
+      live_after: 0,
+    ),
+    #linear,
+    #mustAllocate,
+  );
+  unexp_alloc = bench_eval_scaling(
+    ScalingInput(
+      small_work: NEG_SMALL_WORK,
+      large_work: NEG_SMALL_WORK,
+      small_bytes: 0,
+      large_bytes: NEG_SMALL_BYTES,
+      live_after: 0,
+    ),
+    #o1,
+    #expectZero,
+  );
+  leak = bench_eval_scaling(
+    ScalingInput(
+      small_work: NEG_SMALL_WORK,
+      large_work: NEG_LIN_WORK,
+      small_bytes: NEG_SMALL_BYTES,
+      large_bytes: NEG_LIN_BYTES,
+      live_after: 1,
+    ),
+    #linear,
+    #mustAllocate,
+  );
+  good = bench_eval_scaling(
+    ScalingInput(
+      small_work: NEG_SMALL_WORK,
+      large_work: NEG_LIN_WORK,
+      small_bytes: NEG_SMALL_BYTES,
+      large_bytes: NEG_LIN_BYTES,
+      live_after: 0,
+    ),
+    #linear,
+    #mustAllocate,
+  );
+  quad_fail = match quad { (#failWorkRegression | #failBytesRegression) -> true, _ -> false };
+  alloc_fail = match unexp_alloc { #failUnexpectedAlloc -> true, _ -> false };
+  leak_fail = match leak { #failHeapLeak -> true, _ -> false };
+  good_pass = match good { #passPreferred -> true, _ -> false };
+  quad_fail && alloc_fail && leak_fail && good_pass
+}
+
+/// Deterministic smoke entrypoint exercising all 5 benchmark kernels and negative controls.
+main() -> int {
+  a = bench_alloc_http1_pipeline(16);
+  b = bench_alloc_shard_bichannel(16);
+  c = bench_alloc_kv_json_batch(16);
+  d = bench_o1_route_keepalive_fastpath(17);
+  e = bench_ologn_zero_shard_probe(64);
+  neg = if test_pmu_negative_controls() { 1 } else { 0 };
+  a + b + c + d + e + neg
+}
