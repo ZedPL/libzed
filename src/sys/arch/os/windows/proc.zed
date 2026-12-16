@@ -4,9 +4,11 @@
 //
 // Program resolution never consults an implicit current directory: programs containing a separator (or a
 // drive colon) must be drive-rooted (`X:\`, `X:/`) or UNC (`\\`), and bare names are searched only in the
-// explicit absolute `PATH` entries of the request. Programs ending in `.` or a space fail with `#badName`
-// because Win32 silently strips them (CVE-2024-43402: `"evil.bat."` would bypass batch detection and reach
-// `cmd.exe` unescaped). Batch files (`.bat` / `.cmd`) are always launched through an explicit
+// explicit absolute `PATH` entries of the request. Programs ending in `.` or a space, containing C0 control /
+// DEL / `"` bytes, or carrying an NTFS Alternate Data Stream colon (`:`) after the drive prefix fail with
+// `#badName` because Win32 strips trailing dots/spaces and ignores ADS suffixes during extension checks
+// (CVE-2024-43402: `"evil.bat."` or `"evil.bat::$DATA"` would bypass batch detection and reach `cmd.exe`
+// unescaped). Batch files (`.bat` / `.cmd`) are always launched through an explicit
 // `cmd.exe /e:ON /v:OFF /d /c` line whose arguments are escaped against `cmd.exe` metacharacter and `%VAR%`
 // expansion (CVE-2024-24576 hardening).
 
@@ -21,6 +23,27 @@ import src.sys.arch.spec.{TargetSpec};
 import src.sys.fs.paths.{fs_str_to_u8};
 
 import src.text.text.{ascii_to_lower, is_ascii_alpha, join_str};
+
+/// ASCII space byte.
+local ASCII_SPACE = 32;
+
+/// ASCII `"` byte.
+local ASCII_DQUOTE = 34;
+
+/// ASCII `%` byte.
+local ASCII_PERCENT = 37;
+
+/// ASCII `.` byte.
+local ASCII_DOT = 46;
+
+/// ASCII `/` byte.
+local ASCII_SLASH = 47;
+
+/// ASCII `:` byte.
+local ASCII_COLON = 58;
+
+/// ASCII `\` byte.
+local ASCII_BACKSLASH = 92;
 
 /// Appends `n` copies of byte `b` to `out`.
 local push_n(out: [int], b: int, n: int[0..]) -> [int] = loop i {
@@ -51,25 +74,27 @@ local quote_body(bs: [int], cmd: bool) -> [int] {
   // `%%cd:~,` = bytes `37 37 99 100 58 126 44`, emitted before the original `%`.
   pct_escape = [37, 37, 99, 100, 58, 126, 44];
   st = loop i {
-    initial .out: [int] = [34];
+    initial .out: [int] = [ASCII_DQUOTE];
     initial .pend: int[0..] = 0;
     while i < bs.len;
     b = bs[i] else #outOfBounds -> 0;
-    if b == 92 {
-      out' = out.push(92);
+    if b == ASCII_BACKSLASH {
+      out' = out.push(ASCII_BACKSLASH);
       pend' = pend + 1;
-    } else if b == 34 {
-      out' = push_n(out, 92, pend).push(if cmd then 34 else 92).push(34);
+    } else if b == ASCII_DQUOTE {
+      out' = push_n(out, ASCII_BACKSLASH, pend)
+        .push(if cmd then ASCII_DQUOTE else ASCII_BACKSLASH)
+        .push(ASCII_DQUOTE);
       pend' = 0;
-    } else if cmd && b == 37 {
-      out' = push_all(out, pct_escape).push(37);
+    } else if cmd && b == ASCII_PERCENT {
+      out' = push_all(out, pct_escape).push(ASCII_PERCENT);
       pend' = 0;
     } else {
       out' = out.push(b);
       pend' = 0;
     };
   };
-  push_n(st.out, 92, st.pend).push(34)
+  push_n(st.out, ASCII_BACKSLASH, st.pend).push(ASCII_DQUOTE)
 }
 
 /// Quotes one argument by the MSVCRT / `CommandLineToArgvW` rules.
@@ -97,7 +122,7 @@ win_cmd_escape_arg(arg: Utf8String) -> Utf8String | #badName {
   bs = fs_str_to_u8(arg);
   last = bs[bs.len - 1] else #outOfBounds -> 0;
   if any_byte(bs, b -> b is int[0, 10, 13]) { #badName } else if bs.len > 0
-    && last != 92
+    && last != ASCII_BACKSLASH
     && !any_byte(bs, b -> !cmd_safe_byte(b)) { arg } else {
     utf8_bytes_to_str(quote_body(bs, true)) else #badEncoding -> ""
   }
@@ -111,32 +136,50 @@ win_is_batch(program: Utf8String) -> bool {
   ext == [46, 98, 97, 116] || ext == [46, 99, 109, 100]
 }
 
+/// Returns `true` iff `s` is drive-rooted (`X:\` / `X:/`).
+local win_is_drive_rooted(s: Utf8String) -> bool {
+  b0 = s.byte_at(0) else #outOfBounds -> 0;
+  b1 = s.byte_at(1) else #outOfBounds -> 0;
+  b2 = s.byte_at(2) else #outOfBounds -> 0;
+  is_ascii_alpha(b0) && b1 == ASCII_COLON && (b2 == ASCII_BACKSLASH || b2 == ASCII_SLASH)
+}
+
 /// Returns `true` iff `s` is drive-rooted (`X:\` / `X:/`) or a UNC / device path starting with `\\`.
 local win_is_absolute(s: Utf8String) -> bool {
   b0 = s.byte_at(0) else #outOfBounds -> 0;
   b1 = s.byte_at(1) else #outOfBounds -> 0;
-  b2 = s.byte_at(2) else #outOfBounds -> 0;
-  is_ascii_alpha(b0) && b1 == 58 && (b2 == 92 || b2 == 47) || b0 == 92 && b1 == 92
+  win_is_drive_rooted(s) || b0 == ASCII_BACKSLASH && b1 == ASCII_BACKSLASH
+}
+
+/// Returns `true` iff absolute path `prog` contains an NTFS Alternate Data Stream colon (`:`) beyond the
+/// single drive-letter prefix (index `1` in `X:\...`).
+local win_has_ads_colon(prog: Utf8String) -> bool {
+  start = if win_is_drive_rooted(prog) then 2 else 0;
+  loop {
+    initial i = start;
+    initial .hit = false;
+    while i < prog.byte_len && !hit;
+    hit' = (prog.byte_at(i) else #outOfBounds -> 0) == ASCII_COLON;
+    i' = i + 1;
+  }.hit
 }
 
 /// Validates a Windows program name and returns its search list (`[]` for absolute programs).
 ///
-/// Empty names, NUL bytes, a `"` (illegal in Win32 file names and unrepresentable in `argv[0]`), and a
-/// trailing `.` or space fail with `#badName`; names with a separator or drive colon that are not absolute
-/// fail with `#denied` (no implicit current directory, including drive-relative `C:x.exe`); bare names with
-/// no absolute `PATH` entry fail with `#notFound`.
+/// Empty names, C0 control / DEL bytes (`0x00..=0x1F`, `0x7F`), a `"` (illegal in Win32 file names and
+/// unrepresentable in `argv[0]`), a trailing `.` or space, or an NTFS ADS colon (`:`) in an absolute path
+/// fail with `#badName`; names with a separator or drive colon that are not absolute fail with `#denied` (no
+/// implicit current directory, including drive-relative `C:x.exe`); bare names with no absolute `PATH` entry
+/// fail with `#notFound`.
 local win_resolve(req: ProcRequest) -> [Utf8String] | ProcError {
   prog = req.program;
-  last = prog.byte_at(prog.byte_len - 1) else #outOfBounds -> 0;
-  if prog.byte_len == 0
-    || has_nul(prog)
-    || any_nul(req.args)
-    || has_byte(prog, 34)
-    || has_byte(prog, 10)
-    || has_byte(prog, 13)
-    || last == 46
-    || last == 32 { #badName } else if has_byte(prog, 47) || has_byte(prog, 92) || has_byte(prog, 58) {
-    if win_is_absolute(prog) { [] } else { #denied }
+  bs = fs_str_to_u8(prog);
+  last = bs[bs.len - 1] else #outOfBounds -> 0;
+  bad_char = any_byte(bs, b -> b is int[0..<32, 34, 127]);
+  if bs.len == 0 || bad_char || any_nul(req.args) || last == ASCII_DOT || last == ASCII_SPACE {
+    #badName
+  } else if has_byte(prog, ASCII_SLASH) || has_byte(prog, ASCII_BACKSLASH) || has_byte(prog, ASCII_COLON) {
+    if !win_is_absolute(prog) { #denied } else if win_has_ads_colon(prog) { #badName } else { [] }
   } else {
     dirs = req.path_dirs.where(d -> win_is_absolute(d) && !has_nul(d)).orderedValues;
     if dirs.len == 0 then #notFound else dirs

@@ -1,0 +1,153 @@
+// Hardware-PMU `1x -> 8x` scaling benchmark suite for `libzed.sys.arch` (`PortCaps = []`).
+//
+// Proves under live Linux `PERF_COUNT_HW_INSTRUCTIONS` (`zedc bench --dot-assign --require-pmu`):
+// 1. `bench_alloc_path_confinement`: `O(n)` `MustAllocate` confined filesystem planning (`fs_open_plan`)
+//    across `n`-segment relative paths on Linux and Windows (including DOS device checks and UTF-16LE).
+// 2. `bench_alloc_utf16_validation`: `O(n)` `MustAllocate` strict UTF-8 -> UTF-16 -> LE bytes ->
+//    `le_bytes_to_utf16` -> `utf16_to_str` round-trip over `n` BMP and astral characters.
+// 3. `bench_alloc_win_proc_escape`: `O(n)` `MustAllocate` Windows `proc_spawn_plan` CVE-2024-24576 batch
+//    escaping over `n` arguments containing `%VAR%`, quotes, and spaces.
+// 4. `bench_o1_isa_and_os_dispatch`: strictly `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`) ISA/OS dispatch
+//    (`vm_native_prot`, `fs_map_error`, `target_tier_allowed`, `round_up`, `time_realtime_ns`,
+//    `mach_ticks_to_ns`, `qpc_ticks_to_ns`).
+// 5. `test_sys_arch_bench_smoke_and_neg_controls`: smoke checks plus fail-closed negative controls proving
+//    quadratic work, unexpected allocation, and zero allocation are rejected.
+
+import src.sys.arch as arch;
+
+import src.sys.arch.os.contract as os_c;
+
+import src.sys.arch.os.macos.time_sync.{mach_ticks_to_ns};
+
+import src.sys.arch.os.windows.time_sync.{qpc_ticks_to_ns};
+
+import src.sys.pmu.{ScalingInput, bench_eval_scaling};
+
+import src.text.text.{join_str};
+
+/// 1. `O(n)` `MustAllocate`: plans confined opens for an `n`-segment relative path on both Linux and Windows
+///    (exercising `path_components`, `fs_root_is_valid`, `win_component_check`, and UTF-16 encoding).
+bench_alloc_path_confinement(n: int) -> int {
+  cnt = max(4, n);
+  segs = loop i {
+    initial .out: [Utf8String] = [];
+    while i < cnt;
+    out' = out.push("seg");
+  }.out;
+  rel = join_str(segs, "/");
+  lin_len = match arch.fs_open_plan(
+    arch.target_x86_64_linux(),
+    arch.fs_root_grant("/srv/data", false),
+    rel,
+    false,
+  ) {
+    (_e is arch.IoReason) -> -1,
+    p -> p.components.len,
+  };
+  win_len = match arch.fs_open_plan(
+    arch.target_x86_64_windows(),
+    arch.fs_root_grant("C:\\data", false),
+    rel,
+    false,
+  ) {
+    (_e is arch.IoReason) -> -1,
+    p -> p.native_units.len,
+  };
+  if lin_len < 0 || win_len < 0 { -1 } else { lin_len + win_len }
+}
+
+/// 2. `O(n)` `MustAllocate`: round-trips an `n`-repeat string containing ASCII, 2-byte, 3-byte, and astral
+///    (surrogate-pair) characters through `str_to_utf16`, `utf16_to_le_bytes`, `le_bytes_to_utf16`, and
+///    `utf16_to_str`.
+bench_alloc_utf16_validation(n: int) -> int {
+  cnt = max(4, n);
+  parts = loop i {
+    initial .out: [Utf8String] = [];
+    while i < cnt;
+    out' = out.push("aé€😀");
+  }.out;
+  s = join_str(parts, "");
+  units = arch.str_to_utf16(s);
+  le = arch.utf16_to_le_bytes(units);
+  match arch.le_bytes_to_utf16(le) {
+    #badEncoding -> -1,
+    back_units -> match arch.utf16_to_str(back_units) { #badEncoding -> -2, back -> back.byte_len },
+  }
+}
+
+/// 3. `O(n)` `MustAllocate`: plans a Windows `.bat` spawn with `n` adversarial arguments containing `%OS%`,
+///    quotes, and spaces (exercising `win_resolve` ADS/control validation and `cmd.exe` escaping).
+bench_alloc_win_proc_escape(n: int) -> int {
+  cnt = max(4, n);
+  args = loop i {
+    initial .out: [Utf8String] = [];
+    while i < cnt;
+    out' = out.push("100% \"val\"");
+  }.out;
+  req = os_c.ProcRequest(
+    granted: true,
+    program: "C:\\tools\\build.bat",
+    args:,
+    path_dirs: [],
+    sandbox: false,
+  );
+  match arch.proc_spawn_plan(arch.target_x86_64_windows(), req) {
+    (_e is arch.ProcError) -> -1,
+    p -> p.command_line.byte_len,
+  }
+}
+
+/// 4. Strictly `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`): live `n`-dependent scalar OS/ISA dispatch without
+///    any heap allocation.
+bench_o1_isa_and_os_dispatch(n: int) -> int {
+  k = max(1, n);
+  prot = arch.vm_native_prot(#linux, #readExec) + arch.vm_native_prot(#windows, #readWrite);
+  err_ok = if arch.fs_map_error(#linux, 40, false) is #denied then 1 else 0;
+  tier_ok = if arch.target_tier_allowed(#x86_64, #v4plus) then 1 else 0;
+  ru = arch.round_up(k, 4096) div 4096;
+  rt_ns = arch.time_realtime_ns(#linux, k, 7);
+  t_ns = mach_ticks_to_ns(k, 125, 3) + qpc_ticks_to_ns(k, 10000000);
+  prot + err_ok + tier_ok + ru + (rt_ns + t_ns) mod 17
+}
+
+/// Deliberate `O(n^2)` loop verifying `bench_eval_scaling` rejects quadratic regressions.
+local quad_neg_work(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < i;
+    s' = s + 1;
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Smoke-tests all `sys.arch` scaling drivers and verifies fail-closed negative controls.
+test_sys_arch_bench_smoke_and_neg_controls() -> bool {
+  ok_path = bench_alloc_path_confinement(8) > 40;
+  ok_u16 = bench_alloc_utf16_validation(8) == 80;
+  ok_proc = bench_alloc_win_proc_escape(8) > 100;
+  ok_o1 = bench_o1_isa_and_os_dispatch(64) > 0 && bench_o1_isa_and_os_dispatch(512) > 0;
+  neg_quad = bench_eval_scaling(
+    ScalingInput(
+      small_work: max(1, quad_neg_work(64)),
+      large_work: max(1, quad_neg_work(512)),
+      small_bytes: 0,
+      large_bytes: 0,
+      live_after: 0,
+    ),
+    #linear,
+    #expectZero,
+  ) is #failWorkRegression;
+  neg_alloc = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 1, live_after: 0),
+    #o1,
+    #expectZero,
+  ) is #failUnexpectedAlloc;
+  neg_zero = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 8000, small_bytes: 0, large_bytes: 0, live_after: 0),
+    #linear,
+    #mustAllocate,
+  ) is #failZeroAlloc;
+  ok_path && ok_u16 && ok_proc && ok_o1 && neg_quad && neg_alloc && neg_zero
+}

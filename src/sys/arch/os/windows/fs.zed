@@ -3,15 +3,15 @@
 // (`src.sys.arch.os.windows.fs`, `PortCaps = []`).
 //
 // Paths are first split by the shared `src.sys.arch.os.path` grammar, then every component is checked against
-// the Win32 naming rules: the reserved characters `< > : " | ? *`, trailing dots and spaces (which Win32
-// silently strips), and reserved DOS device names (`CON`, `NUL`, `COM1`, `LPT9.log`, ...) all fail closed
-// with `#badName`. Each component handle is opened with `FILE_FLAG_OPEN_REPARSE_POINT`, any handle whose
-// attributes carry `FILE_ATTRIBUTE_REPARSE_POINT` (symlink or junction) is rejected, and the final handle's
-// `GetFinalPathNameByHandleW` path is re-checked for containment beneath the root.
+// the Win32 naming rules: the reserved characters `< > : " | ? *`, C0 control / DEL bytes, trailing dots and
+// spaces (which Win32 silently strips), and reserved DOS device names (`CON`, `NUL`, `COM1`, `LPT9.log`, ...)
+// all fail closed with `#badName`. Each component handle is opened with `FILE_FLAG_OPEN_REPARSE_POINT`, any
+// handle whose attributes carry `FILE_ATTRIBUTE_REPARSE_POINT` (symlink or junction) is rejected, and the
+// final handle's `GetFinalPathNameByHandleW` path is re-checked for containment beneath the root.
 
 import src.sys.arch.os.contract.{FsOpenPlan, FsRoot, IoReason, str_in};
 
-import src.sys.arch.os.path.{components_to_strs, join_under, path_components};
+import src.sys.arch.os.path.{components_to_strs, fs_root_is_valid, join_under, path_components};
 
 import src.sys.arch.os.text16.{str_to_utf16, utf8_bytes_to_str};
 
@@ -20,6 +20,18 @@ import src.sys.arch.spec.{TargetSpec};
 import src.sys.fs.paths.{fs_str_to_u8};
 
 import src.text.text.{ascii_to_lower, int_to_dec};
+
+/// ASCII space byte.
+local ASCII_SPACE = 32;
+
+/// ASCII `.` byte.
+local ASCII_DOT = 46;
+
+/// ASCII `/` byte.
+local ASCII_SLASH = 47;
+
+/// ASCII `\` byte.
+local ASCII_BACKSLASH = 92;
 
 /// Reserved DOS device base names (lowercase): `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`,
 /// `COM0..=COM9`, `LPT0..=LPT9`, and `COM` / `LPT` followed by a superscript digit `¹ ² ³` (`U+00B9`,
@@ -36,7 +48,7 @@ local reserved_names() -> [Utf8String] {
 local first_dot(bs: [int]) -> int[0..] = loop i {
   initial .at: int[0..] = bs.len;
   while i < bs.len && at == bs.len;
-  if (bs[i] else #outOfBounds -> 0) == 46 {
+  if (bs[i] else #outOfBounds -> 0) == ASCII_DOT {
     at' = i;
   };
 }.at;
@@ -44,7 +56,7 @@ local first_dot(bs: [int]) -> int[0..] = loop i {
 /// Length of `bs` with trailing ASCII spaces removed.
 local trim_spaces_len(bs: [int]) -> int[0..] = loop {
   initial .n: int[0..] = bs.len;
-  while n > 0 && (bs[n - 1] else #outOfBounds -> 0) == 32;
+  while n > 0 && (bs[n - 1] else #outOfBounds -> 0) == ASCII_SPACE;
   n' = max(0, n - 1);
 }.n;
 
@@ -71,14 +83,15 @@ win_reserved_device_name(seg: Utf8String) -> bool {
   "xCON" -> false,
 }
 
-/// Returns `true` iff `b` is a byte Win32 forbids inside a file name (`0x00..=0x1F`, `< > : " / \ | ? *`).
-local win_reserved_byte(b: int) -> bool = b is int[0..<32, 34, 42, 47, 58, 60, 62, 63, 92, 124];
+/// Returns `true` iff `b` is a byte Win32 forbids inside a file name (`0x00..=0x1F`, `0x7F`,
+/// `< > : " / \ | ? *`).
+local win_reserved_byte(b: int) -> bool = b is int[0..<32, 34, 42, 47, 58, 60, 62, 63, 92, 124, 127];
 
 /// Validates one path component against Win32 naming rules.
 ///
-/// Fails with `#badName` for an empty component, any of `0x00..=0x1F` or `< > : " / \ | ? *`, a trailing `.`
-/// or space (`"run.bat."`, `"a "`, which Win32 would silently strip into a different name), or a reserved DOS
-/// device name.
+/// Fails with `#badName` for an empty component, any of `0x00..=0x1F`, `0x7F`, or `< > : " / \ | ? *`, a
+/// trailing `.` or space (`"run.bat."`, `"a "`, which Win32 would silently strip into a different name), or a
+/// reserved DOS device name.
 win_component_check(seg: Utf8String) -> #ok | IoReason {
   bs = fs_str_to_u8(seg);
   last = bs[bs.len - 1] else #outOfBounds -> 0;
@@ -87,30 +100,32 @@ win_component_check(seg: Utf8String) -> #ok | IoReason {
     while i < bs.len && !hit;
     hit' = win_reserved_byte(bs[i] else #outOfBounds -> 0);
   }.hit;
-  if bs.len == 0 || bad_byte || last == 46 || last == 32 || win_reserved_device_name(seg) { #badName } else {
-    #ok
-  }
+  if bs.len == 0 || bad_byte || last == ASCII_DOT || last == ASCII_SPACE || win_reserved_device_name(seg) {
+    #badName
+  } else { #ok }
 }
 
 /// Returns `true` iff `bs` starts with the bytes of `prefix`.
 local starts_with(bs: [int], prefix: [int]) -> bool = bs.len >= prefix.len
   && bs.slice(0, prefix.len) == prefix;
 
-/// Rewrites `root` (with `/` already converted to `\`) into `\\?\` extended-length form.
+/// Rewrites `root` (with `/` already converted to `\`) into `\\?\` extended-length form while preserving
+/// existing `\\?\` and Win32 device-namespace `\\.\` prefixes.
 local extend_root(bs: [int]) -> [int] {
-  // `\\?\` = `[92, 92, 63, 92]`; `\\` = UNC prefix; `\\?\UNC\` = extended UNC prefix.
+  // `\\?\` = `[92, 92, 63, 92]`; `\\.\` = `[92, 92, 46, 92]`; `\\` = UNC prefix; `\\?\UNC\` = extended UNC.
   ext = [92, 92, 63, 92];
-  if starts_with(bs, ext) { bs } else if starts_with(bs, [92, 92]) {
+  dev = [92, 92, 46, 92];
+  if starts_with(bs, ext) || starts_with(bs, dev) { bs } else if starts_with(bs, [92, 92]) {
     ext.concat([85, 78, 67, 92]).concat(bs.slice(2, bs.len))
   } else { ext.concat(bs) }
 }
 
 /// Builds the UTF-16-ready `\\?\` extended-length path of `comps` beneath `root`.
 ///
-/// `/` separators in `root` become `\`; a root already in `\\?\` form is kept, UNC roots `\\server\share`
-/// become `\\?\UNC\server\share`, and components are joined with `\`.
+/// `/` separators in `root` become `\`; a root already in `\\?\` or `\\.\` form is kept, UNC roots
+/// `\\server\share` become `\\?\UNC\server\share`, and components are joined with `\`.
 win_extended_path(root: Utf8String, comps: [Utf8String]) -> Utf8String {
-  slashed = for b in fs_str_to_u8(root) { if b == 47 then 92 else b };
+  slashed = for b in fs_str_to_u8(root) { if b == ASCII_SLASH then ASCII_BACKSLASH else b };
   ext = utf8_bytes_to_str(extend_root(slashed)) else #badEncoding -> "";
   if comps.len == 0 then ext else join_under(ext, comps, "\\")
 }
@@ -126,12 +141,13 @@ local check_all(comps: [Utf8String]) -> #ok | IoReason = loop i {
 /// required to open directory handles, so it is always set.
 local open_flags() -> int[0..] = bitOr(0x00200000, 0x02000000);
 
-/// Plans a confined, reparse-point-free open of `rel` beneath `root` (`#denied` when `root` is not granted).
+/// Plans a confined, reparse-point-free open of `rel` beneath `root` (`#denied` when `root` is not granted or
+/// has an empty / NUL-containing path).
 ///
 /// The shared component grammar runs first, then `win_component_check` on every component (the first failure
 /// wins).
 fs_open_plan(spec: TargetSpec, root: FsRoot, rel: Utf8String, want_dir: bool) -> FsOpenPlan
-  | IoReason = if !root.granted { #denied } else {
+  | IoReason = if !fs_root_is_valid(root) { #denied } else {
   _ = (spec, want_dir);
   match path_components(rel) {
     (reason is IoReason) -> reason,
