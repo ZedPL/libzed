@@ -1,0 +1,419 @@
+// Unified multi-port / stream `EventLoop` reactor core (`libzed::sys::event_loop::reactor`, `PortCaps = []`,
+// §7.1–§7.3, §7.7–§7.8).
+
+import src.sys.event_loop.backpressure.{
+  EnqueueOutcome,
+  GlobalPressure,
+  SourceQueue,
+  gp_new,
+  gp_on_dequeue,
+  gp_on_enqueue,
+  gp_pauses_priority,
+  sq_new,
+  sq_pop,
+  sq_push,
+};
+
+import src.sys.event_loop.heap.{ChronoHeap, EventRecord, heap_new, heap_pop, heap_push, sort_ready_indices};
+
+import src.sys.event_loop.supervision.{
+  KeepAliveRuntime,
+  ReopenRuntime,
+  ka_new,
+  ka_on_activity,
+  liveness_allows,
+  reopen_new,
+};
+
+import src.sys.event_loop.types.{
+  ArrivalStamp,
+  DispatchMode,
+  EventLoopError,
+  LivenessEvent,
+  LoopConfig,
+  PortState,
+  SourceId,
+  SourceSpec,
+  default_queue_bounds,
+  source_kind_is_pausable,
+  validate_loop_bounds,
+  validate_source_spec,
+};
+
+// --- 1. Constants & Reactor State Types ---
+
+/// Priority threshold separating control/signal sources from data traffic under global pause.
+CONTROL_PRIORITY_THRESHOLD = 50;
+
+/// Payload ID used for synthetic liveness events in the chronological heap.
+LIVENESS_PAYLOAD_ID = -1;
+
+/// Key ID used for synthetic liveness and timer events.
+SYSTEM_KEY_ID = 0;
+
+/// Single scheduled reactor timer (`#after`).
+struct TimerEntry { id: int, fire_at_ms: int[0..], payload_id: int, cancelled: bool }
+
+/// Batch arrival descriptor for multi-source OS wait batch ingestion (`el_ingest_batch`).
+struct BatchArrival { source_idx: int[0..], payload_id: int, payload_bytes: int[0..], key_id: int }
+
+/// Deterministic replay log record (`ZEDRLOG3`-compatible chronological trace).
+struct ReplayEntry { stamp: ArrivalStamp, payload_id: int, kind_tag: Utf8String }
+
+/// Runtime slot for one attached source inside an `EventLoop`.
+struct SourceSlot {
+  id: SourceId,
+  spec: SourceSpec,
+  state: PortState,
+  queue: SourceQueue,
+  keep_alive: KeepAliveRuntime | #none,
+  reopen: ReopenRuntime | #none,
+  active: bool,
+  poll_next_ms: int[0..] | #none,
+}
+
+/// Core pure-Zed multiplexed `EventLoop` reactor state.
+struct EventLoop {
+  local _tag: #eventLoop = #eventLoop,
+  config: LoopConfig,
+  now_ms: int[0..],
+  next_seq: int[0..],
+  seed: int,
+  slots: [SourceSlot],
+  heap: ChronoHeap,
+  pressure: GlobalPressure,
+  timers: [TimerEntry],
+  liveness_log: [LivenessEvent],
+  replay_log: [ReplayEntry],
+  key_in_flight: int ->? int,
+  stopped: bool,
+  exit_code: int,
+}
+
+// --- 2. Perceus `RC = 1` Helpers & Fallbacks ---
+
+/// Bounds-checked in-place `SourceSlot` update preserving Perceus `RC = 1` reuse.
+el_set_slot(xs: [SourceSlot], idx: int, val: SourceSlot) -> [SourceSlot] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Bounds-checked in-place `TimerEntry` update preserving Perceus `RC = 1` reuse.
+el_set_timer(xs: [TimerEntry], idx: int, val: TimerEntry) -> [TimerEntry] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Sentinel fallback `SourceSlot` used strictly inside unreachable `#outOfBounds` branches.
+el_fallback_slot() -> SourceSlot = SourceSlot(
+  id: SourceId(raw: 0),
+  spec: SourceSpec(
+    tag: "",
+    kind: #stream,
+    priority: 0,
+    wait: #registered(trigger: #level),
+    keep_alive: #none,
+    on_close: #removePort,
+    liveness: #none,
+    queue: default_queue_bounds(#block),
+  ),
+  state: #closed(reason: #detached),
+  queue: sq_new(default_queue_bounds(#block), true),
+  keep_alive: #none,
+  reopen: #none,
+  active: false,
+  poll_next_ms: #none,
+);
+
+/// Sentinel fallback `BatchArrival` for unreachable `#outOfBounds` branches.
+local el_fallback_arrival() -> BatchArrival = BatchArrival(
+  source_idx: 0,
+  payload_id: 0,
+  payload_bytes: 0,
+  key_id: 0,
+);
+
+/// Sentinel fallback `TimerEntry` for unreachable `#outOfBounds` branches.
+el_fallback_timer() -> TimerEntry = TimerEntry(id: 0, fire_at_ms: 0, payload_id: 0, cancelled: true);
+
+/// Extracts `max_in_flight` cap from `DispatchMode` (`1` for `#serial`).
+local dispatch_max_in_flight(mode: DispatchMode) -> int[1..] = match mode {
+  #serial -> 1,
+  #concurrent(m, _) -> m,
+  #keyed(m, _, _) -> m,
+};
+
+// --- 3. EventLoop Creation, Liveness Emission, & Empty Check ---
+
+/// Creates a validated `EventLoop` anchored at virtual time `now_ms` with deterministic PRNG `seed`.
+el_new(config: LoopConfig, now_ms: int[0..], seed: int) -> EventLoop | EventLoopError {
+  match validate_loop_bounds(config.bounds) {
+    #ok -> EventLoop(
+      config:,
+      now_ms:,
+      next_seq: 0,
+      seed:,
+      slots: [],
+      heap: heap_new(),
+      pressure: gp_new(config.bounds, dispatch_max_in_flight(config.dispatch)),
+      timers: [],
+      liveness_log: [],
+      replay_log: [],
+      key_in_flight: Map(),
+      stopped: false,
+      exit_code: 0,
+    ),
+    err -> err,
+  }
+}
+
+/// Records an opt-in `LivenessEvent` into `el` iff `slot.spec.liveness` subscribes to it.
+el_emit_liveness(el: EventLoop, slot: SourceSlot, ev: LivenessEvent) -> EventLoop {
+  if !liveness_allows(slot.spec.liveness, ev) { el } else {
+    stamp = ArrivalStamp(at_ms: el.now_ms, seq: el.next_seq, priority: slot.spec.priority, source: slot.id);
+    rec = EventRecord(
+      stamp:,
+      payload_id: LIVENESS_PAYLOAD_ID,
+      payload_bytes: 0,
+      key_id: SYSTEM_KEY_ID,
+      is_liveness: true,
+      kind_tag: slot.spec.tag,
+    );
+    el with {
+      next_seq = el.next_seq + 1,
+      heap = heap_push(el.heap, rec),
+      liveness_log = el.liveness_log.push(ev),
+    }
+  }
+}
+
+/// Evaluates `config.on_empty` when `open_ports` drops to `0`.
+el_check_empty(el: EventLoop) -> EventLoop = if el.pressure.open_ports == 0 {
+  match el.config.on_empty { #terminate(exit) -> el with { stopped = true, exit_code = exit }, #wait -> el }
+} else { el };
+
+// --- 4. Dynamic Source Attachment & Detachment (§7.3) ---
+
+/// Validates and attaches a new `SourceSpec` to `el`, returning `(updated_loop, SourceId)`.
+el_attach(el: EventLoop, spec: SourceSpec) -> (EventLoop, SourceId) | EventLoopError {
+  if el.pressure.open_ports >= el.config.bounds.max_open_ports { #maxOpenPortsExceeded } else {
+    match validate_source_spec(spec, el.config) {
+      #ok -> {
+        sid = SourceId(raw: el.slots.len);
+        pausable = source_kind_is_pausable(spec.kind);
+        ka_rt = match spec.keep_alive { #none -> #none, ka -> ka_new(ka, el.now_ms) };
+        reopen_rt = match spec.on_close {
+          #reopen(rp) -> reopen_new(rp, el.seed + sid.raw, el.now_ms),
+          (#terminateLoop(_) | #removePort) -> #none,
+        };
+        poll_at = match spec.wait {
+          #poll(interval_ms, _, _) -> el.now_ms + interval_ms,
+          (#registered(_) | #blocking(_, _)) -> #none,
+        };
+        slot = SourceSlot(
+          id: sid,
+          spec:,
+          state: #open,
+          queue: sq_new(spec.queue, pausable),
+          keep_alive: ka_rt,
+          reopen: reopen_rt,
+          active: true,
+          poll_next_ms: poll_at,
+        );
+        el1 = el with {
+          slots = el.slots.push(slot),
+          pressure = el.pressure with { open_ports = el.pressure.open_ports + 1 },
+        };
+        el2 = el_emit_liveness(el1, slot, #portAvailable(source: sid, tag: spec.tag, reopen_count: 0));
+        (el2, sid)
+      },
+      err -> err,
+    }
+  }
+}
+
+/// Detaches source `sid` from `el`, decrementing `open_ports` and checking `on_empty`.
+el_detach(el: EventLoop, sid: SourceId, drain: bool) -> EventLoop | EventLoopError {
+  if sid.raw >= el.slots.len { #sourceNotFound } else {
+    slot = el.slots[sid.raw] else #outOfBounds -> el_fallback_slot();
+    if !slot.active { el } else {
+      next_state = if drain then #draining else #closed(reason: #detached);
+      slot2 = slot with { active = false, state = next_state };
+      el1 = el with {
+        slots = el_set_slot(el.slots, sid.raw, slot2),
+        pressure = el.pressure with { open_ports = max(0, el.pressure.open_ports - 1) },
+      };
+      el2 = el_emit_liveness(
+        el1,
+        slot2,
+        #portStateChanged(
+          source: sid,
+          tag: slot.spec.tag,
+          from: slot.state,
+          to: next_state,
+          reason: #detached,
+        ),
+      );
+      el_check_empty(el2)
+    }
+  }
+}
+
+// --- 5. Chronological Ingestion, Extraction, & Dispatch (§7.3, §7.7–§7.8) ---
+
+/// Ingests one event on source `sid` at `el.now_ms`, applying hysteresis backpressure & `ChronoHeap` insert.
+el_ingest(el: EventLoop, sid: SourceId, payload_id: int, payload_bytes: int[0..], key_id: int) -> (
+  EventLoop,
+  EnqueueOutcome,
+)
+  | EventLoopError {
+  if sid.raw >= el.slots.len { #sourceNotFound } else {
+    slot = el.slots[sid.raw] else #outOfBounds -> el_fallback_slot();
+    if !slot.active { #sourceNotFound } else if slot.queue.pausable
+      && gp_pauses_priority(el.pressure, slot.spec.priority) { (el, #backpressured) } else {
+      stamp = ArrivalStamp(at_ms: el.now_ms, seq: el.next_seq, priority: slot.spec.priority, source: sid);
+      ev = EventRecord(
+        stamp:,
+        payload_id:,
+        payload_bytes:,
+        key_id:,
+        is_liveness: false,
+        kind_tag: slot.spec.tag,
+      );
+      (q2, out) = sq_push(slot.queue, ev);
+      ka2 = match slot.keep_alive { #none -> #none, ka -> ka_on_activity(ka, el.now_ms) };
+      slot2 = slot with { queue = q2, keep_alive = ka2 };
+      pushed = match out {
+        (#ok | #droppedOldest | #coalesced) -> true,
+        (#backpressured | #droppedNewest | #rejected) -> q2.len > slot.queue.len,
+      };
+      el1 = el with {
+        next_seq = el.next_seq + 1,
+        slots = el_set_slot(el.slots, sid.raw, slot2),
+        heap = if pushed then heap_push(el.heap, ev) else el.heap,
+        pressure = if pushed {
+          gp_on_enqueue(el.pressure, 1, payload_bytes, CONTROL_PRIORITY_THRESHOLD)
+        } else { el.pressure },
+      };
+      el2 = if slot.queue.armed && !q2.armed {
+        el_emit_liveness(
+          el1,
+          slot2,
+          #portBackpressured(
+            source: sid,
+            tag: slot.spec.tag,
+            depth: q2.len,
+            high_water: slot.spec.queue.high_water,
+          ),
+        )
+      } else { el1 };
+      (el2, out)
+    }
+  }
+}
+
+/// Ingests a same-timestamp OS wait batch ordered by `(priority desc, source_id asc)` with fairness cap.
+el_ingest_batch(el: EventLoop, arrivals: [BatchArrival]) -> EventLoop {
+  n = arrivals.len;
+  if n == 0 { el } else {
+    ids = loop i {
+      initial .out: [int] = [];
+      while i < n;
+      out' = out.push(i);
+    }.out;
+    prios = loop i {
+      initial .out: [int] = [];
+      while i < n;
+      a = arrivals[i] else #outOfBounds -> el_fallback_arrival();
+      p = if a.source_idx < el.slots.len {
+        (el.slots[a.source_idx] else #outOfBounds -> el_fallback_slot()).spec.priority
+      } else { 0 };
+      out' = out.push(p);
+    }.out;
+    order = sort_ready_indices(ids, prios);
+    cap_per_src = el.config.bounds.max_batch_per_tick;
+    loop k {
+      initial .cur = el;
+      initial per_src: int ->? int = Map();
+      while k < order.len;
+      ai = order[k] else #outOfBounds -> 0;
+      a = arrivals[ai] else #outOfBounds -> el_fallback_arrival();
+      used = per_src.get(a.source_idx) else #notFound -> 0;
+      if used < cap_per_src {
+        per_src' = per_src.set(a.source_idx, used + 1);
+        ing = el_ingest(cur, SourceId(raw: a.source_idx), a.payload_id, a.payload_bytes, a.key_id);
+        nxt_lp = match ing { (nxt, _) -> nxt, _ -> cur };
+        cur' = nxt_lp;
+      };
+    }.cur
+  }
+}
+
+/// Pops the earliest `(at_ms, seq)` event from `el`, updating per-source/global hysteresis & replay log.
+el_next_event(el: EventLoop) -> (EventLoop, EventRecord | #empty) {
+  (h2, ev) = heap_pop(el.heap);
+  match ev {
+    #empty -> (el, #empty),
+    rec -> {
+      entry = ReplayEntry(stamp: rec.stamp, payload_id: rec.payload_id, kind_tag: rec.kind_tag);
+      el1 = el with { heap = h2, replay_log = el.replay_log.push(entry) };
+      if rec.is_liveness || rec.stamp.source.raw >= el1.slots.len { (el1, rec) } else {
+        sid = rec.stamp.source;
+        slot = el1.slots[sid.raw] else #outOfBounds -> el_fallback_slot();
+        (q2, popped, resumed) = sq_pop(slot.queue);
+        resumed_ok = match popped { #empty -> false, _ -> resumed };
+        slot2 = slot with { queue = q2 };
+        el2 = el1 with {
+          slots = el_set_slot(el1.slots, sid.raw, slot2),
+          pressure = gp_on_dequeue(el1.pressure, 1, rec.payload_bytes),
+        };
+        el3 = if resumed_ok {
+          el_emit_liveness(
+            el2,
+            slot2,
+            #portResumed(
+              source: sid,
+              tag: slot.spec.tag,
+              depth: q2.len,
+              low_water: slot.spec.queue.low_water,
+            ),
+          )
+        } else { el2 };
+        (el3, rec)
+      }
+    },
+  }
+}
+
+/// Begins dispatching an event under `#serial` / `#concurrent` / `#keyed`, enforcing concurrency caps.
+el_dispatch_begin(el: EventLoop, key_id: int, mutates_shared_state: bool) -> EventLoop
+  | EventLoopError = match el.config.dispatch {
+  #serial -> if el.pressure.in_flight >= 1 { #full } else {
+    el with { pressure = el.pressure with { in_flight = 1 } }
+  },
+  #concurrent(max_in_flight, _) -> if mutates_shared_state {
+    #concurrentStateMutation
+  } else if el.pressure.in_flight >= max_in_flight { #full } else {
+    el with { pressure = el.pressure with { in_flight = el.pressure.in_flight + 1 } }
+  },
+  #keyed(max_in_flight, per_key_max_queue, _) -> {
+    cur_key = el.key_in_flight.get(key_id) else #notFound -> 0;
+    if el.pressure.in_flight >= max_in_flight || cur_key >= per_key_max_queue { #full } else {
+      el with {
+        pressure = el.pressure with { in_flight = el.pressure.in_flight + 1 },
+        key_in_flight = el.key_in_flight.set(key_id, cur_key + 1),
+      }
+    }
+  },
+};
+
+/// Completes an in-flight dispatched event for `key_id`, releasing concurrency & per-key slots.
+el_dispatch_complete(el: EventLoop, key_id: int) -> EventLoop {
+  next_if = max(0, el.pressure.in_flight - 1);
+  next_keys = match el.config.dispatch {
+    #keyed(_, _, _) -> {
+      cur_key = el.key_in_flight.get(key_id) else #notFound -> 0;
+      el.key_in_flight.set(key_id, max(0, cur_key - 1))
+    },
+    (#serial | #concurrent(_, _)) -> el.key_in_flight,
+  };
+  el with { pressure = el.pressure with { in_flight = next_if }, key_in_flight = next_keys }
+}

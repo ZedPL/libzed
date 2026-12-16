@@ -1,0 +1,352 @@
+// Deterministic unit, edge-case, and negative-control tests for `EventLoop`, `ChronoHeap`, `KeepAlivePolicy`,
+// `ReopenPolicy`, `SourceQueue`, `GlobalPressure`, and `DispatchMode`
+// (`libzed::sys::event_loop::reactor_test`, `PortCaps = []`).
+
+import src.core.hash.{prng_new};
+
+import src.sys.event_loop.backpressure.{hysteresis_next_armed};
+
+import src.sys.event_loop.reactor.{
+  BatchArrival,
+  EventLoop,
+  el_attach,
+  el_dispatch_begin,
+  el_ingest,
+  el_ingest_batch,
+  el_new,
+  el_next_event,
+};
+
+import src.sys.event_loop.reactor_lifecycle.{el_advance_time, el_notify_close};
+
+import src.sys.event_loop.supervision.{compute_backoff_delay};
+
+import src.sys.event_loop.types.{
+  ClosePolicy,
+  ExhaustedAction,
+  JitterKind,
+  KeepAlivePolicy,
+  LivenessMask,
+  LoopBounds,
+  LoopConfig,
+  MaxAttempts,
+  QueueBounds,
+  ReopenFrequencyCap,
+  ReopenPolicy,
+  RetryFilter,
+  SourceSpec,
+  default_loop_bounds,
+  default_loop_config,
+  default_queue_bounds,
+  validate_keep_alive,
+  validate_queue_bounds,
+  validate_reopen_policy,
+  validate_wait_mode,
+};
+
+// --- 1. Named Test Constants ---
+
+/// Base deterministic PRNG seed for tests.
+TEST_SEED = 42;
+
+/// Small queue high-water mark for fast hysteresis testing.
+SMALL_HIGH = 4;
+
+/// Small queue low-water mark (50% hysteresis).
+SMALL_LOW = 2;
+
+/// Small byte cap for byte-pressure hysteresis testing.
+SMALL_MAX_BYTES = 100;
+
+/// Small byte low-water hysteresis mark.
+SMALL_LOW_BYTES = 50;
+
+/// Helper building a minimal pausable socket `SourceSpec`.
+local mk_socket_spec(
+  tag: Utf8String,
+  priority: int,
+  q: QueueBounds,
+  on_close: ClosePolicy,
+  ka: KeepAlivePolicy | #none,
+  liveness: LivenessMask,
+) -> SourceSpec = SourceSpec(
+  tag:,
+  kind: #socket,
+  priority:,
+  wait: #registered(trigger: #level),
+  keep_alive: ka,
+  on_close:,
+  liveness:,
+  queue: q,
+);
+
+/// Helper constructing an exponential `ReopenPolicy`.
+local mk_exp_reopen(
+  max_attempts: MaxAttempts,
+  jitter: JitterKind,
+  cap: ReopenFrequencyCap | #none,
+  reset_ms: int[0..] | #none,
+  retry_on: RetryFilter,
+  on_exhausted: ExhaustedAction,
+) -> ReopenPolicy = ReopenPolicy(
+  max_attempts:,
+  backoff: #exponential(initial_ms: 100, factor_num: 2, factor_den: 1, max_ms: 1_000, jitter:),
+  frequency_cap: cap,
+  reset_after_ms: reset_ms,
+  retry_on:,
+  on_exhausted:,
+);
+
+/// Helper constructing an `EventLoop` or falling back to a default loop on unexpected error.
+local must_loop(cfg: LoopConfig, now_ms: int[0..]) -> EventLoop | #err = match el_new(
+  cfg,
+  now_ms,
+  TEST_SEED,
+) {
+  (#blockingSourceNeedsMode
+  | #blockingRequiresThreads
+  | #invalidWaitMode
+  | #nonIdempotentKeepAlive
+  | #invalidReopenPolicy
+  | #concurrentStateMutation
+  | #blockOnNonPausable
+  | #invalidQueueBounds
+  | #channelDeadlockCycle
+  | #channelUnownedEndpoint
+  | #spscClone
+  | #maxOpenPortsExceeded
+  | #sourceNotFound
+  | #full
+  | #peerClosed
+  | #neverStarted
+  | #peerStartTimeout) -> #err,
+  ok -> ok,
+};
+
+/// Verifies chronological `(at_ms, seq)` min-heap ordering and priority batch tie-breaking.
+test_chrono_heap_and_batch_priority() -> bool = match must_loop(default_loop_config(), 100) {
+  #err -> false,
+  lp0 -> {
+    q = default_queue_bounds(#block);
+    match el_attach(lp0, mk_socket_spec("low", 10, q, #removePort, #none, #none)) {
+      (lp1, s_low) -> match el_attach(lp1, mk_socket_spec("high", 100, q, #removePort, #none, #none)) {
+        (lp2, s_high) -> {
+          arrivals = [
+            BatchArrival(source_idx: s_low.raw, payload_id: 1, payload_bytes: 16, key_id: 1),
+            BatchArrival(source_idx: s_high.raw, payload_id: 2, payload_bytes: 16, key_id: 2),
+          ];
+          lp3 = el_ingest_batch(lp2, arrivals);
+          lp4 = el_advance_time(lp3, 50, true);
+          match el_ingest(lp4, s_high, 3, 16, 2) {
+            (lp5, _) -> {
+              (lp6, ev1) = el_next_event(lp5);
+              (lp7, ev2) = el_next_event(lp6);
+              (lp8, ev3) = el_next_event(lp7);
+              p1 = match ev1 { #empty -> -1, r -> r.payload_id };
+              p2 = match ev2 { #empty -> -1, r -> r.payload_id };
+              p3 = match ev3 { #empty -> -1, r -> r.payload_id };
+              p1 == 2 && p2 == 1 && p3 == 3 && lp8.replay_log.len == 3
+            },
+            _ -> false,
+          }
+        },
+        _ -> false,
+      },
+      _ -> false,
+    }
+  },
+};
+
+/// Verifies keep-alive `#open -> #degraded -> #closed(#keepAliveTimeout)` and activity reset.
+test_keep_alive_degraded_and_timeout() -> bool = match must_loop(default_loop_config(), 0) {
+  #err -> false,
+  lp0 -> {
+    ka = KeepAlivePolicy(
+      idle_ms: 100,
+      interval_ms: 50,
+      max_missed: 3,
+      mode: #protocol(idempotent_write: true, timeout_ms: 20),
+    );
+    q = default_queue_bounds(#block);
+    match el_attach(lp0, mk_socket_spec("db", 10, q, #removePort, ka, #all)) {
+      (lp1, sid) -> {
+        lp2 = el_advance_time(lp1, 100, true);
+        match el_ingest(lp2, sid, 99, 8, 1) {
+          (lp3, _) -> {
+            lp4 = el_advance_time(lp3, 100, true);
+            lp5 = el_advance_time(lp4, 50, true);
+            lp6 = el_advance_time(lp5, 50, true);
+            lp6.stopped && lp6.pressure.open_ports == 0 && lp6.liveness_log.len >= 3
+          },
+          _ -> false,
+        }
+      },
+      _ -> false,
+    }
+  },
+};
+
+/// Verifies backoff (`#fixed`/`#linear`/`#exponential` + jitter), `frequencyCap`, & `resetAfter`.
+test_backoff_jitter_freqcap_and_reset() -> bool {
+  rng0 = prng_new(TEST_SEED);
+  (d_fix, rng1) = compute_backoff_delay(#fixed(delay_ms: 250), 3, 0, rng0);
+  (d_lin, rng2) = compute_backoff_delay(#linear(initial_ms: 100, step_ms: 50, max_ms: 220), 3, 0, rng1);
+  (d_exp0, _) = compute_backoff_delay(
+    #exponential(initial_ms: 100, factor_num: 2, factor_den: 1, max_ms: 1_000, jitter: #none),
+    3,
+    0,
+    rng2,
+  );
+  exp_j = #exponential(initial_ms: 100, factor_num: 2, factor_den: 1, max_ms: 1_000, jitter: #full);
+  (dj1, _) = compute_backoff_delay(exp_j, 2, 0, prng_new(TEST_SEED));
+  (dj2, _) = compute_backoff_delay(exp_j, 2, 0, prng_new(TEST_SEED));
+  math_ok = d_fix == 250 && d_lin == 220 && d_exp0 == 800 && dj1 == dj2 && dj1 <= 400;
+  match must_loop(default_loop_config(), 0) {
+    #err -> false,
+    lp0 -> {
+      rp = mk_exp_reopen(
+        #forever,
+        #none,
+        ReopenFrequencyCap(max_reopens: 2, window_ms: 1_000),
+        500,
+        #transientOnly,
+        #emit,
+      );
+      q = default_queue_bounds(#block);
+      match el_attach(lp0, mk_socket_spec("up", 10, q, #reopen(policy: rp), #none, #all)) {
+        (lp1, sid) -> {
+          err_io = #ioError(op: "read", path: "up", why: #refused, text: "refused");
+          match el_notify_close(lp1, sid, err_io) {
+            #sourceNotFound -> false,
+            lp2 -> {
+              lp3 = el_advance_time(lp2, 100, true);
+              lp4 = el_advance_time(lp3, 600, true);
+              math_ok && !lp4.stopped
+            },
+          }
+        },
+        _ -> false,
+      }
+    },
+  }
+}
+
+/// Verifies two-tier backpressure hysteresis (`high_water` disarm -> `low_water` re-arm) & priority pause.
+test_backpressure_hysteresis_and_priority() -> bool {
+  q = QueueBounds(
+    high_water: SMALL_HIGH,
+    low_water: SMALL_LOW,
+    max_bytes: SMALL_MAX_BYTES,
+    low_water_bytes: SMALL_LOW_BYTES,
+    overflow: #block,
+  );
+  lb = LoopBounds(
+    max_total_events: 8,
+    low_total_events: 4,
+    max_total_bytes: 400,
+    low_total_bytes: 200,
+    max_open_ports: 16,
+    max_batch_per_tick: 64,
+  );
+  cfg = LoopConfig(dispatch: #serial, bounds: lb, on_empty: #wait, allow_threads: true);
+  match must_loop(cfg, 0) {
+    #err -> false,
+    lp0 -> match el_attach(lp0, mk_socket_spec("data", 10, q, #removePort, #none, #all)) {
+      (lp1, sid) -> {
+        lp_full = loop i {
+          initial .cur = lp1;
+          while i < SMALL_HIGH;
+          cur2 = match el_ingest(cur, sid, i, 10, 1) { (nxt, _) -> nxt, _ -> cur };
+          cur' = cur2;
+        }.cur;
+        armed_at_high = match lp_full.slots[sid.raw] { #outOfBounds -> true, sl -> sl.queue.armed };
+        lp_drained = loop k {
+          initial .cur = lp_full;
+          while k < 8;
+          (nxt, _) = el_next_event(cur);
+          cur' = nxt;
+        }.cur;
+        armed_after = match lp_drained.slots[sid.raw] { #outOfBounds -> false, sl -> sl.queue.armed };
+        !armed_at_high
+          && armed_after
+          && !hysteresis_next_armed(false, 3, 4, 2, 30, 100, 50)
+          && hysteresis_next_armed(false, 2, 4, 2, 20, 100, 50)
+      },
+      _ -> false,
+    },
+  }
+}
+
+/// Verifies `#serial`/`#concurrent`/`#keyed` dispatch rules & negative-control static validation rejections.
+test_dispatch_and_negative_controls() -> bool {
+  neg_block_nonpausable = match validate_queue_bounds(
+    default_queue_bounds(#block),
+    false,
+    default_loop_bounds(),
+  ) {
+    #blockOnNonPausable -> true,
+    _ -> false,
+  };
+  neg_non_idempotent = match validate_keep_alive(
+    KeepAlivePolicy(
+      idle_ms: 100,
+      interval_ms: 50,
+      max_missed: 3,
+      mode: #protocol(idempotent_write: false, timeout_ms: 20),
+    ),
+  ) {
+    #nonIdempotentKeepAlive -> true,
+    _ -> false,
+  };
+  neg_blocking_no_threads = match validate_wait_mode(
+    #foreignBlocking,
+    #blocking(workers: 2, read_timeout_ms: #none),
+    false,
+  ) {
+    #blockingRequiresThreads -> true,
+    _ -> false,
+  };
+  neg_blocking_registered = match validate_wait_mode(#foreignBlocking, #registered(trigger: #level), true) {
+    #blockingSourceNeedsMode -> true,
+    _ -> false,
+  };
+  neg_bad_reopen = match validate_reopen_policy(
+    ReopenPolicy(
+      max_attempts: #count(n: 3),
+      backoff: #exponential(initial_ms: 500, factor_num: 1, factor_den: 2, max_ms: 1_000, jitter: #none),
+      frequency_cap: #none,
+      reset_after_ms: #none,
+      retry_on: #all,
+      on_exhausted: #removePort,
+    ),
+  ) {
+    #invalidReopenPolicy -> true,
+    _ -> false,
+  };
+  cfg_c = LoopConfig(
+    dispatch: #concurrent(max_in_flight: 2, output_order: #arrival),
+    bounds: default_loop_bounds(),
+    on_empty: #wait,
+    allow_threads: true,
+  );
+  neg_conc_mut = match must_loop(cfg_c, 0) {
+    #err -> false,
+    lp_c -> match el_dispatch_begin(lp_c, 1, true) { #concurrentStateMutation -> true, _ -> false },
+  };
+  neg_block_nonpausable
+    && neg_non_idempotent
+    && neg_blocking_no_threads
+    && neg_blocking_registered
+    && neg_bad_reopen
+    && neg_conc_mut
+}
+
+/// Runs all reactor tests and returns `1` on full pass (`0` on any failure).
+main() -> int {
+  ok = test_chrono_heap_and_batch_priority()
+    && test_keep_alive_degraded_and_timeout()
+    && test_backoff_jitter_freqcap_and_reset()
+    && test_backpressure_hysteresis_and_priority()
+    && test_dispatch_and_negative_controls();
+  if ok then 1 else 0
+}

@@ -1,0 +1,238 @@
+// Bounded per-source ring queue and two-tier hysteresis backpressure controller
+// (`libzed::sys::event_loop::backpressure`, `PortCaps = []`, §7.8).
+
+import src.sys.event_loop.heap.{EventRecord};
+
+import src.sys.event_loop.types.{ArrivalStamp, LoopBounds, OverflowPolicy, QueueBounds, SourceId};
+
+// --- 1. Constants & Outcomes ---
+
+/// Minimum backing ring capacity allocated for a `SourceQueue`.
+MIN_RING_CAP = 8;
+
+/// Growth multiplier when expanding ring buffer backing storage up to `high_water`.
+RING_GROWTH_FACTOR = 2;
+
+/// Outcome of attempting to enqueue an event into a bounded `SourceQueue`.
+type EnqueueOutcome = #ok | #backpressured | #droppedOldest | #droppedNewest | #coalesced | #rejected;
+
+/// Sentinel fallback `EventRecord` for unreachable `#outOfBounds` arms.
+local bp_fallback_event() -> EventRecord = EventRecord(
+  stamp: ArrivalStamp(at_ms: 0, seq: 0, priority: 0, source: SourceId(raw: 0)),
+  payload_id: 0,
+  payload_bytes: 0,
+  key_id: 0,
+  is_liveness: false,
+  kind_tag: "",
+);
+
+/// Bounds-checked in-place `EventRecord` update preserving Perceus `RC = 1` reuse.
+local bp_set_ev(xs: [EventRecord], idx: int, val: EventRecord) -> [EventRecord] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+// --- 2. Per-Source Bounded Circular Ring Queue (`SourceQueue`) ---
+
+/// Per-source `O(1)` circular ring buffer enforcing count & byte water marks with hysteresis.
+struct SourceQueue {
+  local _tag: #sourceQueue = #sourceQueue,
+  ring: [EventRecord],
+  head: int[0..],
+  len: int[0..],
+  queued_bytes: int[0..],
+  bounds: QueueBounds,
+  pausable: bool,
+  armed: bool,
+  dropped_count: int[0..],
+  coalesced_count: int[0..],
+}
+
+/// Creates a new armed `SourceQueue` with lazy ring allocation up to `bounds.high_water`.
+sq_new(bounds: QueueBounds, pausable: bool) -> SourceQueue = SourceQueue(
+  ring: [],
+  head: 0,
+  len: 0,
+  queued_bytes: 0,
+  bounds:,
+  pausable:,
+  armed: true,
+  dropped_count: 0,
+  coalesced_count: 0,
+);
+
+/// Returns `true` iff `sq` is currently at or above either high-water mark (`O(1)`).
+sq_at_high_water(sq: SourceQueue) -> bool = sq.len >= sq.bounds.high_water
+  || sq.queued_bytes >= sq.bounds.max_bytes;
+
+/// Returns `true` iff `sq` has drained to or below both low-water hysteresis marks (`O(1)`).
+sq_at_low_water(sq: SourceQueue) -> bool = sq.len <= sq.bounds.low_water
+  && sq.queued_bytes <= sq.bounds.low_water_bytes;
+
+/// Pure `O(1)` scalar hysteresis transition check for PMU hot-path verification.
+hysteresis_next_armed(
+  armed: bool,
+  depth: int[0..],
+  high_water: int[1..],
+  low_water: int[0..],
+  bytes: int[0..],
+  max_bytes: int[1..],
+  low_bytes: int[0..],
+) -> bool = if armed { !(depth >= high_water || bytes >= max_bytes) } else {
+  depth <= low_water && bytes <= low_bytes
+};
+
+/// Ensures `sq.ring` has at least `needed` slots by linearizing and doubling capacity (`O(n)` amortized).
+local sq_ensure_cap(sq: SourceQueue, needed: int[1..]) -> SourceQueue {
+  cur_cap = sq.ring.len;
+  if cur_cap >= needed { sq } else {
+    target = min(sq.bounds.high_water + 1, max(MIN_RING_CAP, max(needed, cur_cap * RING_GROWTH_FACTOR)));
+    empty_ev = bp_fallback_event();
+    grown = loop i {
+      initial .out: [EventRecord] = [];
+      while i < target;
+      item = if i < sq.len && cur_cap > 0 {
+        slot = (sq.head + i) mod cur_cap;
+        sq.ring[slot] else #outOfBounds -> empty_ev
+      } else { empty_ev };
+      out' = out.push(item);
+    }.out;
+    sq with { ring = grown, head = 0 }
+  }
+}
+
+/// Appends `ev` to the tail of `sq` (caller guarantees capacity) in `O(1)` amortized time.
+local sq_append_tail(sq: SourceQueue, ev: EventRecord) -> SourceQueue {
+  sq1 = sq_ensure_cap(sq, sq.len + 1);
+  cap = sq1.ring.len;
+  tail = (sq1.head + sq1.len) mod cap else #divByZero -> 0;
+  ring2 = bp_set_ev(sq1.ring, tail, ev);
+  next_len = sq1.len + 1;
+  next_bytes = sq1.queued_bytes + ev.payload_bytes;
+  next_armed = if sq1.pausable && (next_len >= sq1.bounds.high_water || next_bytes >= sq1.bounds.max_bytes) {
+    false
+  } else { sq1.armed };
+  sq1 with { ring = ring2, len = next_len, queued_bytes = next_bytes, armed = next_armed }
+}
+
+/// Handles an overflow push when `sq` is at high-water according to `sq.bounds.overflow`.
+local sq_push_overflow(sq: SourceQueue, ev: EventRecord) -> (
+  SourceQueue,
+  EnqueueOutcome,
+) = match sq.bounds.overflow {
+  #block -> {
+    disarmed = sq with { armed = false };
+    (disarmed, #backpressured)
+  },
+  #reject -> (sq, #rejected),
+  #dropNewest -> (sq with { dropped_count = sq.dropped_count + 1 }, #droppedNewest),
+  #dropOldest -> if sq.len == 0 || sq.ring.len == 0 { (sq_append_tail(sq, ev), #ok) } else {
+    cap = sq.ring.len;
+    old = sq.ring[sq.head] else #outOfBounds -> bp_fallback_event();
+    new_head = (sq.head + 1) mod cap else #divByZero -> 0;
+    tail = (new_head + sq.len - 1) mod cap else #divByZero -> 0;
+    ring2 = bp_set_ev(sq.ring, tail, ev);
+    rem_bytes = max(0, sq.queued_bytes - old.payload_bytes) + ev.payload_bytes;
+    sq2 = sq with {
+      ring = ring2,
+      head = new_head,
+      queued_bytes = rem_bytes,
+      dropped_count = sq.dropped_count + 1,
+    };
+    (sq2, #droppedOldest)
+  },
+  #coalesce -> if sq.len == 0 || sq.ring.len == 0 { (sq_append_tail(sq, ev), #ok) } else {
+    cap = sq.ring.len;
+    last_idx = (sq.head + sq.len - 1) mod cap else #divByZero -> 0;
+    prev = sq.ring[last_idx] else #outOfBounds -> bp_fallback_event();
+    ring2 = bp_set_ev(sq.ring, last_idx, ev);
+    rem_bytes = max(0, sq.queued_bytes - prev.payload_bytes) + ev.payload_bytes;
+    sq2 = sq with { ring = ring2, queued_bytes = rem_bytes, coalesced_count = sq.coalesced_count + 1 };
+    (sq2, #coalesced)
+  },
+};
+
+/// Enqueues `ev` into `sq` enforcing high-water bounds and overflow policy (`O(1)` amortized).
+sq_push(sq: SourceQueue, ev: EventRecord) -> (SourceQueue, EnqueueOutcome) {
+  would_exceed = sq.len >= sq.bounds.high_water || sq.queued_bytes + ev.payload_bytes > sq.bounds.max_bytes;
+  if would_exceed { sq_push_overflow(sq, ev) } else {
+    sq2 = sq_append_tail(sq, ev);
+    outcome = if sq.armed && !sq2.armed then #backpressured else #ok;
+    (sq2, outcome)
+  }
+}
+
+/// Dequeues the oldest event from `sq` in `O(1)` and reports whether ingress resumed at `low_water`.
+sq_pop(sq: SourceQueue) -> (SourceQueue, EventRecord | #empty, bool) {
+  if sq.len == 0 || sq.ring.len == 0 { (sq, #empty, false) } else {
+    cap = sq.ring.len;
+    ev = sq.ring[sq.head] else #outOfBounds -> bp_fallback_event();
+    next_head = (sq.head + 1) mod cap else #divByZero -> 0;
+    next_len = max(0, sq.len - 1);
+    next_bytes = max(0, sq.queued_bytes - ev.payload_bytes);
+    resumed = !sq.armed && next_len <= sq.bounds.low_water && next_bytes <= sq.bounds.low_water_bytes;
+    next_armed = if resumed then true else sq.armed;
+    sq2 = sq with { head = next_head, len = next_len, queued_bytes = next_bytes, armed = next_armed };
+    (sq2, ev, resumed)
+  }
+}
+
+// --- 3. Priority-Tiered Global Backpressure Controller (`GlobalPressure`) ---
+
+/// Tracks aggregate loop queued events, bytes, open ports, and in-flight concurrency (§7.8).
+struct GlobalPressure {
+  total_events: int[0..],
+  total_bytes: int[0..],
+  open_ports: int[0..],
+  in_flight: int[0..],
+  max_in_flight: int[1..],
+  bounds: LoopBounds,
+  global_paused: bool,
+  paused_below_priority: int,
+}
+
+/// Creates a clean `GlobalPressure` tracker for `bounds` and `max_in_flight`.
+gp_new(bounds: LoopBounds, max_in_flight: int[1..]) -> GlobalPressure = GlobalPressure(
+  total_events: 0,
+  total_bytes: 0,
+  open_ports: 0,
+  in_flight: 0,
+  max_in_flight:,
+  bounds:,
+  global_paused: false,
+  paused_below_priority: 0,
+);
+
+/// Returns `true` iff aggregate events, bytes, or in-flight tasks hit global high-water limits.
+gp_is_overloaded(gp: GlobalPressure) -> bool = gp.total_events >= gp.bounds.max_total_events
+  || gp.total_bytes >= gp.bounds.max_total_bytes
+  || gp.in_flight >= gp.max_in_flight;
+
+/// Returns `true` iff aggregate metrics dropped below all global low-water hysteresis marks.
+gp_is_recovered(gp: GlobalPressure) -> bool = gp.total_events <= gp.bounds.low_total_events
+  && gp.total_bytes <= gp.bounds.low_total_bytes
+  && gp.in_flight < gp.max_in_flight;
+
+/// Updates `gp` after adding `delta_events` and `delta_bytes` and refreshes priority-tier pause ceiling.
+gp_on_enqueue(
+  gp: GlobalPressure,
+  delta_events: int[0..],
+  delta_bytes: int[0..],
+  high_prio_threshold: int,
+) -> GlobalPressure {
+  gp1 = gp with { total_events = gp.total_events + delta_events, total_bytes = gp.total_bytes + delta_bytes };
+  if gp_is_overloaded(gp1) {
+    gp1 with { global_paused = true, paused_below_priority = high_prio_threshold }
+  } else { gp1 }
+}
+
+/// Updates `gp` after draining `delta_events` and `delta_bytes` with low-water hysteresis recovery.
+gp_on_dequeue(gp: GlobalPressure, delta_events: int[0..], delta_bytes: int[0..]) -> GlobalPressure {
+  gp1 = gp with {
+    total_events = max(0, gp.total_events - delta_events),
+    total_bytes = max(0, gp.total_bytes - delta_bytes),
+  };
+  if gp1.global_paused && gp_is_recovered(gp1) { gp1 with { global_paused = false } } else { gp1 }
+}
+
+/// Returns `true` iff a pausable source at `priority` should be paused by global backpressure.
+gp_pauses_priority(gp: GlobalPressure, priority: int) -> bool = gp.global_paused
+  && priority < gp.paused_below_priority;

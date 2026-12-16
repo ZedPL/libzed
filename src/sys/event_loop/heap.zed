@@ -1,0 +1,220 @@
+// Strict chronological `(at_ms, seq)` `O(log S)` binary min-heap and deterministic arrival ordering
+// (`libzed::sys::event_loop::heap`, `PortCaps = []`, §7.3).
+
+import src.sys.event_loop.types.{ArrivalStamp, SourceId};
+
+// --- 1. Event Envelope & Chronological Comparison ---
+
+/// Reactor-queued event record carrying its immutable `ArrivalStamp`, payload ID, byte size, and routing key.
+struct EventRecord {
+  stamp: ArrivalStamp,
+  payload_id: int,
+  payload_bytes: int[0..],
+  key_id: int,
+  is_liveness: bool,
+  kind_tag: Utf8String,
+}
+
+/// Sentinel fallback record used strictly inside unreachable `#outOfBounds` branches.
+local fallback_event() -> EventRecord = EventRecord(
+  stamp: ArrivalStamp(at_ms: 0, seq: 0, priority: 0, source: SourceId(raw: 0)),
+  payload_id: 0,
+  payload_bytes: 0,
+  key_id: 0,
+  is_liveness: false,
+  kind_tag: "",
+);
+
+/// Strict total chronological order `(at_ms, seq)` per §7.3 (`t1 < t2 || (t1 == t2 && s1 < s2)`).
+stamp_lt(a: ArrivalStamp, b: ArrivalStamp) -> bool = a.at_ms < b.at_ms || a.at_ms == b.at_ms && a.seq < b.seq;
+
+/// Deterministic ready-source batch acquisition order: priority descending, then `source_id` ascending.
+ready_source_lt(prio_a: int, id_a: int[0..], prio_b: int, id_b: int[0..]) -> bool = prio_a > prio_b
+  || prio_a == prio_b && id_a < id_b;
+
+// --- 2. Perceus `RC = 1` In-Place Array Helpers ---
+
+/// Bounds-checked in-place `EventRecord` update preserving Perceus `RC = 1` reuse.
+local set_event(xs: [EventRecord], idx: int, val: EventRecord) -> [EventRecord] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Bounds-checked in-place `int` update preserving Perceus `RC = 1` reuse.
+local set_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+// --- 3. `O(log S)` Binary Min-Heap (`ChronoHeap`) ---
+
+/// Binary min-heap keyed by `ArrivalStamp` `(at_ms, seq)` supporting `O(log S)` push and pop.
+struct ChronoHeap { local _tag: #chronoHeap = #chronoHeap, items: [EventRecord], size: int[0..] }
+
+/// Creates an empty `ChronoHeap`.
+heap_new() -> ChronoHeap = ChronoHeap(items: [], size: 0);
+
+/// Returns the number of queued events in `h` (`O(1)`).
+heap_len(h: ChronoHeap) -> int[0..] = h.size;
+
+/// Returns `true` iff `h` contains no events (`O(1)`).
+heap_is_empty(h: ChronoHeap) -> bool = h.size == 0;
+
+/// Peeks at the earliest chronological event without removing it (`O(1)`).
+heap_peek(h: ChronoHeap) -> EventRecord | #empty = if h.size == 0 { #empty } else {
+  h.items[0] else #outOfBounds -> fallback_event()
+};
+
+/// Pushes `ev` into `h` and restores min-heap order via iterative `O(log S)` sift-up (`RC = 1`).
+heap_push(h: ChronoHeap, ev: EventRecord) -> ChronoHeap {
+  start = h.size;
+  arr_in = h.items;
+  arr0 = if start < arr_in.len { set_event(arr_in, start, ev) } else { arr_in.push(ev) };
+  res = loop {
+    initial .arr = arr0;
+    initial idx = start;
+    initial done = false;
+    while idx > 0 && !done;
+    parent = (idx - 1) div 2;
+    cur = arr[idx] else #outOfBounds -> fallback_event();
+    par = arr[parent] else #outOfBounds -> fallback_event();
+    if stamp_lt(cur.stamp, par.stamp) {
+      arr1 = set_event(arr, idx, par);
+      arr' = set_event(arr1, parent, cur);
+      idx' = parent;
+    } else {
+      done' = true;
+    };
+  }.arr;
+  ChronoHeap(items: res, size: start + 1)
+}
+
+/// Pops the earliest chronological event from `h` via iterative `O(log S)` sift-down (`RC = 1`, zero slice).
+heap_pop(h: ChronoHeap) -> (ChronoHeap, EventRecord | #empty) {
+  n = h.size;
+  arr_in = h.items;
+  if n == 0 { (ChronoHeap(items: arr_in, size: 0), #empty) } else if n == 1 {
+    top = arr_in[0] else #outOfBounds -> fallback_event();
+    (ChronoHeap(items: arr_in, size: 0), top)
+  } else {
+    top = arr_in[0] else #outOfBounds -> fallback_event();
+    last = arr_in[n - 1] else #outOfBounds -> fallback_event();
+    arr0 = set_event(arr_in, 0, last);
+    sz = max(0, n - 1);
+    res = loop {
+      initial .arr = arr0;
+      initial idx = 0;
+      initial done = false;
+      while idx * 2 + 1 < sz && !done;
+      left = idx * 2 + 1;
+      right = left + 1;
+      cur = arr[idx] else #outOfBounds -> fallback_event();
+      lv = arr[left] else #outOfBounds -> fallback_event();
+      best = if right < sz {
+        rv = arr[right] else #outOfBounds -> fallback_event();
+        if stamp_lt(rv.stamp, lv.stamp) then right else left
+      } else { left };
+      bv = arr[best] else #outOfBounds -> fallback_event();
+      if stamp_lt(bv.stamp, cur.stamp) {
+        arr1 = set_event(arr, idx, bv);
+        arr' = set_event(arr1, best, cur);
+        idx' = best;
+      } else {
+        done' = true;
+      };
+    }.arr;
+    (ChronoHeap(items: res, size: sz), top)
+  }
+}
+
+/// Drains all events from `h` in strict chronological `(at_ms, seq)` order (`O(n log n)`).
+heap_drain_all(h: ChronoHeap) -> [EventRecord] = loop {
+  initial cur = h;
+  initial .out: [EventRecord] = [];
+  while cur.size > 0;
+  (nxt, ev) = heap_pop(cur);
+  cur' = nxt;
+  match ev {
+    #empty -> {
+      break;
+    },
+    rec -> {
+      out' = out.push(rec);
+    },
+  };
+}.out;
+
+// --- 4. Deterministic `O(k log k)` Batch Ready-Source Sort ---
+
+/// Heap-sorts ready source indices by `(priority desc, source_id asc)` in `O(k log k)` worst-case time.
+sort_ready_indices(ids: [int], prios: [int]) -> [int] {
+  n = ids.len;
+  if n <= 1 { ids } else {
+    // Build max-heap (where "larger" means comes later in output) over parallel arrays.
+    built = loop i {
+      initial .oi = ids;
+      initial .op = prios;
+      while i < n;
+      step = loop {
+        initial .ai = oi;
+        initial .ap = op;
+        initial idx = i;
+        while idx > 0;
+        par = (idx - 1) div 2;
+        ci = ai[idx] else #outOfBounds -> 0;
+        cp = ap[idx] else #outOfBounds -> 0;
+        pi = ai[par] else #outOfBounds -> 0;
+        pp = ap[par] else #outOfBounds -> 0;
+        if ready_source_lt(pp, max(0, pi), cp, max(0, ci)) {
+          ai1 = set_int(ai, idx, pi);
+          ap1 = set_int(ap, idx, pp);
+          ai' = set_int(ai1, par, ci);
+          ap' = set_int(ap1, par, cp);
+          idx' = par;
+        } else {
+          break;
+        };
+      };
+      oi' = step.ai;
+      op' = step.ap;
+    };
+    // Extract elements from end to front in ascending `(priority desc, id asc)` order.
+    loop k {
+      initial .ai = built.oi;
+      initial .ap = built.op;
+      while k < n - 1;
+      end = n - 1 - k;
+      top_i = ai[0] else #outOfBounds -> 0;
+      top_p = ap[0] else #outOfBounds -> 0;
+      end_i = ai[end] else #outOfBounds -> 0;
+      end_p = ap[end] else #outOfBounds -> 0;
+      si0 = set_int(set_int(ai, 0, end_i), end, top_i);
+      sp0 = set_int(set_int(ap, 0, end_p), end, top_p);
+      sift = loop {
+        initial .bi = si0;
+        initial .bp = sp0;
+        initial idx = 0;
+        while idx * 2 + 1 < end;
+        left = idx * 2 + 1;
+        right = left + 1;
+        ci = bi[idx] else #outOfBounds -> 0;
+        cp = bp[idx] else #outOfBounds -> 0;
+        li = bi[left] else #outOfBounds -> 0;
+        lp = bp[left] else #outOfBounds -> 0;
+        best = if right < end {
+          ri = bi[right] else #outOfBounds -> 0;
+          rp = bp[right] else #outOfBounds -> 0;
+          if ready_source_lt(lp, max(0, li), rp, max(0, ri)) then right else left
+        } else { left };
+        bi_v = bi[best] else #outOfBounds -> 0;
+        bp_v = bp[best] else #outOfBounds -> 0;
+        if ready_source_lt(cp, max(0, ci), bp_v, max(0, bi_v)) {
+          bi' = set_int(set_int(bi, idx, bi_v), best, ci);
+          bp' = set_int(set_int(bp, idx, bp_v), best, cp);
+          idx' = best;
+        } else {
+          break;
+        };
+      };
+      ai' = sift.bi;
+      ap' = sift.bp;
+    }.ai
+  }
+}
