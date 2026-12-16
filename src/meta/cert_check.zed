@@ -4,7 +4,7 @@
 // - `#farkasLinear`: Farkas' Lemma linear-combination infeasibility proof (`lambda_i >= 0`,
 //   `sum(lambda_i * a_i) == 0`, `sum(lambda_i * b_i) < 0`)
 // - `#lratUnsat`: LRAT propositional UNSAT refutation checked via linear-time Reverse Unit Propagation (RUP)
-// - `#relSimMop`: Relational MOp lowering simulation chain with closed rule-ID validation
+// - `#relSimMop`: Relational MOp lowering simulation chain with closed rule-ID & mask intersection validation
 // - `#intervalBound`: Sound affine interval containment (`y = scale * x + offset in [proven_lo, proven_hi]`)
 //   Every malformed or tampered certificate is rejected fail-closed in deterministic `O(|C|)` time.
 
@@ -20,6 +20,9 @@ type CertVerifyResult = #certValid
   | #certInvalidRelSim
   | #certInvalidInterval
   | #certEmpty;
+
+/// Closed three-valued literal evaluation outcome for LRAT Reverse Unit Propagation.
+local type LratLitEval = #litTrue | #litFalse | #litUnset;
 
 /// Single linear inequality term `var_coeff * x <= rhs` weighted by nonnegative Farkas multiplier `mult`.
 struct FarkasRow { mult: int, var_coeff: int, rhs: int }
@@ -153,34 +156,49 @@ local verify_interval(iv: IntervalCert) -> CertVerifyResult {
   }
 }
 
-/// Verifies a `#relSimMop` lowering simulation chain in strict `O(|steps|)` time.
+/// Verifies a `#relSimMop` lowering simulation chain in strict `O(|steps|)` time, requiring positive
+/// `preserved_mask` on every step and non-zero cumulative preserved-mask intersection.
 local verify_relsim(steps: [RelSimStep]) -> CertVerifyResult {
   if steps.len == 0 { #certEmpty } else {
     st = loop i {
       initial .ok = true;
       initial .prev_dst = 0;
+      initial .acc_mask = 0;
       while i < steps.len && ok;
       s = steps[i]
         else #outOfBounds -> RelSimStep(src_op_hash: 0, dst_op_hash: 0, rule_id: 0, preserved_mask: 0);
       chain_ok = i == 0 || s.src_op_hash == prev_dst;
-      if !chain_ok || s.rule_id > RELSIM_MAX_RULE_ID || s.preserved_mask == 0 {
+      next_mask = if i == 0 then s.preserved_mask else bitAnd(acc_mask, s.preserved_mask);
+      if !chain_ok || s.rule_id > RELSIM_MAX_RULE_ID || s.preserved_mask <= 0 || next_mask <= 0 {
         ok' = false;
       } else {
         prev_dst' = s.dst_op_hash;
+        acc_mask' = next_mask;
       };
     };
     if st.ok { #certValid } else { #certInvalidRelSim }
   }
 }
 
-/// Evaluates one DIMACS literal under `assign`: returns `1` (true), `-1` (false), or `0` (unset).
-local eval_lrat_lit(assign: [int], lit: int) -> int {
+/// Evaluates one DIMACS literal under `assign` using closed `LratLitEval` atoms.
+local eval_lrat_lit(assign: [int], lit: int) -> LratLitEval {
   v = if lit < 0 { -lit } else { lit };
   cur = assign[v] else #outOfBounds -> LRAT_ASSIGN[#unset];
-  if cur == LRAT_ASSIGN[#unset] { 0 } else if lit > 0 {
-    if cur == LRAT_ASSIGN[#valTrue] { 1 } else { -1 }
-  } else if cur == LRAT_ASSIGN[#valFalse] { 1 } else { -1 }
+  if cur == LRAT_ASSIGN[#unset] { #litUnset } else if lit > 0 {
+    if cur == LRAT_ASSIGN[#valTrue] { #litTrue } else { #litFalse }
+  } else if cur == LRAT_ASSIGN[#valFalse] { #litTrue } else { #litFalse }
 }
+
+/// Checks that every DIMACS literal in `lits` satisfies `1 <= |lit| <= max_var`.
+local clause_lits_in_range(lits: [int], max_var: int[0..]) -> bool = loop i {
+  initial .ok = true;
+  while i < lits.len && ok;
+  lit = lits[i] else #outOfBounds -> 0;
+  v = if lit < 0 { -lit } else { lit };
+  if v <= 0 || v > max_var {
+    ok' = false;
+  };
+}.ok;
 
 /// Checks one LRAT RUP hint clause against `assign`, returning `(conflict, unit_lit, valid)`.
 local check_lrat_hint_clause(lits: [int], assign: [int], max_var: int[0..]) -> (bool, int, bool) {
@@ -196,11 +214,13 @@ local check_lrat_hint_clause(lits: [int], assign: [int], max_var: int[0..]) -> (
       bad' = true;
     } else {
       ev = eval_lrat_lit(assign, lit);
-      if ev == 1 {
+      if ev == #litTrue {
         sat' = true;
-      } else if ev == 0 {
-        unset_cnt' = unset_cnt + 1;
-        unit_lit' = lit;
+      } else if ev == #litUnset {
+        if unset_cnt == 0 || lit != unit_lit {
+          unset_cnt' = unset_cnt + 1;
+          unit_lit' = lit;
+        };
       };
     };
   };
@@ -278,34 +298,47 @@ local verify_lrat_step(step: LratStep, clauses: Map(int, [int]), assign0: [int],
 }
 
 /// Verifies an `#lratUnsat` refutation in deterministic `O(|C|)` time (final step must derive empty clause
-/// `[]`).
+/// `[]`, with unique clause IDs and in-range base literals).
 local verify_lrat(base: [LratClause], steps: [LratStep], max_var: int[0..]) -> CertVerifyResult {
   if base.len == 0 || steps.len == 0 || max_var == 0 { #certEmpty } else {
-    base_map = loop i {
+    base_st = loop i {
       initial .m: Map(int, [int]) = Map();
-      while i < base.len;
-      c = base[i] else #outOfBounds -> LratClause(clause_id: 1, lits: []);
-      m' = m.set(c.clause_id, c.lits);
-    }.m;
-    st = loop si {
-      initial .m = base_map;
-      initial .a = fill_ints_raw(max_var + 1, LRAT_ASSIGN[#unset]);
       initial .ok = true;
-      initial .derived_empty = false;
-      while si < steps.len && ok;
-      step = steps[si] else #outOfBounds -> LratStep(new_id: 1, derived_lits: [], hint_ids: []);
-      (na, sok) = verify_lrat_step(step, m, a, max_var);
-      a' = na;
-      if !sok {
+      while i < base.len && ok;
+      c = base[i] else #outOfBounds -> LratClause(clause_id: 1, lits: []);
+      dup_id = !(m.get(c.clause_id) is #notFound);
+      if dup_id || !clause_lits_in_range(c.lits, max_var) {
         ok' = false;
       } else {
-        m' = m.set(step.new_id, step.derived_lits);
-        if step.derived_lits.len == 0 {
-          derived_empty' = true;
-        };
+        m' = m.set(c.clause_id, c.lits);
       };
     };
-    if st.ok && st.derived_empty { #certValid } else { #certInvalidLrat }
+    if !base_st.ok { #certInvalidLrat } else {
+      st = loop si {
+        initial .m = base_st.m;
+        initial .a = fill_ints_raw(max_var + 1, LRAT_ASSIGN[#unset]);
+        initial .ok = true;
+        initial .derived_empty = false;
+        while si < steps.len && ok;
+        step = steps[si] else #outOfBounds -> LratStep(new_id: 1, derived_lits: [], hint_ids: []);
+        dup_step = !(m.get(step.new_id) is #notFound);
+        if dup_step {
+          ok' = false;
+        } else {
+          (na, sok) = verify_lrat_step(step, m, a, max_var);
+          a' = na;
+          if !sok {
+            ok' = false;
+          } else {
+            m' = m.set(step.new_id, step.derived_lits);
+            if step.derived_lits.len == 0 {
+              derived_empty' = true;
+            };
+          };
+        };
+      };
+      if st.ok && st.derived_empty { #certValid } else { #certInvalidLrat }
+    }
   }
 }
 

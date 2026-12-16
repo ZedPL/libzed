@@ -1,6 +1,6 @@
 // Warp Barrier-Divergence, Intra-Tile Race & `@cryptosafe` Constant-Time Trace Checker for `libzed.gpu_sym`
-// (`PortCaps = []`). Static control-flow analyzer over structured GPU kernel IR in strictly `O(N)` time and
-// `O(depth)` DFS stack space.
+// (`PortCaps = []`). Static control-flow analyzer over structured GPU kernel IR in `O(N)` time and `O(depth)`
+// DFS stack space, with conservative conditional-barrier merging and loop-carried race detection.
 
 /// Sentinel index indicating no child or sibling node.
 NO_NODE = -1;
@@ -17,6 +17,9 @@ SLOT_WRITTEN = 2;
 /// Maximum number of tracked shared-memory tile slots per kernel.
 MAX_SLOTS = 64;
 
+/// Maximum total DFS visits per node (primary pass + loop-carried second pass).
+MAX_VISIT_FACTOR = 4;
+
 /// Structured GPU kernel IR operation kind.
 type OpKind = #seq | #ifBranch | #loop | #barrier | #sharedLoad | #sharedStore;
 
@@ -28,6 +31,9 @@ type AddrKind = #uniformAddr | #laneAddr | #secretAddr;
 
 /// Internal error tag used inside the iterative DFS loop.
 type WalkErrKind = #none | #barrierDiv | #race | #secretBranch | #secretAddr | #invalidIr;
+
+/// Internal stack frame tag for structured traversal, loop second-pass, and branch slot merging.
+type FrameKind = #visit | #loopPass2 | #mergeSlots;
 
 /// Node in a flat arena-indexed structured GPU kernel IR tree.
 struct KernelNode {
@@ -52,8 +58,19 @@ type VerifyError = #barrierDivergence(int)
 /// Mutable analysis state carried through the iterative DFS traversal.
 struct WalkState { slots: [int], nodes_checked: int, barriers: int, shared_ops: int }
 
+/// Single explicit DFS stack frame.
+struct StackFrame { kind: FrameKind, node: int, div_depth: int, counting: bool }
+
 /// Single-node step outcome inside `verify_kernel`.
-struct StepResult { state: WalkState, stack_nodes: [int], stack_divs: [int], err: WalkErrKind, err_code: int }
+struct StepResult {
+  state: WalkState,
+  stack: [StackFrame],
+  sp: int,
+  saved_slots: [[int]],
+  ssp: int,
+  err: WalkErrKind,
+  err_code: int,
+}
 
 /// Construct a `#seq` container node.
 seq_node(first_child: int, next_sibling: int) -> KernelNode = KernelNode(
@@ -116,21 +133,23 @@ shared_store_node(slot: int, addr_kind: AddrKind, next_sibling: int) -> KernelNo
 );
 
 /// Allocate a clean shared-memory slot state vector of length `MAX_SLOTS`.
-local make_clean_slots() -> [int] = loop {
-  initial i = 0;
-  initial .acc: [int] = [];
-  while i < MAX_SLOTS;
-  acc' = acc.push(SLOT_CLEAN);
-  i' = i + 1;
-}.acc;
+local make_clean_slots() -> [int] = for _ in 0..<MAX_SLOTS { SLOT_CLEAN };
 
 /// Reset all shared-memory slot states to `SLOT_CLEAN` after a uniform `#barrier`.
-local clear_slots(slots: [int]) -> [int] = loop {
-  initial i = 0;
+local clear_slots(slots: [int]) -> [int] = loop i {
   initial .out = slots;
   while i < out.len;
   out' = out.set(i, SLOT_CLEAN) else #outOfBounds -> out;
-  i' = i + 1;
+}.out;
+
+/// Conservatively join two shared-memory slot state vectors (`SLOT_WRITTEN > SLOT_READ > SLOT_CLEAN`).
+local merge_slots(pre: [int], cur: [int]) -> [int] = loop i {
+  initial .out = cur;
+  while i < MAX_SLOTS;
+  a = pre[i] else #outOfBounds -> SLOT_CLEAN;
+  b = out[i] else #outOfBounds -> SLOT_CLEAN;
+  joined = if a > b then a else b;
+  out' = if joined != b { out.set(i, joined) else #outOfBounds -> out } else { out };
 }.out;
 
 /// Return true if `cond` introduces thread-level control-flow divergence.
@@ -140,57 +159,68 @@ local is_divergent_cond(cond: CondKind) -> bool = match cond {
   #secretCond -> true,
 };
 
-/// Pop the last element of an integer stack (`O(depth)`).
-local pop_int_stack(stack: [int]) -> [int] = loop {
-  initial i = 0;
-  initial .out: [int] = [];
-  while i + 1 < stack.len;
-  out' = out.push(stack[i] else #outOfBounds -> 0);
-  i' = i + 1;
-}.out;
+/// Push one `StackFrame` in `O(1)` amortized time using explicit stack length `sp`.
+local push_frame(stack: [StackFrame], sp: int, frame: StackFrame) -> ([StackFrame], int) {
+  next_stack = if sp < stack.len { stack.set(sp, frame) else #outOfBounds -> stack } else {
+    stack.push(frame)
+  };
+  (next_stack, sp + 1)
+}
+
+/// Push one saved slot-state snapshot in `O(1)` amortized time using explicit stack length `ssp`.
+local push_saved_slots(saved: [[int]], ssp: int, slots: [int]) -> ([[int]], int) {
+  next_saved = if ssp < saved.len { saved.set(ssp, slots) else #outOfBounds -> saved } else {
+    saved.push(slots)
+  };
+  (next_saved, ssp + 1)
+}
 
 /// Validate and update shared-memory race and `@cryptosafe` address state for a load or store.
 local step_shared_op(
   nd: KernelNode,
+  counting: bool,
   cryptosafe: bool,
   state: WalkState,
-  stack_nodes: [int],
-  stack_divs: [int],
+  stack: [StackFrame],
+  sp: int,
+  saved_slots: [[int]],
+  ssp: int,
 ) -> StepResult {
-  if nd.slot < 0 || nd.slot >= MAX_SLOTS {
-    StepResult(state:, stack_nodes:, stack_divs:, err: #invalidIr, err_code: 0)
+  if nd.first_child != NO_NODE || nd.slot < 0 || nd.slot >= MAX_SLOTS {
+    StepResult(state:, stack:, sp:, saved_slots:, ssp:, err: #invalidIr, err_code: 0)
   } else if cryptosafe && nd.addr_kind == #secretAddr {
-    StepResult(state:, stack_nodes:, stack_divs:, err: #secretAddr, err_code: nd.slot)
+    StepResult(state:, stack:, sp:, saved_slots:, ssp:, err: #secretAddr, err_code: nd.slot)
   } else {
     prev = state.slots[nd.slot] else #outOfBounds -> SLOT_CLEAN;
+    inc = if counting then 1 else 0;
     match nd.kind {
       #sharedLoad -> if prev == SLOT_WRITTEN {
-        StepResult(state:, stack_nodes:, stack_divs:, err: #race, err_code: nd.slot)
+        StepResult(state:, stack:, sp:, saved_slots:, ssp:, err: #race, err_code: nd.slot)
       } else {
         next_slots = if prev == SLOT_CLEAN {
           state.slots.set(nd.slot, SLOT_READ) else #outOfBounds -> state.slots
         } else { state.slots };
         next_state = WalkState(
           slots: next_slots,
-          nodes_checked: state.nodes_checked + 1,
+          nodes_checked: state.nodes_checked + inc,
           barriers: state.barriers,
-          shared_ops: state.shared_ops + 1,
+          shared_ops: state.shared_ops + inc,
         );
-        StepResult(state: next_state, stack_nodes:, stack_divs:, err: #none, err_code: 0)
+        StepResult(state: next_state, stack:, sp:, saved_slots:, ssp:, err: #none, err_code: 0)
       },
       #sharedStore -> if prev == SLOT_READ || prev == SLOT_WRITTEN {
-        StepResult(state:, stack_nodes:, stack_divs:, err: #race, err_code: nd.slot)
+        StepResult(state:, stack:, sp:, saved_slots:, ssp:, err: #race, err_code: nd.slot)
       } else {
         next_slots = state.slots.set(nd.slot, SLOT_WRITTEN) else #outOfBounds -> state.slots;
         next_state = WalkState(
           slots: next_slots,
-          nodes_checked: state.nodes_checked + 1,
+          nodes_checked: state.nodes_checked + inc,
           barriers: state.barriers,
-          shared_ops: state.shared_ops + 1,
+          shared_ops: state.shared_ops + inc,
         );
-        StepResult(state: next_state, stack_nodes:, stack_divs:, err: #none, err_code: 0)
+        StepResult(state: next_state, stack:, sp:, saved_slots:, ssp:, err: #none, err_code: 0)
       },
-      _ -> StepResult(state:, stack_nodes:, stack_divs:, err: #invalidIr, err_code: 0),
+      _ -> StepResult(state:, stack:, sp:, saved_slots:, ssp:, err: #invalidIr, err_code: 0),
     }
   }
 }
@@ -201,81 +231,216 @@ local step_container(
   idx: int,
   nd: KernelNode,
   div_depth: int,
+  counting: bool,
   cryptosafe: bool,
   state: WalkState,
-  stack_nodes: [int],
-  stack_divs: [int],
+  stack: [StackFrame],
+  sp: int,
+  saved_slots: [[int]],
+  ssp: int,
 ) -> StepResult {
-  if cryptosafe && nd.kind != #seq && nd.cond == #secretCond {
-    StepResult(state:, stack_nodes:, stack_divs:, err: #secretBranch, err_code: idx)
+  if nd.kind == #seq && nd.cond != #uniform {
+    StepResult(state:, stack:, sp:, saved_slots:, ssp:, err: #invalidIr, err_code: 0)
+  } else if cryptosafe && nd.kind != #seq && nd.cond == #secretCond {
+    StepResult(state:, stack:, sp:, saved_slots:, ssp:, err: #secretBranch, err_code: idx)
   } else if nd.first_child != NO_NODE && (nd.first_child < 0 || nd.first_child >= limit) {
-    StepResult(state:, stack_nodes:, stack_divs:, err: #invalidIr, err_code: 0)
+    StepResult(state:, stack:, sp:, saved_slots:, ssp:, err: #invalidIr, err_code: 0)
   } else {
+    inc = if counting then 1 else 0;
     next_div = if nd.kind != #seq && is_divergent_cond(nd.cond) { div_depth + 1 } else { div_depth };
-    sn_out = if nd.first_child != NO_NODE { stack_nodes.push(nd.first_child) } else { stack_nodes };
-    sd_out = if nd.first_child != NO_NODE { stack_divs.push(next_div) } else { stack_divs };
+    is_cond_region = nd.kind == #ifBranch || nd.kind == #loop;
+    (sv1, ssp1) = if is_cond_region && nd.first_child != NO_NODE {
+      push_saved_slots(saved_slots, ssp, state.slots)
+    } else { (saved_slots, ssp) };
+    (st1, sp1) = if is_cond_region && nd.first_child != NO_NODE {
+      push_frame(stack, sp, StackFrame(kind: #mergeSlots, node: NO_NODE, div_depth:, counting:))
+    } else { (stack, sp) };
+    (st2, sp2) = if nd.kind == #loop && counting && nd.first_child != NO_NODE {
+      push_frame(
+        st1,
+        sp1,
+        StackFrame(kind: #loopPass2, node: nd.first_child, div_depth: next_div, counting: false),
+      )
+    } else { (st1, sp1) };
+    (st3, sp3) = if nd.first_child != NO_NODE {
+      push_frame(st2, sp2, StackFrame(kind: #visit, node: nd.first_child, div_depth: next_div, counting:))
+    } else { (st2, sp2) };
     next_state = WalkState(
       slots: state.slots,
-      nodes_checked: state.nodes_checked + 1,
+      nodes_checked: state.nodes_checked + inc,
       barriers: state.barriers,
       shared_ops: state.shared_ops,
     );
-    StepResult(state: next_state, stack_nodes: sn_out, stack_divs: sd_out, err: #none, err_code: 0)
+    StepResult(state: next_state, stack: st3, sp: sp3, saved_slots: sv1, ssp: ssp1, err: #none, err_code: 0)
+  }
+}
+
+/// Process a single `#visit` frame for node `idx`.
+local step_visit_node(
+  nodes: [KernelNode],
+  limit: int,
+  frame: StackFrame,
+  cryptosafe: bool,
+  state: WalkState,
+  stack: [StackFrame],
+  sp: int,
+  saved_slots: [[int]],
+  ssp: int,
+) -> StepResult {
+  idx = frame.node;
+  if idx < 0 || idx >= limit || frame.counting && state.nodes_checked >= limit {
+    StepResult(state:, stack:, sp:, saved_slots:, ssp:, err: #invalidIr, err_code: 0)
+  } else {
+    nd = nodes[idx] else #outOfBounds -> barrier_node(NO_NODE);
+    sib_bad = nd.next_sibling != NO_NODE && (nd.next_sibling < 0 || nd.next_sibling >= limit);
+    if sib_bad { StepResult(state:, stack:, sp:, saved_slots:, ssp:, err: #invalidIr, err_code: 0) } else {
+      (st_sib, sp_sib) = if nd.next_sibling != NO_NODE {
+        push_frame(
+          stack,
+          sp,
+          StackFrame(
+            kind: #visit,
+            node: nd.next_sibling,
+            div_depth: frame.div_depth,
+            counting: frame.counting,
+          ),
+        )
+      } else { (stack, sp) };
+      inc = if frame.counting then 1 else 0;
+      match nd.kind {
+        #seq -> step_container(
+          limit,
+          idx,
+          nd,
+          frame.div_depth,
+          frame.counting,
+          cryptosafe,
+          state,
+          st_sib,
+          sp_sib,
+          saved_slots,
+          ssp,
+        ),
+        #ifBranch -> step_container(
+          limit,
+          idx,
+          nd,
+          frame.div_depth,
+          frame.counting,
+          cryptosafe,
+          state,
+          st_sib,
+          sp_sib,
+          saved_slots,
+          ssp,
+        ),
+        #loop -> step_container(
+          limit,
+          idx,
+          nd,
+          frame.div_depth,
+          frame.counting,
+          cryptosafe,
+          state,
+          st_sib,
+          sp_sib,
+          saved_slots,
+          ssp,
+        ),
+        #barrier -> if nd.first_child != NO_NODE {
+          StepResult(state:, stack: st_sib, sp: sp_sib, saved_slots:, ssp:, err: #invalidIr, err_code: 0)
+        } else if frame.div_depth > 0 {
+          StepResult(state:, stack: st_sib, sp: sp_sib, saved_slots:, ssp:, err: #barrierDiv, err_code: idx)
+        } else {
+          next_st = WalkState(
+            slots: clear_slots(state.slots),
+            nodes_checked: state.nodes_checked + inc,
+            barriers: state.barriers + inc,
+            shared_ops: state.shared_ops,
+          );
+          StepResult(state: next_st, stack: st_sib, sp: sp_sib, saved_slots:, ssp:, err: #none, err_code: 0)
+        },
+        #sharedLoad -> step_shared_op(
+          nd,
+          frame.counting,
+          cryptosafe,
+          state,
+          st_sib,
+          sp_sib,
+          saved_slots,
+          ssp,
+        ),
+        #sharedStore -> step_shared_op(
+          nd,
+          frame.counting,
+          cryptosafe,
+          state,
+          st_sib,
+          sp_sib,
+          saved_slots,
+          ssp,
+        ),
+      }
+    }
   }
 }
 
 /// Verify a structured GPU kernel IR arena rooted at `root` for barrier divergence, intra-tile shared-memory
-/// races, and (when `cryptosafe`) 1-bit `#secret` non-interference.
+/// races (including loop-carried and conditional-barrier races), and `@cryptosafe` non-interference.
 verify_kernel(nodes: [KernelNode], root: int, cryptosafe: bool) -> VerifySummary | VerifyError {
   limit = nodes.len;
   if limit == 0 || root < 0 || root >= limit { #invalidIr } else {
     init_state = WalkState(slots: make_clean_slots(), nodes_checked: 0, barriers: 0, shared_ops: 0);
+    max_steps = limit * MAX_VISIT_FACTOR + 1;
     res = loop {
-      initial .sn: [int] = [root];
-      initial .sd: [int] = [0];
+      initial .stack: [StackFrame] = [StackFrame(kind: #visit, node: root, div_depth: 0, counting: true)];
+      initial .sp = 1;
+      initial .saved: [[int]] = [];
+      initial .ssp = 0;
       initial .st = init_state;
+      initial .steps = 0;
       initial .err: WalkErrKind = #none;
       initial .code = 0;
-      while sn.len > 0 && err == #none;
-      top = sn.len - 1;
-      idx = sn[top] else #outOfBounds -> NO_NODE;
-      div_depth = sd[top] else #outOfBounds -> 0;
-      sn_pop = pop_int_stack(sn);
-      sd_pop = pop_int_stack(sd);
-      if idx < 0 || idx >= limit || st.nodes_checked >= limit {
+      while sp > 0 && err == #none;
+      top = sp - 1;
+      frame = stack[top]
+        else #outOfBounds -> StackFrame(kind: #visit, node: NO_NODE, div_depth: 0, counting: true);
+      if steps >= max_steps {
         err' = #invalidIr;
       } else {
-        nd = nodes[idx] else #outOfBounds -> barrier_node(NO_NODE);
-        sib_bad = nd.next_sibling != NO_NODE && (nd.next_sibling < 0 || nd.next_sibling >= limit);
-        if sib_bad {
-          err' = #invalidIr;
-        } else {
-          sn_sib = if nd.next_sibling != NO_NODE { sn_pop.push(nd.next_sibling) } else { sn_pop };
-          sd_sib = if nd.next_sibling != NO_NODE { sd_pop.push(div_depth) } else { sd_pop };
-          step = match nd.kind {
-            #seq -> step_container(limit, idx, nd, div_depth, cryptosafe, st, sn_sib, sd_sib),
-            #ifBranch -> step_container(limit, idx, nd, div_depth, cryptosafe, st, sn_sib, sd_sib),
-            #loop -> step_container(limit, idx, nd, div_depth, cryptosafe, st, sn_sib, sd_sib),
-            #barrier -> if div_depth > 0 {
-              StepResult(state: st, stack_nodes: sn_sib, stack_divs: sd_sib, err: #barrierDiv, err_code: idx)
-            } else {
-              next_st = WalkState(
-                slots: clear_slots(st.slots),
-                nodes_checked: st.nodes_checked + 1,
-                barriers: st.barriers + 1,
-                shared_ops: st.shared_ops,
-              );
-              StepResult(state: next_st, stack_nodes: sn_sib, stack_divs: sd_sib, err: #none, err_code: 0)
-            },
-            #sharedLoad -> step_shared_op(nd, cryptosafe, st, sn_sib, sd_sib),
-            #sharedStore -> step_shared_op(nd, cryptosafe, st, sn_sib, sd_sib),
-          };
-          st' = step.state;
-          sn' = step.stack_nodes;
-          sd' = step.stack_divs;
-          err' = step.err;
-          code' = step.err_code;
+        step = match frame.kind {
+          #mergeSlots -> {
+            next_ssp = if ssp > 0 then ssp - 1 else 0;
+            pre = saved[next_ssp] else #outOfBounds -> make_clean_slots();
+            merged_st = st with { slots = merge_slots(pre, st.slots) };
+            StepResult(
+              state: merged_st,
+              stack:,
+              sp: top,
+              saved_slots: saved,
+              ssp: next_ssp,
+              err: #none,
+              err_code: 0,
+            )
+          },
+          #loopPass2 -> {
+            (st2, sp2) = push_frame(
+              stack,
+              top,
+              StackFrame(kind: #visit, node: frame.node, div_depth: frame.div_depth, counting: false),
+            );
+            StepResult(state: st, stack: st2, sp: sp2, saved_slots: saved, ssp:, err: #none, err_code: 0)
+          },
+          #visit -> step_visit_node(nodes, limit, frame, cryptosafe, st, stack, top, saved, ssp),
         };
+        st' = step.state;
+        stack' = step.stack;
+        sp' = step.sp;
+        saved' = step.saved_slots;
+        ssp' = step.ssp;
+        err' = step.err;
+        code' = step.err_code;
+        steps' = steps + 1;
       };
     };
     match res.err {

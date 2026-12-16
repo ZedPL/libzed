@@ -5,7 +5,7 @@
 // shortest-path lookup, ambiguity detection (`#ambiguousRef`), and capture-safe rename validation across Zed
 // and `@foreign` boundaries.
 
-import src.core.ds.arrays.{fill_bools_raw};
+import src.core.ds.arrays.{fill_ints_raw};
 
 /// Edge label in a cross-language EVCS scope graph.
 type ScopeEdgeLabel = #lex | #imp | #ffiC | #ffiWasm | #ffiGpu;
@@ -147,23 +147,24 @@ local struct SearchItem {
   crossed_ffi: bool,
 }
 
-/// Expands outgoing edges of `node` from `cur`, enforcing cycle safety and non-transitive FFI edges.
+/// Expands outgoing edges of `node` from `cur`, enforcing cycle safety, `lex* (imp | ffi*)` well-formedness,
+/// and non-transitive FFI edges.
 local expand_scope_edges(
   node: ScopeNode,
   cur: SearchItem,
-  visited: [bool],
+  best_seen_rank: [int],
   queue: [SearchItem],
 ) -> [SearchItem] = loop ei {
   initial .q = queue;
   while ei < node.edges.len;
   e = node.edges[ei] else #outOfBounds -> ScopeEdge(label: #lex, target: 0);
   is_ffi = sg_is_ffi_edge(e.label);
-  // Well-formedness regex `lex* (imp | ffiC | ffiWasm | ffiGpu)*` with single FFI hop (no foreign->foreign).
-  allow = !(cur.crossed_ffi && is_ffi) && !(cur.crossed_ffi && e.label == #imp);
-  seen = visited[e.target] else #outOfBounds -> true;
-  if allow && !seen {
-    erank = sg_label_rank(e.label);
-    next_rank = if erank > cur.max_rank { erank } else { cur.max_rank };
+  // Well-formedness regex `lex* (imp* | ffi)`: no edges after FFI hop, no `#lex` after `#imp`.
+  allow = !cur.crossed_ffi && !(cur.max_rank > 0 && e.label == #lex);
+  erank = sg_label_rank(e.label);
+  next_rank = if erank > cur.max_rank { erank } else { cur.max_rank };
+  prev_rank = best_seen_rank[e.target] else #outOfBounds -> -1;
+  if allow && next_rank < prev_rank {
     item = SearchItem(
       scope_id: e.target,
       node_path: cur.node_path.push(e.target),
@@ -182,7 +183,9 @@ sg_resolve(g: ScopeGraph, start_scope: int[0..], name: Utf8String) -> ScopePath
   | #ambiguousRef
   | #invalidScope {
   if start_scope >= g.nodes.len { #invalidScope } else {
-    empty_node = ScopeNode(id: 0, name: "", is_foreign_root: false, decls: [], edges: []);
+    empty_decls: [ScopeDecl] = [];
+    empty_edges: [ScopeEdge] = [];
+    empty_node = ScopeNode(id: 0, name: "", is_foreign_root: false, decls: empty_decls, edges: empty_edges);
     init_item = SearchItem(
       scope_id: start_scope,
       node_path: [start_scope],
@@ -193,16 +196,17 @@ sg_resolve(g: ScopeGraph, start_scope: int[0..], name: Utf8String) -> ScopePath
     st = loop {
       initial .q: [SearchItem] = [init_item];
       initial .head = 0;
-      initial .visited = fill_bools_raw(g.nodes.len, false);
+      initial .best_seen = fill_ints_raw(g.nodes.len, SCOPE_RANK_INF);
       initial .best_rank = SCOPE_RANK_INF;
       initial .best_dist = SCOPE_RANK_INF;
       initial .hits: [ScopePath] = [];
       while head < q.len;
       cur = q[head] else #outOfBounds -> init_item;
       head' = head + 1;
-      already = visited[cur.scope_id] else #outOfBounds -> true;
-      if !already {
-        visited' = visited.set(cur.scope_id, true) else #outOfBounds -> [];
+      prev_rank = best_seen[cur.scope_id] else #outOfBounds -> -1;
+      if cur.max_rank < prev_rank {
+        next_seen = best_seen.set(cur.scope_id, cur.max_rank) else #outOfBounds -> best_seen;
+        best_seen' = next_seen;
         node = g.nodes[cur.scope_id] else #outOfBounds -> empty_node;
         matches = find_decls_in_node(node, name);
         dist = cur.edge_labels.len;
@@ -219,7 +223,7 @@ sg_resolve(g: ScopeGraph, start_scope: int[0..], name: Utf8String) -> ScopePath
         };
         // Only continue traversing if we haven't already found a strictly higher-priority hit.
         if cur.max_rank <= best_rank {
-          q' = expand_scope_edges(node, cur, visited', q);
+          q' = expand_scope_edges(node, cur, next_seen, q);
         };
       };
     };
@@ -270,6 +274,40 @@ sg_resolve_batch(g: ScopeGraph, start_scope: int[0..], names: [Utf8String]) -> [
   out' = out.push(rid);
 }.out;
 
+/// Returns `true` iff any declaration in `decls` is marked `is_foreign`.
+local has_foreign_decl(decls: [ScopeDecl]) -> bool = loop i {
+  initial .found = false;
+  while i < decls.len && !found;
+  d = decls[i]
+    else #outOfBounds -> ScopeDecl(name: "", decl_id: 0, scope_id: 0, is_foreign: false, abi: abi_sig_zed());
+  if d.is_foreign {
+    found' = true;
+  };
+}.found;
+
+/// Returns `true` iff any child scope with a `#lex` edge to `scope_id` already binds `new_name`.
+local child_lex_scope_binds(g: ScopeGraph, scope_id: int[0..], new_name: Utf8String) -> bool {
+  empty_decls: [ScopeDecl] = [];
+  empty_edges: [ScopeEdge] = [];
+  empty_node = ScopeNode(id: 0, name: "", is_foreign_root: false, decls: empty_decls, edges: empty_edges);
+  loop i {
+    initial .clash = false;
+    while i < g.nodes.len && !clash;
+    child = g.nodes[i] else #outOfBounds -> empty_node;
+    has_lex = loop ei {
+      initial .hit = false;
+      while ei < child.edges.len && !hit;
+      e = child.edges[ei] else #outOfBounds -> ScopeEdge(label: #imp, target: 0);
+      if e.label == #lex && e.target == scope_id {
+        hit' = true;
+      };
+    }.hit;
+    if has_lex && find_decls_in_node(child, new_name).len > 0 {
+      clash' = true;
+    };
+  }.clash
+}
+
 /// Validates capture-safe renaming of `old_name` to `new_name` in `scope_id` across Zed and `@foreign`
 /// scopes.
 sg_validate_rename(
@@ -291,9 +329,11 @@ sg_validate_rename(
           is_foreign: false,
           abi: abi_sig_zed(),
         );
-      if node.is_foreign_root || target_decl.is_foreign { #foreignImmutable } else {
+      if node.is_foreign_root || has_foreign_decl(old_hits) { #foreignImmutable } else {
         same_scope_hits = find_decls_in_node(node, new_name);
-        if same_scope_hits.len > 0 { #nameCollision } else {
+        if same_scope_hits.len > 0 { #nameCollision } else if child_lex_scope_binds(g, scope_id, new_name) {
+          #captureShadow
+        } else {
           // Check whether `new_name` already resolves to an outer or `@foreign` binding (capture/shadow).
           match sg_resolve(g, scope_id, new_name) {
             #notFound -> #renameOk,

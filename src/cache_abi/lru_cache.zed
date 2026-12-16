@@ -14,10 +14,11 @@ local LRU_C = {
   #fnvPrime -> 0x100000001B3,
   #mixMul -> 0x9E3779B97F4A7C15,
   #mask64 -> 0xFFFFFFFFFFFFFFFF,
-  #byteMask -> 0xFF,
+  #avalancheShift -> 33,
   #laneShift -> 7,
   #nil -> -1,
   #minBuckets -> 4,
+  #maxBuckets -> 1073741824,
   #loadFactor -> 2,
 };
 
@@ -64,13 +65,16 @@ struct LruCache {
 /// Clamps [v] to `int[0..]`.
 local clamp_nn(v: int) -> int[0..] = if v >= 0 then v else 0;
 
-/// Mixes 64-bit lane [h] with [v] using FNV-1a + golden-ratio avalanche.
-local mix64(h: int, v: int) -> int = bitAnd(
-  bitXor(h, bitAnd(v, LRU_C[#mask64])) * LRU_C[#fnvPrime],
-  LRU_C[#mask64],
-);
+/// Clamps [v] to `int[1..]`.
+local clamp_pos(v: int) -> int[1..] = if v >= 1 then v else 1;
 
-/// Computes a deterministic 256-bit content digest over byte sequence [data].
+/// Mixes 64-bit lane [h] with full 64-bit word [v] using FNV-1a and right-shift avalanche.
+local mix64(h: int, v: int) -> int {
+  x = bitAnd(bitXor(h, bitAnd(v, LRU_C[#mask64])) * LRU_C[#fnvPrime], LRU_C[#mask64]);
+  bitXor(x, shr(x, LRU_C[#avalancheShift]))
+}
+
+/// Computes a deterministic 256-bit content digest over full 64-bit word sequence [data].
 digest256_bytes(data: [int]) -> Digest256 {
   st = loop i {
     initial .a = LRU_C[#fnvOffset0];
@@ -78,11 +82,11 @@ digest256_bytes(data: [int]) -> Digest256 {
     initial .c = LRU_C[#fnvOffset2];
     initial .d = LRU_C[#fnvOffset3];
     while i < data.len;
-    byte = bitAnd(data[i] else #outOfBounds -> 0, LRU_C[#byteMask]);
-    na = mix64(a, byte + i);
-    nb = mix64(b, bitXor(byte, na));
+    word = data[i] else #outOfBounds -> 0;
+    na = mix64(a, word + i);
+    nb = mix64(b, bitXor(word, na));
     nc = mix64(c, bitXor(nb, i * LRU_C[#mixMul]));
-    nd = mix64(d, bitXor(nc, byte + LRU_C[#laneShift]));
+    nd = mix64(d, bitXor(nc, word + LRU_C[#laneShift]));
     a' = na;
     b' = nb;
     c' = nc;
@@ -102,14 +106,17 @@ local bucket_of(d: Digest256, mask: int[0..]) -> int[0..] = clamp_nn(
   bitAnd(bitXor(d.w0, bitXor(d.w1, bitXor(d.w2, d.w3))), mask),
 );
 
-/// Computes the smallest power of two `>= max(minBuckets, n * loadFactor)`.
+/// Computes the smallest power of two `>= max(minBuckets, n * loadFactor)`, capped at `#maxBuckets`.
 local next_bucket_count(n: int[1..]) -> int[1..] {
-  target = n * LRU_C[#loadFactor];
-  loop {
-    initial .p: int[1..] = 4;
-    while p < target;
-    p' = p * 2;
-  }.p
+  max_b = clamp_pos(LRU_C[#maxBuckets]);
+  if n >= max_b div LRU_C[#loadFactor] { max_b } else {
+    target = n * LRU_C[#loadFactor];
+    loop {
+      initial .p: int[1..] = clamp_pos(LRU_C[#minBuckets]);
+      while p < target && p < max_b;
+      p' = p * 2;
+    }.p
+  }
 }
 
 /// Reads slot [idx] safely from [slots].
@@ -259,7 +266,14 @@ lru_put(c: LruCache, key: Digest256, payload: [int]) -> LruCache | #digestMismat
     #oversizedPayload
   } else {
     existing = find_slot(c, key);
-    if existing != LRU_C[#nil] { lru_push_front(lru_unlink(c, existing), existing) } else {
+    if existing != LRU_C[#nil] {
+      old_s = get_slot(c.slots, existing);
+      c_refreshed = c with {
+        slots = set_slot(c.slots, existing, old_s with { payload = payload, byte_len = payload.len }),
+        used_bytes = clamp_nn(c.used_bytes - old_s.byte_len + payload.len),
+      };
+      lru_push_front(lru_unlink(c_refreshed, existing), existing)
+    } else {
       c_ev = loop {
         initial .cur = c;
         while (cur.count >= cur.max_entries || cur.used_bytes + payload.len > cur.max_bytes)
@@ -267,7 +281,7 @@ lru_put(c: LruCache, key: Digest256, payload: [int]) -> LruCache | #digestMismat
         cur' = evict_tail(cur);
       }.cur;
       idx = c_ev.free_head;
-      if idx == LRU_C[#nil] { c_ev } else {
+      if idx == LRU_C[#nil] || idx < 0 || idx >= c_ev.slots.len { c_ev } else {
         free_slot = get_slot(c_ev.slots, idx);
         b = bucket_of(key, c_ev.bucket_mask);
         filled = LruSlot(

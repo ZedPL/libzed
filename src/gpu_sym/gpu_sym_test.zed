@@ -36,6 +36,7 @@ import src.gpu_sym.sym_equiv.{
 };
 
 import src.gpu_sym.warp_verify.{
+  KernelNode,
   NO_NODE,
   barrier_node,
   if_node,
@@ -107,6 +108,16 @@ test_swizzle_custom_tile_and_invalid() -> bool {
     i' = i + 1;
   };
   bad_spec = verify_tile_access(identity_swizzle(0), coords.rs, coords.cs) is #invalidSpec;
+  bad_base = verify_warp_swizzle(
+    SwizzleSpec(bits: 5, base: 9, shift: 0, stride_words: STRIDE_32),
+    #colMajor,
+  ) is #invalidSpec;
+  neg_rs = coords.rs.set(0, -1) else #outOfBounds -> coords.rs;
+  neg_coord = verify_tile_access(
+    SwizzleSpec(bits: 5, base: 0, shift: 0, stride_words: STRIDE_32),
+    neg_rs,
+    coords.cs,
+  ) is #invalidSpec;
   short_vec = verify_tile_access(identity_swizzle(STRIDE_32), [0, 1], [0, 1]) is #invalidSpec;
   good_spec = SwizzleSpec(bits: 5, base: 0, shift: 0, stride_words: STRIDE_32);
   good_ok = match verify_tile_access(good_spec, coords.rs, coords.cs) {
@@ -114,7 +125,7 @@ test_swizzle_custom_tile_and_invalid() -> bool {
     #invalidSpec -> false,
     deg -> deg == 1,
   };
-  bad_spec && short_vec && good_ok
+  bad_spec && bad_base && neg_coord && short_vec && good_ok
 }
 
 /// Test coalesced warp sector counts across all 6 low-bit/float tensor dtypes (`f4e2m1`..`f64`).
@@ -171,7 +182,7 @@ test_coalesce_all_dtypes() -> bool {
     && warp_footprint_bytes(#f32) == 128
 }
 
-/// Test fail-closed `#uncoalesced(sectors)` detection on unaligned and strided warp accesses.
+/// Test fail-closed `#uncoalesced(sectors)` detection on unaligned, strided, and multi-sector accesses.
 test_coalesce_negative_controls() -> bool {
   unaligned = match verify_coalesced(
     TileAccess(dtype: #f32, base_byte: 4, stride_elems: 1, sector_bytes: SECTOR_32),
@@ -190,19 +201,20 @@ test_coalesce_negative_controls() -> bool {
   bad_sec = verify_coalesced(
     TileAccess(dtype: #f32, base_byte: 0, stride_elems: 1, sector_bytes: 64),
   ) is #invalidAccess;
-  addrs = loop {
-    initial i = 0;
-    initial .acc: [int] = [];
-    while i < LANES_32;
-    acc' = acc.push(i * 4);
-    i' = i + 1;
-  }.acc;
+  addrs = for i in 0..<LANES_32 { i * 4 };
   custom_ok = match verify_warp_addrs(addrs, 4, CACHELINE_128) {
     #uncoalesced(_) -> false,
     #invalidAccess -> false,
     s -> s == 1,
   };
-  unaligned && strided && bad_sec && custom_ok
+  // Multi-sector element (96 bytes across 32-byte sectors) starting at byte 4 touches 4 sectors per lane.
+  wide_addrs = for _ in 0..<LANES_32 { 4 };
+  wide_unaligned = match verify_warp_addrs(wide_addrs, 96, SECTOR_32) {
+    #uncoalesced(s) -> s == 4,
+    #invalidAccess -> false,
+    _ -> false,
+  };
+  unaligned && strided && bad_sec && custom_ok && wide_unaligned
 }
 
 /// Test valid barrier-synchronized kernel and read-only shared tile sharing.
@@ -226,8 +238,8 @@ test_warp_verify_valid_kernels() -> bool {
   }
 }
 
-/// Test fail-closed rejection of `#barrierDivergence`, `#sharedRace`, `#secretBranchLeak`, and
-/// `#secretAddrLeak`.
+/// Test fail-closed rejection of `#barrierDivergence`, `#sharedRace` (including loop-carried & conditional
+/// barrier races), `#secretBranchLeak`, `#secretAddrLeak`, and malformed IR.
 test_warp_verify_negative_controls() -> bool {
   div_if = [seq_node(1, NO_NODE), if_node(#threadDivergent, 2, NO_NODE), barrier_node(NO_NODE)];
   div_loop = [seq_node(1, NO_NODE), loop_node(#threadDivergent, 2, NO_NODE), barrier_node(NO_NODE)];
@@ -241,6 +253,28 @@ test_warp_verify_negative_controls() -> bool {
     shared_store_node(4, #laneAddr, 2),
     shared_store_node(4, #laneAddr, NO_NODE),
   ];
+  loop_carried_race = [
+    seq_node(1, NO_NODE),
+    loop_node(#uniform, 2, NO_NODE),
+    shared_store_node(5, #laneAddr, NO_NODE),
+  ];
+  cond_barrier_race = [
+    seq_node(1, NO_NODE),
+    shared_store_node(6, #laneAddr, 2),
+    if_node(#uniform, 3, 4),
+    barrier_node(NO_NODE),
+    shared_load_node(6, #laneAddr, NO_NODE),
+  ];
+  bad_leaf_child = [
+    KernelNode(
+      kind: #barrier,
+      cond: #uniform,
+      addr_kind: #uniformAddr,
+      slot: 0,
+      first_child: 0,
+      next_sibling: NO_NODE,
+    ),
+  ];
   sec_br = [
     seq_node(1, NO_NODE),
     if_node(#secretCond, 2, NO_NODE),
@@ -253,7 +287,10 @@ test_warp_verify_negative_controls() -> bool {
   ok4 = match verify_kernel(waw_race, 0, false) { #sharedRace(slot) -> slot == 4, _ -> false };
   ok5 = match verify_kernel(sec_br, 0, true) { #secretBranchLeak(idx) -> idx == 1, _ -> false };
   ok6 = match verify_kernel(sec_addr, 0, true) { #secretAddrLeak(slot) -> slot == 2, _ -> false };
-  ok1 && ok2 && ok3 && ok4 && ok5 && ok6
+  ok7 = match verify_kernel(loop_carried_race, 0, false) { #sharedRace(slot) -> slot == 5, _ -> false };
+  ok8 = match verify_kernel(cond_barrier_race, 0, false) { #sharedRace(slot) -> slot == 6, _ -> false };
+  ok9 = verify_kernel(bad_leaf_child, 0, false) is #invalidIr;
+  ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9
 }
 
 /// Test sound bitvector peephole equivalences (`lea`, `bitselect`, Lemire `fastDiv`, `cmov`, `popcnt`,
@@ -330,7 +367,7 @@ test_sym_equiv_sound_rewrites() -> bool {
   lea_ok && bs_ok && div_ok && nan_ok && cmov_ok
 }
 
-/// Test deterministic `#counterexample(witness)` synthesis on unsound bitvector rewrites.
+/// Test deterministic `#counterexample(witness)` synthesis and `#invalidDag` operand validation.
 test_sym_equiv_counterexamples() -> bool {
   lhs_lea = BvDag(width: 4, num_inputs: 2, nodes: [bv_input(0), bv_input(1), bv_lea(0, 1, 2)], root: 2);
   buggy_lea = BvDag(width: 4, num_inputs: 2, nodes: [bv_input(0), bv_input(1), bv_lea(0, 1, 1)], root: 2);
@@ -348,5 +385,9 @@ test_sym_equiv_counterexamples() -> bool {
     #invalidDag -> false,
     _ -> false,
   };
-  ce1 && ce2
+  bad_dag = BvDag(width: 4, num_inputs: 1, nodes: [bv_input(0), bv_bin(#add, 0, 5)], root: 1);
+  bad_nan = BvDag(width: 4, num_inputs: 1, nodes: [bv_input(0), bv_unary(#nanCanon, 0)], root: 1);
+  inv1 = check_equiv(bad_dag, lhs_div) is #invalidDag;
+  inv2 = check_equiv(bad_nan, lhs_div) is #invalidDag;
+  ce1 && ce2 && inv1 && inv2
 }

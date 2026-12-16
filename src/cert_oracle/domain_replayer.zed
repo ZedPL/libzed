@@ -40,8 +40,16 @@ struct FarkasWitness {
 /// Closed verification verdict returned by arithmetic-domain certificate replayers.
 struct DomainVerdict { status: DomainStatus = #ok, detail_index: int = -1, computed_rhs: int = 0 }
 
-/// Auto-total map of safe arithmetic bounds for overflow-checked replay.
-local DOM_C = { #maxSafeInt -> 4611686018427387903, #minSafeInt -> -4611686018427387903, #noIndex -> -1 };
+/// Auto-total map of safe arithmetic bounds and internal error codes for overflow-checked replay.
+local DOM_C = {
+  #maxSafeInt -> 4611686018427387903,
+  #minSafeInt -> -4611686018427387903,
+  #noIndex -> -1,
+  #codeOk -> 0,
+  #codeBadLam -> 1,
+  #codeBadLen -> 2,
+  #codeOverflow -> 3,
+};
 
 /// Returns the non-negative absolute value of [x], failing closed on out-of-range magnitudes.
 local safe_abs(x: int) -> int | #overflow {
@@ -152,18 +160,23 @@ replay_congruence_entails(strong: Congruence, weak: Congruence) -> DomainVerdict
   }
 }
 
-/// Verifies Euclidean division safety: divisor excludes `0` and signed `min_signed / -1` is ruled out.
+/// Verifies Euclidean division safety: divisor excludes `0`, `min_signed < 0`, and `min_signed / -1` is ruled
+/// out.
 replay_div_safe(num: IntInterval, den: IntInterval, min_signed: int) -> DomainVerdict {
   if num.lo > num.hi || den.lo > den.hi {
     DomainVerdict(status: #emptyInterval, detail_index: 0, computed_rhs: 0)
   } else {
-    if den.lo <= 0 && den.hi >= 0 {
-      DomainVerdict(status: #divByZeroRisk, detail_index: 0, computed_rhs: 0)
+    if min_signed >= 0 {
+      DomainVerdict(status: #divOverflowRisk, detail_index: 0, computed_rhs: min_signed)
     } else {
-      has_neg_one = den.lo <= -1 && den.hi >= -1;
-      if has_neg_one && num.lo <= min_signed {
-        DomainVerdict(status: #divOverflowRisk, detail_index: 0, computed_rhs: num.lo)
-      } else { DomainVerdict(status: #ok, detail_index: DOM_C[#noIndex], computed_rhs: den.lo) }
+      if den.lo <= 0 && den.hi >= 0 {
+        DomainVerdict(status: #divByZeroRisk, detail_index: 0, computed_rhs: 0)
+      } else {
+        has_neg_one = den.lo <= -1 && den.hi >= -1;
+        if has_neg_one && num.lo <= min_signed {
+          DomainVerdict(status: #divOverflowRisk, detail_index: 0, computed_rhs: num.lo)
+        } else { DomainVerdict(status: #ok, detail_index: DOM_C[#noIndex], computed_rhs: den.lo) }
+      }
     }
   }
 }
@@ -188,14 +201,9 @@ local accumulate_farkas_row(acc: [int], row: [int], lam: int, dim: int) -> ([int
     c_val = row[j] else #outOfBounds -> 0;
     a_val = cur[j] else #outOfBounds -> 0;
     prod = safe_mul_checked(lam, c_val);
-    step_ok = match prod {
-      #overflow -> false,
-      pv -> match safe_add_checked(a_val, pv) { #overflow -> false, _ -> true },
-    };
-    next_val = match prod {
-      #overflow -> a_val,
-      pv -> match safe_add_checked(a_val, pv) { #overflow -> a_val, sv -> sv },
-    };
+    next_sum = match prod { #overflow -> #overflow, pv -> safe_add_checked(a_val, pv) };
+    step_ok = match next_sum { #overflow -> false, _ -> true };
+    next_val = match next_sum { #overflow -> a_val, sv -> sv };
     cur' = if step_ok { cur.set(j, next_val) else #outOfBounds -> cur } else { cur };
     overflowed' = !step_ok;
   };
@@ -225,9 +233,9 @@ replay_farkas_witness(w: FarkasWitness) -> DomainVerdict {
     st = loop i {
       initial .acc = init_acc;
       initial .rhs_acc = 0;
-      initial .err_code = 0;
+      initial .err_code = DOM_C[#codeOk];
       initial .err_idx = DOM_C[#noIndex];
-      while i < n_cons && err_code == 0;
+      while i < n_cons && err_code == DOM_C[#codeOk];
       lam = w.lambdas[i] else #outOfBounds -> -1;
       con = w.constraints[i] else #outOfBounds -> LinearConstraint(coeffs: [], rhs: 0);
       bad_lam = lam < 0;
@@ -241,16 +249,20 @@ replay_farkas_witness(w: FarkasWitness) -> DomainVerdict {
       rhs_val = match rhs_next { #overflow -> rhs_acc, v -> v };
       acc' = next_acc;
       rhs_acc' = rhs_val;
-      err_code' = if bad_lam { 1 } else { if bad_len { 2 } else { if row_ovf || rhs_ovf { 3 } else { 0 } } };
+      err_code' = if bad_lam { DOM_C[#codeBadLam] } else {
+        if bad_len { DOM_C[#codeBadLen] } else {
+          if row_ovf || rhs_ovf { DOM_C[#codeOverflow] } else { DOM_C[#codeOk] }
+        }
+      };
       err_idx' = if bad_lam || bad_len || row_ovf || rhs_ovf then i else err_idx;
     };
-    if st.err_code == 1 {
+    if st.err_code == DOM_C[#codeBadLam] {
       DomainVerdict(status: #invalidMultiplier, detail_index: st.err_idx, computed_rhs: st.rhs_acc)
     } else {
-      if st.err_code == 2 {
+      if st.err_code == DOM_C[#codeBadLen] {
         DomainVerdict(status: #lengthMismatch, detail_index: st.err_idx, computed_rhs: st.rhs_acc)
       } else {
-        if st.err_code == 3 {
+        if st.err_code == DOM_C[#codeOverflow] {
           DomainVerdict(status: #overflow, detail_index: st.err_idx, computed_rhs: st.rhs_acc)
         } else {
           bad_j = first_coeff_mismatch(st.acc, w.target_coeffs, dim);
@@ -278,9 +290,9 @@ replay_farkas_1d(lambdas: [int], a_col: [int], b_vec: [int], target_a: int, targ
     st = loop i {
       initial .sum_a = 0;
       initial .sum_b = 0;
-      initial .err = 0;
+      initial .err = DOM_C[#codeOk];
       initial .err_idx = DOM_C[#noIndex];
-      while i < n && err == 0;
+      while i < n && err == DOM_C[#codeOk];
       lam = lambdas[i] else #outOfBounds -> -1;
       ai = a_col[i] else #outOfBounds -> 0;
       bi = b_vec[i] else #outOfBounds -> 0;
@@ -292,13 +304,15 @@ replay_farkas_1d(lambdas: [int], a_col: [int], b_vec: [int], target_a: int, targ
       ovf = match na { #overflow -> true, _ -> match nb { #overflow -> true, _ -> false } };
       sum_a' = match na { #overflow -> sum_a, v -> v };
       sum_b' = match nb { #overflow -> sum_b, v -> v };
-      err' = if bad_lam { 1 } else { if ovf { 2 } else { 0 } };
+      err' = if bad_lam { DOM_C[#codeBadLam] } else {
+        if ovf { DOM_C[#codeOverflow] } else { DOM_C[#codeOk] }
+      };
       err_idx' = if bad_lam || ovf then i else err_idx;
     };
-    if st.err == 1 {
+    if st.err == DOM_C[#codeBadLam] {
       DomainVerdict(status: #invalidMultiplier, detail_index: st.err_idx, computed_rhs: st.sum_b)
     } else {
-      if st.err == 2 {
+      if st.err == DOM_C[#codeOverflow] {
         DomainVerdict(status: #overflow, detail_index: st.err_idx, computed_rhs: st.sum_b)
       } else {
         if st.sum_a == target_a && st.sum_b <= target_b {
