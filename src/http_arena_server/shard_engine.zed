@@ -249,55 +249,57 @@ local find_conn_slot(conns: [ConnSlot], conn_id: int[0..]) -> int = loop i {
 /// Accepts a new connection `conn_id`, routes it to shard `conn_id mod num_shards` via the listener's bounded
 /// `Channel`, attaches its socket `SourceSpec` to the worker `EventLoop`, and opens its `ConnFsm`.
 server_accept_conn(srv: ShardServer, conn_id: int[0..], now_ms: int[0..]) -> (ShardServer, bool) {
-  sh = conn_id mod srv.config.num_shards;
-  match srv.accept_channels[sh] {
-    #outOfBounds -> (srv, false),
-    ch -> {
-      tok = ChannelItem(value_id: conn_id, bytes: ACCEPT_TOKEN_BYTES, sent_at_ms: now_ms);
-      (ch1, so) = chan_send(ch, tok, now_ms);
-      sent_ok = match so { #ok -> true, _ -> false };
-      if !sent_ok { (srv with { shed_503_count = srv.shed_503_count + 1 }, false) } else {
-        (ch2, recv_out) = chan_recv(ch1, 0);
-        _rx_ok = match recv_out { #item(_, _) -> true, _ -> false };
-        chs2 = set_chan(srv.accept_channels, sh, ch2);
-        match srv.worker_loops[sh] {
-          #outOfBounds -> (srv, false),
-          lp -> {
-            spec = SourceSpec(
-              tag: "http_conn",
-              kind: #socket,
-              wait: #registered(trigger: #edge),
-              priority: CONN_SOURCE_PRIORITY,
-              queue: srv.config.queue_bounds,
-              on_close: #removePort,
-              keep_alive: srv.config.keep_alive,
-              liveness: #all,
-            );
-            match el_attach(lp, spec) {
-              (lp2, sid) -> {
-                lps2 = set_loop(srv.worker_loops, sh, lp2);
-                slot = ConnSlot(
-                  conn_id:,
-                  shard_idx: sh,
-                  source_id: sid,
-                  fsm: conn_new(conn_id),
-                  active: true,
-                );
-                srv2 = srv with {
-                  accept_channels = chs2,
-                  worker_loops = lps2,
-                  conns = srv.conns.push(slot),
-                  now_ms = max(srv.now_ms, now_ms),
-                  accepted_conns = srv.accepted_conns + 1,
-                };
-                (srv2, true)
-              },
-              _ -> (srv with { accept_channels = chs2, shed_503_count = srv.shed_503_count + 1 }, false),
-            }
-          },
+  if srv.drained || find_conn_slot(srv.conns, conn_id) >= 0 { (srv, false) } else {
+    sh = conn_id mod srv.config.num_shards;
+    match srv.accept_channels[sh] {
+      #outOfBounds -> (srv, false),
+      ch -> {
+        tok = ChannelItem(value_id: conn_id, bytes: ACCEPT_TOKEN_BYTES, sent_at_ms: now_ms);
+        (ch1, so) = chan_send(ch, tok, now_ms);
+        sent_ok = match so { #ok -> true, _ -> false };
+        if !sent_ok { (srv with { shed_503_count = srv.shed_503_count + 1 }, false) } else {
+          (ch2, recv_out) = chan_recv(ch1, 0);
+          _rx_ok = match recv_out { #item(_, _) -> true, _ -> false };
+          chs2 = set_chan(srv.accept_channels, sh, ch2);
+          match srv.worker_loops[sh] {
+            #outOfBounds -> (srv, false),
+            lp -> {
+              spec = SourceSpec(
+                tag: "http_conn",
+                kind: #socket,
+                wait: #registered(trigger: #edge),
+                priority: CONN_SOURCE_PRIORITY,
+                queue: srv.config.queue_bounds,
+                on_close: #removePort,
+                keep_alive: srv.config.keep_alive,
+                liveness: #all,
+              );
+              match el_attach(lp, spec) {
+                (lp2, sid) -> {
+                  lps2 = set_loop(srv.worker_loops, sh, lp2);
+                  slot = ConnSlot(
+                    conn_id:,
+                    shard_idx: sh,
+                    source_id: sid,
+                    fsm: conn_new(conn_id),
+                    active: true,
+                  );
+                  srv2 = srv with {
+                    accept_channels = chs2,
+                    worker_loops = lps2,
+                    conns = srv.conns.push(slot),
+                    now_ms = max(srv.now_ms, now_ms),
+                    accepted_conns = srv.accepted_conns + 1,
+                  };
+                  (srv2, true)
+                },
+                _ -> (srv with { accept_channels = chs2, shed_503_count = srv.shed_503_count + 1 }, false),
+              }
+            },
+          }
         }
-      }
-    },
+      },
+    }
   }
 }
 
@@ -381,7 +383,17 @@ server_ingest_http(srv: ShardServer, conn_id: int[0..], raw_http: Utf8String, no
             r413 = make_err_response(HTTP_STATUS[#payloadTooLarge], "payload too large");
             (srv with { conns = cs2, bad_400_count = srv.bad_400_count + 1 }, [r413])
           },
-          (#headerTooLarge | #tooManyHeaders | #requestTimeout | #malformedRequest) -> {
+          (#headerTooLarge | #tooManyHeaders) -> {
+            cs2 = set_conn(srv.conns, cidx, slot with { fsm = fed, active = false });
+            r431 = make_err_response(HTTP_STATUS[#headerFieldsTooLarge], "request header fields too large");
+            (srv with { conns = cs2, bad_400_count = srv.bad_400_count + 1 }, [r431])
+          },
+          #requestTimeout -> {
+            cs2 = set_conn(srv.conns, cidx, slot with { fsm = fed, active = false });
+            r408 = make_err_response(HTTP_STATUS[#requestTimeout], "request timeout");
+            (srv with { conns = cs2, bad_400_count = srv.bad_400_count + 1 }, [r408])
+          },
+          #malformedRequest -> {
             cs2 = set_conn(srv.conns, cidx, slot with { fsm = fed, active = false });
             (srv with { conns = cs2, bad_400_count = srv.bad_400_count + 1 }, [err400])
           },

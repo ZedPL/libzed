@@ -18,6 +18,7 @@ type EncodingKind = #identity | #gzip | #deflate;
 /// Compression, checksum, and framing constants.
 COMP_CONST = {
   #minCompressBytes -> 64,
+  #maxStoredBlock -> 65535,
   #adlerMod -> 65521,
   #crc32Poly -> 0xEDB88320,
   #crc32Init -> 0xFFFFFFFF,
@@ -45,7 +46,10 @@ struct ArenaServerState {
   shed_count: int,
 }
 
-/// Checks whether [hay] contains [needle].
+/// Checks whether byte [b] is an HTTP `Accept-Encoding` token delimiter (comma, space, tab, semicolon).
+local is_enc_delim(b: int) -> bool = b == 44 || b == 32 || b == 9 || b == 59;
+
+/// Checks whether [hay] contains [needle] as a delimited `Accept-Encoding` token without `q=0`.
 local has_token(hay: Utf8String, needle: Utf8String) -> bool {
   hn = hay.byte_len;
   nn = needle.byte_len;
@@ -53,8 +57,14 @@ local has_token(hay: Utf8String, needle: Utf8String) -> bool {
     loop i {
       initial .found = false;
       while i + nn <= hn && !found;
-      if hay.slice(i, i + nn) == needle {
-        found' = true;
+      left_ok = i == 0 || is_enc_delim(hay.byte_at(i - 1) else #outOfBounds -> 0);
+      right_pos = i + nn;
+      right_ok = right_pos == hn || is_enc_delim(hay.byte_at(right_pos) else #outOfBounds -> 0);
+      if left_ok && right_ok && hay.slice(i, right_pos) == needle {
+        zero_q = right_pos + 4 <= hn && hay.slice(right_pos, right_pos + 4) == ";q=0";
+        if !zero_q {
+          found' = true;
+        };
       };
     }.found
   }
@@ -68,12 +78,13 @@ negotiate_encoding(accept_enc: Utf8String, body_len: int) -> EncodingKind {
   } else if has_token(accept_enc, "deflate") { #deflate } else { #identity }
 }
 
-/// Computes exact RFC-1950 Adler-32 checksum over byte array [data].
-adler32_bytes(data: [int]) -> int {
+/// Computes exact RFC-1950 Adler-32 checksum over the first [len] bytes of [data].
+local adler32_prefix(data: [int], len: int) -> int {
+  n = min(data.len, max(0, len));
   res = loop i {
     initial .s1 = 1;
     initial .s2 = 0;
-    while i < data.len;
+    while i < n;
     b = bitAnd(data[i] else #outOfBounds -> 0, 255);
     ns1 = (s1 + b) mod COMP_CONST[#adlerMod];
     s1' = ns1;
@@ -82,11 +93,15 @@ adler32_bytes(data: [int]) -> int {
   bitOr(shl(res.s2, 16), res.s1)
 }
 
-/// Computes exact IEEE 802.3 CRC-32 checksum over byte array [data].
-crc32_ieee_bytes(data: [int]) -> int {
+/// Computes exact RFC-1950 Adler-32 checksum over byte array [data].
+adler32_bytes(data: [int]) -> int = adler32_prefix(data, data.len);
+
+/// Computes exact IEEE 802.3 CRC-32 checksum over the first [len] bytes of [data].
+local crc32_ieee_prefix(data: [int], len: int) -> int {
+  n = min(data.len, max(0, len));
   crc = loop i {
     initial .c = COMP_CONST[#crc32Init];
-    while i < data.len;
+    while i < n;
     b = bitAnd(data[i] else #outOfBounds -> 0, 255);
     c' = loop bit {
       initial .x = bitXor(c, b);
@@ -101,11 +116,15 @@ crc32_ieee_bytes(data: [int]) -> int {
   bitXor(crc, COMP_CONST[#crc32Init])
 }
 
-/// Wraps [data] (`<= 65535` bytes) in a valid RFC-1950 zlib/DEFLATE stream with exact Adler-32.
+/// Computes exact IEEE 802.3 CRC-32 checksum over byte array [data].
+crc32_ieee_bytes(data: [int]) -> int = crc32_ieee_prefix(data, data.len);
+
+/// Wraps [data] (`<= 65535` bytes) in a valid RFC-1950 zlib/DEFLATE stream with exact Adler-32 over the exact
+/// emitted prefix.
 wrap_deflate_rfc1950(data: [int]) -> [int] {
-  n = min(data.len, 65535);
-  nlen = bitXor(n, 65535);
-  ad = adler32_bytes(data);
+  n = min(data.len, COMP_CONST[#maxStoredBlock]);
+  nlen = bitXor(n, COMP_CONST[#maxStoredBlock]);
+  ad = adler32_prefix(data, n);
   hdr: [int] = [
     COMP_CONST[#zlibCmf],
     COMP_CONST[#zlibFlg],
@@ -127,11 +146,12 @@ wrap_deflate_rfc1950(data: [int]) -> [int] {
     .push(bitAnd(ad, 255))
 }
 
-/// Wraps [data] (`<= 65535` bytes) in a valid RFC-1952 gzip stream with exact CRC-32 and ISIZE.
+/// Wraps [data] (`<= 65535` bytes) in a valid RFC-1952 gzip stream with exact CRC-32 and ISIZE over the exact
+/// emitted prefix.
 wrap_gzip_rfc1952(data: [int]) -> [int] {
-  n = min(data.len, 65535);
-  nlen = bitXor(n, 65535);
-  crc = crc32_ieee_bytes(data);
+  n = min(data.len, COMP_CONST[#maxStoredBlock]);
+  nlen = bitXor(n, COMP_CONST[#maxStoredBlock]);
+  crc = crc32_ieee_prefix(data, n);
   hdr: [int] = [
     COMP_CONST[#gzipId1],
     COMP_CONST[#gzipId2],
@@ -176,37 +196,11 @@ str_to_byte_arr(s: Utf8String) -> [int] = loop i {
 /// draining to `inflight <= low_water`.
 bp_admit(bp: BackpressureState) -> (BackpressureState, bool) {
   if bp.paused {
-    if bp.inflight <= bp.low_water {
-      (
-        BackpressureState(
-          inflight: bp.inflight + 1,
-          high_water: bp.high_water,
-          low_water: bp.low_water,
-          paused: false,
-        ),
-        true,
-      )
-    } else { (bp, false) }
-  } else if bp.inflight >= bp.high_water {
-    (
-      BackpressureState(
-        inflight: bp.inflight,
-        high_water: bp.high_water,
-        low_water: bp.low_water,
-        paused: true,
-      ),
-      false,
-    )
-  } else {
-    (
-      BackpressureState(
-        inflight: bp.inflight + 1,
-        high_water: bp.high_water,
-        low_water: bp.low_water,
-        paused: false,
-      ),
-      true,
-    )
+    if bp.inflight <= bp.low_water { (bp with { inflight = bp.inflight + 1, paused = false }, true) } else {
+      (bp, false)
+    }
+  } else if bp.inflight >= bp.high_water { (bp with { paused = true }, false) } else {
+    (bp with { inflight = bp.inflight + 1, paused = false }, true)
   }
 }
 
@@ -214,14 +208,17 @@ bp_admit(bp: BackpressureState) -> (BackpressureState, bool) {
 bp_release(bp: BackpressureState) -> BackpressureState {
   ni = if bp.inflight > 0 { bp.inflight - 1 } else { 0 };
   still_paused = bp.paused && ni > bp.low_water;
-  BackpressureState(inflight: ni, high_water: bp.high_water, low_water: bp.low_water, paused: still_paused)
+  bp with { inflight = ni, paused = still_paused }
 }
 
 /// Constructs an initial `ArenaServerState` with [num_rows] seeded KV rows and default static assets.
 arena_init_state(num_rows: int, high_water: int, low_water: int) -> ArenaServerState {
+  cnt = max(0, num_rows);
+  hw = max(1, high_water);
+  lw = min(max(0, low_water), hw);
   rows = loop i {
     initial .rs: [ArenaKvRow] = [];
-    while i < num_rows;
+    while i < cnt;
     rs' = rs.push(ArenaKvRow(id: i + 1, val: (i + 1) * 10));
   }.rs;
   css_body = "body{font-family:sans-serif;margin:0;padding:16px;background:#ffffff;color:#111111;}";
@@ -236,7 +233,7 @@ arena_init_state(num_rows: int, high_water: int, low_water: int) -> ArenaServerS
   ArenaServerState(
     rows:,
     assets:,
-    bp: BackpressureState(inflight: 0, high_water:, low_water:, paused: false),
+    bp: BackpressureState(inflight: 0, high_water: hw, low_water: lw, paused: false),
     total_served: 0,
     shed_count: 0,
   )
@@ -244,7 +241,7 @@ arena_init_state(num_rows: int, high_water: int, low_water: int) -> ArenaServerS
 
 /// Serializes the first [limit] rows of [rows] as a JSON array.
 local serialize_rows_json(rows: [ArenaKvRow], limit: int) -> Utf8String {
-  cnt = min(rows.len, limit);
+  cnt = min(rows.len, max(0, limit));
   body = loop i {
     initial .acc = "[";
     while i < cnt;
@@ -259,16 +256,7 @@ local serialize_rows_json(rows: [ArenaKvRow], limit: int) -> Utf8String {
 local with_served(st: ArenaServerState, rows: [ArenaKvRow], bp2: BackpressureState, resp: HttpResponse) -> (
   ArenaServerState,
   HttpResponse,
-) = (
-  ArenaServerState(
-    rows:,
-    assets: st.assets,
-    bp: bp2,
-    total_served: st.total_served + 1,
-    shed_count: st.shed_count,
-  ),
-  resp,
-);
+) = (st with { rows = rows, bp = bp2, total_served = st.total_served + 1 }, resp);
 
 /// Handles `/updates` by incrementing the first 3 KV rows in place and returning JSON.
 local handle_updates_route(st: ArenaServerState, bp2: BackpressureState, keep_alive: bool) -> (
@@ -336,13 +324,7 @@ local handle_static_route(
 arena_handle_request(st: ArenaServerState, req: HttpRequest) -> (ArenaServerState, HttpResponse) {
   (bp1, ok) = bp_admit(st.bp);
   if !ok {
-    shed_st = ArenaServerState(
-      rows: st.rows,
-      assets: st.assets,
-      bp: bp1,
-      total_served: st.total_served,
-      shed_count: st.shed_count + 1,
-    );
+    shed_st = st with { bp = bp1, shed_count = st.shed_count + 1 };
     resp = HttpResponse(
       status: HTTP_STATUS[#serviceUnavailable],
       headers: [
