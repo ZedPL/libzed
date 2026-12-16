@@ -1,0 +1,205 @@
+// Partitioned DBSP Z-set worker topology for `libzed.cluster` (`PortCaps = []`). Provides deterministic
+// consistent-hash and range partitioning with bit-identical `1-worker == P-worker` Z-set delta reduction.
+
+import src.cluster.frontier.{ProgressTime};
+
+/// SplitMix-style multiplier constant for deterministic 63-bit key hashing.
+HASH_MULT_A = 2654435761;
+
+/// Secondary odd mixing constant for deterministic key hashing.
+HASH_MULT_B = 2246822519;
+
+/// Positive 62-bit mask ensuring non-negative integer hash outputs.
+HASH_POS_MASK = 4611686018427387903;
+
+/// Bit shift used in deterministic integer key avalanche.
+HASH_SHIFT = 16;
+
+/// Partitioning strategy across `P` virtual workers.
+type PartitionScheme = #consistentHash | #range(min_key: int, max_key: int);
+
+/// Keyed DBSP Z-set delta with signed multiplicity `weight` at `time`.
+struct ZDelta { key: int, weight: int, time: ProgressTime }
+
+/// Reduced Z-set entry `(key, weight)` with non-zero weight.
+struct KeyWeight { key: int, weight: int }
+
+/// Per-worker routed delta partition.
+struct WorkerShard { worker_id: int, deltas: [ZDelta] }
+
+/// Deterministic 62-bit non-negative hash mix for integer partition keys.
+hash_key_mix(key: int) -> int {
+  x0 = bitXor(key, HASH_MULT_B);
+  x1 = bitAnd(x0 * HASH_MULT_A, HASH_POS_MASK);
+  x2 = bitXor(x1, shr(x1, HASH_SHIFT));
+  bitAnd(x2 * HASH_MULT_B, HASH_POS_MASK)
+}
+
+/// Routes `key` deterministically to worker index `0..workers-1`.
+route_key(key: int, workers: int, scheme: PartitionScheme) -> int | #invalidWorkers {
+  if workers < 1 { #invalidWorkers } else {
+    match scheme {
+      #consistentHash -> hash_key_mix(key) mod workers,
+      #range(min_key, max_key) -> {
+        span = max_key - min_key + 1;
+        if span <= 0 { 0 } else if key <= min_key { 0 } else if key >= max_key { workers - 1 } else {
+          raw = (key - min_key) * workers / span;
+          if raw < 0 { 0 } else if raw >= workers { workers - 1 } else { raw }
+        }
+      },
+    }
+  }
+}
+
+/// Partitions `deltas` across `workers` virtual shards in `O(n)` time.
+partition_deltas(deltas: [ZDelta], workers: int, scheme: PartitionScheme) -> [WorkerShard] | #invalidWorkers {
+  if workers < 1 { #invalidWorkers } else {
+    init_shards = loop {
+      initial w = 0;
+      initial .acc: [WorkerShard] = [];
+      while w < workers;
+      acc' = acc.push(WorkerShard(worker_id: w, deltas: []));
+      w' = w + 1;
+    }.acc;
+    loop {
+      initial i = 0;
+      initial .shards = init_shards;
+      while i < deltas.len;
+      d = deltas[i]
+        else #outOfBounds -> ZDelta(key: 0, weight: 0, time: ProgressTime(epoch: 0, loop_iter: 0));
+      wid = route_key(d.key, workers, scheme) else #invalidWorkers -> 0;
+      empty_ds: [ZDelta] = [];
+      sh = shards[wid] else #outOfBounds -> WorkerShard(worker_id: wid, deltas: empty_ds);
+      ds = sh.deltas;
+      shards' = shards.set(wid, WorkerShard(worker_id: wid, deltas: ds.push(d))) else #outOfBounds -> shards;
+      i' = i + 1;
+    }.shards
+  }
+}
+
+/// Merges two key-sorted `[KeyWeight]` slices into one sorted slice in `O(a.len + b.len)`.
+local merge_sorted_kw(a: [KeyWeight], b: [KeyWeight]) -> [KeyWeight] = loop {
+  initial i = 0;
+  initial j = 0;
+  initial .out: [KeyWeight] = [];
+  while i < a.len || j < b.len;
+  if i < a.len && j < b.len {
+    ka = a[i] else #outOfBounds -> KeyWeight(key: 0, weight: 0);
+    kb = b[j] else #outOfBounds -> KeyWeight(key: 0, weight: 0);
+    if ka.key <= kb.key {
+      out' = out.push(ka);
+      i' = i + 1;
+    } else {
+      out' = out.push(kb);
+      j' = j + 1;
+    };
+  } else if i < a.len {
+    ka = a[i] else #outOfBounds -> KeyWeight(key: 0, weight: 0);
+    out' = out.push(ka);
+    i' = i + 1;
+  } else {
+    kb = b[j] else #outOfBounds -> KeyWeight(key: 0, weight: 0);
+    out' = out.push(kb);
+    j' = j + 1;
+  };
+}.out;
+
+/// Bottom-up iterative merge sort of `[KeyWeight]` by ascending `key` in `O(n log n)`.
+local sort_kw_by_key(items: [KeyWeight]) -> [KeyWeight] {
+  n = items.len;
+  if n <= 1 { items } else {
+    loop {
+      initial width = 1;
+      initial .cur = items;
+      while width < n;
+      cur' = loop {
+        initial start = 0;
+        initial .next_arr: [KeyWeight] = [];
+        while start < n;
+        mid = if start + width < n { start + width } else { n };
+        end = if start + width * 2 < n { start + width * 2 } else { n };
+        left = loop {
+          initial p = start;
+          initial .l: [KeyWeight] = [];
+          while p < mid;
+          l' = l.push(cur[p] else #outOfBounds -> KeyWeight(key: 0, weight: 0));
+          p' = p + 1;
+        }.l;
+        right = loop {
+          initial q = mid;
+          initial .r: [KeyWeight] = [];
+          while q < end;
+          r' = r.push(cur[q] else #outOfBounds -> KeyWeight(key: 0, weight: 0));
+          q' = q + 1;
+        }.r;
+        merged = merge_sorted_kw(left, right);
+        next_arr' = loop {
+          initial m = 0;
+          initial .dst = next_arr;
+          while m < merged.len;
+          dst' = dst.push(merged[m] else #outOfBounds -> KeyWeight(key: 0, weight: 0));
+          m' = m + 1;
+        }.dst;
+        start' = start + width * 2;
+      }.next_arr;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Consolidates a key-sorted `[KeyWeight]` slice, summing duplicate keys and dropping zero weights.
+consolidate_kw(sorted: [KeyWeight]) -> [KeyWeight] {
+  if sorted.len == 0 { [] } else {
+    first = sorted[0] else #outOfBounds -> KeyWeight(key: 0, weight: 0);
+    res = loop {
+      initial i = 1;
+      initial .cur_key = first.key;
+      initial .cur_w = first.weight;
+      initial .acc: [KeyWeight] = [];
+      while i < sorted.len;
+      item = sorted[i] else #outOfBounds -> KeyWeight(key: 0, weight: 0);
+      if item.key == cur_key {
+        cur_w' = cur_w + item.weight;
+      } else {
+        if cur_w != 0 {
+          acc' = acc.push(KeyWeight(key: cur_key, weight: cur_w));
+        };
+        cur_key' = item.key;
+        cur_w' = item.weight;
+      };
+      i' = i + 1;
+    };
+    if res.cur_w != 0 { res.acc.push(KeyWeight(key: res.cur_key, weight: res.cur_w)) } else { res.acc }
+  }
+}
+
+/// Reduces a single shard's Z-set deltas into canonical sorted non-zero `(key, weight)` entries.
+reduce_shard(deltas: [ZDelta]) -> [KeyWeight] {
+  raw = loop {
+    initial i = 0;
+    initial .acc: [KeyWeight] = [];
+    while i < deltas.len;
+    d = deltas[i] else #outOfBounds -> ZDelta(key: 0, weight: 0, time: ProgressTime(epoch: 0, loop_iter: 0));
+    acc' = acc.push(KeyWeight(key: d.key, weight: d.weight));
+    i' = i + 1;
+  }.acc;
+  consolidate_kw(sort_kw_by_key(raw))
+}
+
+/// Merges two canonical `[KeyWeight]` Z-sets via sorted addition, cancelling zero weights.
+merge_zsets(a: [KeyWeight], b: [KeyWeight]) -> [KeyWeight] = consolidate_kw(merge_sorted_kw(a, b));
+
+/// Partitions `deltas` across `workers`, reduces each shard, and merges into one canonical Z-set guaranteed
+/// bit-identical for any `workers >= 1`.
+cluster_reduce_deltas(deltas: [ZDelta], workers: int, scheme: PartitionScheme) -> [KeyWeight]
+  | #invalidWorkers = match partition_deltas(deltas, workers, scheme) {
+  #invalidWorkers -> #invalidWorkers,
+  shards -> loop {
+    initial w = 0;
+    initial .acc: [KeyWeight] = [];
+    while w < shards.len;
+    sh = shards[w] else #outOfBounds -> WorkerShard(worker_id: w, deltas: []);
+    acc' = merge_zsets(acc, reduce_shard(sh.deltas));
+    w' = w + 1;
+  }.acc,
+};

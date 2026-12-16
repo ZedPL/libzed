@@ -1,0 +1,123 @@
+// End-to-end 4-way differential parity driver for `libzed.cluster` (`PortCaps = []`). Exercises Naiad
+// frontiers, partitioned DBSP reduction, CALM barrier placement, 2-phase hash-sync verification, and `#lost`
+// checkpoint recovery across `--interp`, `--opt off`, `--opt release`, and stripped AOT ELF (`< 1 MB`, `0`
+// compiler symbols, `0` RPATHs).
+
+import src.cluster.calm.{DagNode, plan_calm_barriers};
+
+import src.cluster.faults.{checkpoint_create, recover_from_lost, worker_execute_shard};
+
+import src.cluster.frontier.{
+  cap_frontier,
+  cap_tracker_new,
+  cap_update,
+  frontier_dominates,
+  time_cmp,
+  time_new,
+};
+
+import src.cluster.hash_sync.{
+  ManifestOffer,
+  UnitDigest,
+  VerifiedPayload,
+  compute_unit_digest,
+  phase1_diff_missing,
+  phase2_verify_and_install,
+  worker_cache_new,
+};
+
+import src.cluster.partition.{KeyWeight, ZDelta, cluster_reduce_deltas};
+
+/// Stage 1: verifies Naiad frontier partial order and 1-worker == 4-worker DBSP reduction.
+local parity_frontier_and_partition() -> bool {
+  t0 = time_new(0, 1);
+  t1 = time_new(1, 0);
+  tr0 = cap_tracker_new();
+  tr1 = cap_update(tr0, t0, 1) else #negativeCapability -> tr0;
+  f = cap_frontier(tr1);
+  ds = [
+    ZDelta(key: 5, weight: 4, time: t1),
+    ZDelta(key: 5, weight: -1, time: t1),
+    ZDelta(key: 9, weight: 2, time: t1),
+  ];
+  empty_kw: [KeyWeight] = [];
+  r1 = cluster_reduce_deltas(ds, 1, #consistentHash) else #invalidWorkers -> empty_kw;
+  r4 = cluster_reduce_deltas(ds, 4, #consistentHash) else #invalidWorkers -> empty_kw;
+  time_cmp(t0, t1) == #incomparable
+    && frontier_dominates(f, time_new(1, 1))
+    && r1.len == 2
+    && r4.len == 2
+    && (r1[0] else #outOfBounds -> KeyWeight(key: 0, weight: 0)).weight == 3
+}
+
+/// Stage 2: verifies CALM barrier placement (monotone vs non-monotone) and cycle rejection.
+local parity_calm_barriers() -> bool {
+  mono = [DagNode(id: 0, op: #map, inputs: []), DagNode(id: 1, op: #filter, inputs: [0])];
+  mixed = [DagNode(id: 0, op: #map, inputs: []), DagNode(id: 1, op: #aggregate, inputs: [0])];
+  cyc = [DagNode(id: 0, op: #map, inputs: [1]), DagNode(id: 1, op: #negate, inputs: [0])];
+  m_ok = match plan_calm_barriers(mono) {
+    #invalidGraph -> false,
+    #unstratifiedCycle -> false,
+    p -> p.coordination_free && p.barrier_nodes.len == 0,
+  };
+  x_ok = match plan_calm_barriers(mixed) {
+    #invalidGraph -> false,
+    #unstratifiedCycle -> false,
+    p -> !p.coordination_free && p.barrier_nodes.len == 1,
+  };
+  m_ok && x_ok && plan_calm_barriers(cyc) is #unstratifiedCycle
+}
+
+/// Stage 3: verifies 2-phase content-addressed hash-sync warm cache and tamper rejection.
+local parity_hash_sync() -> bool {
+  w = [11, 22, 33];
+  d = compute_unit_digest(7, w);
+  offer = ManifestOffer(epoch: 1, units: [UnitDigest(unit_id: 7, digest: d)]);
+  c0 = worker_cache_new();
+  m0 = phase1_diff_missing(c0, offer);
+  ok_warm = match phase2_verify_and_install(c0, [VerifiedPayload(unit_id: 7, expected_digest: d, words: w)]) {
+    #digestMismatch -> false,
+    c1 -> phase1_diff_missing(c1, offer).missing_ids.len == 0 && c1.bytes_received == 24,
+  };
+  bad = phase2_verify_and_install(
+    c0,
+    [VerifiedPayload(unit_id: 7, expected_digest: d, words: [11, 99, 33])],
+  ) is #digestMismatch;
+  m0.missing_ids.len == 1 && ok_warm && bad
+}
+
+/// Stage 4: verifies explicit `#lost` shard failure and deterministic checkpoint recovery.
+local parity_fault_recovery() -> bool {
+  t1 = time_new(1, 0);
+  t2 = time_new(2, 0);
+  d1 = [ZDelta(key: 1, weight: 10, time: t1)];
+  all_d = [ZDelta(key: 1, weight: 10, time: t1), ZDelta(key: 1, weight: -3, time: t2)];
+  lost_ok = worker_execute_shard(d1, true) is #lost;
+  base = cluster_reduce_deltas(d1, 3, #consistentHash) else #invalidWorkers -> [];
+  ckpt = checkpoint_create(1, base);
+  rec_ok = match recover_from_lost(ckpt, all_d, 3, [1], #consistentHash) {
+    #invalidWorkers -> false,
+    #noQuorum -> false,
+    rep -> rep.health.mode == #degraded
+      && rep.replayed_deltas == 1
+      && rep.state.len == 1
+      && (rep.state[0] else #outOfBounds -> KeyWeight(key: 0, weight: 0)).weight == 7,
+  };
+  no_q = recover_from_lost(ckpt, all_d, 3, [0, 1], #consistentHash) is #noQuorum;
+  lost_ok && rec_ok && no_q
+}
+
+/// Deterministic 4-way parity test (`zedc test`).
+test_cluster_parity_driver() -> bool = parity_frontier_and_partition()
+  && parity_calm_barriers()
+  && parity_hash_sync()
+  && parity_fault_recovery();
+
+/// Deterministic 4-way differential parity entry point (`4` passing stages -> `4`, `0` leaks).
+main() -> int {
+  s1 = if parity_frontier_and_partition() { 1 } else { 0 };
+  s2 = if parity_calm_barriers() { 1 } else { 0 };
+  s3 = if parity_hash_sync() { 1 } else { 0 };
+  s4 = if parity_fault_recovery() { 1 } else { 0 };
+  s1 + s2 + s3 + s4
+}

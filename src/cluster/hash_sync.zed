@@ -1,0 +1,188 @@
+// 2-Phase Content-Addressed Missing-Hash ZIR Shipping Protocol for `libzed.cluster` (`PortCaps = []`). Phase
+// 1 diffs a `ManifestOffer` against a worker's O(1) open-addressed digest cache to emit `MissingHashes` (0
+// bytes transferred on warm caches); Phase 2 verifies every shipped payload's content digest fail-closed
+// (`#digestMismatch`) before installing it into the cache.
+
+/// FNV-style 62-bit initial digest basis constant.
+DIGEST_OFFSET_BASIS = 1469598103934665603;
+
+/// Odd prime multiplier for deterministic content-addressed ZIR hashing.
+DIGEST_PRIME = 1099511628211;
+
+/// Positive 62-bit mask keeping all content digests strictly non-negative.
+DIGEST_POS_MASK = 4611686018427387903;
+
+/// Empty bucket sentinel inside the open-addressed digest cache (`-1`).
+EMPTY_DIGEST = -1;
+
+/// Initial power-of-two bucket table capacity for `WorkerCache`.
+INIT_CACHE_CAP = 16;
+
+/// Bytes per 64-bit ZIR instruction word (`8`).
+WORD_BYTES = 8;
+
+/// Content-addressed ZIR unit identity and digest.
+struct UnitDigest { unit_id: int, digest: int }
+
+/// Coordinator Phase-1 manifest advertising required unit digests for an epoch.
+struct ManifestOffer { epoch: int, units: [UnitDigest] }
+
+/// Worker Phase-1 response listing only uncached unit IDs and digests.
+struct MissingHashes { epoch: int, missing_ids: [int], missing_digests: [int] }
+
+/// Coordinator Phase-2 verified payload shipped for one missing unit.
+struct VerifiedPayload { unit_id: int, expected_digest: int, words: [int] }
+
+/// Worker-local content-addressed ZIR cache backed by an O(1) open-addressed table.
+struct WorkerCache { cap: int, count: int, buckets: [int], verified_units: [int], bytes_received: int }
+
+/// Computes a deterministic non-negative 62-bit content digest over `unit_id` and `words`.
+compute_unit_digest(unit_id: int, words: [int]) -> int {
+  h0 = bitAnd(bitXor(DIGEST_OFFSET_BASIS, unit_id) * DIGEST_PRIME, DIGEST_POS_MASK);
+  loop {
+    initial i = 0;
+    initial .h = h0;
+    while i < words.len;
+    w = words[i] else #outOfBounds -> 0;
+    h' = bitAnd(bitXor(h, w) * DIGEST_PRIME, DIGEST_POS_MASK);
+    i' = i + 1;
+  }.h
+}
+
+/// Empty typed integer word list helper.
+local no_words() -> [int] = [];
+
+/// Allocates a bucket vector of `cap` empty sentinel slots (`EMPTY_DIGEST`).
+local empty_buckets(cap: int) -> [int] = loop {
+  initial i = 0;
+  initial .acc: [int] = [];
+  while i < cap;
+  acc' = acc.push(EMPTY_DIGEST);
+  i' = i + 1;
+}.acc;
+
+/// Inserts `digest` into a power-of-two open-addressed bucket vector in `O(1)` amortized time.
+local buckets_insert(buckets: [int], cap: int, digest: int) -> ([int], bool) {
+  mask = cap - 1;
+  start = bitAnd(digest, mask);
+  res = loop {
+    initial probe = 0;
+    initial .bs = buckets;
+    initial .done = false;
+    initial .added = false;
+    while probe < cap && !done;
+    idx = bitAnd(start + probe, mask);
+    cur = bs[idx] else #outOfBounds -> EMPTY_DIGEST;
+    if cur == EMPTY_DIGEST {
+      bs' = bs.set(idx, digest) else #outOfBounds -> bs;
+      done' = true;
+      added' = true;
+    } else if cur == digest {
+      done' = true;
+      added' = false;
+    };
+    probe' = probe + 1;
+  };
+  (res.bs, res.added)
+}
+
+/// Doubles the open-addressed bucket table and rehashes all existing digests.
+local cache_grow(cache: WorkerCache) -> WorkerCache {
+  next_cap = cache.cap * 2;
+  next_bs = loop {
+    initial i = 0;
+    initial .bs = empty_buckets(next_cap);
+    while i < cache.buckets.len;
+    d = cache.buckets[i] else #outOfBounds -> EMPTY_DIGEST;
+    if d != EMPTY_DIGEST {
+      (bs2, _added) = buckets_insert(bs, next_cap, d);
+      bs' = bs2;
+    };
+    i' = i + 1;
+  }.bs;
+  WorkerCache(
+    cap: next_cap,
+    count: cache.count,
+    buckets: next_bs,
+    verified_units: cache.verified_units,
+    bytes_received: cache.bytes_received,
+  )
+}
+
+/// Creates an empty `WorkerCache` with `INIT_CACHE_CAP` open-addressed buckets.
+worker_cache_new() -> WorkerCache = WorkerCache(
+  cap: INIT_CACHE_CAP,
+  count: 0,
+  buckets: empty_buckets(INIT_CACHE_CAP),
+  verified_units: [],
+  bytes_received: 0,
+);
+
+/// Returns `true` iff `digest` is already cached in `cache` in `O(1)` expected time.
+cache_contains(cache: WorkerCache, digest: int) -> bool {
+  mask = cache.cap - 1;
+  start = bitAnd(digest, mask);
+  loop {
+    initial probe = 0;
+    initial .hit = false;
+    initial .stop = false;
+    while probe < cache.cap && !stop;
+    idx = bitAnd(start + probe, mask);
+    cur = cache.buckets[idx] else #outOfBounds -> EMPTY_DIGEST;
+    if cur == digest {
+      hit' = true;
+      stop' = true;
+    } else if cur == EMPTY_DIGEST {
+      stop' = true;
+    };
+    probe' = probe + 1;
+  }.hit
+}
+
+/// Phase 1: computes `MissingHashes` for `offer` against `cache` in `O(offer.units.len)` time. Warm caches
+/// return `missing_ids.len == 0` (zero redundant payload transfer).
+phase1_diff_missing(cache: WorkerCache, offer: ManifestOffer) -> MissingHashes {
+  res = loop {
+    initial i = 0;
+    initial .ids: [int] = [];
+    initial .digs: [int] = [];
+    while i < offer.units.len;
+    u = offer.units[i] else #outOfBounds -> UnitDigest(unit_id: 0, digest: 0);
+    if !cache_contains(cache, u.digest) {
+      ids' = ids.push(u.unit_id);
+      digs' = digs.push(u.digest);
+    };
+    i' = i + 1;
+  };
+  MissingHashes(epoch: offer.epoch, missing_ids: res.ids, missing_digests: res.digs)
+}
+
+/// Phase 2: verifies every shipped payload's content digest before caching; rejects any tampered payload
+/// fail-closed with `#digestMismatch` without mutating the caller's cache.
+phase2_verify_and_install(cache: WorkerCache, payloads: [VerifiedPayload]) -> WorkerCache | #digestMismatch {
+  res = loop {
+    initial i = 0;
+    initial .cur = cache;
+    initial .ok = true;
+    while i < payloads.len && ok;
+    p = payloads[i] else #outOfBounds -> VerifiedPayload(unit_id: 0, expected_digest: -1, words: no_words());
+    actual = compute_unit_digest(p.unit_id, p.words);
+    if actual != p.expected_digest {
+      ok' = false;
+    } else {
+      c0 = if (cur.count + 1) * 2 >= cur.cap { cache_grow(cur) } else { cur };
+      (next_bs, added) = buckets_insert(c0.buckets, c0.cap, actual);
+      next_cnt = if added { c0.count + 1 } else { c0.count };
+      next_units = if added { c0.verified_units.push(p.unit_id) } else { c0.verified_units };
+      cur' = WorkerCache(
+        cap: c0.cap,
+        count: next_cnt,
+        buckets: next_bs,
+        verified_units: next_units,
+        bytes_received: c0.bytes_received + p.words.len * WORD_BYTES,
+      );
+    };
+    i' = i + 1;
+  };
+  if !res.ok { #digestMismatch } else { res.cur }
+}

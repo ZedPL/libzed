@@ -1,0 +1,115 @@
+// Explicit `#lost` fault handling, durable frontier checkpointing, deterministic replay, and
+// quorum/degraded-mode reporting for `libzed.cluster` (`PortCaps = []`).
+
+import src.cluster.frontier.{ProgressTime};
+
+import src.cluster.partition.{
+  KeyWeight,
+  PartitionScheme,
+  ZDelta,
+  cluster_reduce_deltas,
+  merge_zsets,
+  reduce_shard,
+};
+
+/// Operational health classification of a partitioned worker cluster.
+type ClusterMode = #fullQuorum | #degraded | #noQuorum;
+
+/// Durable committed Z-set snapshot anchored at `frontier_epoch`.
+struct Checkpoint { frontier_epoch: int, committed: [KeyWeight] }
+
+/// Cluster quorum and worker-loss summary without silent failure masking.
+struct ClusterHealth { total_workers: int, healthy_workers: int, lost_workers: [int], mode: ClusterMode }
+
+/// Deterministic recovery outcome after rolling back to a checkpoint and replaying deltas.
+struct RecoveryReport {
+  recovered_epoch: int,
+  replayed_deltas: int,
+  state: [KeyWeight],
+  health: ClusterHealth,
+}
+
+/// Executes a single worker shard, explicitly returning `#lost` on worker crash or partition.
+worker_execute_shard(deltas: [ZDelta], is_lost: bool) -> [KeyWeight] | #lost = if is_lost { #lost } else {
+  reduce_shard(deltas)
+};
+
+/// Deduplicates and validates lost worker IDs in `0..total_workers-1`.
+local unique_lost_ids(total_workers: int, lost_workers: [int]) -> [int] = loop {
+  initial i = 0;
+  initial .acc: [int] = [];
+  while i < lost_workers.len;
+  wid = lost_workers[i] else #outOfBounds -> -1;
+  if wid >= 0 && wid < total_workers {
+    seen = loop {
+      initial j = 0;
+      initial .hit = false;
+      while j < acc.len && !hit;
+      if (acc[j] else #outOfBounds -> -1) == wid {
+        hit' = true;
+      };
+      j' = j + 1;
+    }.hit;
+    if !seen {
+      acc' = acc.push(wid);
+    };
+  };
+  i' = i + 1;
+}.acc;
+
+/// Evaluates cluster quorum health from `total_workers` and `lost_workers`. Strict majority
+/// (`healthy * 2 > total`) is required to avoid `#noQuorum`.
+evaluate_quorum(total_workers: int, lost_workers: [int]) -> ClusterHealth | #invalidWorkers {
+  if total_workers < 1 { #invalidWorkers } else {
+    uniq = unique_lost_ids(total_workers, lost_workers);
+    healthy = total_workers - uniq.len;
+    mode: ClusterMode = if uniq.len == 0 { #fullQuorum } else if healthy * 2 > total_workers {
+      #degraded
+    } else { #noQuorum };
+    ClusterHealth(total_workers:, healthy_workers: healthy, lost_workers: uniq, mode:)
+  }
+}
+
+/// Creates a durable frontier `Checkpoint` at `epoch` with canonical committed `state`.
+checkpoint_create(epoch: int, state: [KeyWeight]) -> Checkpoint = Checkpoint(
+  frontier_epoch: epoch,
+  committed: state,
+);
+
+/// Recovers deterministically from worker `#lost` failures by replaying all deltas with
+/// `epoch > ckpt.frontier_epoch` across surviving quorum workers; rejects `#noQuorum` fail-closed.
+recover_from_lost(
+  ckpt: Checkpoint,
+  replay_log: [ZDelta],
+  total_workers: int,
+  lost_workers: [int],
+  scheme: PartitionScheme,
+) -> RecoveryReport | #invalidWorkers | #noQuorum = match evaluate_quorum(total_workers, lost_workers) {
+  #invalidWorkers -> #invalidWorkers,
+  health -> if health.mode == #noQuorum { #noQuorum } else {
+    filtered = loop {
+      initial i = 0;
+      initial .acc: [ZDelta] = [];
+      initial .max_ep = ckpt.frontier_epoch;
+      while i < replay_log.len;
+      d = replay_log[i]
+        else #outOfBounds -> ZDelta(key: 0, weight: 0, time: ProgressTime(epoch: 0, loop_iter: 0));
+      if d.time.epoch > ckpt.frontier_epoch {
+        acc' = acc.push(d);
+        if d.time.epoch > max_ep {
+          max_ep' = d.time.epoch;
+        };
+      };
+      i' = i + 1;
+    };
+    match cluster_reduce_deltas(filtered.acc, health.healthy_workers, scheme) {
+      #invalidWorkers -> #invalidWorkers,
+      delta_state -> RecoveryReport(
+        recovered_epoch: filtered.max_ep,
+        replayed_deltas: filtered.acc.len,
+        state: merge_zsets(ckpt.committed, delta_state),
+        health:,
+      ),
+    }
+  },
+};
