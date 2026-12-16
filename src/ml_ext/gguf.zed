@@ -1,0 +1,333 @@
+//! Declarative lossless GGUF v3 binary container codec (`libzed.ml_ext.gguf`, `PortCaps = []`).
+//!
+//! Encodes and decodes GGUF v3 headers, metadata KV stores, tensor descriptor tables (`F32`, `F16`, `Q4_0`,
+//! `Q8_0`, `Q4_K`, `BF16`), and alignment-padded tensor payloads with fail-closed validation (`#badMagic`,
+//! `#unsupportedVersion`, `#truncated`, `#alignmentViolation`, `#duplicateTensor`).
+
+import src.ml_ext.gguf_bits.{
+  BITS,
+  align_up,
+  append_align_pad,
+  bytes_eq,
+  push_gguf_str,
+  push_le_bytes,
+  read_gguf_str,
+  read_le_raw,
+};
+
+import src.ml_ext.gguf_kv.{GgufKv, decode_kv, encode_kv, gguf_kv_int};
+
+import src.tensor.core.{get_int};
+
+/// GGUF v3 header, magic bytes (`"GGUF"`), and default alignment constants.
+GGUF_SPEC = {
+  #magic0 -> 71,
+  #magic1 -> 71,
+  #magic2 -> 85,
+  #magic3 -> 70,
+  #magicLen -> 4,
+  #version3 -> 3,
+  #defaultAlignment -> 32,
+  #maxDims -> 4,
+};
+
+/// GGML tensor quantization / element type IDs matching GGUF v3.
+GGML_TYPE_ID = { #f32 -> 0, #f16 -> 1, #q4_0 -> 2, #q8_0 -> 8, #q4_k -> 12, #bf16 -> 30 };
+
+/// Block element counts and byte sizes for supported GGML tensor types.
+GGML_LAYOUT = {
+  #f32Bytes -> 4,
+  #f16Bytes -> 2,
+  #bf16Bytes -> 2,
+  #q4_0BlockElems -> 32,
+  #q4_0BlockBytes -> 18,
+  #q8_0BlockElems -> 32,
+  #q8_0BlockBytes -> 34,
+  #q4_kBlockElems -> 256,
+  #q4_kBlockBytes -> 144,
+};
+
+/// ASCII bytes for the standard GGUF alignment metadata key `"general.alignment"`.
+GGUF_ALIGN_KEY = [103, 101, 110, 101, 114, 97, 108, 46, 97, 108, 105, 103, 110, 109, 101, 110, 116];
+
+/// Supported GGML tensor storage format atom.
+type GgmlType = #f32 | #f16 | #q4_0 | #q8_0 | #q4_k | #bf16;
+
+/// Fail-closed error atoms returned by GGUF v3 validation and decoding.
+type GgufError = #badMagic | #unsupportedVersion | #truncated | #alignmentViolation | #duplicateTensor;
+
+/// GGUF tensor descriptor table entry.
+///
+/// ## Fields
+/// - [name]: UTF-8/ASCII tensor name bytes.
+/// - [dims]: Dimension extents (`1..=4` positive dimensions).
+/// - [ggml_type]: Tensor storage quantization/float format.
+/// - [offset]: Byte offset relative to the aligned start of the tensor data section.
+struct GgufTensorInfo { name: [int], dims: [int], ggml_type: GgmlType, offset: int }
+
+/// Complete GGUF v3 binary container representation.
+///
+/// ## Fields
+/// - [version]: GGUF format version (must be `3`).
+/// - [alignment]: Tensor section alignment in bytes (positive power of two; default `32`).
+/// - [kv]: Ordered metadata key-value entries.
+/// - [tensors]: Ordered tensor descriptor entries.
+/// - [tensor_data]: Raw aligned tensor payload bytes.
+struct GgufFile { version: int, alignment: int, kv: [GgufKv], tensors: [GgufTensorInfo], tensor_data: [int] }
+
+/// Internal decode cursor result for one [GgufTensorInfo].
+struct TensorDecode { info: GgufTensorInfo, next_pos: int }
+
+/// Maps a [GgmlType] atom to its GGML wire integer ID.
+ggml_type_id(t: GgmlType) -> int = match t {
+  #f32 -> GGML_TYPE_ID[#f32],
+  #f16 -> GGML_TYPE_ID[#f16],
+  #q4_0 -> GGML_TYPE_ID[#q4_0],
+  #q8_0 -> GGML_TYPE_ID[#q8_0],
+  #q4_k -> GGML_TYPE_ID[#q4_k],
+  #bf16 -> GGML_TYPE_ID[#bf16],
+};
+
+/// Maps a GGML wire integer ID to a [GgmlType] atom.
+ggml_type_from_id(id: int) -> GgmlType | #truncated {
+  if id == GGML_TYPE_ID[#f32] { #f32 } else if id == GGML_TYPE_ID[#f16] { #f16 } else if id
+    == GGML_TYPE_ID[#q4_0] { #q4_0 } else if id == GGML_TYPE_ID[#q8_0] { #q8_0 } else if id
+    == GGML_TYPE_ID[#q4_k] { #q4_k } else if id == GGML_TYPE_ID[#bf16] { #bf16 } else { #truncated }
+}
+
+/// Computes the exact byte size of a tensor with [nelems] elements stored as [ggml_type].
+ggml_tensor_nbytes(nelems: int, ggml_type: GgmlType) -> int {
+  if nelems <= 0 { 0 } else {
+    match ggml_type {
+      #f32 -> nelems * GGML_LAYOUT[#f32Bytes],
+      #f16 -> nelems * GGML_LAYOUT[#f16Bytes],
+      #bf16 -> nelems * GGML_LAYOUT[#bf16Bytes],
+      #q4_0 -> nelems div GGML_LAYOUT[#q4_0BlockElems] * GGML_LAYOUT[#q4_0BlockBytes],
+      #q8_0 -> nelems div GGML_LAYOUT[#q8_0BlockElems] * GGML_LAYOUT[#q8_0BlockBytes],
+      #q4_k -> nelems div GGML_LAYOUT[#q4_kBlockElems] * GGML_LAYOUT[#q4_kBlockBytes],
+    }
+  }
+}
+
+/// Returns `true` iff [a] is a positive power of two (`a >= 1` and `bitAnd(a, a - 1) == 0`).
+local is_pow2(a: int) -> bool = a >= 1 && bitAnd(a, a - 1) == 0;
+
+/// Checks whether [tensors] contains any duplicate tensor names.
+local has_duplicate_tensors(tensors: [GgufTensorInfo]) -> bool {
+  loop i {
+    initial .dup = false;
+    while i < tensors.len && !dup;
+    ti = tensors[i] else #outOfBounds -> GgufTensorInfo(name: [], dims: [], ggml_type: #f32, offset: 0);
+    found = loop j {
+      initial .hit = false;
+      while j < i && !hit;
+      tj = tensors[j] else #outOfBounds -> GgufTensorInfo(name: [], dims: [], ggml_type: #f32, offset: 0);
+      if bytes_eq(ti.name, tj.name) {
+        hit' = true;
+      };
+    }.hit;
+    if found {
+      dup' = true;
+    };
+  }.dup
+}
+
+/// Encodes one [GgufTensorInfo] descriptor onto [buf].
+local encode_tensor_info(buf: [int], info: GgufTensorInfo) -> [int] {
+  b1 = push_gguf_str(buf, info.name);
+  b2 = push_le_bytes(b1, info.dims.len, BITS[#u32Bytes]);
+  b3 = loop i {
+    initial .out = b2;
+    while i < info.dims.len;
+    out' = push_le_bytes(out, get_int(info.dims, i), BITS[#u64Bytes]);
+  }.out;
+  b4 = push_le_bytes(b3, ggml_type_id(info.ggml_type), BITS[#u32Bytes]);
+  push_le_bytes(b4, info.offset, BITS[#u64Bytes])
+}
+
+/// Decodes one [GgufTensorInfo] descriptor from [buf] at [pos].
+local decode_tensor_info(buf: [int], pos: int) -> TensorDecode | #truncated {
+  match read_gguf_str(buf, pos) {
+    #truncated -> #truncated,
+    nd -> match read_le_raw(buf, nd.next_pos, BITS[#u32Bytes]) {
+      #truncated -> #truncated,
+      dd -> {
+        ndims = dd.val;
+        if ndims < 1 || ndims > GGUF_SPEC[#maxDims] { #truncated } else {
+          dst = loop i {
+            initial .dims: [int] = [];
+            initial .p = dd.next_pos;
+            initial .ok = true;
+            while i < ndims && ok;
+            match read_le_raw(buf, p, BITS[#u64Bytes]) {
+              #truncated -> {
+                ok' = false;
+              },
+              rd -> {
+                dims' = dims.push(rd.val);
+                p' = rd.next_pos;
+              },
+            };
+          };
+          if !dst.ok { #truncated } else {
+            match read_le_raw(buf, dst.p, BITS[#u32Bytes]) {
+              #truncated -> #truncated,
+              td -> match ggml_type_from_id(td.val) {
+                #truncated -> #truncated,
+                gt -> match read_le_raw(buf, td.next_pos, BITS[#u64Bytes]) {
+                  #truncated -> #truncated,
+                  od -> TensorDecode(
+                    info: GgufTensorInfo(name: nd.bytes, dims: dst.dims, ggml_type: gt, offset: od.val),
+                    next_pos: od.next_pos,
+                  ),
+                },
+              },
+            }
+          }
+        }
+      },
+    },
+  }
+}
+
+/// Extracts `general.alignment` from [kvs] if present, else returns default `32`.
+local resolve_alignment(kvs: [GgufKv]) -> int {
+  loop i {
+    initial .al = GGUF_SPEC[#defaultAlignment];
+    while i < kvs.len;
+    kv = kvs[i] else #outOfBounds -> gguf_kv_int([], #u32, 0);
+    if bytes_eq(kv.key, GGUF_ALIGN_KEY) {
+      al' = kv.scalar.ival;
+    };
+  }.al
+}
+
+/// Encodes a [GgufFile] into lossless GGUF v3 binary bytes with fail-closed validation.
+gguf_encode(file: GgufFile) -> [int] | GgufError {
+  if file.version != GGUF_SPEC[#version3] { #unsupportedVersion } else if !is_pow2(file.alignment) {
+    #alignmentViolation
+  } else if has_duplicate_tensors(file.tensors) { #duplicateTensor } else {
+    bad_off = loop i {
+      initial .bad = false;
+      while i < file.tensors.len && !bad;
+      t = file.tensors[i] else #outOfBounds -> GgufTensorInfo(name: [], dims: [], ggml_type: #f32, offset: 0);
+      if t.offset < 0 || t.offset mod file.alignment != 0 || t.offset > file.tensor_data.len {
+        bad' = true;
+      };
+    }.bad;
+    if bad_off { #alignmentViolation } else {
+      hdr = [GGUF_SPEC[#magic0], GGUF_SPEC[#magic1], GGUF_SPEC[#magic2], GGUF_SPEC[#magic3]];
+      b1 = push_le_bytes(hdr, file.version, BITS[#u32Bytes]);
+      b2 = push_le_bytes(b1, file.tensors.len, BITS[#u64Bytes]);
+      b3 = push_le_bytes(b2, file.kv.len, BITS[#u64Bytes]);
+      b4 = loop i {
+        initial .out = b3;
+        while i < file.kv.len;
+        kv = file.kv[i] else #outOfBounds -> gguf_kv_int([], #u8, 0);
+        out' = encode_kv(out, kv);
+      }.out;
+      b5 = loop i {
+        initial .out = b4;
+        while i < file.tensors.len;
+        ti = file.tensors[i]
+          else #outOfBounds -> GgufTensorInfo(name: [], dims: [], ggml_type: #f32, offset: 0);
+        out' = encode_tensor_info(out, ti);
+      }.out;
+      b6 = append_align_pad(b5, file.alignment);
+      mask = BITS[#byteMask];
+      loop i {
+        initial .out = b6;
+        while i < file.tensor_data.len;
+        out' = out.push(bitAnd(get_int(file.tensor_data, i), mask));
+      }.out
+    }
+  }
+}
+
+/// Decodes a GGUF v3 binary byte buffer into a validated [GgufFile] with fail-closed checks.
+gguf_decode(buf: [int]) -> GgufFile | GgufError {
+  if buf.len < GGUF_SPEC[#magicLen] { #truncated } else if get_int(buf, 0) != GGUF_SPEC[#magic0]
+    || get_int(buf, 1) != GGUF_SPEC[#magic1]
+    || get_int(buf, 2) != GGUF_SPEC[#magic2]
+    || get_int(buf, 3) != GGUF_SPEC[#magic3] { #badMagic } else {
+    match read_le_raw(buf, GGUF_SPEC[#magicLen], BITS[#u32Bytes]) {
+      #truncated -> #truncated,
+      vd -> if vd.val != GGUF_SPEC[#version3] { #unsupportedVersion } else { decode_body(buf, vd.next_pos) },
+    }
+  }
+}
+
+/// Decodes tensor count, KV count, KV table, tensor table, alignment padding, and tensor payload.
+local decode_body(buf: [int], pos: int) -> GgufFile | GgufError {
+  match read_le_raw(buf, pos, BITS[#u64Bytes]) {
+    #truncated -> #truncated,
+    tcd -> match read_le_raw(buf, tcd.next_pos, BITS[#u64Bytes]) {
+      #truncated -> #truncated,
+      kcd -> {
+        if tcd.val < 0 || kcd.val < 0 { #truncated } else {
+          kst = loop i {
+            initial .kvs: [GgufKv] = [];
+            initial .p = kcd.next_pos;
+            initial .ok = true;
+            while i < kcd.val && ok;
+            match decode_kv(buf, p) {
+              #truncated -> {
+                ok' = false;
+              },
+              kd -> {
+                kvs' = kvs.push(kd.kv);
+                p' = kd.next_pos;
+              },
+            };
+          };
+          if !kst.ok { #truncated } else {
+            tst = loop i {
+              initial .ts: [GgufTensorInfo] = [];
+              initial .p = kst.p;
+              initial .ok = true;
+              while i < tcd.val && ok;
+              match decode_tensor_info(buf, p) {
+                #truncated -> {
+                  ok' = false;
+                },
+                td -> {
+                  ts' = ts.push(td.info);
+                  p' = td.next_pos;
+                },
+              };
+            };
+            if !tst.ok { #truncated } else { finalize_decode(buf, kst.kvs, tst.ts, tst.p) }
+          }
+        }
+      },
+    },
+  }
+}
+
+/// Validates alignment, duplicate tensors, and tensor offsets before slicing the aligned payload.
+local finalize_decode(buf: [int], kvs: [GgufKv], ts: [GgufTensorInfo], header_end: int) -> GgufFile
+  | GgufError {
+  al = resolve_alignment(kvs);
+  if !is_pow2(al) { #alignmentViolation } else if has_duplicate_tensors(ts) { #duplicateTensor } else {
+    data_start = align_up(header_end, al);
+    if data_start > buf.len { #truncated } else {
+      data_len = buf.len - data_start;
+      bad_off = loop i {
+        initial .bad = false;
+        while i < ts.len && !bad;
+        t = ts[i] else #outOfBounds -> GgufTensorInfo(name: [], dims: [], ggml_type: #f32, offset: 0);
+        if t.offset < 0 || t.offset mod al != 0 || t.offset > data_len {
+          bad' = true;
+        };
+      }.bad;
+      if bad_off { #alignmentViolation } else {
+        tdata = loop i {
+          initial .out: [int] = [];
+          while i < data_len;
+          out' = out.push(get_int(buf, data_start + i));
+        }.out;
+        GgufFile(version: GGUF_SPEC[#version3], alignment: al, kv: kvs, tensors: ts, tensor_data: tdata)
+      }
+    }
+  }
+}

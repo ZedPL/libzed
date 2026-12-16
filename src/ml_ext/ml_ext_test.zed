@@ -1,0 +1,380 @@
+//! Comprehensive unit and integration tests for `libzed.ml_ext.gguf` and `libzed.ml_ext.llama`
+//! (`PortCaps = []`, zero ambient capabilities).
+
+import src.ml_ext.gguf.{
+  GGUF_ALIGN_KEY,
+  GGUF_SPEC,
+  GgufFile,
+  GgufTensorInfo,
+  ggml_tensor_nbytes,
+  gguf_decode,
+  gguf_encode,
+};
+
+import src.ml_ext.gguf_bits.{bytes_eq};
+
+import src.ml_ext.gguf_kv.{GgufScalar, gguf_kv_array, gguf_kv_float, gguf_kv_int, gguf_kv_str};
+
+import src.ml_ext.llama.{
+  LlamaConfig,
+  LlamaLayer,
+  LlamaModel,
+  QuantMatrix,
+  QuantMode,
+  apply_rope,
+  gqa_attention_step,
+  kv_cache_new,
+  kv_cache_push,
+  llama_forward_step,
+  llama_generate,
+  quant_matrix_from_dense,
+  quant_matvec,
+  rms_norm,
+};
+
+import src.ml_ext.llama_tok.{BpeMerge, BpeVocab, bpe_decode, bpe_encode, sample_greedy, sample_top_k_top_p};
+
+import src.tensor.core.{get_f64, get_int};
+
+/// Test tolerances and synthetic model dimensions.
+TEST_SPEC = {
+  #dim -> 32,
+  #hidden -> 32,
+  #nHeads -> 4,
+  #nKvHeads -> 2,
+  #vocab -> 8,
+  #window -> 4,
+  #q4kCols -> 256,
+  #q4kRows -> 2,
+  #seedA -> 424242,
+  #seedB -> 987654,
+};
+
+/// Floating-point tolerances for GGUF and quantized Llama consistency tests.
+TEST_TOL = {
+  #f32Tol -> 1.0e-5,
+  #f64Tol -> 1.0e-12,
+  #normTol -> 1.0e-9,
+  #q8Tol -> 0.08,
+  #q4Tol -> 0.75,
+  #ropeTheta -> 10000.0,
+  #rmsEps -> 1.0e-5,
+};
+
+/// Builds a deterministic flat row-major weight matrix of shape `(rows, cols)` with bounded entries.
+local make_weights(rows: int, cols: int, phase: int) -> [f64] = loop idx {
+  initial .out: [f64] = [];
+  while idx < rows * cols;
+  cc = max(1, cols);
+  r = idx div cc;
+  c = idx mod cc;
+  v = 0.25 * sin(f64(r * 7 + c * 3 + phase)) + 0.1 * cos(f64(r + c * 5 + phase));
+  out' = out.push(v);
+}.out;
+
+/// Builds a length-`n` vector of `1.0` weights for RMSNorm.
+local ones_vec(n: int) -> [f64] = loop i {
+  initial .out: [f64] = [];
+  while i < n;
+  out' = out.push(1.0);
+}.out;
+
+/// Builds a synthetic 1-layer [LlamaModel] quantized in [mode].
+local make_tiny_llama(mode: QuantMode) -> LlamaModel {
+  d = TEST_SPEC[#dim];
+  hd = TEST_SPEC[#hidden];
+  nh = TEST_SPEC[#nHeads];
+  nkv = TEST_SPEC[#nKvHeads];
+  kv_dim = d div nh * nkv;
+  vs = TEST_SPEC[#vocab];
+  cfg = LlamaConfig(
+    dim: d,
+    hidden_dim: hd,
+    n_heads: nh,
+    n_kv_heads: nkv,
+    vocab_size: vs,
+    max_window: TEST_SPEC[#window],
+    rope_theta: TEST_TOL[#ropeTheta],
+    rms_eps: TEST_TOL[#rmsEps],
+  );
+  empty = QuantMatrix(mode: #f64, rows: 1, cols: 1, dense: [1.0], q8: [], q4: [], q4k: []);
+  wq = quant_matrix_from_dense(d, d, make_weights(d, d, 1), mode)
+    else #shapeMismatch -> empty, #nonFinite -> empty;
+  wk = quant_matrix_from_dense(kv_dim, d, make_weights(kv_dim, d, 2), mode)
+    else #shapeMismatch -> empty, #nonFinite -> empty;
+  wv = quant_matrix_from_dense(kv_dim, d, make_weights(kv_dim, d, 3), mode)
+    else #shapeMismatch -> empty, #nonFinite -> empty;
+  wo = quant_matrix_from_dense(d, d, make_weights(d, d, 4), mode)
+    else #shapeMismatch -> empty, #nonFinite -> empty;
+  wg = quant_matrix_from_dense(hd, d, make_weights(hd, d, 5), mode)
+    else #shapeMismatch -> empty, #nonFinite -> empty;
+  wu = quant_matrix_from_dense(hd, d, make_weights(hd, d, 6), mode)
+    else #shapeMismatch -> empty, #nonFinite -> empty;
+  wd = quant_matrix_from_dense(d, hd, make_weights(d, hd, 7), mode)
+    else #shapeMismatch -> empty, #nonFinite -> empty;
+  lm = quant_matrix_from_dense(vs, d, make_weights(vs, d, 8), mode)
+    else #shapeMismatch -> empty, #nonFinite -> empty;
+  emb = loop t {
+    initial .rows: [[f64]] = [];
+    while t < vs;
+    rows' = rows.push(make_weights(1, d, 20 + t * 3));
+  }.rows;
+  layer = LlamaLayer(
+    attn_norm: ones_vec(d),
+    ffn_norm: ones_vec(d),
+    wq:,
+    wk:,
+    wv:,
+    wo:,
+    w_gate: wg,
+    w_up: wu,
+    w_down: wd,
+  );
+  LlamaModel(cfg:, tok_emb: emb, layers: [layer], final_norm: ones_vec(d), lm_head: lm)
+}
+
+/// Verifies lossless GGUF v3 encode/decode round-trip across all 13 KV value types.
+test_gguf_all_kv_types_roundtrip() -> bool {
+  arr_items = [
+    GgufScalar(tag: #i32, ival: -42, fval: 0.0, sval: []),
+    GgufScalar(tag: #i32, ival: 1337, fval: 0.0, sval: []),
+  ];
+  kvs = [
+    gguf_kv_int([107, 48], #u8, 250),
+    gguf_kv_int([107, 49], #i8, -120),
+    gguf_kv_int([107, 50], #u16, 65000),
+    gguf_kv_int([107, 51], #i16, -30000),
+    gguf_kv_int([107, 52], #u32, 4000000000),
+    gguf_kv_int([107, 53], #i32, -123456789),
+    gguf_kv_float([107, 54], #f32, 3.25),
+    gguf_kv_int([107, 55], #bool, 1),
+    gguf_kv_str([107, 56], [122, 101, 100, 112, 108]),
+    gguf_kv_array([107, 57], #i32, arr_items),
+    gguf_kv_int([107, 65], #u64, 900000000000),
+    gguf_kv_int([107, 66], #i64, -900000000000),
+    gguf_kv_float([107, 67], #f64, -2.718281828459),
+  ];
+  file = GgufFile(version: GGUF_SPEC[#version3], alignment: 32, kv: kvs, tensors: [], tensor_data: []);
+  match gguf_encode(file) {
+    #badMagic -> false,
+    #unsupportedVersion -> false,
+    #truncated -> false,
+    #alignmentViolation -> false,
+    #duplicateTensor -> false,
+    raw -> match gguf_decode(raw) {
+      #badMagic -> false,
+      #unsupportedVersion -> false,
+      #truncated -> false,
+      #alignmentViolation -> false,
+      #duplicateTensor -> false,
+      dec -> match gguf_encode(dec) {
+        #badMagic -> false,
+        #unsupportedVersion -> false,
+        #truncated -> false,
+        #alignmentViolation -> false,
+        #duplicateTensor -> false,
+        raw2 -> {
+          k1 = dec.kv[1] else #outOfBounds -> gguf_kv_int([], #i8, 0);
+          k5 = dec.kv[5] else #outOfBounds -> gguf_kv_int([], #i32, 0);
+          k6 = dec.kv[6] else #outOfBounds -> gguf_kv_float([], #f32, 0.0);
+          k8 = dec.kv[8] else #outOfBounds -> gguf_kv_str([], []);
+          k9 = dec.kv[9] else #outOfBounds -> gguf_kv_array([], #i32, []);
+          k12 = dec.kv[12] else #outOfBounds -> gguf_kv_float([], #f64, 0.0);
+          dec.kv.len == 13
+            && bytes_eq(raw, raw2)
+            && k1.scalar.ival == -120
+            && k5.scalar.ival == -123456789
+            && fabs(k6.scalar.fval - 3.25) < TEST_TOL[#f32Tol]
+            && bytes_eq(k8.scalar.sval, [122, 101, 100, 112, 108])
+            && k9.arr_items.len == 2
+            && fabs(k12.scalar.fval - -2.718281828459) < TEST_TOL[#f64Tol]
+        },
+      },
+    },
+  }
+}
+
+/// Verifies GGUF v3 tensor descriptors (`F32`, `F16`, `Q4_0`, `Q8_0`, `Q4_K`, `BF16`) and custom alignment.
+test_gguf_tensors_and_alignment() -> bool {
+  al = 64;
+  payload = loop i {
+    initial .out: [int] = [];
+    while i < 384;
+    out' = out.push(bitAnd(i * 13 + 7, 255));
+  }.out;
+  ts = [
+    GgufTensorInfo(name: [116, 48], dims: [32], ggml_type: #q8_0, offset: 0),
+    GgufTensorInfo(name: [116, 49], dims: [32], ggml_type: #q4_0, offset: 64),
+    GgufTensorInfo(name: [116, 50], dims: [256], ggml_type: #q4_k, offset: 128),
+    GgufTensorInfo(name: [116, 51], dims: [16], ggml_type: #f16, offset: 256),
+    GgufTensorInfo(name: [116, 52], dims: [8], ggml_type: #bf16, offset: 320),
+    GgufTensorInfo(name: [116, 53], dims: [4, 2], ggml_type: #f32, offset: 384),
+  ];
+  kvs = [gguf_kv_int(GGUF_ALIGN_KEY, #u32, al)];
+  file = GgufFile(version: GGUF_SPEC[#version3], alignment: al, kv: kvs, tensors: ts, tensor_data: payload);
+  sz_ok = ggml_tensor_nbytes(32, #q8_0) == 34
+    && ggml_tensor_nbytes(32, #q4_0) == 18
+    && ggml_tensor_nbytes(256, #q4_k) == 144
+    && ggml_tensor_nbytes(16, #f16) == 32
+    && ggml_tensor_nbytes(8, #bf16) == 16
+    && ggml_tensor_nbytes(8, #f32) == 32;
+  match gguf_encode(file) {
+    #badMagic -> false,
+    #unsupportedVersion -> false,
+    #truncated -> false,
+    #alignmentViolation -> false,
+    #duplicateTensor -> false,
+    raw -> match gguf_decode(raw) {
+      #badMagic -> false,
+      #unsupportedVersion -> false,
+      #truncated -> false,
+      #alignmentViolation -> false,
+      #duplicateTensor -> false,
+      dec -> sz_ok && dec.alignment == al && dec.tensors.len == 6 && bytes_eq(dec.tensor_data, payload),
+    },
+  }
+}
+
+/// Verifies GGUF v3 fail-closed error atoms: `#badMagic`, `#unsupportedVersion`, `#truncated`,
+/// `#alignmentViolation`, and `#duplicateTensor`.
+test_gguf_fail_closed_negative_controls() -> bool {
+  bad_magic = match gguf_decode([66, 65, 68, 33, 3, 0, 0, 0]) { #badMagic -> true, _ -> false };
+  bad_ver = match gguf_decode([71, 71, 85, 70, 2, 0, 0, 0]) { #unsupportedVersion -> true, _ -> false };
+  trunc = match gguf_decode([71, 71, 85, 70, 3, 0]) { #truncated -> true, _ -> false };
+  bad_align = match gguf_encode(GgufFile(version: 3, alignment: 24, kv: [], tensors: [], tensor_data: [])) {
+    #alignmentViolation -> true,
+    _ -> false,
+  };
+  dup_ts = [
+    GgufTensorInfo(name: [119, 48], dims: [32], ggml_type: #f32, offset: 0),
+    GgufTensorInfo(name: [119, 48], dims: [32], ggml_type: #f32, offset: 0),
+  ];
+  dup_err = match gguf_encode(GgufFile(version: 3, alignment: 32, kv: [], tensors: dup_ts, tensor_data: [])) {
+    #duplicateTensor -> true,
+    _ -> false,
+  };
+  bad_magic && bad_ver && trunc && bad_align && dup_err
+}
+
+/// Verifies RMSNorm scaling, RoPE L2-norm preservation, and sliding-window KV-cache ring reuse.
+test_llama_rms_rope_gqa_kv_ring() -> bool {
+  x = make_weights(1, 8, 11);
+  xn = rms_norm(x, ones_vec(8), TEST_TOL[#rmsEps]);
+  ss = loop i {
+    initial .acc = 0.0;
+    while i < xn.len;
+    v = get_f64(xn, i);
+    acc' = acc + v * v;
+  }.acc;
+  rms_ok = fabs(sqrt(ss / f64(xn.len)) - 1.0) < 1.0e-3;
+  xr = apply_rope(xn, 5, 2, 4, TEST_TOL[#ropeTheta]);
+  ss_r = loop i {
+    initial .acc = 0.0;
+    while i < xr.len;
+    v = get_f64(xr, i);
+    acc' = acc + v * v;
+  }.acc;
+  rope_ok = fabs(ss - ss_r) < TEST_TOL[#normTol];
+  c0 = kv_cache_new(3, 1, 4);
+  k1 = [0.5, -0.3, 0.2, 0.7];
+  v1 = [1.0, 2.0, -1.0, 0.5];
+  c4 = kv_cache_push(kv_cache_push(kv_cache_push(kv_cache_push(c0, k1, v1), k1, v1), k1, v1), k1, v1);
+  attn = gqa_attention_step(xr, c4, 2);
+  rms_ok && rope_ok && c4.count == 3 && c4.write_pos == 1 && attn.len == 8
+}
+
+/// Verifies quantized (`Q8_0`/`Q4_0`/`Q4_K`) vs dense `f64` Llama forward consistency & ring-buffer
+/// generation.
+test_llama_quant_vs_f64_forward_consistency() -> bool {
+  m_f64 = make_tiny_llama(#f64);
+  m_q8 = make_tiny_llama(#q8_0);
+  m_q4 = make_tiny_llama(#q4_0);
+  hd = m_f64.cfg.dim div max(1, m_f64.cfg.n_heads);
+  c0 = [kv_cache_new(m_f64.cfg.max_window, m_f64.cfg.n_kv_heads, hd)];
+  out_ok = match llama_forward_step(m_f64, 1, 0, c0) {
+    #shapeMismatch -> false,
+    #nonFinite -> false,
+    s_f64 -> match llama_forward_step(m_q8, 1, 0, c0) {
+      #shapeMismatch -> false,
+      #nonFinite -> false,
+      s_q8 -> match llama_forward_step(m_q4, 1, 0, c0) {
+        #shapeMismatch -> false,
+        #nonFinite -> false,
+        s_q4 -> {
+          d_q8 = loop i {
+            initial .mx = 0.0;
+            while i < s_f64.logits.len;
+            d = fabs(get_f64(s_f64.logits, i) - get_f64(s_q8.logits, i));
+            if d > mx {
+              mx' = d;
+            };
+          }.mx;
+          d_q4 = loop i {
+            initial .mx = 0.0;
+            while i < s_f64.logits.len;
+            d = fabs(get_f64(s_f64.logits, i) - get_f64(s_q4.logits, i));
+            if d > mx {
+              mx' = d;
+            };
+          }.mx;
+          d_q8 < TEST_TOL[#q8Tol] && d_q4 < TEST_TOL[#q4Tol] && d_q8 < d_q4
+        },
+      },
+    },
+  };
+  q4k_ok = {
+    w256 = make_weights(TEST_SPEC[#q4kRows], TEST_SPEC[#q4kCols], 31);
+    x256 = make_weights(1, TEST_SPEC[#q4kCols], 41);
+    match quant_matrix_from_dense(TEST_SPEC[#q4kRows], TEST_SPEC[#q4kCols], w256, #f64) {
+      #shapeMismatch -> false,
+      #nonFinite -> false,
+      mf -> match quant_matrix_from_dense(TEST_SPEC[#q4kRows], TEST_SPEC[#q4kCols], w256, #q4_k) {
+        #shapeMismatch -> false,
+        #nonFinite -> false,
+        mk -> match quant_matvec(mf, x256) {
+          #shapeMismatch -> false,
+          #nonFinite -> false,
+          yf -> match quant_matvec(mk, x256) {
+            #shapeMismatch -> false,
+            #nonFinite -> false,
+            yk -> fabs(get_f64(yf, 0) - get_f64(yk, 0)) < TEST_TOL[#q4Tol],
+          },
+        },
+      },
+    }
+  };
+  gen_ok = match llama_generate(m_q8, 0, 6, 0.0, 4, 0.9, TEST_SPEC[#seedA]) {
+    #shapeMismatch -> false,
+    #nonFinite -> false,
+    g1 -> match llama_generate(m_q8, 0, 6, 0.0, 4, 0.9, TEST_SPEC[#seedA]) {
+      #shapeMismatch -> false,
+      #nonFinite -> false,
+      g2 -> g1.len == 6 && bytes_eq(g1, g2),
+    },
+  };
+  out_ok && q4k_ok && gen_ok
+}
+
+/// Verifies BPE encode/decode lossless round-trip and deterministic keyed PRNG top-k/top-p sampling.
+test_bpe_and_sampling_determinism() -> bool {
+  base_toks = loop b {
+    initial .out: [[int]] = [];
+    while b < 256;
+    out' = out.push([b]);
+  }.out;
+  toks = base_toks.push([97, 98]).push([97, 98, 99]);
+  vocab = BpeVocab(
+    tokens: toks,
+    merges: [BpeMerge(left: 97, right: 98, merged: 256), BpeMerge(left: 256, right: 99, merged: 257)],
+  );
+  src = [97, 98, 99, 100, 97, 98];
+  enc = bpe_encode(vocab, src);
+  dec = bpe_decode(vocab, enc);
+  bpe_ok = enc.len == 3 && get_int(enc, 0) == 257 && get_int(enc, 2) == 256 && bytes_eq(src, dec);
+  logits = [0.2, 1.8, 0.9, -0.5, 1.2];
+  s1 = sample_top_k_top_p(logits, 0.8, 3, 0.9, TEST_SPEC[#seedA]);
+  s2 = sample_top_k_top_p(logits, 0.8, 3, 0.9, TEST_SPEC[#seedA]);
+  greedy_ok = sample_greedy(logits) == 1;
+  samp_ok = s1.token_id == s2.token_id && s1.next_seed == s2.next_seed && s1.token_id >= 0 && s1.token_id < 5;
+  bpe_ok && greedy_ok && samp_ok
+}

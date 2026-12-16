@@ -1,0 +1,159 @@
+//! End-to-end 4-way differential parity driver for `libzed.ml_ext` (`PortCaps = []`).
+//!
+//! Exercises GGUF v3 lossless encode/decode, quantized `Q8_0` Llama RMSNorm/RoPE/GQA/SwiGLU forward + BPE,
+//! and multi-step RK4/RK45 + built-in compiler AD (`grad`/Revolve/`jvp`/`hvp`) across `--interp`,
+//! `--opt off`, `--opt release`, and stripped AOT ELF (`< 1 MB`, `0` compiler symbols).
+
+import src.ml_ext.gguf.{GGUF_SPEC, GgufFile, GgufTensorInfo, gguf_decode, gguf_encode};
+
+import src.ml_ext.gguf_kv.{gguf_kv_float, gguf_kv_int, gguf_kv_str};
+
+import src.ml_ext.llama.{
+  apply_rope,
+  gqa_attention_step,
+  kv_cache_new,
+  kv_cache_push,
+  quant_matrix_from_dense,
+  quant_matvec,
+  rms_norm,
+};
+
+import src.ml_ext.llama_tok.{BpeMerge, BpeVocab, bpe_decode, bpe_encode, sample_top_k_top_p};
+
+import src.ml_ext.ode_scan.{
+  AD_ODE_SPEC,
+  harmonic_grad_revolve,
+  harmonic_hvp_revolve,
+  harmonic_jvp_params,
+  ode_integrate_rk45,
+};
+
+import src.tensor.core.{get_f64, get_int};
+
+/// Parity driver geometry and deterministic seed constants.
+PARITY_SPEC = {
+  #dim -> 32,
+  #rows -> 4,
+  #heads -> 4,
+  #kvHeads -> 2,
+  #headDim -> 8,
+  #window -> 3,
+  #scaleInt -> 1000000.0,
+  #seed -> 314159,
+  #ropeTheta -> 10000.0,
+  #rmsEps -> 1.0e-5,
+};
+
+/// Quantizes a float into a deterministic signed micro-unit integer for exact 4-way parity comparison.
+local micro(x: f64) -> int {
+  v = x * PARITY_SPEC[#scaleInt];
+  if v >= 0.0 then loop {
+    initial .k = 0;
+    while f64(k + 1) <= v + 0.5 && k < 100000000;
+    k' = k + 1;
+  }.k else -loop {
+    initial .k = 0;
+    while f64(k + 1) <= -v + 0.5 && k < 100000000;
+    k' = k + 1;
+  }.k
+}
+
+/// Runs the GGUF v3 encode/decode parity stage and returns a deterministic byte checksum.
+local run_gguf_stage() -> int {
+  kvs = [
+    gguf_kv_int([107, 49], #u32, 32),
+    gguf_kv_float([107, 50], #f64, 1.61803398875),
+    gguf_kv_str([107, 51], [122, 101, 100]),
+  ];
+  ts = [GgufTensorInfo(name: [119, 48], dims: [32], ggml_type: #q8_0, offset: 0)];
+  payload = loop i {
+    initial .out: [int] = [];
+    while i < 64;
+    out' = out.push(bitAnd(i * 7 + 3, 255));
+  }.out;
+  file = GgufFile(version: GGUF_SPEC[#version3], alignment: 32, kv: kvs, tensors: ts, tensor_data: payload);
+  match gguf_encode(file) {
+    #badMagic -> -1,
+    #unsupportedVersion -> -2,
+    #truncated -> -3,
+    #alignmentViolation -> -4,
+    #duplicateTensor -> -5,
+    raw -> match gguf_decode(raw) {
+      #badMagic -> -11,
+      #unsupportedVersion -> -12,
+      #truncated -> -13,
+      #alignmentViolation -> -14,
+      #duplicateTensor -> -15,
+      dec -> raw.len * 1000 + dec.kv.len * 100 + dec.tensors.len * 10 + get_int(dec.tensor_data, 5),
+    },
+  }
+}
+
+/// Runs the quantized `Q8_0` Llama attention + RoPE + BPE + sampling stage.
+local run_llama_stage() -> int {
+  d = PARITY_SPEC[#dim];
+  x = loop i {
+    initial .out: [f64] = [];
+    while i < d;
+    out' = out.push(0.2 * sin(f64(i * 3 + 1)));
+  }.out;
+  w1 = loop i {
+    initial .out: [f64] = [];
+    while i < d;
+    out' = out.push(1.0);
+  }.out;
+  xn = rms_norm(x, w1, PARITY_SPEC[#rmsEps]);
+  xr = apply_rope(xn, 2, PARITY_SPEC[#heads], PARITY_SPEC[#headDim], PARITY_SPEC[#ropeTheta]);
+  kv_dim = PARITY_SPEC[#kvHeads] * PARITY_SPEC[#headDim];
+  kv_vec = loop i {
+    initial .out: [f64] = [];
+    while i < kv_dim;
+    out' = out.push(get_f64(xr, i));
+  }.out;
+  c1 = kv_cache_push(
+    kv_cache_new(PARITY_SPEC[#window], PARITY_SPEC[#kvHeads], PARITY_SPEC[#headDim]),
+    kv_vec,
+    kv_vec,
+  );
+  attn = gqa_attention_step(xr, c1, PARITY_SPEC[#heads]);
+  mat_dense = loop idx {
+    initial .out: [f64] = [];
+    while idx < PARITY_SPEC[#rows] * d;
+    out' = out.push(0.25 * cos(f64(idx * 5 + 2)));
+  }.out;
+  logits = match quant_matrix_from_dense(PARITY_SPEC[#rows], d, mat_dense, #q8_0) {
+    #shapeMismatch -> [0.0],
+    #nonFinite -> [0.0],
+    qm -> { quant_matvec(qm, attn) else #shapeMismatch -> [0.0], #nonFinite -> [0.0] },
+  };
+  sr = sample_top_k_top_p(logits, 0.7, 3, 0.9, PARITY_SPEC[#seed]);
+  base_toks = loop b {
+    initial .out: [[int]] = [];
+    while b < 256;
+    out' = out.push([b]);
+  }.out;
+  vocab = BpeVocab(tokens: base_toks.push([97, 98]), merges: [BpeMerge(left: 97, right: 98, merged: 256)]);
+  enc = bpe_encode(vocab, [97, 98, 99]);
+  dec = bpe_decode(vocab, enc);
+  micro(get_f64(logits, 0)) + sr.token_id * 100 + enc.len * 10 + dec.len
+}
+
+/// Undamped harmonic oscillator RHS for parity RK45 stage.
+local parity_osc_rhs(x: f64, v: f64) -> (f64, f64) = (v, -x);
+
+/// Runs the ODE RK45 + Revolve-checkpointed built-in compiler AD stage.
+local run_ode_ad_stage() -> int {
+  rk45 = ode_integrate_rk45(1.0, 0.0, 0.5, 0.1, 1.0e-8, 100, parity_osc_rhs);
+  (_, _, gk, gc, _, _) = harmonic_grad_revolve(1.2, -0.3, 2.0, 0.25, 0.05);
+  (_, dj) = harmonic_jvp_params(1.2, -0.3, 2.0, 0.25, 0.05, AD_ODE_SPEC[#revolveSteps], 0.5, 0.25);
+  (_, _, hk, _, _, _) = harmonic_hvp_revolve(1.2, -0.3, 2.0, 0.25, 0.05, 1.0, 0.0);
+  micro(rk45.x) + micro(gk) + micro(gc) + micro(dj) + micro(hk)
+}
+
+/// Entrypoint returning deterministic combined checksum across GGUF, quantized Llama, and ODE/AD stages.
+main() -> int {
+  g = run_gguf_stage();
+  l = run_llama_stage();
+  o = run_ode_ad_stage();
+  g + l + o
+}

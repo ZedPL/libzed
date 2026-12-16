@@ -1,0 +1,250 @@
+//! Comprehensive tests for `libzed.ml_ext.ode_scan`: `vmap`/`scan`, Euler/Midpoint/RK4/RK45 analytical
+//! accuracy, 1D heat & advection PDE stencils, physical-unit-safe wrappers, and built-in compiler AD (`grad`,
+//! `jvp`, `vjp`, `hvp`, Revolve checkpointing) vs test-only central finite-difference oracle
+//! (`PortCaps = []`).
+
+import src.ml_ext.ode_scan.{
+  AD_ODE_SPEC,
+  harmonic_grad_linear,
+  harmonic_grad_revolve,
+  harmonic_hvp_revolve,
+  harmonic_jvp_params,
+  harmonic_rk4_loss,
+  harmonic_vjp,
+  lotka_grad_revolve,
+  lotka_volterra_rk4_loss,
+  ode_integrate_rk45,
+  ode_step_euler,
+  ode_step_midpoint,
+  ode_step_rk4,
+  pde_advection_step,
+  pde_heat_integrate,
+  pde_heat_step,
+  scan_f64,
+  scan_pair_f64,
+  units_advection_cfl,
+  units_euler_kinematics,
+  units_rk4_ballistic,
+  vmap_f64,
+};
+
+import src.tensor.core.{get_f64};
+
+/// Analytical accuracy and test-only central finite-difference oracle tolerances.
+ODE_TEST_TOL = {
+  #analytical -> 1.0e-6,
+  #adOracle -> 1.0e-6,
+  #revolveParity -> 1.0e-12,
+  #unitsExact -> 1.0e-10,
+  #fdEps -> 1.0e-6,
+  #rk45Tol -> 1.0e-9,
+};
+
+/// Elementwise squaring helper for `vmap_f64` test.
+local sq_f64(x: f64) -> f64 = x * x;
+
+/// Running-sum step helper for `scan_f64` test.
+local cumsum_step(acc: f64, x: f64) -> (f64, f64) = (acc + x, acc + x);
+
+/// Undamped unit-frequency harmonic oscillator RHS `(x' = v, v' = -x)`.
+local unit_osc_rhs(x: f64, v: f64) -> (f64, f64) = (v, -x);
+
+/// Exponential decay RHS `(x' = -0.5 * x, v' = 0.0)`.
+local exp_decay_rhs(x: f64, _v: f64) -> (f64, f64) = (-0.5 * x, 0.0);
+
+/// Single Euler step for the unit harmonic oscillator.
+local unit_osc_euler(x: f64, v: f64, h: f64) -> (f64, f64) = ode_step_euler(x, v, h, unit_osc_rhs);
+
+/// Single Midpoint step for the unit harmonic oscillator.
+local unit_osc_midpoint(x: f64, v: f64, h: f64) -> (f64, f64) = ode_step_midpoint(x, v, h, unit_osc_rhs);
+
+/// Single RK4 step for the unit harmonic oscillator.
+local unit_osc_rk4(x: f64, v: f64, h: f64) -> (f64, f64) = ode_step_rk4(x, v, h, unit_osc_rhs);
+
+/// Verifies `vmap_f64`, `scan_f64`, and `scan_pair_f64` combinators.
+test_vmap_and_scan_combinators() -> bool {
+  xs = [1.0, 2.0, 3.0, 4.0];
+  sq = vmap_f64(xs, sq_f64);
+  sc = scan_f64(0.0, xs, cumsum_step);
+  sp = scan_pair_f64(1.0, 0.0, 10, 0.05, unit_osc_rk4);
+  fabs(get_f64(sq, 3) - 16.0) < ODE_TEST_TOL[#unitsExact]
+    && fabs(sc.carry - 10.0) < ODE_TEST_TOL[#unitsExact]
+    && sc.outputs.len == 4
+    && sp.trajectory.len == 10
+    && fabs(sp.x - cos(0.5)) < ODE_TEST_TOL[#analytical]
+}
+
+/// Verifies RK4 and adaptive RK45 hit `< 1e-6` vs closed-form harmonic oscillator & exponential decay.
+test_ode_analytical_accuracy() -> bool {
+  steps = 40;
+  dt = 0.025;
+  t_end = 1.0;
+  eul = scan_pair_f64(1.0, 0.0, steps, dt, unit_osc_euler);
+  mid = scan_pair_f64(1.0, 0.0, steps, dt, unit_osc_midpoint);
+  rk4 = scan_pair_f64(1.0, 0.0, steps, dt, unit_osc_rk4);
+  rk45_osc = ode_integrate_rk45(1.0, 0.0, t_end, 0.1, ODE_TEST_TOL[#rk45Tol], 200, unit_osc_rhs);
+  rk45_exp = ode_integrate_rk45(1.0, 0.0, 2.0, 0.1, ODE_TEST_TOL[#rk45Tol], 200, exp_decay_rhs);
+  err_eul = fabs(eul.x - cos(t_end));
+  err_mid = fabs(mid.x - cos(t_end));
+  err_rk4 = fabs(rk4.x - cos(t_end));
+  err_rk45_osc = fabs(rk45_osc.x - cos(t_end));
+  err_rk45_exp = fabs(rk45_exp.x - exp(-1.0));
+  err_rk4 < ODE_TEST_TOL[#analytical]
+    && err_rk4 < err_mid
+    && err_mid < err_eul
+    && rk45_osc.converged
+    && err_rk45_osc < ODE_TEST_TOL[#analytical]
+    && rk45_exp.converged
+    && err_rk45_exp < ODE_TEST_TOL[#analytical]
+}
+
+/// Verifies 1D heat smoothing, 1D advection mass conservation, and fail-closed `#cflViolation` controls.
+test_pde_heat_advection_and_cfl() -> bool {
+  u0 = [0.0, 0.0, 1.0, 0.0, 0.0];
+  heat_ok = match pde_heat_integrate(u0, 0.2, 0.5, 0.25, 5) {
+    #cflViolation -> false,
+    #shapeMismatch -> false,
+    u -> fabs(get_f64(u, 0)) < ODE_TEST_TOL[#unitsExact]
+      && fabs(get_f64(u, 4)) < ODE_TEST_TOL[#unitsExact]
+      && get_f64(u, 2) < 1.0
+      && get_f64(u, 1) > 0.0,
+  };
+  heat_cfl_fail = match pde_heat_step(u0, 1.0, 0.5, 0.25) { #cflViolation -> true, _ -> false };
+  adv_ok = match pde_advection_step([0.0, 1.0, 2.0, 1.0, 0.0], 1.0, 0.5, 0.25) {
+    #cflViolation -> false,
+    #shapeMismatch -> false,
+    u -> {
+      mass = loop i {
+        initial .s = 0.0;
+        while i < u.len;
+        s' = s + get_f64(u, i);
+      }.s;
+      fabs(mass - 4.0) < ODE_TEST_TOL[#unitsExact]
+    },
+  };
+  adv_cfl_fail = match pde_advection_step([0.0, 1.0, 0.0], 2.0, 0.5, 0.5) {
+    #cflViolation -> true,
+    _ -> false,
+  };
+  heat_ok && heat_cfl_fail && adv_ok && adv_cfl_fail
+}
+
+/// Verifies compile-time physical-unit-safe kinematics, ballistic RK4, and Courant number wrappers.
+test_physical_units_wrappers() -> bool {
+  (xe, ve) = units_euler_kinematics(
+    2.0 with units("m"),
+    3.0 with units("m/s"),
+    4.0 with units("m/s^2"),
+    0.5 with units("s"),
+  );
+  (xb, vb) = units_rk4_ballistic(
+    0.0 with units("m"),
+    10.0 with units("m/s"),
+    -9.8 with units("m/s^2"),
+    0.1 with units("s"),
+    10,
+  );
+  cfl = units_advection_cfl(2.5 with units("m/s"), 0.5 with units("m"), 0.1 with units("s"));
+  xe_ok = fabs((xe - (3.5 with units("m"))) / (1.0 with units("m"))) < ODE_TEST_TOL[#unitsExact];
+  ve_ok = fabs((ve - (5.0 with units("m/s"))) / (1.0 with units("m/s"))) < ODE_TEST_TOL[#unitsExact];
+  xb_ok = fabs((xb - (5.1 with units("m"))) / (1.0 with units("m"))) < ODE_TEST_TOL[#unitsExact];
+  vb_ok = fabs((vb - (0.2 with units("m/s"))) / (1.0 with units("m/s"))) < ODE_TEST_TOL[#unitsExact];
+  xe_ok && ve_ok && xb_ok && vb_ok && fabs(cfl - 0.5) < ODE_TEST_TOL[#unitsExact]
+}
+
+/// Verifies built-in compiler AD (`grad`, Revolve `grad`, `jvp`, `vjp`, Revolve `hvp`) on multi-step harmonic
+/// oscillator RK4 trajectories against a test-only central finite-difference oracle (`< 1e-6`).
+test_harmonic_compiler_ad_vs_fd_oracle() -> bool {
+  x0 = 1.2;
+  v0 = -0.35;
+  k = 2.4;
+  c = 0.3;
+  dt = 0.05;
+  e = ODE_TEST_TOL[#fdEps];
+  inv2e = 1.0 / (2.0 * e);
+  steps = AD_ODE_SPEC[#revolveSteps];
+  (gx, gv, gk, gc, gdt, _) = harmonic_grad_linear(x0, v0, k, c, dt, steps);
+  (rx, rv, rk, rc, rdt, _) = harmonic_grad_revolve(x0, v0, k, c, dt);
+  fd_x = (harmonic_rk4_loss(x0 + e, v0, k, c, dt, steps) - harmonic_rk4_loss(x0 - e, v0, k, c, dt, steps))
+    * inv2e;
+  fd_v = (harmonic_rk4_loss(x0, v0 + e, k, c, dt, steps) - harmonic_rk4_loss(x0, v0 - e, k, c, dt, steps))
+    * inv2e;
+  fd_k = (harmonic_rk4_loss(x0, v0, k + e, c, dt, steps) - harmonic_rk4_loss(x0, v0, k - e, c, dt, steps))
+    * inv2e;
+  fd_c = (harmonic_rk4_loss(x0, v0, k, c + e, dt, steps) - harmonic_rk4_loss(x0, v0, k, c - e, dt, steps))
+    * inv2e;
+  fd_dt = (harmonic_rk4_loss(x0, v0, k, c, dt + e, steps) - harmonic_rk4_loss(x0, v0, k, c, dt - e, steps))
+    * inv2e;
+  grad_ok = fabs(gx - fd_x) < ODE_TEST_TOL[#adOracle]
+    && fabs(gv - fd_v) < ODE_TEST_TOL[#adOracle]
+    && fabs(gk - fd_k) < ODE_TEST_TOL[#adOracle]
+    && fabs(gc - fd_c) < ODE_TEST_TOL[#adOracle]
+    && fabs(gdt - fd_dt) < ODE_TEST_TOL[#adOracle];
+  rev_ok = fabs(gx - rx) < ODE_TEST_TOL[#revolveParity]
+    && fabs(gv - rv) < ODE_TEST_TOL[#revolveParity]
+    && fabs(gk - rk) < ODE_TEST_TOL[#revolveParity]
+    && fabs(gc - rc) < ODE_TEST_TOL[#revolveParity]
+    && fabs(gdt - rdt) < ODE_TEST_TOL[#revolveParity];
+  (primal_j, d_dir) = harmonic_jvp_params(x0, v0, k, c, dt, steps, 0.7, -0.4);
+  jvp_ok = fabs(primal_j - harmonic_rk4_loss(x0, v0, k, c, dt, steps)) < ODE_TEST_TOL[#revolveParity]
+    && fabs(d_dir - (0.7 * gk - 0.4 * gc)) < ODE_TEST_TOL[#revolveParity];
+  (primal_v, pb) = harmonic_vjp(x0, v0, k, c, dt, steps, 2.5);
+  (vx, _, vk, _, _, _) = pb;
+  vjp_ok = fabs(primal_v - primal_j) < ODE_TEST_TOL[#revolveParity]
+    && fabs(vx - 2.5 * gx) < ODE_TEST_TOL[#revolveParity]
+    && fabs(vk - 2.5 * gk) < ODE_TEST_TOL[#revolveParity];
+  (_, _, hk, hc, _, _) = harmonic_hvp_revolve(x0, v0, k, c, dt, 1.0, 0.0);
+  (_, _, gk_p, gc_p, _, _) = harmonic_grad_linear(x0, v0, k + e, c, dt, steps);
+  (_, _, gk_m, gc_m, _, _) = harmonic_grad_linear(x0, v0, k - e, c, dt, steps);
+  hvp_ok = fabs(hk - (gk_p - gk_m) * inv2e) < ODE_TEST_TOL[#adOracle]
+    && fabs(hc - (gc_p - gc_m) * inv2e) < ODE_TEST_TOL[#adOracle];
+  grad_ok && rev_ok && jvp_ok && vjp_ok && hvp_ok
+}
+
+/// Verifies Revolve-checkpointed built-in compiler AD on multi-step Lotka-Volterra RK4 trajectories against a
+/// test-only central finite-difference oracle (`< 1e-6`).
+test_lotka_volterra_revolve_ad_vs_fd_oracle() -> bool {
+  prey0 = 1.5;
+  pred0 = 0.8;
+  alpha = 1.1;
+  beta = 0.4;
+  gamma = 0.4;
+  delta = 0.2;
+  dt = 0.05;
+  e = ODE_TEST_TOL[#fdEps];
+  inv2e = 1.0 / (2.0 * e);
+  steps = AD_ODE_SPEC[#revolveSteps];
+  (g_prey, g_pred, g_a, g_b, g_g, g_d, _, _) = lotka_grad_revolve(
+    prey0,
+    pred0,
+    alpha,
+    beta,
+    gamma,
+    delta,
+    dt,
+  );
+  fd_prey = (lotka_volterra_rk4_loss(prey0 + e, pred0, alpha, beta, gamma, delta, dt, steps)
+    - lotka_volterra_rk4_loss(prey0 - e, pred0, alpha, beta, gamma, delta, dt, steps))
+    * inv2e;
+  fd_pred = (lotka_volterra_rk4_loss(prey0, pred0 + e, alpha, beta, gamma, delta, dt, steps)
+    - lotka_volterra_rk4_loss(prey0, pred0 - e, alpha, beta, gamma, delta, dt, steps))
+    * inv2e;
+  fd_a = (lotka_volterra_rk4_loss(prey0, pred0, alpha + e, beta, gamma, delta, dt, steps)
+    - lotka_volterra_rk4_loss(prey0, pred0, alpha - e, beta, gamma, delta, dt, steps))
+    * inv2e;
+  fd_b = (lotka_volterra_rk4_loss(prey0, pred0, alpha, beta + e, gamma, delta, dt, steps)
+    - lotka_volterra_rk4_loss(prey0, pred0, alpha, beta - e, gamma, delta, dt, steps))
+    * inv2e;
+  fd_g = (lotka_volterra_rk4_loss(prey0, pred0, alpha, beta, gamma + e, delta, dt, steps)
+    - lotka_volterra_rk4_loss(prey0, pred0, alpha, beta, gamma - e, delta, dt, steps))
+    * inv2e;
+  fd_d = (lotka_volterra_rk4_loss(prey0, pred0, alpha, beta, gamma, delta + e, dt, steps)
+    - lotka_volterra_rk4_loss(prey0, pred0, alpha, beta, gamma, delta - e, dt, steps))
+    * inv2e;
+  fabs(g_prey - fd_prey) < ODE_TEST_TOL[#adOracle]
+    && fabs(g_pred - fd_pred) < ODE_TEST_TOL[#adOracle]
+    && fabs(g_a - fd_a) < ODE_TEST_TOL[#adOracle]
+    && fabs(g_b - fd_b) < ODE_TEST_TOL[#adOracle]
+    && fabs(g_g - fd_g) < ODE_TEST_TOL[#adOracle]
+    && fabs(g_d - fd_d) < ODE_TEST_TOL[#adOracle]
+}

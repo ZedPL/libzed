@@ -1,0 +1,288 @@
+//! Low-level little-endian binary codec primitives for GGUF v3 (`libzed.ml_ext.gguf_bits`, `PortCaps = []`).
+//!
+//! Provides exact little-endian integer (`u8`/`i8`/`u16`/`i16`/`u32`/`i32`/`u64`/`i64`), IEEE-754
+//! `f32`/`f64`, length-prefixed byte-string, and alignment-padding codecs with fail-closed `#truncated`
+//! bounds checks and zero external capabilities.
+
+import src.tensor.core.{get_int, is_finite_f64};
+
+/// Little-endian byte-width, shift, and two's-complement mask constants.
+BITS = {
+  #byteMask -> 255,
+  #byteBits -> 8,
+  #i8Sign -> 128,
+  #i8Mod -> 256,
+  #i16Sign -> 32768,
+  #i16Mod -> 65536,
+  #i32Sign -> 2147483648,
+  #i32Mod -> 4294967296,
+  #u16Bytes -> 2,
+  #u32Bytes -> 4,
+  #u64Bytes -> 8,
+};
+
+/// IEEE-754 binary32 (`f32`) bit-layout constants.
+F32_FMT = {
+  #signShift -> 31,
+  #expShift -> 23,
+  #expMask -> 255,
+  #mantMask -> 8388607,
+  #mantUnit -> 8388608,
+  #bias -> 127,
+  #maxExp -> 255,
+  #minSubExp -> -126,
+  #nanBits -> 2143289344,
+  #infBits -> 2139095040,
+};
+
+/// IEEE-754 binary64 (`f64`) bit-layout constants.
+F64_FMT = {
+  #signShift -> 63,
+  #expShift -> 52,
+  #expMask -> 2047,
+  #mantMask -> 4503599627370495,
+  #mantUnit -> 4503599627370496,
+  #bias -> 1023,
+  #maxExp -> 2047,
+  #minSubExp -> -1022,
+  #nanBits -> 9221120237041090560,
+  #infBits -> 9218868437227405312,
+};
+
+/// Result of decoding an integer or bit-pattern from a byte buffer at [next_pos].
+struct IntDecode { val: int, next_pos: int }
+
+/// Result of decoding an `f64` value from a byte buffer at [next_pos].
+struct F64Decode { val: f64, next_pos: int }
+
+/// Result of decoding a byte slice (e.g. UTF-8 string bytes) from a byte buffer at [next_pos].
+struct BytesDecode { bytes: [int], next_pos: int }
+
+/// Appends [nbytes] little-endian bytes of [val] onto [buf].
+push_le_bytes(buf: [int], val: int, nbytes: int) -> [int] {
+  mask = BITS[#byteMask];
+  sh = BITS[#byteBits];
+  loop i {
+    initial .out = buf;
+    while i < nbytes;
+    out' = out.push(bitAnd(shr(val, i * sh), mask));
+  }.out
+}
+
+/// Decodes [nbytes] little-endian bytes starting at [pos] into an unsigned/raw 64-bit integer.
+read_le_raw(buf: [int], pos: int, nbytes: int) -> IntDecode | #truncated {
+  if pos < 0 || nbytes < 0 || pos + nbytes > buf.len { #truncated } else {
+    mask = BITS[#byteMask];
+    sh = BITS[#byteBits];
+    val = loop i {
+      initial .acc = 0;
+      while i < nbytes;
+      b = bitAnd(get_int(buf, pos + i), mask);
+      acc' = bitOr(acc, shl(b, i * sh));
+    }.acc;
+    IntDecode(val:, next_pos: pos + nbytes)
+  }
+}
+
+/// Converts a raw unsigned [bits] value of width [nbytes] (`1`, `2`, `4`, or `8`) into signed two's
+/// complement.
+raw_to_signed(bits: int, nbytes: int) -> int {
+  if nbytes == 1 { if bits >= BITS[#i8Sign] then bits - BITS[#i8Mod] else bits } else if nbytes
+    == BITS[#u16Bytes] { if bits >= BITS[#i16Sign] then bits - BITS[#i16Mod] else bits } else if nbytes
+    == BITS[#u32Bytes] { if bits >= BITS[#i32Sign] then bits - BITS[#i32Mod] else bits } else { bits }
+}
+
+/// Appends a GGUF length-prefixed byte string (`u64` byte length followed by raw bytes) onto [buf].
+push_gguf_str(buf: [int], s: [int]) -> [int] {
+  with_len = push_le_bytes(buf, s.len, BITS[#u64Bytes]);
+  mask = BITS[#byteMask];
+  loop i {
+    initial .out = with_len;
+    while i < s.len;
+    out' = out.push(bitAnd(get_int(s, i), mask));
+  }.out
+}
+
+/// Decodes a GGUF length-prefixed byte string starting at [pos].
+read_gguf_str(buf: [int], pos: int) -> BytesDecode | #truncated {
+  match read_le_raw(buf, pos, BITS[#u64Bytes]) {
+    #truncated -> #truncated,
+    ld -> {
+      slen = ld.val;
+      start = ld.next_pos;
+      if slen < 0 || start + slen > buf.len { #truncated } else {
+        mask = BITS[#byteMask];
+        bs = loop i {
+          initial .out: [int] = [];
+          while i < slen;
+          out' = out.push(bitAnd(get_int(buf, start + i), mask));
+        }.out;
+        BytesDecode(bytes: bs, next_pos: start + slen)
+      }
+    },
+  }
+}
+
+/// Computes exact power of two `2^e` via iterative squaring.
+local pow2_f64(e: int) -> f64 {
+  if e == 0 { 1.0 } else {
+    neg = e < 0;
+    steps = if neg then -e else e;
+    val = loop {
+      initial .rem = steps;
+      initial .base = 2.0;
+      initial .acc = 1.0;
+      while rem > 0;
+      if bitAnd(rem, 1) == 1 {
+        acc' = acc * base;
+      };
+      base' = base * base;
+      rem' = shr(rem, 1);
+    }.acc;
+    if neg then 1.0 / val else val
+  }
+}
+
+/// Normalizes positive finite `ax` into `(exp, sig)` with `1.0 <= sig < 2.0` and `ax == sig * 2^exp`.
+local frexp_pos(ax: f64) -> (int, f64) {
+  up = loop {
+    initial .e = 0;
+    initial .s = ax;
+    while s >= 2.0;
+    s' = s * 0.5;
+    e' = e + 1;
+  };
+  down = loop {
+    initial .e = up.e;
+    initial .s = up.s;
+    while s < 1.0;
+    s' = s * 2.0;
+    e' = e - 1;
+  };
+  (down.e, down.s)
+}
+
+/// Rounds non-negative finite `x` to nearest integer in `[0..=hi]` (ties to even).
+local round_even_u(x: f64, hi: int) -> int {
+  if x <= 0.0 { 0 } else if x >= f64(hi) { hi } else {
+    fl = loop {
+      initial .lo = 0;
+      initial .up = hi;
+      while lo < up;
+      mid = (lo + up + 1) div 2;
+      if f64(mid) <= x {
+        lo' = mid;
+      } else {
+        up' = mid - 1;
+      };
+    }.lo;
+    frac = x - f64(fl);
+    if frac > 0.5 { fl + 1 } else if frac < 0.5 { fl } else if bitAnd(fl, 1) == 1 { fl + 1 } else { fl }
+  }
+}
+
+/// Encodes an `f64` into IEEE-754 binary32 (`f32`) raw 32-bit pattern.
+f32_to_bits(x: f64) -> int {
+  s_sh = F32_FMT[#signShift];
+  e_sh = F32_FMT[#expShift];
+  bias = F32_FMT[#bias];
+  m_unit = F32_FMT[#mantUnit];
+  if x != x { F32_FMT[#nanBits] } else if x == 0.0 { if 1.0 / x < 0.0 then shl(1, s_sh) else 0 } else {
+    sign = if x < 0.0 then shl(1, s_sh) else 0;
+    ax = fabs(x);
+    if !is_finite_f64(ax) { bitOr(sign, F32_FMT[#infBits]) } else {
+      (exp, sig) = frexp_pos(ax);
+      biased = exp + bias;
+      if biased >= F32_FMT[#maxExp] { bitOr(sign, F32_FMT[#infBits]) } else if biased <= 0 {
+        sub = round_even_u(ax * pow2_f64(bias - 1 + e_sh), m_unit);
+        if sub >= m_unit { bitOr(sign, shl(1, e_sh)) } else { bitOr(sign, sub) }
+      } else {
+        mant = round_even_u((sig - 1.0) * f64(m_unit), m_unit);
+        if mant >= m_unit {
+          nb = biased + 1;
+          if nb >= F32_FMT[#maxExp] then bitOr(sign, F32_FMT[#infBits]) else bitOr(sign, shl(nb, e_sh))
+        } else { bitOr(sign, bitOr(shl(biased, e_sh), mant)) }
+      }
+    }
+  }
+}
+
+/// Decodes an IEEE-754 binary32 (`f32`) 32-bit pattern into an `f64`.
+bits_to_f32(bits: int) -> f64 {
+  sign = if bitAnd(shr(bits, F32_FMT[#signShift]), 1) == 1 then -1.0 else 1.0;
+  exp = bitAnd(shr(bits, F32_FMT[#expShift]), F32_FMT[#expMask]);
+  mant = bitAnd(bits, F32_FMT[#mantMask]);
+  m_unit = f64(F32_FMT[#mantUnit]);
+  if exp == F32_FMT[#maxExp] { if mant == 0 then sign * (1.0 / 0.0) else 0.0 / 0.0 } else if exp == 0 {
+    if mant == 0 then sign * 0.0 else sign * (f64(mant) / m_unit) * pow2_f64(F32_FMT[#minSubExp])
+  } else { sign * (1.0 + f64(mant) / m_unit) * pow2_f64(exp - F32_FMT[#bias]) }
+}
+
+/// Encodes an `f64` into its exact IEEE-754 binary64 (`f64`) 64-bit pattern.
+f64_to_bits(x: f64) -> int {
+  s_sh = F64_FMT[#signShift];
+  e_sh = F64_FMT[#expShift];
+  bias = F64_FMT[#bias];
+  m_unit = F64_FMT[#mantUnit];
+  if x != x { F64_FMT[#nanBits] } else if x == 0.0 { if 1.0 / x < 0.0 then shl(1, s_sh) else 0 } else {
+    sign = if x < 0.0 then shl(1, s_sh) else 0;
+    ax = fabs(x);
+    if !is_finite_f64(ax) { bitOr(sign, F64_FMT[#infBits]) } else {
+      (exp, sig) = frexp_pos(ax);
+      biased = exp + bias;
+      if biased >= F64_FMT[#maxExp] { bitOr(sign, F64_FMT[#infBits]) } else if biased <= 0 {
+        sub = round_even_u(ax * pow2_f64(bias - 1) * f64(m_unit), m_unit);
+        if sub >= m_unit { bitOr(sign, shl(1, e_sh)) } else { bitOr(sign, sub) }
+      } else {
+        mant = round_even_u((sig - 1.0) * f64(m_unit), m_unit);
+        if mant >= m_unit {
+          nb = biased + 1;
+          if nb >= F64_FMT[#maxExp] then bitOr(sign, F64_FMT[#infBits]) else bitOr(sign, shl(nb, e_sh))
+        } else { bitOr(sign, bitOr(shl(biased, e_sh), mant)) }
+      }
+    }
+  }
+}
+
+/// Decodes an IEEE-754 binary64 (`f64`) 64-bit pattern into an `f64`.
+bits_to_f64(bits: int) -> f64 {
+  sign = if bitAnd(shr(bits, F64_FMT[#signShift]), 1) == 1 then -1.0 else 1.0;
+  exp = bitAnd(shr(bits, F64_FMT[#expShift]), F64_FMT[#expMask]);
+  mant = bitAnd(bits, F64_FMT[#mantMask]);
+  m_unit = f64(F64_FMT[#mantUnit]);
+  if exp == F64_FMT[#maxExp] { if mant == 0 then sign * (1.0 / 0.0) else 0.0 / 0.0 } else if exp == 0 {
+    if mant == 0 then sign * 0.0 else sign * (f64(mant) / m_unit) * pow2_f64(F64_FMT[#minSubExp])
+  } else { sign * (1.0 + f64(mant) / m_unit) * pow2_f64(exp - F64_FMT[#bias]) }
+}
+
+/// Computes the next offset aligned to positive power-of-two [alignment].
+align_up(offset: int, alignment: int) -> int {
+  if alignment <= 1 { offset } else {
+    rem = offset mod alignment;
+    if rem == 0 then offset else offset + (alignment - rem)
+  }
+}
+
+/// Appends zero padding bytes to [buf] until `buf.len` is a multiple of [alignment].
+append_align_pad(buf: [int], alignment: int) -> [int] {
+  target = align_up(buf.len, alignment);
+  pad = target - buf.len;
+  loop i {
+    initial .out = buf;
+    while i < pad;
+    out' = out.push(0);
+  }.out
+}
+
+/// Returns `true` iff two byte arrays [a] and [b] are identical in length and content.
+bytes_eq(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < a.len && ok;
+      if get_int(a, i) != get_int(b, i) {
+        ok' = false;
+      };
+    }.ok
+  }
+}

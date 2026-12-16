@@ -1,0 +1,248 @@
+//! BPE tokenizer, deterministic keyed PRNG sampling, and numerically stable softmax primitives for
+//! `libzed.ml_ext.llama` (`PortCaps = []`).
+//!
+//! Provides byte-level BPE encode/decode, overflow-safe keyed PRNG (`seeded_next` / splitmix-xor mixing),
+//! greedy + top-k/top-p sampling, online max-shifted softmax, and zero-alloc `O(1)` RoPE/RMSNorm scalar ops.
+
+import src.tensor.core.{get_f64, get_int, set_f64, set_int};
+
+/// Deterministic keyed PRNG constants (overflow-safe 31-bit Lehmer + bitwise xorshift mixing).
+PRNG_SPEC = {
+  #mod -> 2147483647,
+  #mul -> 48271,
+  #defaultSeed -> 123456789,
+  #shiftA -> 13,
+  #shiftB -> 7,
+  #shiftC -> 17,
+  #mask31 -> 2147483647,
+  #mask18 -> 262143,
+  #mask14 -> 16383,
+};
+
+/// Floating-point constants for sampling, softmax stability, and RoPE frequencies.
+TOK_FLOAT = { #invMod -> 2147483647.0, #minTemp -> 1.0e-6, #negInfSentinel -> -1.0e300, #tinyEps -> 1.0e-12 };
+
+/// Sentinel rank indicating no merge rule matched in the current BPE pass.
+BPE_NO_MERGE = 2147483647;
+
+/// Single BPE merge rule merging adjacent token pair `([left], [right])` into [merged].
+struct BpeMerge { left: int, right: int, merged: int }
+
+/// Byte-level BPE vocabulary mapping token IDs to byte sequences plus ordered merge rules.
+///
+/// ## Fields
+/// - [tokens]: Table where `tokens[id]` holds the raw byte sequence for token `id`.
+/// - [merges]: Ordered list of merge rules (lower index = higher merge priority).
+struct BpeVocab { tokens: [[int]], merges: [BpeMerge] }
+
+/// Output of one deterministic keyed PRNG draw (`u` in `(0.0, 1.0)` and updated [next_seed]).
+struct PrngDraw { u: f64, next_seed: int }
+
+/// Output of sampling a token ID with updated keyed PRNG [next_seed].
+struct SampleResult { token_id: int, next_seed: int }
+
+/// Advances the deterministic keyed PRNG state and returns a uniform sample in `(0.0, 1.0)`.
+prng_next(seed: int) -> PrngDraw {
+  m = PRNG_SPEC[#mod];
+  s0 = bitAnd(if seed == 0 then PRNG_SPEC[#defaultSeed] else fabs_int(seed), PRNG_SPEC[#mask31]);
+  s1 = if s0 == 0 || s0 == m then PRNG_SPEC[#defaultSeed] else s0;
+  x1 = bitXor(s1, shl(bitAnd(s1, PRNG_SPEC[#mask18]), PRNG_SPEC[#shiftA]));
+  x2 = bitXor(x1, shr(x1, PRNG_SPEC[#shiftB]));
+  x3 = bitXor(x2, shl(bitAnd(x2, PRNG_SPEC[#mask14]), PRNG_SPEC[#shiftC]));
+  mixed = bitAnd(x3, PRNG_SPEC[#mask31]);
+  nz = if mixed == 0 || mixed == m then PRNG_SPEC[#defaultSeed] else mixed;
+  next_seed = nz * PRNG_SPEC[#mul] mod m;
+  PrngDraw(u: f64(next_seed) / TOK_FLOAT[#invMod], next_seed:)
+}
+
+/// Non-negative magnitude of signed integer [x] without signed overflow on normal seeds.
+local fabs_int(x: int) -> int = if x < 0 then -x else x;
+
+/// Computes the exact RoPE rotation angle `pos * theta^(-2 * pair_idx / head_dim)` in `O(1)` with `0 B`
+/// alloc.
+rope_angle_o1(pos: int, pair_idx: int, head_dim: int, theta: f64) -> f64 {
+  hd = if head_dim <= 0 then 2 else head_dim;
+  exponent = -2.0 * f64(pair_idx) / f64(hd);
+  f64(pos) * exp(exponent * log(theta))
+}
+
+/// Applies a single scalar RMSNorm step `x * w / sqrt(mean_sq + eps)` in `O(1)` with `0 B` alloc.
+rms_norm_scalar_o1(x: f64, w: f64, mean_sq: f64, eps: f64) -> f64 = x * w / sqrt(mean_sq + eps);
+
+/// Evaluates the SiLU (Swish) activation `x / (1 + exp(-x))`.
+silu_f64(x: f64) -> f64 = x / (1.0 + exp(-x));
+
+/// Numerically stable online max-shifted softmax over [xs] (returns empty array for empty input).
+online_softmax(xs: [f64]) -> [f64] {
+  if xs.len == 0 { [] } else {
+    st = loop i {
+      initial .m = TOK_FLOAT[#negInfSentinel];
+      initial .d = 0.0;
+      while i < xs.len;
+      v = get_f64(xs, i);
+      if v > m {
+        d' = d * exp(m - v) + 1.0;
+        m' = v;
+      } else {
+        d' = d + exp(v - m);
+      };
+    };
+    denom = if st.d <= TOK_FLOAT[#tinyEps] then 1.0 else st.d;
+    loop i {
+      initial .out: [f64] = [];
+      while i < xs.len;
+      out' = out.push(exp(get_f64(xs, i) - st.m) / denom);
+    }.out
+  }
+}
+
+/// Deterministic greedy argmax decoding over [logits] (lowest index wins exact ties).
+sample_greedy(logits: [f64]) -> int {
+  if logits.len == 0 { 0 } else {
+    loop i {
+      initial .best_i = 0;
+      initial .best_v = get_f64(logits, 0);
+      while i < logits.len;
+      v = get_f64(logits, i);
+      if v > best_v {
+        best_v' = v;
+        best_i' = i;
+      };
+    }.best_i
+  }
+}
+
+/// Returns indices of [probs] sorted in descending probability order via insertion sort (`<= O(V^2)`).
+local argsort_desc(probs: [f64]) -> [int] {
+  init = loop i {
+    initial .idx: [int] = [];
+    while i < probs.len;
+    idx' = idx.push(i);
+  }.idx;
+  loop i {
+    initial .arr = init;
+    while i < arr.len;
+    key_id = get_int(arr, i);
+    key_p = get_f64(probs, key_id);
+    st = loop {
+      initial .j = i - 1;
+      initial .a = arr;
+      while j >= 0 && get_f64(probs, get_int(a, j)) < key_p;
+      a' = set_int(a, j + 1, get_int(a, j));
+      j' = j - 1;
+    };
+    arr' = set_int(st.a, st.j + 1, key_id);
+  }.arr
+}
+
+/// Deterministic temperature + top-k + top-p nucleus sampling via keyed PRNG [seed].
+sample_top_k_top_p(logits: [f64], temp: f64, top_k: int, top_p: f64, seed: int) -> SampleResult {
+  if logits.len == 0 { SampleResult(token_id: 0, next_seed: seed) } else if temp <= TOK_FLOAT[#minTemp] {
+    SampleResult(token_id: sample_greedy(logits), next_seed: seed)
+  } else {
+    scaled = loop i {
+      initial .out: [f64] = [];
+      while i < logits.len;
+      out' = out.push(get_f64(logits, i) / temp);
+    }.out;
+    probs = online_softmax(scaled);
+    order = argsort_desc(probs);
+    k_lim = if top_k <= 0 || top_k > order.len then order.len else top_k;
+    p_lim = if top_p <= 0.0 || top_p > 1.0 then 1.0 else top_p;
+    kept = loop i {
+      initial .ids: [int] = [];
+      initial .ps: [f64] = [];
+      initial .cum = 0.0;
+      initial .done = false;
+      while i < k_lim && !done;
+      tid = get_int(order, i);
+      pr = get_f64(probs, tid);
+      ids' = ids.push(tid);
+      ps' = ps.push(pr);
+      cum' = cum + pr;
+      if cum + pr >= p_lim {
+        done' = true;
+      };
+    };
+    draw = prng_next(seed);
+    target = draw.u * (if kept.cum <= TOK_FLOAT[#tinyEps] then 1.0 else kept.cum);
+    chosen = loop i {
+      initial .acc = 0.0;
+      initial .tok = get_int(kept.ids, 0);
+      initial .picked = false;
+      while i < kept.ids.len && !picked;
+      acc' = acc + get_f64(kept.ps, i);
+      if acc + get_f64(kept.ps, i) >= target || i + 1 == kept.ids.len {
+        tok' = get_int(kept.ids, i);
+        picked' = true;
+      };
+    }.tok;
+    SampleResult(token_id: chosen, next_seed: draw.next_seed)
+  }
+}
+
+/// Looks up the lowest-rank BPE merge matching `(left, right)`, returning `(rank, merged_id)`.
+local find_merge(merges: [BpeMerge], left: int, right: int) -> (int, int) {
+  st = loop i {
+    initial .rank = BPE_NO_MERGE;
+    initial .mid = -1;
+    while i < merges.len && rank == BPE_NO_MERGE;
+    m = merges[i] else #outOfBounds -> BpeMerge(left: -1, right: -1, merged: -1);
+    if m.left == left && m.right == right {
+      rank' = i;
+      mid' = m.merged;
+    };
+  };
+  (st.rank, st.mid)
+}
+
+/// Encodes raw byte sequence [input] into BPE token IDs by iteratively applying lowest-rank merges.
+bpe_encode(vocab: BpeVocab, input: [int]) -> [int] {
+  if input.len <= 1 || vocab.merges.len == 0 { input } else {
+    loop {
+      initial .cur = input;
+      initial .changed = true;
+      while changed && cur.len >= 2;
+      best = loop i {
+        initial .brank = BPE_NO_MERGE;
+        initial .bpos = -1;
+        initial .bmid = -1;
+        while i + 1 < cur.len;
+        (r, mid) = find_merge(vocab.merges, get_int(cur, i), get_int(cur, i + 1));
+        if r < brank {
+          brank' = r;
+          bpos' = i;
+          bmid' = mid;
+        };
+      };
+      if best.bpos < 0 {
+        changed' = false;
+      } else {
+        cur' = loop i {
+          initial .out: [int] = [];
+          while i < cur.len;
+          if i == best.bpos {
+            out' = out.push(best.bmid);
+          } else if i != best.bpos + 1 {
+            out' = out.push(get_int(cur, i));
+          };
+        }.out;
+      };
+    }.cur
+  }
+}
+
+/// Decodes BPE token IDs [ids] back into their exact concatenated byte sequence using [vocab].
+bpe_decode(vocab: BpeVocab, ids: [int]) -> [int] {
+  loop i {
+    initial .out: [int] = [];
+    while i < ids.len;
+    tid = get_int(ids, i);
+    tok = vocab.tokens[tid] else #outOfBounds -> [];
+    out' = loop j {
+      initial .acc = out;
+      while j < tok.len;
+      acc' = acc.push(get_int(tok, j));
+    }.acc;
+  }.out
+}
