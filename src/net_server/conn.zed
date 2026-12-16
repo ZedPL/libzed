@@ -1,0 +1,444 @@
+//! HTTP/1.1 connection state machine, keep-alive pipelining, chunked transfer-encoding framing, and strict
+//! DoS/slowloris bounds (`PortCaps = []`, zero ambient capabilities).
+
+/// Connection lifecycle states for HTTP/1.1 keep-alive & pipelining.
+type ConnState = #idle | #readingHeaders | #readingBody | #dispatching | #writingResponse | #closing;
+
+/// Typed DoS and framing failure union for HTTP/1.1 connection handling.
+type ConnError = #headerTooLarge | #tooManyHeaders | #bodyTooLarge | #requestTimeout | #malformedRequest;
+
+/// Strict DoS and slowloris resource bounds.
+CONN_LIMITS = {
+  #maxHeaderLine -> 4096,
+  #maxHeaders -> 64,
+  #maxBodyBytes -> 1048576,
+  #slowlorisMaxTicks -> 30,
+};
+
+/// Standard HTTP status codes used across the server engine.
+HTTP_STATUS = {
+  #ok -> 200,
+  #created -> 201,
+  #noContent -> 204,
+  #notModified -> 304,
+  #badRequest -> 400,
+  #notFound -> 404,
+  #methodNotAllowed -> 405,
+  #payloadTooLarge -> 413,
+  #tooManyRequests -> 429,
+  #internalError -> 500,
+  #serviceUnavailable -> 503,
+};
+
+/// Scalar constants for zero-allocation HTTP status validation.
+SCALAR_STATUS_MIN = 200;
+
+/// Maximum valid HTTP status code for scalar validation.
+SCALAR_STATUS_MAX = 503;
+
+/// One HTTP header name/value pair.
+struct HttpHeader { name: Utf8String, value: Utf8String }
+
+/// Parsed HTTP/1.1 request message.
+struct HttpRequest {
+  method: Utf8String,
+  path: Utf8String,
+  version: Utf8String,
+  headers: [HttpHeader],
+  body: Utf8String,
+  keep_alive: bool,
+}
+
+/// Outbound HTTP/1.1 response message.
+struct HttpResponse { status: int, headers: [HttpHeader], body: Utf8String, keep_alive: bool }
+
+/// Pure value-typed HTTP/1.1 connection state machine with reusable `rx_buf`.
+struct ConnFsm {
+  conn_id: int,
+  state: ConnState,
+  ticks_elapsed: int,
+  requests_served: int,
+  keep_alive: bool,
+  rx_buf: Utf8String,
+}
+
+/// Formats a non-negative integer as decimal ASCII text.
+int_to_dec(n: int) -> Utf8String {
+  if n == 0 { "0" } else {
+    neg = n < 0;
+    mag = if neg { -n } else { n };
+    digs = loop {
+      initial .v = mag;
+      initial .s = "";
+      while v > 0;
+      d = v mod 10;
+      ch = "0123456789".slice(d, d + 1);
+      s' = ch ++ s;
+      v' = v div 10;
+    }.s;
+    if neg { "-" ++ digs } else { digs }
+  }
+}
+
+/// Parses an ASCII non-negative decimal integer, returning `-1` on invalid input.
+local parse_dec_int(s: Utf8String) -> int {
+  n = s.byte_len;
+  if n == 0 { -1 } else {
+    res = loop i {
+      initial .acc = 0;
+      initial .ok = true;
+      while i < n && ok;
+      b = s.byte_at(i) else #outOfBounds -> 0;
+      if b >= 48 && b <= 57 {
+        acc' = acc * 10 + (b - 48);
+      } else {
+        ok' = false;
+      };
+    };
+    if res.ok { res.acc } else { -1 }
+  }
+}
+
+/// Parses an ASCII non-negative hexadecimal integer, returning `-1` on invalid input.
+local parse_hex_int(s: Utf8String) -> int {
+  n = s.byte_len;
+  if n == 0 { -1 } else {
+    res = loop i {
+      initial .acc = 0;
+      initial .ok = true;
+      while i < n && ok;
+      b = s.byte_at(i) else #outOfBounds -> 0;
+      d = if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else if b >= 97 && b <= 102 {
+        b - 87
+      } else { -1 };
+      if d < 0 {
+        ok' = false;
+      } else {
+        acc' = acc * 16 + d;
+      };
+    };
+    if res.ok { res.acc } else { -1 }
+  }
+}
+
+/// Finds first index of `\r\n` in [s] starting at [from], or `-1` if absent.
+local find_crlf(s: Utf8String, from: int) -> int {
+  n = s.byte_len;
+  loop {
+    initial .i = from;
+    initial .found = -1;
+    while i + 1 < n && found < 0;
+    b0 = s.byte_at(i) else #outOfBounds -> 0;
+    b1 = s.byte_at(i + 1) else #outOfBounds -> 0;
+    if b0 == 13 && b1 == 10 {
+      found' = i;
+    };
+    i' = i + 1;
+  }.found
+}
+
+/// Finds first index of ASCII byte [target] in [s] spanning `[from..end)`, or `-1`.
+local find_byte(s: Utf8String, from: int, end: int, target: int) -> int {
+  loop {
+    initial .i = from;
+    initial .found = -1;
+    while i < end && found < 0;
+    b = s.byte_at(i) else #outOfBounds -> -1;
+    if b == target {
+      found' = i;
+    };
+    i' = i + 1;
+  }.found
+}
+
+/// Trims leading and trailing ASCII spaces (`0x20`) from [s].
+local trim_spaces(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  lo = loop {
+    initial .i = 0;
+    while i < n && (s.byte_at(i) else #outOfBounds -> 0) == 32;
+    i' = i + 1;
+  }.i;
+  hi = loop {
+    initial .j = n;
+    while j > lo && (s.byte_at(j - 1) else #outOfBounds -> 0) == 32;
+    j' = j - 1;
+  }.j;
+  s.slice(lo, hi)
+}
+
+/// Creates a fresh idle HTTP/1.1 connection state machine for [conn_id].
+conn_new(conn_id: int) -> ConnFsm = ConnFsm(
+  conn_id:,
+  state: #idle,
+  ticks_elapsed: 0,
+  requests_served: 0,
+  keep_alive: true,
+  rx_buf: "",
+);
+
+/// Advances the connection's slowloris timer by 1 tick, failing closed with `#requestTimeout` if headers or
+/// body remain incomplete past [max_ticks].
+conn_tick(c: ConnFsm, max_ticks: int) -> ConnFsm | ConnError {
+  nt = c.ticks_elapsed + 1;
+  is_reading = match c.state { #readingHeaders -> true, #readingBody -> true, _ -> false };
+  if is_reading && nt > max_ticks { #requestTimeout } else {
+    ConnFsm(
+      conn_id: c.conn_id,
+      state: c.state,
+      ticks_elapsed: nt,
+      requests_served: c.requests_served,
+      keep_alive: c.keep_alive,
+      rx_buf: c.rx_buf,
+    )
+  }
+}
+
+/// Appends inbound bytes [chunk] into [c]'s receive buffer, moving `#idle -> #readingHeaders`.
+conn_feed_bytes(c: ConnFsm, chunk: Utf8String) -> ConnFsm {
+  next_st = match c.state { #idle -> #readingHeaders, st -> st };
+  ConnFsm(
+    conn_id: c.conn_id,
+    state: next_st,
+    ticks_elapsed: c.ticks_elapsed,
+    requests_served: c.requests_served,
+    keep_alive: c.keep_alive,
+    rx_buf: c.rx_buf ++ chunk,
+  )
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body starting at byte offset [start] in [raw], returning
+/// `(decoded_body, next_offset)` or a fail-closed `ConnError`.
+decode_chunked_body(raw: Utf8String, start: int, max_body: int) -> (Utf8String, int) | ConnError {
+  res = loop {
+    initial .pos = start;
+    initial .out = "";
+    initial .done = false;
+    initial .err = 0;
+    while !done && err == 0;
+    eol = find_crlf(raw, pos);
+    if eol < 0 {
+      err' = 1;
+    } else {
+      sz = parse_hex_int(trim_spaces(raw.slice(pos, eol)));
+      if sz < 0 {
+        err' = 1;
+      } else if sz == 0 {
+        end_pos = eol + 4;
+        if end_pos > raw.byte_len {
+          err' = 1;
+        } else {
+          pos' = end_pos;
+          done' = true;
+        };
+      } else if out.byte_len + sz > max_body {
+        err' = 2;
+      } else {
+        data_start = eol + 2;
+        data_end = data_start + sz;
+        if data_end + 2 > raw.byte_len {
+          err' = 1;
+        } else {
+          out' = out ++ raw.slice(data_start, data_end);
+          pos' = data_end + 2;
+        };
+      };
+    };
+  };
+  if res.err == 2 { #bodyTooLarge } else if res.err != 0 { #malformedRequest } else { (res.out, res.pos) }
+}
+
+/// Looks up a header value by exact name in [headers], returning `""` when absent.
+header_get(headers: [HttpHeader], name: Utf8String) -> Utf8String = loop i {
+  initial .found = "";
+  while i < headers.len && found == "";
+  h = headers[i] else #outOfBounds -> HttpHeader(name: "", value: "");
+  if h.name == name {
+    found' = h.value;
+  };
+}.found;
+
+/// Parses HTTP/1.1 headers starting at [pos0] in [raw], enforcing [max_line] and [max_headers].
+local parse_headers_block(raw: Utf8String, pos0: int, max_line: int, max_headers: int) -> ([HttpHeader], int)
+  | ConnError {
+  res = loop {
+    initial .pos = pos0;
+    initial .hdrs: [HttpHeader] = [];
+    initial .done = false;
+    initial .err = 0;
+    while !done && err == 0;
+    eol = find_crlf(raw, pos);
+    if eol < 0 {
+      err' = 3;
+    } else if eol == pos {
+      pos' = eol + 2;
+      done' = true;
+    } else if eol - pos > max_line {
+      err' = 1;
+    } else if hdrs.len >= max_headers {
+      err' = 2;
+    } else {
+      col = find_byte(raw, pos, eol, 58);
+      if col <= pos {
+        err' = 3;
+      } else {
+        k = trim_spaces(raw.slice(pos, col));
+        v = trim_spaces(raw.slice(col + 1, eol));
+        hdrs' = hdrs.push(HttpHeader(name: k, value: v));
+        pos' = eol + 2;
+      };
+    };
+  };
+  if res.err == 1 { #headerTooLarge } else if res.err == 2 { #tooManyHeaders } else if res.err != 0 {
+    #malformedRequest
+  } else { (res.hdrs, res.pos) }
+}
+
+/// Parses one complete HTTP/1.1 request from [raw] starting at byte 0 with strict DoS bounds, returning
+/// `(HttpRequest, consumed_bytes)` for pipelined framing.
+parse_http1_request(raw: Utf8String, max_line: int, max_headers: int, max_body: int) -> (HttpRequest, int)
+  | ConnError {
+  eol0 = find_crlf(raw, 0);
+  if eol0 < 0 { #malformedRequest } else if eol0 > max_line { #headerTooLarge } else {
+    sp1 = find_byte(raw, 0, eol0, 32);
+    sp2 = if sp1 > 0 { find_byte(raw, sp1 + 1, eol0, 32) } else { -1 };
+    if sp1 <= 0 || sp2 <= sp1 + 1 { #malformedRequest } else {
+      method = raw.slice(0, sp1);
+      path = raw.slice(sp1 + 1, sp2);
+      ver = raw.slice(sp2 + 1, eol0);
+      match parse_headers_block(raw, eol0 + 2, max_line, max_headers) {
+        #headerTooLarge -> #headerTooLarge,
+        #tooManyHeaders -> #tooManyHeaders,
+        #bodyTooLarge -> #bodyTooLarge,
+        #requestTimeout -> #requestTimeout,
+        #malformedRequest -> #malformedRequest,
+        (hdrs, body_start) -> {
+          ka = header_get(hdrs, "Connection") != "close";
+          te = header_get(hdrs, "Transfer-Encoding");
+          cl_s = header_get(hdrs, "Content-Length");
+          if te == "chunked" {
+            match decode_chunked_body(raw, body_start, max_body) {
+              #headerTooLarge -> #headerTooLarge,
+              #tooManyHeaders -> #tooManyHeaders,
+              #bodyTooLarge -> #bodyTooLarge,
+              #requestTimeout -> #requestTimeout,
+              #malformedRequest -> #malformedRequest,
+              (body, end_pos) -> (
+                HttpRequest(method:, path:, version: ver, headers: hdrs, body:, keep_alive: ka),
+                end_pos,
+              ),
+            }
+          } else if cl_s != "" {
+            cl = parse_dec_int(cl_s);
+            if cl < 0 { #malformedRequest } else if cl > max_body { #bodyTooLarge } else if body_start + cl
+              > raw.byte_len { #malformedRequest } else {
+              body = raw.slice(body_start, body_start + cl);
+              (
+                HttpRequest(method:, path:, version: ver, headers: hdrs, body:, keep_alive: ka),
+                body_start + cl,
+              )
+            }
+          } else {
+            (HttpRequest(method:, path:, version: ver, headers: hdrs, body: "", keep_alive: ka), body_start)
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Drains all complete pipelined HTTP/1.1 requests from [c.rx_buf], reusing [c]'s buffer for any unconsumed
+/// trailing bytes and returning `(updated_conn, parsed_requests)`.
+conn_parse_pipeline(c: ConnFsm) -> (ConnFsm, [HttpRequest]) | ConnError {
+  ml = CONN_LIMITS[#maxHeaderLine];
+  mh = CONN_LIMITS[#maxHeaders];
+  mb = CONN_LIMITS[#maxBodyBytes];
+  res = loop {
+    initial .rem = c.rx_buf;
+    initial .reqs: [HttpRequest] = [];
+    initial .ka = c.keep_alive;
+    initial .err = 0;
+    while rem.byte_len > 0 && err == 0 && ka;
+    match parse_http1_request(rem, ml, mh, mb) {
+      #headerTooLarge -> {
+        err' = 1;
+      },
+      #tooManyHeaders -> {
+        err' = 2;
+      },
+      #bodyTooLarge -> {
+        err' = 3;
+      },
+      #requestTimeout -> {
+        err' = 4;
+      },
+      #malformedRequest -> {
+        err' = 5;
+      },
+      (req, consumed) -> {
+        reqs' = reqs.push(req);
+        ka' = req.keep_alive;
+        rem' = rem.slice(consumed, rem.byte_len);
+      },
+    };
+  };
+  match res.err {
+    1 -> #headerTooLarge,
+    2 -> #tooManyHeaders,
+    3 -> #bodyTooLarge,
+    4 -> #requestTimeout,
+    5 -> #malformedRequest,
+    _ -> {
+      next_st = if !res.ka { #closing } else if res.reqs.len > 0 { #dispatching } else { c.state };
+      next_c = ConnFsm(
+        conn_id: c.conn_id,
+        state: next_st,
+        ticks_elapsed: 0,
+        requests_served: c.requests_served + res.reqs.len,
+        keep_alive: res.ka,
+        rx_buf: res.rem,
+      );
+      (next_c, res.reqs)
+    },
+  }
+}
+
+/// Returns the canonical HTTP/1.1 reason phrase for status [code].
+status_reason(code: int) -> Utf8String = match code {
+  200 -> "OK",
+  201 -> "Created",
+  204 -> "No Content",
+  304 -> "Not Modified",
+  400 -> "Bad Request",
+  404 -> "Not Found",
+  405 -> "Method Not Allowed",
+  413 -> "Payload Too Large",
+  429 -> "Too Many Requests",
+  503 -> "Service Unavailable",
+  _ -> "Internal Server Error",
+};
+
+/// Zero-allocation scalar HTTP status class lookup (`2`..`5`, or `0` if invalid).
+status_class_scalar(code: int) -> int {
+  if code < SCALAR_STATUS_MIN || code > SCALAR_STATUS_MAX { 0 } else { code div 100 }
+}
+
+/// Serializes an `HttpResponse` into an exact HTTP/1.1 wire frame with `Content-Length` and `Connection`
+/// headers.
+format_http1_response(resp: HttpResponse) -> Utf8String {
+  head = "HTTP/1.1 " ++ int_to_dec(resp.status) ++ " " ++ status_reason(resp.status) ++ "\r\n";
+  hdr_str = loop i {
+    initial .acc = head;
+    while i < resp.headers.len;
+    h = resp.headers[i] else #outOfBounds -> HttpHeader(name: "", value: "");
+    acc' = acc ++ h.name ++ ": " ++ h.value ++ "\r\n";
+  }.acc;
+  conn_hdr = if resp.keep_alive { "keep-alive" } else { "close" };
+  hdr_str
+    ++ "Content-Length: "
+    ++ int_to_dec(resp.body.byte_len)
+    ++ "\r\nConnection: "
+    ++ conn_hdr
+    ++ "\r\n\r\n"
+    ++ resp.body
+}

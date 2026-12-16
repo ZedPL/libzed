@@ -1,0 +1,154 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmark suite for `libzed.net_server` (`PortCaps = []`).
+//!
+//! Proves under live Linux `PERF_COUNT_HW_INSTRUCTIONS`
+//! (`ZED_BENCH_REQUIRE_PMU=1 zedc bench --dot-assign --require-pmu src/net_server/bench_pmu.zed`):
+//! 1. `bench_alloc_http1_pipeline`: `O(n)` HTTP/1.1 keep-alive pipeline parse + format (`<= 9.0x`).
+//! 2. `bench_alloc_multipart_digest`: `O(n)` streaming multipart upload + FNV-1a digest (`<= 9.0x`).
+//! 3. `bench_alloc_sharded_dispatch`: `O(n)` sharded multi-conn reactor dispatch (`<= 9.0x`).
+//! 4. `bench_o1_route_status_lookup`: `O(1)` zero-alloc scalar route + status class (`<= 1.5x`, `0 -> 0 B`).
+//! 5. `test_pmu_scaling_negative_controls`: verifies `bench_eval_scaling` fails closed on violations.
+
+import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
+
+import src.net_server.conn.{
+  HTTP_STATUS,
+  HttpHeader,
+  HttpResponse,
+  conn_feed_bytes,
+  conn_new,
+  conn_parse_pipeline,
+  format_http1_response,
+  status_class_scalar,
+};
+
+import src.net_server.router_static.{fnv1a_32, parse_multipart_upload, route_lookup_scalar};
+
+import src.net_server.http_arena_server.{arena_init_state};
+
+import src.net_server.server_driver.{ReactorConfig, ShardWorkItem, run_sharded_reactor};
+
+/// Benchmark sizing constants for `O(n)` HTTP/1.1, multipart, and sharded reactor workloads.
+PMU_CFG = { #minN -> 32, #shards -> 4, #kvRows -> 8, #highWater -> 64, #lowWater -> 16 };
+
+/// Fixed iteration count for zero-allocation `O(1)` scalar route + status class lookup.
+O1_SCALAR_ITERS = 32;
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): parses and formats `n` pipelined HTTP/1.1 keep-alive requests.
+bench_alloc_http1_pipeline(n: int) -> int {
+  cnt = max(PMU_CFG[#minN], n);
+  req_str = "GET /plaintext HTTP/1.1\r\nHost: bench\r\n\r\n";
+  empty_hdrs: [HttpHeader] = [];
+  total = loop i {
+    initial .acc = 0;
+    while i < cnt;
+    c0 = conn_feed_bytes(conn_new(i), req_str);
+    parsed = match conn_parse_pipeline(c0) {
+      #headerTooLarge -> 0,
+      #tooManyHeaders -> 0,
+      #bodyTooLarge -> 0,
+      #requestTimeout -> 0,
+      #malformedRequest -> 0,
+      (_, reqs) -> reqs.len,
+    };
+    wire = format_http1_response(
+      HttpResponse(status: HTTP_STATUS[#ok], headers: empty_hdrs, body: "Hello, World!", keep_alive: true),
+    );
+    acc' = acc + parsed + wire.byte_len;
+  }.acc;
+  total
+}
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): parses `n` streaming multipart upload parts and computes FNV-1a
+/// digests.
+bench_alloc_multipart_digest(n: int) -> int {
+  cnt = max(PMU_CFG[#minN], n);
+  part = "--bnd\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n\r\n"
+    ++ "0123456789abcdef\r\n--bnd--\r\n";
+  loop i {
+    initial .acc = 0;
+    while i < cnt;
+    d = match parse_multipart_upload(part, "bnd") {
+      #pathTraversal -> 0,
+      #notFound -> 0,
+      #methodNotAllowed -> 0,
+      parts -> parts.len + fnv1a_32("0123456789abcdef"),
+    };
+    acc' = acc + bitAnd(d, 255);
+  }.acc
+}
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): dispatches `n` keyed connections across a 4-shard reactor.
+bench_alloc_sharded_dispatch(n: int) -> int {
+  cnt = max(PMU_CFG[#minN], n);
+  st0 = arena_init_state(PMU_CFG[#kvRows], PMU_CFG[#highWater], PMU_CFG[#lowWater]);
+  empty_items: [ShardWorkItem] = [];
+  batch = loop i {
+    initial .items = empty_items;
+    while i < cnt;
+    raw = if bitAnd(i, 1) == 0 { "GET /plaintext HTTP/1.1\r\nHost: b\r\n\r\n" } else {
+      "GET /json HTTP/1.1\r\nHost: b\r\n\r\n"
+    };
+    items' = items.push(ShardWorkItem(conn_id: i, raw_http: raw));
+  }.items;
+  (st_end, outs) = run_sharded_reactor(
+    ReactorConfig(num_shards: PMU_CFG[#shards], drain_on_shutdown: true),
+    st0,
+    batch,
+  );
+  st_end.total_served + outs.len
+}
+
+/// `O(1)` `ExpectZero` (`<= 1.5x`, `0 -> 0 B`): zero-allocation scalar route + HTTP status class lookup
+/// independent of `n`.
+bench_o1_route_status_lookup(n: int) -> int {
+  base = bitAnd(n, 3);
+  loop k {
+    initial .acc = 0;
+    while k < O1_SCALAR_ITERS;
+    m_tag = bitAnd(base + k, 1) + 1;
+    p_tag = bitAnd(base + k, 3);
+    r = route_lookup_scalar(m_tag, p_tag);
+    c = status_class_scalar(200 + bitAnd(k, 3) * 100);
+    acc' = acc + r + c;
+  }.acc
+}
+
+/// Negative controls proving `bench_eval_scaling` fails closed on quadratic blowup, `O(1)` slowdown,
+/// unexpected `ExpectZero` heap allocation, and heap leak.
+test_pmu_scaling_negative_controls() -> bool {
+  quad_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(
+        small_work: 10000,
+        large_work: 640000,
+        small_bytes: 1024,
+        large_bytes: 8192,
+        live_after: 0,
+      ),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  o1_slow_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 1800, small_bytes: 0, large_bytes: 0, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  o1_alloc_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 64, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  leak_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 8000, small_bytes: 512, large_bytes: 4096, live_after: 128),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  quad_fail && o1_slow_fail && o1_alloc_fail && leak_fail
+}

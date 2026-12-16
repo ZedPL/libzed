@@ -1,0 +1,147 @@
+//! In-memory deterministic multi-shard reactor harness (`shards: #perCore`, `#keyed(conn_id)`) simulating
+//! pipelined HTTP/1.1 batches, keep-alive reuse, graceful drain shutdown, and bit-identical
+//! `1-shard == N-shard` response parity (`PortCaps = []`).
+
+import src.net_server.conn.{
+  ConnFsm,
+  HTTP_STATUS,
+  HttpHeader,
+  HttpRequest,
+  HttpResponse,
+  conn_feed_bytes,
+  conn_new,
+  conn_parse_pipeline,
+  format_http1_response,
+};
+
+import src.net_server.http_arena_server.{ArenaServerState, arena_handle_request};
+
+/// Inbound pipelined HTTP/1.1 payload keyed to a specific connection ID.
+struct ShardWorkItem { conn_id: int, raw_http: Utf8String }
+
+/// Deterministic per-connection output collected by a reactor shard.
+struct ShardResult {
+  conn_id: int,
+  shard_id: int,
+  wire_responses: [Utf8String],
+  status_codes: [int],
+  closed: bool,
+}
+
+/// Reactor sharding and drain configuration.
+struct ReactorConfig { num_shards: int, drain_on_shutdown: bool }
+
+/// Builds a closed error `ShardResult` for a rejected HTTP/1.1 connection.
+local err_shard_result(st: ArenaServerState, conn_id: int, shard_id: int, code: int, msg: Utf8String) -> (
+  ArenaServerState,
+  ShardResult,
+) {
+  empty_hdrs: [HttpHeader] = [];
+  resp = HttpResponse(status: code, headers: empty_hdrs, body: msg, keep_alive: false);
+  (
+    st,
+    ShardResult(
+      conn_id:,
+      shard_id:,
+      wire_responses: [format_http1_response(resp)],
+      status_codes: [code],
+      closed: true,
+    ),
+  )
+}
+
+/// Processes one `ShardWorkItem` on its assigned shard, returning `(next_state, ShardResult)`.
+local run_one_conn(st: ArenaServerState, item: ShardWorkItem, shard_id: int, drain: bool) -> (
+  ArenaServerState,
+  ShardResult,
+) {
+  c0 = conn_feed_bytes(conn_new(item.conn_id), item.raw_http);
+  empty_str: [Utf8String] = [];
+  empty_int: [int] = [];
+  match conn_parse_pipeline(c0) {
+    #headerTooLarge -> err_shard_result(
+      st,
+      item.conn_id,
+      shard_id,
+      HTTP_STATUS[#badRequest],
+      "header too large",
+    ),
+    #tooManyHeaders -> err_shard_result(
+      st,
+      item.conn_id,
+      shard_id,
+      HTTP_STATUS[#badRequest],
+      "too many headers",
+    ),
+    #bodyTooLarge -> err_shard_result(
+      st,
+      item.conn_id,
+      shard_id,
+      HTTP_STATUS[#payloadTooLarge],
+      "body too large",
+    ),
+    #requestTimeout -> err_shard_result(st, item.conn_id, shard_id, HTTP_STATUS[#badRequest], "timeout"),
+    #malformedRequest -> err_shard_result(st, item.conn_id, shard_id, HTTP_STATUS[#badRequest], "malformed"),
+    (c1, reqs) -> {
+      res = loop i {
+        initial .cur_st = st;
+        initial .wires = empty_str;
+        initial .codes = empty_int;
+        while i < reqs.len;
+        r = reqs[i]
+          else #outOfBounds -> HttpRequest(
+            method: "GET",
+            path: "/",
+            version: "HTTP/1.1",
+            headers: [],
+            body: "",
+            keep_alive: false,
+          );
+        (ns, resp) = arena_handle_request(cur_st, r);
+        cur_st' = ns;
+        wires' = wires.push(format_http1_response(resp));
+        codes' = codes.push(resp.status);
+      };
+      closed_flag = drain || !c1.keep_alive;
+      (
+        res.cur_st,
+        ShardResult(
+          conn_id: item.conn_id,
+          shard_id:,
+          wire_responses: res.wires,
+          status_codes: res.codes,
+          closed: closed_flag,
+        ),
+      )
+    },
+  }
+}
+
+/// Runs a deterministic multi-shard (`#keyed(conn_id)`) reactor pass over [batch]. Each shard executes its
+/// assigned connections independently against an isolated read snapshot for stateless endpoints and merges
+/// outputs in canonical input order so `1-shard == N-shard` produces bit-identical wire responses.
+run_sharded_reactor(cfg: ReactorConfig, init_state: ArenaServerState, batch: [ShardWorkItem]) -> (
+  ArenaServerState,
+  [ShardResult],
+) {
+  nshards = max(1, cfg.num_shards);
+  empty_res: [ShardResult] = [];
+  out = loop idx {
+    initial .acc = empty_res;
+    initial .served = init_state.total_served;
+    while idx < batch.len;
+    item = batch[idx] else #outOfBounds -> ShardWorkItem(conn_id: 0, raw_http: "");
+    sid = if item.conn_id < 0 { -item.conn_id } else { item.conn_id } mod nshards;
+    (ns, sr) = run_one_conn(init_state, item, sid, cfg.drain_on_shutdown);
+    acc' = acc.push(sr);
+    served' = served + (ns.total_served - init_state.total_served);
+  };
+  final_st = ArenaServerState(
+    rows: init_state.rows,
+    assets: init_state.assets,
+    bp: init_state.bp,
+    total_served: out.served,
+    shed_count: init_state.shed_count,
+  );
+  (final_st, out.acc)
+}
