@@ -1,0 +1,263 @@
+//! Synthesizable SystemVerilog + FIRRTL 3.0 RTL emitter and cycle-accurate pure-Zed RTL simulator for
+//! validated `SdfPipeline` specifications (`PortCaps = []`).
+
+import src.embedded_synth.sdf_graph.{BitWidthSpec, SdfEdge, SdfNode, SdfPipeline, sdf_topo_order};
+
+/// Formats a signed integer cleanly as a decimal Utf8String without external formatting ports.
+local int_to_str(n: int) -> Utf8String {
+  if n == 0 { "0" } else {
+    neg = n < 0;
+    mag = if neg { -n } else { n };
+    digits = loop {
+      initial .v = mag;
+      initial .s = "";
+      while v > 0;
+      d = v mod 10;
+      ch = match d {
+        0 -> "0",
+        1 -> "1",
+        2 -> "2",
+        3 -> "3",
+        4 -> "4",
+        5 -> "5",
+        6 -> "6",
+        7 -> "7",
+        8 -> "8",
+        _ -> "9",
+      };
+      s' = ch ++ s;
+      v' = v div 10;
+    }.s;
+    if neg { "-" ++ digits } else { digits }
+  }
+}
+
+/// Safe node lookup helper.
+local node_at(pipe: SdfPipeline, idx: int) -> SdfNode = pipe.nodes[idx]
+  else #outOfBounds -> SdfNode(id: idx, name: "n", op: #input, min_val: 0, max_val: 0);
+
+/// Safe width-spec lookup helper.
+local spec_at(widths: [BitWidthSpec], idx: int) -> BitWidthSpec = widths[idx]
+  else #outOfBounds -> BitWidthSpec(node_id: idx, width: 1, is_signed: false, lo: 0, hi: 1);
+
+/// Collects incoming source node IDs for [dst_id].
+local edge_inputs(pipe: SdfPipeline, dst_id: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < pipe.edges.len;
+  e = pipe.edges[i]
+    else #outOfBounds -> SdfEdge(src: -1, dst: -1, prod_rate: 1, cons_rate: 1, fifo_cap: 1, init_tokens: 0);
+  if e.dst == dst_id {
+    out' = out.push(e.src);
+  };
+}.out;
+
+/// Emits the SystemVerilog RHS expression for node [nd].
+local sv_node_expr(nd: SdfNode, srcs: [int]) -> Utf8String {
+  a = "r_" ++ int_to_str(srcs[0] else #outOfBounds -> 0);
+  b = "r_" ++ int_to_str(srcs[1] else #outOfBounds -> 0);
+  match nd.op {
+    #input -> "in_" ++ nd.name,
+    #constVal(c) -> int_to_str(c),
+    #add -> a ++ " + " ++ b,
+    #sub -> a ++ " - " ++ b,
+    #mul -> a ++ " * " ++ b,
+    #shlConst(k) -> a ++ " << " ++ int_to_str(k),
+    #shrConst(k) -> a ++ " >>> " ++ int_to_str(k),
+    #mux -> "(" ++ a ++ " != 0) ? " ++ a ++ " : " ++ b,
+  }
+}
+
+/// Lowers a validated `SdfPipeline` + inferred `BitWidthSpec`s into synthesizable SystemVerilog
+/// (`module ... input logic clk, rst_n; ... always_ff @(posedge clk) ... endmodule`).
+emit_systemverilog(pipe: SdfPipeline, widths: [BitWidthSpec]) -> Utf8String {
+  n = pipe.nodes.len;
+  ports = loop i {
+    initial .acc = "  input logic clk,\n  input logic rst_n";
+    while i < n;
+    nd = node_at(pipe, i);
+    sp = spec_at(widths, i);
+    sgn = if sp.is_signed { "signed " } else { "" };
+    hi_bit = int_to_str(sp.width - 1);
+    acc' = match nd.op {
+      #input -> acc ++ ",\n  input logic " ++ sgn ++ "[" ++ hi_bit ++ ":0] in_" ++ nd.name,
+      _ -> acc,
+    };
+  }.acc;
+  last_sp = spec_at(widths, n - 1);
+  last_sgn = if last_sp.is_signed { "signed " } else { "" };
+  out_port = ",\n  output logic " ++ last_sgn ++ "[" ++ int_to_str(last_sp.width - 1) ++ ":0] out_y\n);\n";
+  decls = loop i {
+    initial .acc = "";
+    while i < n;
+    sp = spec_at(widths, i);
+    sgn = if sp.is_signed { "signed " } else { "" };
+    hi_b = int_to_str(sp.width - 1);
+    acc' = acc ++ "  logic " ++ sgn ++ "[" ++ hi_b ++ ":0] r_" ++ int_to_str(i) ++ ";\n";
+  }.acc;
+  rst_lines = loop i {
+    initial .acc = "";
+    while i < n;
+    acc' = acc ++ "      r_" ++ int_to_str(i) ++ " <= '0;\n";
+  }.acc;
+  step_lines = loop i {
+    initial .acc = "";
+    while i < n;
+    nd = node_at(pipe, i);
+    srcs = edge_inputs(pipe, i);
+    acc' = acc ++ "      r_" ++ int_to_str(i) ++ " <= " ++ sv_node_expr(nd, srcs) ++ ";\n";
+  }.acc;
+  "module "
+    ++ pipe.name
+    ++ " (\n"
+    ++ ports
+    ++ out_port
+    ++ decls
+    ++ "  always_ff @(posedge clk or negedge rst_n) begin\n"
+    ++ "    if (!rst_n) begin\n"
+    ++ rst_lines
+    ++ "    end else begin\n"
+    ++ step_lines
+    ++ "    end\n"
+    ++ "  end\n"
+    ++ "  assign out_y = r_"
+    ++ int_to_str(n - 1)
+    ++ ";\n"
+    ++ "endmodule\n"
+}
+
+/// Emits the FIRRTL 3.0 RHS expression for node [nd].
+local firrtl_node_expr(nd: SdfNode, srcs: [int]) -> Utf8String {
+  a = "r_" ++ int_to_str(srcs[0] else #outOfBounds -> 0);
+  b = "r_" ++ int_to_str(srcs[1] else #outOfBounds -> 0);
+  match nd.op {
+    #input -> "in_" ++ nd.name,
+    #constVal(c) -> "SInt(" ++ int_to_str(c) ++ ")",
+    #add -> "add(" ++ a ++ ", " ++ b ++ ")",
+    #sub -> "sub(" ++ a ++ ", " ++ b ++ ")",
+    #mul -> "mul(" ++ a ++ ", " ++ b ++ ")",
+    #shlConst(k) -> "shl(" ++ a ++ ", " ++ int_to_str(k) ++ ")",
+    #shrConst(k) -> "shr(" ++ a ++ ", " ++ int_to_str(k) ++ ")",
+    #mux -> "mux(neq(" ++ a ++ ", UInt(0)), " ++ a ++ ", " ++ b ++ ")",
+  }
+}
+
+/// Formats a FIRRTL integer type (`SInt<W>` or `UInt<W>`) for [sp].
+local firrtl_type(sp: BitWidthSpec) -> Utf8String = if sp.is_signed {
+  "SInt<" ++ int_to_str(sp.width) ++ ">"
+} else { "UInt<" ++ int_to_str(sp.width) ++ ">" };
+
+/// Lowers a validated `SdfPipeline` + inferred `BitWidthSpec`s into deterministic FIRRTL 3.0.
+emit_firrtl(pipe: SdfPipeline, widths: [BitWidthSpec]) -> Utf8String {
+  n = pipe.nodes.len;
+  ports = loop i {
+    initial .acc = "    input clock : Clock\n    input reset : UInt<1>\n";
+    while i < n;
+    nd = node_at(pipe, i);
+    ty = firrtl_type(spec_at(widths, i));
+    acc' = match nd.op { #input -> acc ++ "    input in_" ++ nd.name ++ " : " ++ ty ++ "\n", _ -> acc };
+  }.acc;
+  last_ty = firrtl_type(spec_at(widths, n - 1));
+  regs = loop i {
+    initial .acc = "";
+    while i < n;
+    ty = firrtl_type(spec_at(widths, i));
+    acc' = acc
+      ++ "    reg r_"
+      ++ int_to_str(i)
+      ++ " : "
+      ++ ty
+      ++ ", clock with :\n"
+      ++ "      reset => (reset, "
+      ++ ty
+      ++ "(0))\n";
+  }.acc;
+  conns = loop i {
+    initial .acc = "";
+    while i < n;
+    nd = node_at(pipe, i);
+    srcs = edge_inputs(pipe, i);
+    acc' = acc ++ "    r_" ++ int_to_str(i) ++ " <= " ++ firrtl_node_expr(nd, srcs) ++ "\n";
+  }.acc;
+  "FIRRTL version 3.0.0\ncircuit "
+    ++ pipe.name
+    ++ " :\n"
+    ++ "  module "
+    ++ pipe.name
+    ++ " :\n"
+    ++ ports
+    ++ "    output out_y : "
+    ++ last_ty
+    ++ "\n"
+    ++ regs
+    ++ conns
+    ++ "    out_y <= r_"
+    ++ int_to_str(n - 1)
+    ++ "\n"
+}
+
+/// Masks [val] to the exact RTL register bit-width and signedness of [sp].
+local mask_to_spec(val: int, sp: BitWidthSpec) -> int {
+  w0 = max(1, min(60, sp.width));
+  if w0 < 1 { 0 } else {
+    mask = shl(1, w0) - 1;
+    low = bitAnd(val, mask);
+    if !sp.is_signed { low } else {
+      sign_bit = shl(1, w0 - 1);
+      if bitAnd(low, sign_bit) != 0 { low - shl(1, w0) } else { low }
+    }
+  }
+}
+
+/// Evaluates one combinational SDF node against current cycle values.
+local eval_sdf_op(nd: SdfNode, a: int, b: int, in_val: int) -> int = match nd.op {
+  #input -> in_val,
+  #constVal(c) -> c,
+  #add -> a + b,
+  #sub -> a - b,
+  #mul -> a * b,
+  #shlConst(k) -> if k <= 0 { a } else { a * shl(1, k) },
+  #shrConst(k) -> if k <= 0 { a } else { a div shl(1, k) else #divByZero -> 0 },
+  #mux -> if a != 0 { a } else { b },
+};
+
+/// Cycle-accurate pure-Zed RTL simulator over [cycles] clock edges, returning the exact bit-masked register
+/// snapshot for all nodes on every cycle (`inputs[cycle][node_id]`).
+sim_sdf_cycles(pipe: SdfPipeline, widths: [BitWidthSpec], inputs: [[int]], cycles: int) -> [[int]] {
+  n = pipe.nodes.len;
+  empty_ints: [int] = [];
+  order = match sdf_topo_order(pipe) {
+    #emptyPipeline -> empty_ints,
+    #invalidNode -> empty_ints,
+    #invalidRate -> empty_ints,
+    #cycleDetected -> empty_ints,
+    #rateMismatch -> empty_ints,
+    #fifoUnderSized -> empty_ints,
+    ord -> ord,
+  };
+  loop cyc {
+    initial .trace: [[int]] = [];
+    while cyc < cycles;
+    row_in = inputs[cyc] else #outOfBounds -> empty_ints;
+    init_vals = loop i {
+      initial .v: [int] = [];
+      while i < n;
+      v' = v.push(0);
+    }.v;
+    vals = loop idx {
+      initial .cur = init_vals;
+      while idx < order.len;
+      u = order[idx] else #outOfBounds -> 0;
+      nd = node_at(pipe, u);
+      srcs = edge_inputs(pipe, u);
+      s0 = srcs[0] else #outOfBounds -> 0;
+      s1 = srcs[1] else #outOfBounds -> 0;
+      a = if srcs.len > 0 { cur[s0] else #outOfBounds -> 0 } else { 0 };
+      b = if srcs.len > 1 { cur[s1] else #outOfBounds -> 0 } else { 0 };
+      iv = row_in[u] else #outOfBounds -> 0;
+      raw = eval_sdf_op(nd, a, b, iv);
+      masked = mask_to_spec(raw, spec_at(widths, u));
+      cur' = cur.set(u, masked) else #outOfBounds -> cur;
+    }.cur;
+    trace' = trace.push(vals);
+  }.trace
+}

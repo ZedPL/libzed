@@ -1,0 +1,431 @@
+//! `#mcu` Zero-FPU fixed-point arithmetic, shift-add CORDIC transcendentals, and static SRAM budget
+//! verification (`PortCaps = []`, zero floating-point instructions).
+//!
+//! Implements signed Q16.16 (`FixedQ16`) and Q2.30 (`FixedQ30`) fixed-point types with saturating/checked
+//! arithmetic, 28-step circular CORDIC (`sin`, `cos`, `atan2`, `hypot`), 24-step hyperbolic CORDIC (`exp`,
+//! `ln`, `sqrt`) with repeat iterations at `i = 4, 13`, static worst-case ULP error bounds, and MCU
+//! SRAM/stack budget enforcement.
+
+/// Fixed-point format constants (Q16.16 and Q2.30 scales and saturation bounds).
+FX_CONST = {
+  #q16Shift -> 16,
+  #q16One -> 65536,
+  #q16Max -> 2147483647,
+  #q16Min -> -2147483648,
+  #q30Shift -> 30,
+  #q30One -> 1073741824,
+  #q30Half -> 536870912,
+  #q30Quarter -> 268435456,
+  #q30Two -> 2147483648,
+  #q30Max -> 4611686018427387903,
+  #q30Min -> -4611686018427387903,
+  #q30ToQ16Shift -> 14,
+};
+
+/// Exact Q2.30 mathematical and CORDIC gain-compensation constants.
+CORDIC_CONST = {
+  #circSteps -> 28,
+  #hypMaxStep -> 24,
+  #hypRepeat1 -> 4,
+  #hypRepeat2 -> 13,
+  #kCircQ30 -> 652032874,
+  #kHypQ30 -> 1296540104,
+  #piQ30 -> 3373259426,
+  #halfPiQ30 -> 1686629713,
+  #twoPiQ30 -> 6746518852,
+  #ln2Q30 -> 744261118,
+  #halfLn2Q30 -> 372130559,
+  #circErrUlp -> 64,
+  #hypErrUlp -> 128,
+};
+
+/// Static SRAM byte limits for target FPU-less microcontrollers.
+MCU_SRAM_LIMIT = { #cortexM0 -> 16384, #cortexM4 -> 65536, #rv32imac -> 32768, #avrAtmega -> 2048 };
+
+/// Signed Q16.16 fixed-point scalar (`value = raw / 2^16`).
+struct FixedQ16 { raw: int }
+
+/// Signed Q2.30 fixed-point scalar (`value = raw / 2^30`, 64-bit backed for overflow safety).
+struct FixedQ30 { raw: int }
+
+/// Target FPU-less microcontroller family for static SRAM/stack budget verification.
+type McuTarget = #cortexM0 | #cortexM4 | #rv32imac | #avrAtmega;
+
+/// CORDIC operating mode for worst-case static error-bound reporting.
+type CordicMode = #circular | #hyperbolic;
+
+/// Static memory budget specification for a `#mcu` firmware kernel.
+struct McuBudget { target: McuTarget, static_buf_bytes: int, stack_frame_bytes: int, reserve_bytes: int }
+
+/// Verified static SRAM usage report returned by `verify_mcu_budget`.
+struct McuBudgetReport { total_bytes: int, limit_bytes: int, headroom_bytes: int }
+
+/// Clamps [v] to the signed 32-bit Q16.16 range `[#q16Min..=#q16Max]`.
+local clamp_q16(v: int) -> int {
+  if v > FX_CONST[#q16Max] { FX_CONST[#q16Max] } else if v < FX_CONST[#q16Min] { FX_CONST[#q16Min] } else {
+    v
+  }
+}
+
+/// Clamps [v] to the safe 62-bit Q2.30 range `[#q30Min..=#q30Max]`.
+local clamp_q30(v: int) -> int {
+  if v > FX_CONST[#q30Max] { FX_CONST[#q30Max] } else if v < FX_CONST[#q30Min] { FX_CONST[#q30Min] } else {
+    v
+  }
+}
+
+/// Zero-allocation symmetric arithmetic right shift `v >> k` for signed integers (`k >= 0`).
+local ashr(v: int, k: int) -> int {
+  if k <= 0 { v } else if v >= 0 { shr(v, k) } else { -shr(-v, k) }
+}
+
+/// Zero-allocation signed left shift `v << k` (`k >= 0`).
+local ashl(v: int, k: int) -> int {
+  if k <= 0 { v } else if v >= 0 { shl(v, k) } else { -shl(-v, k) }
+}
+
+/// Constructs a `FixedQ16` from an integer [n] (saturating).
+q16_from_int(n: int) -> FixedQ16 = FixedQ16(raw: clamp_q16(n * FX_CONST[#q16One]));
+
+/// Truncates a `FixedQ16` toward zero to an integer.
+q16_to_int(a: FixedQ16) -> int = ashr(a.raw, FX_CONST[#q16Shift]);
+
+/// Saturating Q16.16 addition.
+q16_add_sat(a: FixedQ16, b: FixedQ16) -> FixedQ16 = FixedQ16(raw: clamp_q16(a.raw + b.raw));
+
+/// Saturating Q16.16 subtraction.
+q16_sub_sat(a: FixedQ16, b: FixedQ16) -> FixedQ16 = FixedQ16(raw: clamp_q16(a.raw - b.raw));
+
+/// Saturating Q16.16 multiplication `(a * b) >> 16`.
+q16_mul_sat(a: FixedQ16, b: FixedQ16) -> FixedQ16 = FixedQ16(
+  raw: clamp_q16(ashr(a.raw * b.raw, FX_CONST[#q16Shift])),
+);
+
+/// Checked Q16.16 division returning `#divByZero` when `b.raw == 0`.
+q16_div_checked(a: FixedQ16, b: FixedQ16) -> FixedQ16 | #divByZero {
+  if b.raw == 0 { #divByZero } else { FixedQ16(raw: clamp_q16(a.raw * FX_CONST[#q16One] div b.raw)) }
+}
+
+/// Constructs a `FixedQ30` from an integer [n].
+q30_from_int(n: int) -> FixedQ30 = FixedQ30(raw: clamp_q30(n * FX_CONST[#q30One]));
+
+/// Widens a `FixedQ16` to `FixedQ30` without loss of precision.
+q30_from_q16(a: FixedQ16) -> FixedQ30 = FixedQ30(raw: ashl(a.raw, FX_CONST[#q30ToQ16Shift]));
+
+/// Narrows a `FixedQ30` to `FixedQ16` (saturating).
+q30_to_q16(a: FixedQ30) -> FixedQ16 = FixedQ16(raw: clamp_q16(ashr(a.raw, FX_CONST[#q30ToQ16Shift])));
+
+/// Saturating Q2.30 addition.
+q30_add_sat(a: FixedQ30, b: FixedQ30) -> FixedQ30 = FixedQ30(raw: clamp_q30(a.raw + b.raw));
+
+/// Saturating Q2.30 subtraction.
+q30_sub_sat(a: FixedQ30, b: FixedQ30) -> FixedQ30 = FixedQ30(raw: clamp_q30(a.raw - b.raw));
+
+/// Q2.30 multiplication `(a * b) >> 30` (exact for `|a|, |b| <= 2^31`).
+q30_mul(a: FixedQ30, b: FixedQ30) -> FixedQ30 = FixedQ30(
+  raw: clamp_q30(ashr(a.raw * b.raw, FX_CONST[#q30Shift])),
+);
+
+/// Zero-allocation Q2.30 `atan(2^-i)` lookup table (`i = 0..27`) for circular CORDIC.
+cordic_atan_q30(i: int) -> int = match i {
+  0 -> 843314857,
+  1 -> 497837829,
+  2 -> 263043837,
+  3 -> 133525159,
+  4 -> 67021687,
+  5 -> 33543516,
+  6 -> 16775851,
+  7 -> 8388437,
+  8 -> 4194283,
+  9 -> 2097149,
+  10 -> 1048576,
+  11 -> 524288,
+  12 -> 262144,
+  13 -> 131072,
+  14 -> 65536,
+  15 -> 32768,
+  16 -> 16384,
+  17 -> 8192,
+  18 -> 4096,
+  19 -> 2048,
+  20 -> 1024,
+  21 -> 512,
+  22 -> 256,
+  23 -> 128,
+  24 -> 64,
+  25 -> 32,
+  26 -> 16,
+  27 -> 8,
+  _ -> 0,
+};
+
+/// Zero-allocation Q2.30 `atanh(2^-i)` lookup table (`i = 1..24`) for hyperbolic CORDIC.
+cordic_atanh_q30(i: int) -> int = match i {
+  1 -> 589812981,
+  2 -> 274247419,
+  3 -> 134923406,
+  4 -> 67196451,
+  5 -> 33565361,
+  6 -> 16778582,
+  7 -> 8388779,
+  8 -> 4194325,
+  9 -> 2097155,
+  10 -> 1048576,
+  11 -> 524288,
+  12 -> 262144,
+  13 -> 131072,
+  14 -> 65536,
+  15 -> 32768,
+  16 -> 16384,
+  17 -> 8192,
+  18 -> 4096,
+  19 -> 2048,
+  20 -> 1024,
+  21 -> 512,
+  22 -> 256,
+  23 -> 128,
+  24 -> 64,
+  _ -> 0,
+};
+
+/// Reduces any signed Q2.30 angle into `[-pi..=pi]`.
+local reduce_angle_pi(angle_q30: int) -> int {
+  two_pi = CORDIC_CONST[#twoPiQ30];
+  pi = CORDIC_CONST[#piQ30];
+  rem = angle_q30 mod two_pi;
+  r1 = if rem > pi { rem - two_pi } else if rem < -pi { rem + two_pi } else { rem };
+  if r1 > pi { r1 - two_pi } else if r1 < -pi { r1 + two_pi } else { r1 }
+}
+
+/// Zero-allocation O(1) shift-add CORDIC returning packed `(sin_q30 + cos_q30)` checksum or exact `sin_q30`
+/// when `want_sin` is `true` (`0` heap bytes allocated).
+cordic_sincos_scalar(angle_q30: int, want_sin: bool) -> int {
+  z0 = reduce_angle_pi(angle_q30);
+  half_pi = CORDIC_CONST[#halfPiQ30];
+  pi = CORDIC_CONST[#piQ30];
+  flip = z0 > half_pi || z0 < -half_pi;
+  z_red = if z0 > half_pi { z0 - pi } else if z0 < -half_pi { z0 + pi } else { z0 };
+  out_val = loop i {
+    initial .x = CORDIC_CONST[#kCircQ30];
+    initial .y = 0;
+    initial .z = z_red;
+    while i < CORDIC_CONST[#circSteps];
+    dx = ashr(x, i);
+    dy = ashr(y, i);
+    ang = cordic_atan_q30(i);
+    if z >= 0 {
+      x' = x - dy;
+      y' = y + dx;
+      z' = z - ang;
+    } else {
+      x' = x + dy;
+      y' = y - dx;
+      z' = z + ang;
+    };
+  };
+  raw = if want_sin { out_val.y } else { out_val.x };
+  if flip { -raw } else { raw }
+}
+
+/// Computes `(sin(angle), cos(angle))` in Q2.30 via 28-step shift-add circular CORDIC with full quadrant
+/// reduction and gain compensation (`zero` floating-point ops).
+cordic_sincos(angle: FixedQ30) -> (FixedQ30, FixedQ30) {
+  s = cordic_sincos_scalar(angle.raw, true);
+  c = cordic_sincos_scalar(angle.raw, false);
+  (FixedQ30(raw: s), FixedQ30(raw: c))
+}
+
+/// Computes `atan2(y, x)` in Q2.30 (`[-pi..=pi]`) via circular vectoring CORDIC.
+cordic_atan2(y: FixedQ30, x: FixedQ30) -> FixedQ30 {
+  if x.raw == 0 && y.raw == 0 { FixedQ30(raw: 0) } else {
+    pi = CORDIC_CONST[#piQ30];
+    init_x = if x.raw < 0 { -x.raw } else { x.raw };
+    init_y = if x.raw < 0 { -y.raw } else { y.raw };
+    z_vec = loop i {
+      initial .cx = init_x;
+      initial .cy = init_y;
+      initial .cz = 0;
+      while i < CORDIC_CONST[#circSteps];
+      dx = ashr(cx, i);
+      dy = ashr(cy, i);
+      ang = cordic_atan_q30(i);
+      if cy > 0 {
+        cx' = cx + dy;
+        cy' = cy - dx;
+        cz' = cz + ang;
+      } else {
+        cx' = cx - dy;
+        cy' = cy + dx;
+        cz' = cz - ang;
+      };
+    }.cz;
+    adj = if x.raw < 0 { if y.raw >= 0 { z_vec + pi } else { z_vec - pi } } else { z_vec };
+    FixedQ30(raw: adj)
+  }
+}
+
+/// Computes `hypot(x, y) = sqrt(x^2 + y^2)` in Q2.30 via circular vectoring CORDIC.
+cordic_hypot(x: FixedQ30, y: FixedQ30) -> FixedQ30 {
+  ax = if x.raw < 0 { -x.raw } else { x.raw };
+  ay = if y.raw < 0 { -y.raw } else { y.raw };
+  if ax == 0 && ay == 0 { FixedQ30(raw: 0) } else {
+    final_x = loop i {
+      initial .cx = ax;
+      initial .cy = ay;
+      while i < CORDIC_CONST[#circSteps];
+      dx = ashr(cx, i);
+      dy = ashr(cy, i);
+      if cy > 0 {
+        cx' = cx + dy;
+        cy' = cy - dx;
+      } else {
+        cx' = cx - dy;
+        cy' = cy + dx;
+      };
+    }.cx;
+    FixedQ30(raw: ashr(final_x * CORDIC_CONST[#kCircQ30], FX_CONST[#q30Shift]))
+  }
+}
+
+/// Executes one hyperbolic CORDIC rotation step at shift index [i].
+local hyp_rot_step(hx: int, hy: int, hz: int, i: int) -> (int, int, int) {
+  dx = ashr(hx, i);
+  dy = ashr(hy, i);
+  ang = cordic_atanh_q30(i);
+  if hz >= 0 { (hx + dy, hy + dx, hz - ang) } else { (hx - dy, hy - dx, hz + ang) }
+}
+
+/// Executes one hyperbolic CORDIC vectoring step at shift index [i].
+local hyp_vec_step(hx: int, hy: int, hz: int, i: int) -> (int, int, int) {
+  dx = ashr(hx, i);
+  dy = ashr(hy, i);
+  ang = cordic_atanh_q30(i);
+  if hy < 0 { (hx + dy, hy + dx, hz - ang) } else { (hx - dy, hy - dx, hz + ang) }
+}
+
+/// Computes `exp(x)` in Q2.30 via `ln(2)` range reduction and hyperbolic rotation CORDIC.
+cordic_exp(x: FixedQ30) -> FixedQ30 {
+  ln2 = CORDIC_CONST[#ln2Q30];
+  half_ln2 = CORDIC_CONST[#halfLn2Q30];
+  k = if x.raw >= 0 { (x.raw + half_ln2) div ln2 } else { (x.raw - half_ln2) div ln2 };
+  r = x.raw - k * ln2;
+  st = loop step {
+    initial .hx = CORDIC_CONST[#kHypQ30];
+    initial .hy = 0;
+    initial .hz = r;
+    while step < CORDIC_CONST[#hypMaxStep];
+    i = step + 1;
+    (x1, y1, z1) = hyp_rot_step(hx, hy, hz, i);
+    if i == CORDIC_CONST[#hypRepeat1] || i == CORDIC_CONST[#hypRepeat2] {
+      (x2, y2, z2) = hyp_rot_step(x1, y1, z1, i);
+      hx' = x2;
+      hy' = y2;
+      hz' = z2;
+    } else {
+      hx' = x1;
+      hy' = y1;
+      hz' = z1;
+    };
+  };
+  er = st.hx + st.hy;
+  scaled = if k >= 0 { ashl(er, k) } else { ashr(er, -k) };
+  FixedQ30(raw: clamp_q30(scaled))
+}
+
+/// Computes natural logarithm `ln(x)` in Q2.30 via binary normalization and hyperbolic vectoring CORDIC.
+/// Fails closed with `#domainError` for `x <= 0`.
+cordic_ln(x: FixedQ30) -> FixedQ30 | #domainError {
+  if x.raw <= 0 { #domainError } else {
+    norm = loop {
+      initial .m = x.raw;
+      initial .k = 0;
+      while m >= FX_CONST[#q30One] || m < FX_CONST[#q30Half];
+      if m >= FX_CONST[#q30One] {
+        m' = ashr(m, 1);
+        k' = k + 1;
+      } else {
+        m' = ashl(m, 1);
+        k' = k - 1;
+      };
+    };
+    z_out = loop step {
+      initial .hx = norm.m + FX_CONST[#q30One];
+      initial .hy = norm.m - FX_CONST[#q30One];
+      initial .hz = 0;
+      while step < CORDIC_CONST[#hypMaxStep];
+      i = step + 1;
+      (x1, y1, z1) = hyp_vec_step(hx, hy, hz, i);
+      if i == CORDIC_CONST[#hypRepeat1] || i == CORDIC_CONST[#hypRepeat2] {
+        (x2, y2, z2) = hyp_vec_step(x1, y1, z1, i);
+        hx' = x2;
+        hy' = y2;
+        hz' = z2;
+      } else {
+        hx' = x1;
+        hy' = y1;
+        hz' = z1;
+      };
+    }.hz;
+    FixedQ30(raw: clamp_q30(2 * z_out + norm.k * CORDIC_CONST[#ln2Q30]))
+  }
+}
+
+/// Computes `sqrt(x)` in Q2.30 via even-exponent normalization and hyperbolic vectoring CORDIC. Fails closed
+/// with `#domainError` for `x < 0`.
+cordic_sqrt(x: FixedQ30) -> FixedQ30 | #domainError {
+  if x.raw < 0 { #domainError } else if x.raw == 0 { FixedQ30(raw: 0) } else {
+    norm = loop {
+      initial .m = x.raw;
+      initial .k = 0;
+      while m >= FX_CONST[#q30Two] || m < FX_CONST[#q30Half];
+      if m >= FX_CONST[#q30Two] {
+        m' = ashr(m, 2);
+        k' = k + 1;
+      } else {
+        m' = ashl(m, 2);
+        k' = k - 1;
+      };
+    };
+    x_out = loop step {
+      initial .hx = norm.m + FX_CONST[#q30Quarter];
+      initial .hy = norm.m - FX_CONST[#q30Quarter];
+      initial .hz = 0;
+      while step < CORDIC_CONST[#hypMaxStep];
+      i = step + 1;
+      (x1, y1, z1) = hyp_vec_step(hx, hy, hz, i);
+      if i == CORDIC_CONST[#hypRepeat1] || i == CORDIC_CONST[#hypRepeat2] {
+        (x2, y2, z2) = hyp_vec_step(x1, y1, z1, i);
+        hx' = x2;
+        hy' = y2;
+        hz' = z2;
+      } else {
+        hx' = x1;
+        hy' = y1;
+        hz' = z1;
+      };
+    }.hx;
+    root_m = ashr(x_out * CORDIC_CONST[#kHypQ30], FX_CONST[#q30Shift]);
+    scaled = if norm.k >= 0 { ashl(root_m, norm.k) } else { ashr(root_m, -norm.k) };
+    FixedQ30(raw: clamp_q30(scaled))
+  }
+}
+
+/// Returns the static worst-case Q2.30 ULP error bound for [mode].
+cordic_error_bound_q30(mode: CordicMode) -> int = match mode {
+  #circular -> CORDIC_CONST[#circErrUlp],
+  #hyperbolic -> CORDIC_CONST[#hypErrUlp],
+};
+
+/// Verifies static buffer + stack frame + reserve bytes against the target MCU SRAM limit, failing closed
+/// with `#sramExceeded` if negative or over budget.
+verify_mcu_budget(budget: McuBudget) -> McuBudgetReport | #sramExceeded {
+  limit = MCU_SRAM_LIMIT[budget.target];
+  if budget.static_buf_bytes < 0 || budget.stack_frame_bytes < 0 || budget.reserve_bytes < 0 {
+    #sramExceeded
+  } else {
+    total = budget.static_buf_bytes + budget.stack_frame_bytes + budget.reserve_bytes;
+    if total > limit { #sramExceeded } else {
+      McuBudgetReport(total_bytes: total, limit_bytes: limit, headroom_bytes: limit - total)
+    }
+  }
+}

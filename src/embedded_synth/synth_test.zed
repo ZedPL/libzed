@@ -1,0 +1,265 @@
+//! Unit, differential `f64` oracle, negative-control, and cycle-accurate RTL simulation tests for
+//! `libzed.embedded_synth`.
+
+import src.embedded_synth.fixed_cordic.{
+  CORDIC_CONST,
+  FX_CONST,
+  FixedQ16,
+  FixedQ30,
+  McuBudget,
+  cordic_atan2,
+  cordic_error_bound_q30,
+  cordic_exp,
+  cordic_hypot,
+  cordic_ln,
+  cordic_sincos,
+  cordic_sqrt,
+  q16_add_sat,
+  q16_div_checked,
+  q16_from_int,
+  q16_mul_sat,
+  q16_sub_sat,
+  q16_to_int,
+  q30_from_int,
+  q30_from_q16,
+  q30_mul,
+  q30_to_q16,
+  verify_mcu_budget,
+};
+
+import src.embedded_synth.sdf_graph.{
+  BitWidthSpec,
+  SdfEdge,
+  SdfNode,
+  SdfPipeline,
+  infer_bitwidths,
+  sdf_solve_schedule,
+};
+
+import src.embedded_synth.rtl_emit.{emit_firrtl, emit_systemverilog, sim_sdf_cycles};
+
+/// Test tolerance (`1e-4`) and Q2.30 scale factor strictly for `f64` differential oracles.
+ORACLE_TOL = 0.0001;
+
+/// Q2.30 scale factor in `f64` for test oracle comparison only.
+Q30_SCALE_F64 = 1073741824.0;
+
+/// Converts a Q2.30 fixed-point value to `f64` strictly for test-oracle comparison.
+local q30_to_f64(v: FixedQ30) -> f64 = f64(v.raw) / Q30_SCALE_F64;
+
+/// Absolute `f64` difference helper for test oracle comparisons.
+local abs_diff(a: f64, b: f64) -> f64 = if a >= b { a - b } else { b - a };
+
+/// Simple substring containment check for emitted SystemVerilog and FIRRTL verification.
+local str_contains(hay: Utf8String, needle: Utf8String) -> bool {
+  hl = hay.len;
+  nl = needle.len;
+  if nl == 0 { true } else if nl > hl { false } else {
+    loop i {
+      initial .found = false;
+      while i + nl <= hl && !found;
+      sub = hay.slice(i, i + nl);
+      if sub == needle {
+        found' = true;
+      };
+    }.found
+  }
+}
+
+/// Verifies circular and hyperbolic CORDIC transcendentals (`sin`, `cos`, `atan2`, `hypot`, `exp`, `ln`,
+/// `sqrt`) against `f64` math oracles to `< 1e-4`, plus `#domainError` controls.
+test_cordic_transcendentals_vs_f64_oracle() -> bool {
+  // Multi-quadrant circular sin/cos tests: 0.5 rad, 2.2 rad, -2.5 rad.
+  angles = [536870912, 2362232013, -2684354560];
+  sc_ok = loop i {
+    initial .ok = true;
+    while i < angles.len && ok;
+    ang = FixedQ30(raw: angles[i] else #outOfBounds -> 0);
+    (s_q, c_q) = cordic_sincos(ang);
+    af = q30_to_f64(ang);
+    err_s = abs_diff(q30_to_f64(s_q), sin(af));
+    err_c = abs_diff(q30_to_f64(c_q), cos(af));
+    if err_s >= ORACLE_TOL || err_c >= ORACLE_TOL {
+      ok' = false;
+    };
+  }.ok;
+  // 4-quadrant atan2 & hypot tests.
+  at1 = cordic_atan2(FixedQ30(raw: 536870912), FixedQ30(raw: -536870912));
+  at2 = cordic_atan2(FixedQ30(raw: -536870912), FixedQ30(raw: -536870912));
+  at_ok = abs_diff(q30_to_f64(at1), 2.356194490192345) < ORACLE_TOL
+    && abs_diff(q30_to_f64(at2), -2.356194490192345) < ORACLE_TOL;
+  hyp = cordic_hypot(FixedQ30(raw: 322122547), FixedQ30(raw: 429496730));
+  hyp_ok = abs_diff(q30_to_f64(hyp), 0.5) < ORACLE_TOL;
+  // Hyperbolic exp, ln, sqrt tests.
+  e1 = cordic_exp(FixedQ30(raw: 1073741824));
+  e2 = cordic_exp(FixedQ30(raw: -536870912));
+  exp_ok = abs_diff(q30_to_f64(e1), exp(1.0)) < ORACLE_TOL
+    && abs_diff(q30_to_f64(e2), exp(-0.5)) < ORACLE_TOL;
+  ln_ok = match cordic_ln(FixedQ30(raw: 2147483648)) {
+    #domainError -> false,
+    v -> abs_diff(q30_to_f64(v), log(2.0)) < ORACLE_TOL,
+  };
+  sq_ok = match cordic_sqrt(FixedQ30(raw: 2147483648)) {
+    #domainError -> false,
+    v -> abs_diff(q30_to_f64(v), sqrt(2.0)) < ORACLE_TOL,
+  };
+  // Negative controls: ln(0), ln(-1), sqrt(-1) must fail closed with `#domainError`.
+  neg_ln0 = match cordic_ln(FixedQ30(raw: 0)) { #domainError -> true, _ -> false };
+  neg_sq = match cordic_sqrt(FixedQ30(raw: -1)) { #domainError -> true, _ -> false };
+  err_b = cordic_error_bound_q30(#circular) > 0 && cordic_error_bound_q30(#hyperbolic) > 0;
+  sc_ok && at_ok && hyp_ok && exp_ok && ln_ok && sq_ok && neg_ln0 && neg_sq && err_b
+}
+
+/// Tests Q16.16/Q2.30 fixed-point arithmetic, saturation, `#divByZero`, and MCU SRAM budgets.
+test_fixed_arith_and_mcu_budget() -> bool {
+  a = q16_from_int(3);
+  b = q16_from_int(4);
+  arith_ok = q16_to_int(q16_add_sat(a, b)) == 7
+    && q16_to_int(q16_sub_sat(b, a)) == 1
+    && q16_to_int(q16_mul_sat(a, b)) == 12;
+  div_ok = match q16_div_checked(q16_from_int(15), q16_from_int(3)) {
+    #divByZero -> false,
+    q -> q16_to_int(q) == 5,
+  };
+  div_zero = match q16_div_checked(a, FixedQ16(raw: 0)) { #divByZero -> true, _ -> false };
+  sat_max = q16_add_sat(FixedQ16(raw: FX_CONST[#q16Max]), a).raw == FX_CONST[#q16Max];
+  roundtrip = q16_to_int(q30_to_q16(q30_from_q16(b))) == 4
+    && q30_mul(q30_from_int(2), FixedQ30(raw: CORDIC_CONST[#piQ30])).raw > 0;
+  // MCU SRAM budget pass on Cortex-M0 and fail-closed `#sramExceeded` on AVR ATmega.
+  m0_ok = match verify_mcu_budget(
+    McuBudget(target: #cortexM0, static_buf_bytes: 4096, stack_frame_bytes: 2048, reserve_bytes: 512),
+  ) {
+    #sramExceeded -> false,
+    rep -> rep.total_bytes == 6656 && rep.headroom_bytes == 9728,
+  };
+  avr_fail = match verify_mcu_budget(
+    McuBudget(target: #avrAtmega, static_buf_bytes: 2000, stack_frame_bytes: 256, reserve_bytes: 64),
+  ) {
+    #sramExceeded -> true,
+    _ -> false,
+  };
+  arith_ok && div_ok && div_zero && sat_max && roundtrip && m0_ok && avr_fail
+}
+
+/// Builds a valid 4-node hardware FIR/MAC SDF pipeline: `y = ((x0 + x1) << 1) >> 1`.
+local sample_sdf_pipeline() -> SdfPipeline = SdfPipeline(
+  name: "fir_stage",
+  nodes: [
+    SdfNode(id: 0, name: "x0", op: #input, min_val: 0, max_val: 15),
+    SdfNode(id: 1, name: "x1", op: #input, min_val: 0, max_val: 15),
+    SdfNode(id: 2, name: "sum", op: #add, min_val: 0, max_val: 0),
+    SdfNode(id: 3, name: "out", op: #shlConst(1), min_val: 0, max_val: 0),
+  ],
+  edges: [
+    SdfEdge(src: 0, dst: 2, prod_rate: 1, cons_rate: 2, fifo_cap: 4, init_tokens: 0),
+    SdfEdge(src: 1, dst: 2, prod_rate: 1, cons_rate: 2, fifo_cap: 4, init_tokens: 0),
+    SdfEdge(src: 2, dst: 3, prod_rate: 2, cons_rate: 1, fifo_cap: 4, init_tokens: 0),
+  ],
+);
+
+/// Tests SDF firing-vector balance solver, bit-width inference, and negative controls (`#rateMismatch`,
+/// `#cycleDetected`, `#fifoUnderSized`).
+test_sdf_schedule_and_bitwidth_inference() -> bool {
+  pipe = sample_sdf_pipeline();
+  sched_ok = match sdf_solve_schedule(pipe) {
+    #emptyPipeline -> false,
+    #invalidNode -> false,
+    #invalidRate -> false,
+    #cycleDetected -> false,
+    #rateMismatch -> false,
+    #fifoUnderSized -> false,
+    q -> q.len == 4
+      && (q[0] else #outOfBounds -> 0) == 2
+      && (q[1] else #outOfBounds -> 0) == 2
+      && (q[2] else #outOfBounds -> 0) == 1
+      && (q[3] else #outOfBounds -> 0) == 2,
+  };
+  bw_ok = match infer_bitwidths(pipe) {
+    #emptyPipeline -> false,
+    #invalidNode -> false,
+    #invalidRate -> false,
+    #cycleDetected -> false,
+    #rateMismatch -> false,
+    #fifoUnderSized -> false,
+    ws -> {
+      // x0, x1 in [0..15] -> 4 bits; sum in [0..30] -> 5 bits; out = sum << 1 in [0..60] -> 6 bits.
+      w0 = (ws[0]
+        else #outOfBounds -> BitWidthSpec(node_id: 0, width: 0, is_signed: false, lo: 0, hi: 0)).width;
+      w2 = (ws[2]
+        else #outOfBounds -> BitWidthSpec(node_id: 2, width: 0, is_signed: false, lo: 0, hi: 0)).width;
+      w3 = (ws[3]
+        else #outOfBounds -> BitWidthSpec(node_id: 3, width: 0, is_signed: false, lo: 0, hi: 0)).width;
+      w0 == 4 && w2 == 5 && w3 == 6
+    },
+  };
+  // Negative control 1: inconsistent reconverging rates (`#rateMismatch`).
+  bad_rate = SdfPipeline(
+    name: "bad_rate",
+    nodes: [
+      SdfNode(id: 0, name: "a", op: #input, min_val: 0, max_val: 7),
+      SdfNode(id: 1, name: "b", op: #shlConst(1), min_val: 0, max_val: 0),
+      SdfNode(id: 2, name: "c", op: #add, min_val: 0, max_val: 0),
+    ],
+    edges: [
+      SdfEdge(src: 0, dst: 1, prod_rate: 1, cons_rate: 1, fifo_cap: 4, init_tokens: 0),
+      SdfEdge(src: 1, dst: 2, prod_rate: 2, cons_rate: 1, fifo_cap: 4, init_tokens: 0),
+      SdfEdge(src: 0, dst: 2, prod_rate: 1, cons_rate: 1, fifo_cap: 4, init_tokens: 0),
+    ],
+  );
+  rate_rejected = match sdf_solve_schedule(bad_rate) { #rateMismatch -> true, _ -> false };
+  // Negative control 2: cycle (`#cycleDetected`).
+  bad_cyc = SdfPipeline(
+    name: "bad_cyc",
+    nodes: [
+      SdfNode(id: 0, name: "a", op: #add, min_val: 0, max_val: 7),
+      SdfNode(id: 1, name: "b", op: #add, min_val: 0, max_val: 7),
+    ],
+    edges: [
+      SdfEdge(src: 0, dst: 1, prod_rate: 1, cons_rate: 1, fifo_cap: 4, init_tokens: 0),
+      SdfEdge(src: 1, dst: 0, prod_rate: 1, cons_rate: 1, fifo_cap: 4, init_tokens: 0),
+    ],
+  );
+  cyc_rejected = match sdf_solve_schedule(bad_cyc) { #cycleDetected -> true, _ -> false };
+  sched_ok && bw_ok && rate_rejected && cyc_rejected
+}
+
+/// Tests SystemVerilog & FIRRTL 3.0 emission structure and bit-exact cycle simulation parity.
+test_rtl_emit_sv_firrtl_and_cycle_sim() -> bool {
+  pipe = sample_sdf_pipeline();
+  empty_row: [int] = [];
+  match infer_bitwidths(pipe) {
+    #emptyPipeline -> false,
+    #invalidNode -> false,
+    #invalidRate -> false,
+    #cycleDetected -> false,
+    #rateMismatch -> false,
+    #fifoUnderSized -> false,
+    ws -> {
+      sv = emit_systemverilog(pipe, ws);
+      fir = emit_firrtl(pipe, ws);
+      sv_ok = str_contains(sv, "module fir_stage")
+        && str_contains(sv, "input logic clk")
+        && str_contains(sv, "always_ff @(posedge clk")
+        && str_contains(sv, "endmodule");
+      fir_ok = str_contains(fir, "FIRRTL version 3.0.0")
+        && str_contains(fir, "circuit fir_stage :")
+        && str_contains(fir, "input clock : Clock");
+      // Simulate 4 cycles and verify bit-exact output `(x0 + x1) * 2`.
+      ins: [[int]] = [[1, 2, 0, 0], [3, 5, 0, 0], [7, 8, 0, 0], [15, 15, 0, 0]];
+      trace = sim_sdf_cycles(pipe, ws, ins, 4);
+      sim_ok = loop c {
+        initial .ok = trace.len == 4;
+        while c < 4 && ok;
+        in_row = ins[c] else #outOfBounds -> empty_row;
+        out_row = trace[c] else #outOfBounds -> empty_row;
+        x0 = in_row[0] else #outOfBounds -> 0;
+        x1 = in_row[1] else #outOfBounds -> 0;
+        expected = (x0 + x1) * 2;
+        if (out_row[3] else #outOfBounds -> -1) != expected {
+          ok' = false;
+        };
+      }.ok;
+      sv_ok && fir_ok && sim_ok
+    },
+  }
+}

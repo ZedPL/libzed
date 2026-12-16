@@ -1,0 +1,139 @@
+//! End-to-end 4-way differential parity driver for `libzed.embedded_synth` (`PortCaps = []`).
+//!
+//! Emits bit-identical `11111` across `--interp`, `--opt off`, `--opt release`, and stripped AOT ELF.
+
+import src.embedded_synth.fixed_cordic.{
+  CORDIC_CONST,
+  FixedQ30,
+  McuBudget,
+  cordic_atan2,
+  cordic_exp,
+  cordic_hypot,
+  cordic_ln,
+  cordic_sincos,
+  cordic_sqrt,
+  verify_mcu_budget,
+};
+
+import src.embedded_synth.sdf_graph.{SdfEdge, SdfNode, SdfPipeline, infer_bitwidths, sdf_solve_schedule};
+
+import src.embedded_synth.rtl_emit.{emit_firrtl, emit_systemverilog, sim_sdf_cycles};
+
+/// Weighted decimal digits for the 5-subsystem parity checksum (`11111`).
+PARITY_BIT = { #circCordic -> 10000, #hypCordic -> 1000, #mcuBudget -> 100, #sdfSched -> 10, #rtlSim -> 1 };
+
+/// Checks circular CORDIC (`sin`/`cos`/`atan2`/`hypot`) identities in pure integer Q2.30.
+local check_circ_cordic() -> bool {
+  (s, c) = cordic_sincos(FixedQ30(raw: CORDIC_CONST[#halfPiQ30] div 2));
+  at = cordic_atan2(s, c);
+  h = cordic_hypot(s, c);
+  // sin(pi/4) ~= cos(pi/4) ~= 0.7071 * 2^30 (~759250125); hypot(s, c) ~= 2^30.
+  s_diff = if s.raw >= c.raw { s.raw - c.raw } else { c.raw - s.raw };
+  h_diff = if h.raw >= 1073741824 { h.raw - 1073741824 } else { 1073741824 - h.raw };
+  at.raw > 840000000 && at.raw < 846000000 && s_diff < 1000 && h_diff < 1000
+}
+
+/// Checks hyperbolic CORDIC (`exp`/`ln`/`sqrt`) round-trip identities in pure integer Q2.30.
+local check_hyp_cordic() -> bool {
+  e1 = cordic_exp(FixedQ30(raw: CORDIC_CONST[#ln2Q30]));
+  // exp(ln(2)) ~= 2.0 * 2^30 = 2147483648.
+  e_err = if e1.raw >= 2147483648 { e1.raw - 2147483648 } else { 2147483648 - e1.raw };
+  ln_ok = match cordic_ln(e1) {
+    #domainError -> false,
+    v -> {
+      d = if v.raw >= CORDIC_CONST[#ln2Q30] { v.raw - CORDIC_CONST[#ln2Q30] } else {
+        CORDIC_CONST[#ln2Q30] - v.raw
+      };
+      d < 10000
+    },
+  };
+  sq_ok = match cordic_sqrt(FixedQ30(raw: 4294967296)) {
+    #domainError -> false,
+    v -> {
+      d = if v.raw >= 2147483648 { v.raw - 2147483648 } else { 2147483648 - v.raw };
+      d < 10000
+    },
+  };
+  e_err < 10000 && ln_ok && sq_ok
+}
+
+/// Checks MCU SRAM budget pass and fail-closed rejection.
+local check_mcu_budget() -> bool {
+  pass_ok = match verify_mcu_budget(
+    McuBudget(target: #rv32imac, static_buf_bytes: 8192, stack_frame_bytes: 4096, reserve_bytes: 1024),
+  ) {
+    #sramExceeded -> false,
+    r -> r.headroom_bytes == 19456,
+  };
+  fail_ok = match verify_mcu_budget(
+    McuBudget(target: #avrAtmega, static_buf_bytes: 2048, stack_frame_bytes: 128, reserve_bytes: 0),
+  ) {
+    #sramExceeded -> true,
+    _ -> false,
+  };
+  pass_ok && fail_ok
+}
+
+/// Builds the parity SDF pipeline.
+local parity_pipe() -> SdfPipeline = SdfPipeline(
+  name: "dsp_mac",
+  nodes: [
+    SdfNode(id: 0, name: "a", op: #input, min_val: 0, max_val: 15),
+    SdfNode(id: 1, name: "b", op: #input, min_val: 0, max_val: 15),
+    SdfNode(id: 2, name: "p", op: #mul, min_val: 0, max_val: 0),
+    SdfNode(id: 3, name: "y", op: #shrConst(1), min_val: 0, max_val: 0),
+  ],
+  edges: [
+    SdfEdge(src: 0, dst: 2, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+    SdfEdge(src: 1, dst: 2, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+    SdfEdge(src: 2, dst: 3, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+  ],
+);
+
+/// Checks SDF schedule validation.
+local check_sdf_sched() -> bool {
+  match sdf_solve_schedule(parity_pipe()) {
+    #emptyPipeline -> false,
+    #invalidNode -> false,
+    #invalidRate -> false,
+    #cycleDetected -> false,
+    #rateMismatch -> false,
+    #fifoUnderSized -> false,
+    q -> q.len == 4 && (q[3] else #outOfBounds -> 0) == 1,
+  }
+}
+
+/// Checks SystemVerilog + FIRRTL emission and cycle-accurate simulation parity.
+local check_rtl_sim() -> bool {
+  pipe = parity_pipe();
+  empty_row: [int] = [];
+  match infer_bitwidths(pipe) {
+    #emptyPipeline -> false,
+    #invalidNode -> false,
+    #invalidRate -> false,
+    #cycleDetected -> false,
+    #rateMismatch -> false,
+    #fifoUnderSized -> false,
+    ws -> {
+      sv = emit_systemverilog(pipe, ws);
+      fir = emit_firrtl(pipe, ws);
+      ins: [[int]] = [[6, 5, 0, 0], [10, 4, 0, 0]];
+      tr = sim_sdf_cycles(pipe, ws, ins, 2);
+      r0 = tr[0] else #outOfBounds -> empty_row;
+      r1 = tr[1] else #outOfBounds -> empty_row;
+      y0 = r0[3] else #outOfBounds -> -1;
+      y1 = r1[3] else #outOfBounds -> -1;
+      sv.len > 80 && fir.len > 80 && y0 == 15 && y1 == 20
+    },
+  }
+}
+
+/// Program entry point returning deterministic `11111` when all 5 subsystems pass.
+main() -> int {
+  b1 = if check_circ_cordic() { PARITY_BIT[#circCordic] } else { 0 };
+  b2 = if check_hyp_cordic() { PARITY_BIT[#hypCordic] } else { 0 };
+  b3 = if check_mcu_budget() { PARITY_BIT[#mcuBudget] } else { 0 };
+  b4 = if check_sdf_sched() { PARITY_BIT[#sdfSched] } else { 0 };
+  b5 = if check_rtl_sim() { PARITY_BIT[#rtlSim] } else { 0 };
+  b1 + b2 + b3 + b4 + b5
+}

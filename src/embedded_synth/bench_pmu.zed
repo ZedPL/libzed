@@ -1,0 +1,129 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmark suite for `libzed.embedded_synth` (`PortCaps = []`).
+//!
+//! Proves under live Linux `PERF_COUNT_HW_INSTRUCTIONS`
+//! (`ZED_BENCH_REQUIRE_PMU=1 zedc bench --dot-assign --require-pmu src/embedded_synth/bench_pmu.zed`):
+//! 1. `bench_alloc_cordic_batch`: `O(n)` batch CORDIC evaluation (`<= 9.0x`).
+//! 2. `bench_alloc_sdf_rtl_emit`: `O(n)` SDF pipeline bit-width inference + SV/FIRRTL emission (`<= 9.0x`).
+//! 3. `bench_o1_cordic_sincos`: `O(1)` zero-alloc single `cordic_sincos` call (`<= 1.5x`, `0 -> 0 B`).
+//! 4. `test_pmu_scaling_negative_controls`: verifies `bench_eval_scaling` fails closed on violations.
+
+import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
+
+import src.embedded_synth.fixed_cordic.{
+  FixedQ30,
+  cordic_atan2,
+  cordic_exp,
+  cordic_sincos,
+  cordic_sincos_scalar,
+  cordic_sqrt,
+};
+
+import src.embedded_synth.sdf_graph.{SdfEdge, SdfNode, SdfPipeline, infer_bitwidths};
+
+import src.embedded_synth.rtl_emit.{emit_firrtl, emit_systemverilog};
+
+/// Minimum `O(n)` batch size and angle stride constants.
+PMU_CFG = { #minN -> 64, #angStride -> 16777216, #expMask -> 536870911 };
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): evaluates a batch of `n` fixed-point CORDIC transcendentals (`sincos`,
+/// `atan2`, `exp`, `sqrt`) and materializes the output array.
+bench_alloc_cordic_batch(n: int) -> int {
+  cnt = max(PMU_CFG[#minN], n);
+  outs = loop i {
+    initial .arr: [int] = [];
+    while i < cnt;
+    ang = FixedQ30(raw: bitAnd(i, 63) * PMU_CFG[#angStride]);
+    (s, c) = cordic_sincos(ang);
+    at = cordic_atan2(s, c);
+    ex = cordic_exp(FixedQ30(raw: bitAnd(bitAnd(i, 63) * 1048576, PMU_CFG[#expMask])));
+    sq = match cordic_sqrt(ex) { #domainError -> FixedQ30(raw: 0), v -> v };
+    arr' = arr.push(s.raw + c.raw + at.raw + sq.raw);
+  }.arr;
+  outs.len
+}
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): constructs `n` independent 4-node SDF pipelines, runs bit-width
+/// inference, and emits both SystemVerilog and FIRRTL 3.0 RTL.
+bench_alloc_sdf_rtl_emit(n: int) -> int {
+  cnt = max(PMU_CFG[#minN], n);
+  pipe = SdfPipeline(
+    name: "stage",
+    nodes: [
+      SdfNode(id: 0, name: "a", op: #input, min_val: 0, max_val: 15),
+      SdfNode(id: 1, name: "b", op: #input, min_val: 0, max_val: 15),
+      SdfNode(id: 2, name: "s", op: #add, min_val: 0, max_val: 0),
+      SdfNode(id: 3, name: "y", op: #shlConst(1), min_val: 0, max_val: 0),
+    ],
+    edges: [
+      SdfEdge(src: 0, dst: 2, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+      SdfEdge(src: 1, dst: 2, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+      SdfEdge(src: 2, dst: 3, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+    ],
+  );
+  loop i {
+    initial .total_bytes = 0;
+    while i < cnt;
+    inc = match infer_bitwidths(pipe) {
+      #emptyPipeline -> 0,
+      #invalidNode -> 0,
+      #invalidRate -> 0,
+      #cycleDetected -> 0,
+      #rateMismatch -> 0,
+      #fifoUnderSized -> 0,
+      ws -> emit_systemverilog(pipe, ws).len + emit_firrtl(pipe, ws).len,
+    };
+    total_bytes' = total_bytes + inc;
+  }.total_bytes
+}
+
+/// `O(1)` `ExpectZero` (`<= 1.5x`, `0 -> 0 B`): zero-allocation shift-add circular CORDIC `sin`/`cos`
+/// evaluation independent of `n`.
+bench_o1_cordic_sincos(n: int) -> int {
+  base = 536870912 + bitAnd(n, 15) * 1024;
+  loop k {
+    initial .acc = 0;
+    while k < 16;
+    ang = base + k * 65536;
+    acc' = acc + cordic_sincos_scalar(ang, true) + cordic_sincos_scalar(ang, false);
+  }.acc
+}
+
+/// Negative controls proving `bench_eval_scaling` fails closed on quadratic blowup, `O(1)` slowdown,
+/// unexpected `ExpectZero` heap allocation, and heap leak.
+test_pmu_scaling_negative_controls() -> bool {
+  quad_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(
+        small_work: 10000,
+        large_work: 640000,
+        small_bytes: 1024,
+        large_bytes: 8192,
+        live_after: 0,
+      ),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  o1_slow_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 1800, small_bytes: 0, large_bytes: 0, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  o1_alloc_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 64, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  leak_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 8000, small_bytes: 256, large_bytes: 2048, live_after: 1),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  quad_fail && o1_slow_fail && o1_alloc_fail && leak_fail
+}
