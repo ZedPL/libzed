@@ -1,0 +1,135 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmark suite for `libzed.sys.signal_deadline` and
+//! `libzed.collections.robin_hood` (`PortCaps = []`).
+//!
+//! Proves under live Linux `PERF_COUNT_HW_INSTRUCTIONS`
+//! (`ZED_BENCH_REQUIRE_PMU=1 zedc bench --dot-assign --require-pmu src/collections/bench_pmu.zed`):
+//! 1. `bench_alloc_robin_hood_churn`: `O(n)` Robin Hood insert + lookup + backward-shift delete churn.
+//! 2. `bench_alloc_signal_deadline_batch`: `O(n)` scoped signal + `EINTR`-safe deadline batch simulation.
+//! 3. `bench_o1_deadline_remaining`: `O(1)` zero-alloc absolute deadline remaining-time query (`0 -> 0 B`).
+//! 4. `test_pmu_scaling_negative_controls`: verifies `bench_eval_scaling` fails closed on violations.
+
+import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
+
+import src.sys.signal_deadline.signal_port.{
+  signal_install_scoped,
+  signal_poll_next,
+  signal_port_new,
+  signal_raise,
+  signal_restore_scoped,
+};
+
+import src.sys.signal_deadline.deadline.{
+  WaitStepOutcome,
+  clock_new,
+  deadline_after,
+  deadline_remaining_o1,
+  dur_ms,
+  wait_retry_eintr,
+};
+
+import src.collections.robin_hood.{rh_get, rh_insert, rh_len, rh_remove, rh_with_capacity};
+
+/// Minimum `O(n)` batch size and fixed O(1) query repetition count.
+PMU_CFG = { #minN -> 64, #o1Reps -> 128, #stepNs -> 1000000, #budgetNs -> 500000000 };
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): pre-sized Robin Hood insert `n`, lookup `n`, backward-shift delete
+/// `n/2`, and reinsert `n/2`.
+bench_alloc_robin_hood_churn(n: int) -> int {
+  cnt = max(PMU_CFG[#minN], n);
+  m0 = rh_with_capacity(cnt * 2);
+  m1 = loop i {
+    initial .m = m0;
+    while i < cnt;
+    m' = rh_insert(m, i * 17 + 5, i * 3);
+  }.m;
+  hits = loop i {
+    initial .acc = 0;
+    while i < cnt;
+    v = rh_get(m1, i * 17 + 5) else #notFound -> 0;
+    acc' = acc + v;
+  }.acc;
+  half = cnt div 2;
+  m2 = loop i {
+    initial .m = m1;
+    while i < half;
+    m' = match rh_remove(m, i * 17 + 5) { #notFound -> m, p -> p[0] };
+  }.m;
+  m3 = loop i {
+    initial .m = m2;
+    while i < half;
+    m' = rh_insert(m, cnt * 17 + i * 19 + 1, i);
+  }.m;
+  rh_len(m3) + hits mod 97
+}
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): runs `n` scoped signal install/raise/poll/restore cycles coupled with
+/// `EINTR`-safe absolute monotonic deadline waits.
+bench_alloc_signal_deadline_batch(n: int) -> int {
+  cnt = max(PMU_CFG[#minN], n);
+  script: [WaitStepOutcome] = [#eintr(dur_ms(1)), #eintr(dur_ms(1)), #ready(dur_ms(2))];
+  loop i {
+    initial .acc = 0;
+    while i < cnt;
+    p0 = signal_port_new();
+    (p1, g) = signal_install_scoped(p0, #sigInt, #catch(i));
+    p2 = signal_raise(p1, #sigInt);
+    p3 = match signal_poll_next(p2) { #nonePending -> p2, r -> r[0] };
+    p4 = signal_restore_scoped(p3, g) else #scopeMismatch -> p3;
+    clk = clock_new(dur_ms(i));
+    dl = deadline_after(clk, dur_ms(10));
+    res = wait_retry_eintr(clk, dl, script);
+    acc' = acc + res.eintr_retries + p4.next_seq;
+  }.acc
+}
+
+/// `O(1)` `ExpectZero` (`<= 1.5x`, `0 -> 0 B`): zero-allocation absolute monotonic deadline remaining-time
+/// query independent of `n`.
+bench_o1_deadline_remaining(n: int) -> int {
+  dl_ns = PMU_CFG[#budgetNs] + n mod 1024;
+  loop rep {
+    initial .acc = 0;
+    while rep < PMU_CFG[#o1Reps];
+    now_ns = rep * PMU_CFG[#stepNs];
+    acc' = acc + deadline_remaining_o1(dl_ns, now_ns);
+  }.acc
+}
+
+/// Negative controls proving `bench_eval_scaling` fails closed on quadratic blowup, `O(1)` slowdown,
+/// unexpected `ExpectZero` heap allocation, and heap leak.
+test_pmu_scaling_negative_controls() -> bool {
+  quad_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(
+        small_work: 10000,
+        large_work: 640000,
+        small_bytes: 1024,
+        large_bytes: 8192,
+        live_after: 0,
+      ),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  o1_slow_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 1800, small_bytes: 0, large_bytes: 0, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  o1_alloc_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 64, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  leak_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 8000, small_bytes: 256, large_bytes: 2048, live_after: 1),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  quad_fail && o1_slow_fail && o1_alloc_fail && leak_fail
+}

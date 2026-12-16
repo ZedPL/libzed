@@ -1,0 +1,252 @@
+//! `EINTR`-safe absolute `CLOCK_MONOTONIC` deadline engine (`PortCaps = []`).
+//!
+//! Provides a pure deterministic `MonotonicClock` double, overflow-safe saturating nanosecond arithmetic,
+//! physical-unit-typed duration conversions (`ns`/`us`/`ms`/`s`), and `wait_retry_eintr` — which ALWAYS
+//! recomputes the remaining timeout from the absolute monotonic deadline across repeated `#eintr` wakeups
+//! instead of resetting the relative timeout, eliminating infinite retry prolongation DoS.
+
+/// Nanoseconds per physical time unit (`#ns`, `#us`, `#ms`, `#s`).
+TIME_UNIT_NS = { #ns -> 1, #us -> 1000, #ms -> 1000000, #s -> 1000000000 };
+
+/// Safe 62-bit saturation ceiling for nanosecond timestamps/durations so additions never wrap.
+MAX_NS = 4611686018427387903;
+
+/// Floating-point nanosecond scale factors for physical-unit conversions.
+TIME_UNIT_F64 = { #us -> 1000.0, #ms -> 1000000.0, #s -> 1000000000.0 };
+
+/// Pure deterministic `CLOCK_MONOTONIC` double (`now_ns` is non-decreasing).
+struct MonotonicClock { now_ns: int, ticks: int }
+
+/// Absolute monotonic deadline anchored at `start_ns` and expiring at `deadline_ns`.
+struct Deadline { start_ns: int, deadline_ns: int }
+
+/// Scripted single wait-step outcome for deterministic `EINTR` retry testing:
+/// - `#ready(elapsed_ns)`: resource became ready after `elapsed_ns`
+/// - `#eintr(elapsed_ns)`: wait interrupted by signal after `elapsed_ns`
+/// - `#timeout`: wait elapsed the full remaining timeout without wakeup
+type WaitStepOutcome = #ready(int) | #eintr(int) | #timeout;
+
+/// Final status returned by a deadline-bounded wait loop.
+type WaitStatus = #ready(int) | #timedOut;
+
+/// Complete observable result of `wait_retry_eintr` or `wait_naive_relative_reset`.
+struct WaitResult {
+  status: WaitStatus,
+  clock: MonotonicClock,
+  eintr_retries: int,
+  elapsed_ns: int,
+  last_timeout_passed_ns: int,
+}
+
+/// Saturating non-negative nanosecond addition clamped to `[0..=MAX_NS]`.
+sat_add_ns(a: int, b: int) -> int {
+  ca = if a < 0 { 0 } else if a > MAX_NS { MAX_NS } else { a };
+  cb = if b < 0 { 0 } else if b > MAX_NS { MAX_NS } else { b };
+  if ca > MAX_NS - cb { MAX_NS } else { ca + cb }
+}
+
+/// Saturating non-negative nanosecond subtraction clamped to `[0..=MAX_NS]`.
+sat_sub_ns(a: int, b: int) -> int {
+  if a <= b { 0 } else {
+    diff = a - b;
+    if diff > MAX_NS { MAX_NS } else { diff }
+  }
+}
+
+/// Saturating non-negative multiplication `count * unit_ns` clamped to `[0..=MAX_NS]`.
+sat_mul_ns(count: int, unit_ns: int) -> int {
+  if count <= 0 || unit_ns <= 0 { 0 } else {
+    limit = MAX_NS div unit_ns;
+    if count >= limit { MAX_NS } else { count * unit_ns }
+  }
+}
+
+/// Constructs a non-negative nanosecond duration from nanoseconds (`ns`).
+dur_ns(n: int) -> int = sat_mul_ns(n, TIME_UNIT_NS[#ns]);
+
+/// Constructs a non-negative nanosecond duration from microseconds (`us`).
+dur_us(n: int) -> int = sat_mul_ns(n, TIME_UNIT_NS[#us]);
+
+/// Constructs a non-negative nanosecond duration from milliseconds (`ms`).
+dur_ms(n: int) -> int = sat_mul_ns(n, TIME_UNIT_NS[#ms]);
+
+/// Constructs a non-negative nanosecond duration from seconds (`s`).
+dur_s(n: int) -> int = sat_mul_ns(n, TIME_UNIT_NS[#s]);
+
+/// Converts non-negative floating-point nanoseconds to saturating integer nanoseconds.
+local f64_to_sat_ns(raw: f64) -> int {
+  if raw <= 0.0 { 0 } else if raw >= f64(MAX_NS) { MAX_NS } else {
+    loop {
+      initial .lo = 0;
+      initial .hi = MAX_NS;
+      while lo < hi;
+      mid = lo + (hi - lo + 1) div 2;
+      if f64(mid) <= raw {
+        lo' = mid;
+      } else {
+        hi' = mid - 1;
+      };
+    }.lo
+  }
+}
+
+/// Converts integer nanoseconds to physical-unit seconds (`f64 with units("s")`).
+ns_to_seconds(ns: int) -> f64 with units("s") {
+  clamped = if ns < 0 { 0 } else { ns };
+  inv_s = TIME_UNIT_F64[#s] with units("1/s");
+  f64(clamped) / inv_s
+}
+
+/// Converts physical-unit seconds (`f64 with units("s")`) to saturating integer nanoseconds.
+seconds_to_ns(sec: f64 with units("s")) -> int {
+  per_s = TIME_UNIT_F64[#s] with units("1/s");
+  f64_to_sat_ns(sec * per_s)
+}
+
+/// Converts physical-unit milliseconds (`f64 with units("ms")`) to saturating integer nanoseconds.
+ms_to_ns_unit(ms_val: f64 with units("ms")) -> int {
+  per_ms = TIME_UNIT_F64[#ms] with units("1/ms");
+  f64_to_sat_ns(ms_val * per_ms)
+}
+
+/// Converts physical-unit microseconds (`f64 with units("us")`) to saturating integer nanoseconds.
+us_to_ns_unit(us_val: f64 with units("us")) -> int {
+  per_us = TIME_UNIT_F64[#us] with units("1/us");
+  f64_to_sat_ns(us_val * per_us)
+}
+
+/// Constructs a deterministic `MonotonicClock` starting at [start_ns] (clamped to `[0..=MAX_NS]`).
+clock_new(start_ns: int) -> MonotonicClock {
+  clamped = if start_ns < 0 { 0 } else if start_ns > MAX_NS { MAX_NS } else { start_ns };
+  MonotonicClock(now_ns: clamped, ticks: 0)
+}
+
+/// Reads the current monotonic timestamp in nanoseconds.
+clock_now_ns(clk: MonotonicClock) -> int = clk.now_ns;
+
+/// Advances [clk] monotonically by [delta_ns] (negative deltas are clamped to 0, preventing backwards clock
+/// regression).
+clock_advance(clk: MonotonicClock, delta_ns: int) -> MonotonicClock {
+  step = if delta_ns < 0 { 0 } else { delta_ns };
+  MonotonicClock(now_ns: sat_add_ns(clk.now_ns, step), ticks: clk.ticks + 1)
+}
+
+/// Creates an absolute `Deadline` expiring at `clk.now_ns + timeout_ns` (saturating).
+deadline_after(clk: MonotonicClock, timeout_ns: int) -> Deadline {
+  start = clk.now_ns;
+  Deadline(start_ns: start, deadline_ns: sat_add_ns(start, timeout_ns))
+}
+
+/// Zero-allocation scalar O(1) remaining-time computation from an absolute deadline timestamp.
+deadline_remaining_o1(deadline_ns: int, now_ns: int) -> int {
+  if now_ns >= deadline_ns { 0 } else { deadline_ns - now_ns }
+}
+
+/// Returns the remaining nanoseconds until [dl] expires at [now_ns], or `0` if expired.
+deadline_remaining_ns(dl: Deadline, now_ns: int) -> int = deadline_remaining_o1(dl.deadline_ns, now_ns);
+
+/// Returns `true` iff [dl] has expired at [now_ns] (`now_ns >= dl.deadline_ns`).
+deadline_is_expired(dl: Deadline, now_ns: int) -> bool = now_ns >= dl.deadline_ns;
+
+/// `EINTR`-safe wait loop over scripted kernel wait outcomes: on EVERY iteration it recomputes
+/// `rem = deadline_remaining_ns(dl, cur_clk.now_ns)` from the absolute monotonic deadline [dl]. Repeated
+/// `#eintr` wakeups can never prolong the wait past `dl.deadline_ns`.
+wait_retry_eintr(clk: MonotonicClock, dl: Deadline, script: [WaitStepOutcome]) -> WaitResult {
+  res = loop {
+    initial .cur_clk = clk;
+    initial .step_i = 0;
+    initial .retries = 0;
+    initial .last_to = 0;
+    initial .done = false;
+    initial .status: WaitStatus = #timedOut;
+    while !done;
+    rem = deadline_remaining_ns(dl, cur_clk.now_ns);
+    if rem <= 0 {
+      done' = true;
+      status' = #timedOut;
+      last_to' = 0;
+    } else if step_i >= script.len {
+      cur_clk' = clock_advance(cur_clk, rem);
+      last_to' = rem;
+      done' = true;
+      status' = #timedOut;
+    } else {
+      ev = script[step_i] else #outOfBounds -> #timeout;
+      step_i' = step_i + 1;
+      last_to' = rem;
+      match ev {
+        #ready(dt) -> {
+          adv = if dt < 0 { 0 } else if dt > rem { rem } else { dt };
+          cur_clk' = clock_advance(cur_clk, adv);
+          done' = true;
+          status' = if dt > rem { #timedOut } else { #ready(adv) };
+        },
+        #eintr(dt) -> {
+          adv = if dt < 0 { 0 } else if dt > rem { rem } else { dt };
+          cur_clk' = clock_advance(cur_clk, adv);
+          retries' = retries + 1;
+        },
+        #timeout -> {
+          cur_clk' = clock_advance(cur_clk, rem);
+          done' = true;
+          status' = #timedOut;
+        },
+      };
+    };
+  };
+  WaitResult(
+    status: res.status,
+    clock: res.cur_clk,
+    eintr_retries: res.retries,
+    elapsed_ns: sat_sub_ns(res.cur_clk.now_ns, clk.now_ns),
+    last_timeout_passed_ns: res.last_to,
+  )
+}
+
+/// Negative-control buggy wait loop that naively resets the relative timeout [rel_timeout_ns] after every
+/// `#eintr` wakeup (demonstrating unbounded prolongation under an `EINTR` storm).
+wait_naive_relative_reset(clk: MonotonicClock, rel_timeout_ns: int, script: [WaitStepOutcome]) -> WaitResult {
+  res = loop {
+    initial .cur_clk = clk;
+    initial .step_i = 0;
+    initial .retries = 0;
+    initial .last_to = rel_timeout_ns;
+    initial .done = false;
+    initial .status: WaitStatus = #timedOut;
+    while !done;
+    if step_i >= script.len {
+      cur_clk' = clock_advance(cur_clk, rel_timeout_ns);
+      done' = true;
+      status' = #timedOut;
+    } else {
+      ev = script[step_i] else #outOfBounds -> #timeout;
+      step_i' = step_i + 1;
+      last_to' = rel_timeout_ns;
+      match ev {
+        #ready(dt) -> {
+          adv = if dt < 0 { 0 } else if dt > rel_timeout_ns { rel_timeout_ns } else { dt };
+          cur_clk' = clock_advance(cur_clk, adv);
+          done' = true;
+          status' = if dt > rel_timeout_ns { #timedOut } else { #ready(adv) };
+        },
+        #eintr(dt) -> {
+          adv = if dt < 0 { 0 } else if dt > rel_timeout_ns { rel_timeout_ns } else { dt };
+          cur_clk' = clock_advance(cur_clk, adv);
+          retries' = retries + 1;
+        },
+        #timeout -> {
+          cur_clk' = clock_advance(cur_clk, rel_timeout_ns);
+          done' = true;
+          status' = #timedOut;
+        },
+      };
+    };
+  };
+  WaitResult(
+    status: res.status,
+    clock: res.cur_clk,
+    eintr_retries: res.retries,
+    elapsed_ns: sat_sub_ns(res.cur_clk.now_ns, clk.now_ns),
+    last_timeout_passed_ns: res.last_to,
+  )
+}

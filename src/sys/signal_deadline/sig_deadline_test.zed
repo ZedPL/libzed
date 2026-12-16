@@ -1,0 +1,147 @@
+//! Unit and negative-control tests for `src/sys/signal_deadline/`.
+
+import src.sys.signal_deadline.signal_port.{
+  signal_block,
+  signal_disposition,
+  signal_drain_unblocked,
+  signal_install_scoped,
+  signal_is_blocked,
+  signal_pending_count,
+  signal_poll_next,
+  signal_port_new,
+  signal_raise,
+  signal_restore_scoped,
+  signal_trace_len,
+  signal_unblock,
+};
+
+import src.sys.signal_deadline.deadline.{
+  MAX_NS,
+  WaitStepOutcome,
+  clock_advance,
+  clock_new,
+  clock_now_ns,
+  deadline_after,
+  deadline_is_expired,
+  deadline_remaining_ns,
+  dur_ms,
+  dur_ns,
+  dur_s,
+  dur_us,
+  ms_to_ns_unit,
+  ns_to_seconds,
+  sat_add_ns,
+  sat_sub_ns,
+  seconds_to_ns,
+  us_to_ns_unit,
+  wait_naive_relative_reset,
+  wait_retry_eintr,
+};
+
+/// Handler IDs used in scoped signal tests.
+TEST_HANDLER = { #outer -> 101, #inner -> 202 };
+
+/// Constants for the 100-EINTR storm deadline termination test.
+STORM_CFG = { #t0_ms -> 1000, #budget_ms -> 50, #eintr_count -> 100, #step_ms -> 1 };
+
+/// Tests scoped handler install/restore, LIFO `#scopeMismatch` rejection, signal masking, FIFO pending
+/// delivery, and trace recording.
+test_signal_scoped_mask_deliver_restore() -> bool {
+  p0 = signal_port_new();
+  (p1, g_outer) = signal_install_scoped(p0, #sigInt, #catch(TEST_HANDLER[#outer]));
+  (p2, g_inner) = signal_install_scoped(p1, #sigInt, #catch(TEST_HANDLER[#inner]));
+  inner_ok = match signal_disposition(p2, #sigInt) { #catch(h) -> h == TEST_HANDLER[#inner], _ -> false };
+  // Negative control: restoring outer guard before inner guard must fail with `#scopeMismatch`.
+  out_of_order_rejected = match signal_restore_scoped(p2, g_outer) { #scopeMismatch -> true, _ -> false };
+  p3 = signal_restore_scoped(p2, g_inner) else #scopeMismatch -> p2;
+  outer_restored = match signal_disposition(p3, #sigInt) {
+    #catch(h) -> h == TEST_HANDLER[#outer],
+    _ -> false,
+  };
+  // Block SIGTERM, raise SIGTERM then SIGINT then SIGUSR1, poll must skip blocked SIGTERM.
+  p4 = signal_block(p3, #sigTerm);
+  p5 = signal_raise(signal_raise(signal_raise(p4, #sigTerm), #sigInt), #sigUsr1);
+  first_ok = match signal_poll_next(p5) {
+    #nonePending -> false,
+    r -> {
+      sig_ok = match r[1] { #sigInt -> true, _ -> false };
+      disp_ok = match r[2] { #catch(h) -> h == TEST_HANDLER[#outer], _ -> false };
+      sig_ok && disp_ok && signal_pending_count(r[0]) == 2
+    },
+  };
+  p6 = match signal_poll_next(p5) { #nonePending -> p5, r -> r[0] };
+  (p7, drained1) = signal_drain_unblocked(p6);
+  // SIGTERM must remain queued while blocked.
+  still_blocked = signal_is_blocked(p7, #sigTerm) && signal_pending_count(p7) == 1 && drained1.len == 1;
+  p8 = signal_unblock(p7, #sigTerm);
+  (p9, drained2) = signal_drain_unblocked(p8);
+  unblocked_ok = signal_pending_count(p9) == 0 && drained2.len == 1;
+  p10 = signal_restore_scoped(p9, g_outer) else #scopeMismatch -> p9;
+  clean_default = match signal_disposition(p10, #sigInt) { #default -> true, _ -> false };
+  trace_ok = signal_trace_len(p10) > 0 && p10.scope_depth == 0;
+  inner_ok
+    && out_of_order_rejected
+    && outer_restored
+    && first_ok
+    && still_blocked
+    && unblocked_ok
+    && clean_default
+    && trace_ok
+}
+
+/// Tests that 100 repeated `#eintr` wakeups (1 ms each) against a 50 ms absolute deadline expire at exact
+/// `T0 + 50 ms` under `wait_retry_eintr`, while the naive relative-reset negative control is prolonged to
+/// `T0 + 100 ms`.
+test_eintr_storm_absolute_deadline() -> bool {
+  t0 = dur_ms(STORM_CFG[#t0_ms]);
+  budget = dur_ms(STORM_CFG[#budget_ms]);
+  step = dur_ms(STORM_CFG[#step_ms]);
+  clk = clock_new(t0);
+  dl = deadline_after(clk, budget);
+  storm = loop i {
+    initial .ev: [WaitStepOutcome] = [];
+    while i < STORM_CFG[#eintr_count];
+    ev' = ev.push(#eintr(step));
+  }.ev;
+  safe_res = wait_retry_eintr(clk, dl, storm);
+  safe_timed_out = match safe_res.status { #timedOut -> true, #ready(_) -> false };
+  safe_exact = safe_timed_out
+    && clock_now_ns(safe_res.clock) == t0 + budget
+    && safe_res.elapsed_ns == budget
+    && safe_res.eintr_retries == STORM_CFG[#budget_ms]
+    && deadline_is_expired(dl, clock_now_ns(safe_res.clock));
+  // Negative control: naive relative-reset loop keeps resetting timeout and overshoots T0 + D.
+  naive_res = wait_naive_relative_reset(clk, budget, storm);
+  naive_overshot = clock_now_ns(naive_res.clock) > t0 + budget
+    && naive_res.eintr_retries == STORM_CFG[#eintr_count];
+  safe_exact && naive_overshot
+}
+
+/// Tests early `#ready` completion after `#eintr` retries, monotonic non-regression, saturating overflow
+/// protection, and physical-unit duration conversions.
+test_deadline_ready_units_and_saturation() -> bool {
+  clk0 = clock_new(dur_s(10));
+  // Negative advance must clamp to 0 (strict monotonicity).
+  clk1 = clock_advance(clk0, -500);
+  mono_ok = clock_now_ns(clk1) == dur_s(10);
+  dl = deadline_after(clk1, dur_ms(20));
+  script: [WaitStepOutcome] = [#eintr(dur_ms(3)), #eintr(dur_ms(4)), #ready(dur_ms(5))];
+  res = wait_retry_eintr(clk1, dl, script);
+  ready_ok = match res.status { #ready(dt) -> dt == dur_ms(5), #timedOut -> false };
+  rem_ok = deadline_remaining_ns(dl, clock_now_ns(res.clock)) == dur_ms(8)
+    && res.eintr_retries == 2
+    && res.elapsed_ns == dur_ms(12);
+  // Overflow-safe saturating arithmetic.
+  sat_ok = sat_add_ns(MAX_NS, dur_s(1)) == MAX_NS
+    && sat_sub_ns(10, 50) == 0
+    && dur_ns(5) == 5
+    && dur_us(2) == 2000;
+  // Physical-unit duration conversions (`s`, `ms`, `us`).
+  sec_val = ns_to_seconds(dur_ms(2500));
+  twelve_ms = 12.0 with units("ms");
+  seventy_five_us = 75.0 with units("us");
+  units_ok = seconds_to_ns(sec_val) == dur_ms(2500)
+    && ms_to_ns_unit(twelve_ms) == dur_ms(12)
+    && us_to_ns_unit(seventy_five_us) == dur_us(75);
+  mono_ok && ready_ok && rem_ok && sat_ok && units_ok
+}

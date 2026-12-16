@@ -1,0 +1,258 @@
+//! Deterministic scoped `Signal` port double (`PortCaps = []`) for pure-Zed testing.
+//!
+//! Provides a pure value-typed `MockSignalPort` supporting POSIX signal registration, deterministic FIFO
+//! pending-signal queueing with bitmask blocking/unblocking, RAII-style scoped handler install/restore
+//! transitions (preventing handler leaks across scopes), and replayable trace event recording.
+
+/// Supported POSIX-style signal kinds for deterministic signal port doubles.
+type SignalKind = #sigInt | #sigTerm | #sigHup | #sigUsr1 | #sigUsr2 | #sigChld | #sigPipe | #sigAlrm;
+
+/// Disposition installed for a signal inside `MockSignalPort`.
+type SignalDisposition = #default | #ignore | #catch(int);
+
+/// Trace event categories recorded by `MockSignalPort` for deterministic replay verification.
+type SignalTraceKind = #queued | #delivered | #ignored | #installed | #restored | #blocked | #unblocked;
+
+/// Total number of distinct `SignalKind` entries tracked in `MockSignalPort`.
+SIGNAL_SLOT_COUNT = 8;
+
+/// Sentinel handler identifier used in trace events that do not invoke a custom handler.
+NO_HANDLER_ID = -1;
+
+/// Canonical dense slot index for each `SignalKind`.
+SIG_INDEX = {
+  #sigInt -> 0,
+  #sigTerm -> 1,
+  #sigHup -> 2,
+  #sigUsr1 -> 3,
+  #sigUsr2 -> 4,
+  #sigChld -> 5,
+  #sigPipe -> 6,
+  #sigAlrm -> 7,
+};
+
+/// Single replayable trace event emitted by `MockSignalPort` state transitions.
+struct SignalTraceEvent { seq: int, kind: SignalTraceKind, sig: SignalKind, handler_id: int }
+
+/// Pure RAII-style scope token returned by `signal_install_scoped` and consumed by `signal_restore_scoped` to
+/// guarantee prior dispositions are restored in LIFO order.
+struct SignalScopeGuard { sig: SignalKind, prev_disposition: SignalDisposition, expected_depth: int }
+
+/// Pure deterministic `Signal` port double (`PortCaps = []`, zero ambient capabilities).
+struct MockSignalPort {
+  dispositions: [SignalDisposition],
+  blocked_mask: int,
+  pending: [SignalKind],
+  trace: [SignalTraceEvent],
+  next_seq: int,
+  scope_depth: int,
+}
+
+/// Returns the canonical dense slot index (`0..=7`) for [sig].
+signal_index(sig: SignalKind) -> int = SIG_INDEX[sig];
+
+/// Returns the single-bit mask (`1 << signal_index(sig)`) for [sig].
+signal_bit(sig: SignalKind) -> int {
+  idx = signal_index(sig);
+  if idx < 0 { 0 } else { shl(1, idx) }
+}
+
+/// Extracts the handler ID from a `SignalDisposition`, or `NO_HANDLER_ID` if not `#catch`.
+local disp_handler_id(disp: SignalDisposition) -> int = match disp {
+  #catch(hid) -> hid,
+  #default -> NO_HANDLER_ID,
+  #ignore -> NO_HANDLER_ID,
+};
+
+/// Appends a trace event to [port] and advances the deterministic sequence counter.
+local append_trace(
+  port: MockSignalPort,
+  kind: SignalTraceKind,
+  sig: SignalKind,
+  handler_id: int,
+) -> MockSignalPort {
+  ev = SignalTraceEvent(seq: port.next_seq, kind:, sig:, handler_id:);
+  MockSignalPort(
+    dispositions: port.dispositions,
+    blocked_mask: port.blocked_mask,
+    pending: port.pending,
+    trace: port.trace.push(ev),
+    next_seq: port.next_seq + 1,
+    scope_depth: port.scope_depth,
+  )
+}
+
+/// Constructs a fresh `MockSignalPort` with `#default` dispositions, empty block mask, empty pending queue,
+/// and zero scope depth.
+signal_port_new() -> MockSignalPort {
+  init_disps = loop i {
+    initial .ds: [SignalDisposition] = [];
+    while i < SIGNAL_SLOT_COUNT;
+    ds' = ds.push(#default);
+  }.ds;
+  MockSignalPort(
+    dispositions: init_disps,
+    blocked_mask: 0,
+    pending: [],
+    trace: [],
+    next_seq: 0,
+    scope_depth: 0,
+  )
+}
+
+/// Returns the currently installed disposition for [sig].
+signal_disposition(port: MockSignalPort, sig: SignalKind) -> SignalDisposition {
+  idx = signal_index(sig);
+  port.dispositions[idx] else #outOfBounds -> #default
+}
+
+/// Returns `true` iff [sig] is currently blocked in [port]'s signal mask.
+signal_is_blocked(port: MockSignalPort, sig: SignalKind) -> bool = bitAnd(port.blocked_mask, signal_bit(sig))
+  != 0;
+
+/// Returns the number of currently queued pending signals.
+signal_pending_count(port: MockSignalPort) -> int = port.pending.len;
+
+/// Returns the total number of trace events recorded in [port].
+signal_trace_len(port: MockSignalPort) -> int = port.trace.len;
+
+/// Blocks [sig] in [port]'s signal mask so pending deliveries wait until unblocked.
+signal_block(port: MockSignalPort, sig: SignalKind) -> MockSignalPort {
+  updated = MockSignalPort(
+    dispositions: port.dispositions,
+    blocked_mask: bitOr(port.blocked_mask, signal_bit(sig)),
+    pending: port.pending,
+    trace: port.trace,
+    next_seq: port.next_seq,
+    scope_depth: port.scope_depth,
+  );
+  append_trace(updated, #blocked, sig, NO_HANDLER_ID)
+}
+
+/// Unblocks [sig] in [port]'s signal mask so any queued pending instances become deliverable.
+signal_unblock(port: MockSignalPort, sig: SignalKind) -> MockSignalPort {
+  updated = MockSignalPort(
+    dispositions: port.dispositions,
+    blocked_mask: bitAnd(port.blocked_mask, bitXor(signal_bit(sig), -1)),
+    pending: port.pending,
+    trace: port.trace,
+    next_seq: port.next_seq,
+    scope_depth: port.scope_depth,
+  );
+  append_trace(updated, #unblocked, sig, NO_HANDLER_ID)
+}
+
+/// Enqueues [sig] onto [port]'s deterministic FIFO pending queue and records `#queued`.
+signal_raise(port: MockSignalPort, sig: SignalKind) -> MockSignalPort {
+  updated = MockSignalPort(
+    dispositions: port.dispositions,
+    blocked_mask: port.blocked_mask,
+    pending: port.pending.push(sig),
+    trace: port.trace,
+    next_seq: port.next_seq,
+    scope_depth: port.scope_depth,
+  );
+  append_trace(updated, #queued, sig, NO_HANDLER_ID)
+}
+
+/// Installs [disp] for [sig] inside a new lexical scope, returning the updated port and a `SignalScopeGuard`
+/// that restores the previous disposition upon scope exit.
+signal_install_scoped(port: MockSignalPort, sig: SignalKind, disp: SignalDisposition) -> (
+  MockSignalPort,
+  SignalScopeGuard,
+) {
+  idx = signal_index(sig);
+  prev = signal_disposition(port, sig);
+  next_depth = port.scope_depth + 1;
+  next_disps = port.dispositions.set(idx, disp) else #outOfBounds -> port.dispositions;
+  updated = MockSignalPort(
+    dispositions: next_disps,
+    blocked_mask: port.blocked_mask,
+    pending: port.pending,
+    trace: port.trace,
+    next_seq: port.next_seq,
+    scope_depth: next_depth,
+  );
+  guard = SignalScopeGuard(sig:, prev_disposition: prev, expected_depth: next_depth);
+  (append_trace(updated, #installed, sig, disp_handler_id(disp)), guard)
+}
+
+/// Restores the disposition saved in [guard], enforcing strict LIFO scope nesting so handlers never leak
+/// outside their scope. Returns `#scopeMismatch` on out-of-order restoration.
+signal_restore_scoped(port: MockSignalPort, guard: SignalScopeGuard) -> MockSignalPort | #scopeMismatch {
+  if port.scope_depth != guard.expected_depth || port.scope_depth <= 0 { #scopeMismatch } else {
+    idx = signal_index(guard.sig);
+    next_disps = port.dispositions.set(idx, guard.prev_disposition) else #outOfBounds -> port.dispositions;
+    updated = MockSignalPort(
+      dispositions: next_disps,
+      blocked_mask: port.blocked_mask,
+      pending: port.pending,
+      trace: port.trace,
+      next_seq: port.next_seq,
+      scope_depth: port.scope_depth - 1,
+    );
+    append_trace(updated, #restored, guard.sig, disp_handler_id(guard.prev_disposition))
+  }
+}
+
+/// Removes the pending signal at index [drop_idx] while preserving FIFO order of all others.
+local remove_pending_at(pending: [SignalKind], drop_idx: int) -> [SignalKind] = loop i {
+  initial .out: [SignalKind] = [];
+  while i < pending.len;
+  if i != drop_idx {
+    sig = pending[i] else #outOfBounds -> #sigInt;
+    out' = out.push(sig);
+  };
+}.out;
+
+/// Finds the earliest FIFO index in [pending] whose signal is not blocked, or `-1`.
+local find_first_unblocked(port: MockSignalPort) -> int = loop i {
+  initial .found = NO_HANDLER_ID;
+  while i < port.pending.len && found == NO_HANDLER_ID;
+  sig = port.pending[i] else #outOfBounds -> #sigInt;
+  if !signal_is_blocked(port, sig) {
+    found' = i;
+  };
+}.found;
+
+/// Delivers the earliest unblocked pending signal in deterministic FIFO order, leaving all blocked signals
+/// queued. Returns `#nonePending` when no unblocked signal is queued.
+signal_poll_next(port: MockSignalPort) -> (MockSignalPort, SignalKind, SignalDisposition) | #nonePending {
+  hit = find_first_unblocked(port);
+  if hit == NO_HANDLER_ID { #nonePending } else {
+    sig = port.pending[hit] else #outOfBounds -> #sigInt;
+    disp = signal_disposition(port, sig);
+    rem_pending = remove_pending_at(port.pending, hit);
+    ev_kind = match disp { #ignore -> #ignored, #default -> #delivered, #catch(_) -> #delivered };
+    updated = MockSignalPort(
+      dispositions: port.dispositions,
+      blocked_mask: port.blocked_mask,
+      pending: rem_pending,
+      trace: port.trace,
+      next_seq: port.next_seq,
+      scope_depth: port.scope_depth,
+    );
+    (append_trace(updated, ev_kind, sig, disp_handler_id(disp)), sig, disp)
+  }
+}
+
+/// Drains all currently unblocked pending signals in FIFO order, returning the updated port and the sequence
+/// of delivered/ignored signals.
+signal_drain_unblocked(port: MockSignalPort) -> (MockSignalPort, [SignalKind]) {
+  res = loop {
+    initial .p = port;
+    initial .delivered: [SignalKind] = [];
+    initial .done = false;
+    while !done;
+    match signal_poll_next(p) {
+      #nonePending -> {
+        done' = true;
+      },
+      polled -> {
+        p' = polled[0];
+        delivered' = delivered.push(polled[1]);
+      },
+    };
+  };
+  (res.p, res.delivered)
+}

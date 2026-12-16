@@ -1,0 +1,278 @@
+//! Robin Hood open-addressing hash table with tombstone-free backward-shift deletion (`PortCaps = []`).
+//!
+//! Optimized for Perceus-unique (`rc == 1`) transient maps in pure Zed:
+//! - Uses a single dense parallel-array layout (`keys`, `vals`, `psl`) with `EMPTY_PSL = -1` so empty vs
+//!   occupied state requires zero auxiliary bitset and zero tombstones.
+//! - Balances probe sequence length (PSL) on insert ("steal from the rich") and exits early on lookup
+//!   whenever `dist > psl[idx]`.
+//! - Performs tombstone-free backward-shift deletion so lookup latency never degrades under sustained
+//!   insert/delete churn.
+//! - Grows automatically by power-of-2 doubling at `0.75` load factor (`3 / 4`).
+
+/// Sentinel PSL value indicating an unoccupied slot (zero tombstones exist in the table).
+EMPTY_PSL = -1;
+
+/// Minimum power-of-2 slot capacity for a `RobinHoodMap`.
+RH_MIN_CAP = 8;
+
+/// Load-factor threshold parameters (`3 / 4 = 0.75`) and overflow-free hash constants.
+RH_CFG = {
+  #loadNum -> 3,
+  #loadDen -> 4,
+  #low30Mask -> 1073741823,
+  #goldenPrime -> 2654435761,
+  #mixShiftHi -> 30,
+  #mixShiftLo -> 16,
+};
+
+/// Pure value-typed Robin Hood open-addressing integer hash map (`PortCaps = []`).
+struct RobinHoodMap { keys: [int], vals: [int], psl: [int], cap: int, len: int, mask: int }
+
+/// Overflow-free integer hash mixer combining high and low bits with Knuth's golden multiplier.
+rh_hash(key: int) -> int {
+  lo = bitAnd(key, RH_CFG[#low30Mask]);
+  hi = bitAnd(shr(key, RH_CFG[#mixShiftHi]), RH_CFG[#low30Mask]);
+  mixed = bitXor(lo, hi) * RH_CFG[#goldenPrime];
+  bitXor(mixed, shr(mixed, RH_CFG[#mixShiftLo]))
+}
+
+/// Rounds [requested] up to the smallest power of two `>= RH_MIN_CAP`.
+local next_pow2_cap(requested: int) -> int = loop {
+  initial .c = RH_MIN_CAP;
+  while c < requested;
+  c' = c * 2;
+}.c;
+
+/// Safe dense slot integer read with fallback [default_val].
+local get_i(arr: [int], idx: int, default_val: int) -> int = arr[idx] else #outOfBounds -> default_val;
+
+/// Safe dense slot integer write (in-place when `rc == 1`).
+local set_i(arr: [int], idx: int, val: int) -> [int] = arr.set(idx, val) else #outOfBounds -> arr;
+
+/// Constructs an empty `RobinHoodMap` with power-of-2 capacity `>= max(RH_MIN_CAP, min_cap)`.
+rh_with_capacity(min_cap: int) -> RobinHoodMap {
+  cap = next_pow2_cap(min_cap);
+  init = loop i {
+    initial .ks: [int] = [];
+    initial .vs: [int] = [];
+    initial .ps: [int] = [];
+    while i < cap;
+    ks' = ks.push(0);
+    vs' = vs.push(0);
+    ps' = ps.push(EMPTY_PSL);
+  };
+  RobinHoodMap(keys: init.ks, vals: init.vs, psl: init.ps, cap:, len: 0, mask: cap - 1)
+}
+
+/// Constructs an empty `RobinHoodMap` with default initial capacity (`RH_MIN_CAP`).
+rh_new() -> RobinHoodMap = rh_with_capacity(RH_MIN_CAP);
+
+/// Returns the number of live key-value entries in [m].
+rh_len(m: RobinHoodMap) -> int = m.len;
+
+/// Returns the current slot capacity of [m] (always a power of two).
+rh_capacity(m: RobinHoodMap) -> int = m.cap;
+
+/// Looks up [key] in [m] with Robin Hood early-exit probing, returning its value or `#notFound`.
+rh_get(m: RobinHoodMap, key: int) -> int | #notFound {
+  hit = loop {
+    initial .idx = bitAnd(rh_hash(key), m.mask);
+    initial .dist = 0;
+    initial .found = EMPTY_PSL;
+    initial .done = false;
+    while !done;
+    sp = get_i(m.psl, idx, EMPTY_PSL);
+    if sp == EMPTY_PSL || dist > sp {
+      done' = true;
+    } else if get_i(m.keys, idx, 0) == key {
+      found' = idx;
+      done' = true;
+    } else {
+      idx' = bitAnd(idx + 1, m.mask);
+      dist' = dist + 1;
+    };
+  }.found;
+  if hit == EMPTY_PSL { #notFound } else { get_i(m.vals, hit, 0) }
+}
+
+/// Returns `true` iff [key] is present in [m].
+rh_contains(m: RobinHoodMap, key: int) -> bool = match rh_get(m, key) { #notFound -> false, _ -> true };
+
+/// Inserts or overwrites `(key, val)` into [m] without resizing (caller ensures load headroom).
+local rh_insert_no_grow(m: RobinHoodMap, key: int, val: int) -> RobinHoodMap {
+  mask = m.mask;
+  res = loop {
+    initial .ks = m.keys;
+    initial .vs = m.vals;
+    initial .ps = m.psl;
+    initial .idx = bitAnd(rh_hash(key), mask);
+    initial .ck = key;
+    initial .cv = val;
+    initial .cd = 0;
+    initial .added = false;
+    initial .done = false;
+    while !done;
+    sp = get_i(ps, idx, EMPTY_PSL);
+    if sp == EMPTY_PSL {
+      ks' = set_i(ks, idx, ck);
+      vs' = set_i(vs, idx, cv);
+      ps' = set_i(ps, idx, cd);
+      added' = true;
+      done' = true;
+    } else {
+      sk = get_i(ks, idx, 0);
+      if sk == ck {
+        vs' = set_i(vs, idx, cv);
+        done' = true;
+      } else if cd > sp {
+        sv = get_i(vs, idx, 0);
+        ks' = set_i(ks, idx, ck);
+        vs' = set_i(vs, idx, cv);
+        ps' = set_i(ps, idx, cd);
+        ck' = sk;
+        cv' = sv;
+        cd' = sp + 1;
+        idx' = bitAnd(idx + 1, mask);
+      } else {
+        cd' = cd + 1;
+        idx' = bitAnd(idx + 1, mask);
+      };
+    };
+  };
+  next_len = if res.added { m.len + 1 } else { m.len };
+  RobinHoodMap(keys: res.ks, vals: res.vs, psl: res.ps, cap: m.cap, len: next_len, mask:)
+}
+
+/// Rehashes all live entries from [m] into a fresh table of capacity `m.cap * 2`.
+local rh_grow(m: RobinHoodMap) -> RobinHoodMap = loop i {
+  initial .dst = rh_with_capacity(m.cap * 2);
+  while i < m.cap;
+  if get_i(m.psl, i, EMPTY_PSL) >= 0 {
+    dst' = rh_insert_no_grow(dst, get_i(m.keys, i, 0), get_i(m.vals, i, 0));
+  };
+}.dst;
+
+/// Inserts or overwrites `(key, val)` in [m], automatically doubling capacity when the next insertion would
+/// exceed the `0.75` load factor.
+rh_insert(m: RobinHoodMap, key: int, val: int) -> RobinHoodMap {
+  grown = if (m.len + 1) * RH_CFG[#loadDen] > m.cap * RH_CFG[#loadNum] { rh_grow(m) } else { m };
+  rh_insert_no_grow(grown, key, val)
+}
+
+/// Removes [key] from [m] using tombstone-free backward-shift deletion, returning
+/// `(updated_map, removed_val)` or `#notFound`.
+rh_remove(m: RobinHoodMap, key: int) -> (RobinHoodMap, int) | #notFound {
+  mask = m.mask;
+  hit = loop {
+    initial .idx = bitAnd(rh_hash(key), mask);
+    initial .dist = 0;
+    initial .found = EMPTY_PSL;
+    initial .done = false;
+    while !done;
+    sp = get_i(m.psl, idx, EMPTY_PSL);
+    if sp == EMPTY_PSL || dist > sp {
+      done' = true;
+    } else if get_i(m.keys, idx, 0) == key {
+      found' = idx;
+      done' = true;
+    } else {
+      idx' = bitAnd(idx + 1, mask);
+      dist' = dist + 1;
+    };
+  }.found;
+  if hit == EMPTY_PSL { #notFound } else {
+    old_val = get_i(m.vals, hit, 0);
+    shifted = loop {
+      initial .ks = m.keys;
+      initial .vs = m.vals;
+      initial .ps = m.psl;
+      initial .hole = hit;
+      initial .done = false;
+      while !done;
+      nxt = bitAnd(hole + 1, mask);
+      np = get_i(ps, nxt, EMPTY_PSL);
+      if np <= 0 {
+        ps' = set_i(ps, hole, EMPTY_PSL);
+        done' = true;
+      } else {
+        ks' = set_i(ks, hole, get_i(ks, nxt, 0));
+        vs' = set_i(vs, hole, get_i(vs, nxt, 0));
+        ps' = set_i(ps, hole, np - 1);
+        hole' = nxt;
+      };
+    };
+    updated = RobinHoodMap(
+      keys: shifted.ks,
+      vals: shifted.vs,
+      psl: shifted.ps,
+      cap: m.cap,
+      len: m.len - 1,
+      mask:,
+    );
+    (updated, old_val)
+  }
+}
+
+/// Returns all live keys in deterministic slot order.
+rh_keys(m: RobinHoodMap) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < m.cap;
+  if get_i(m.psl, i, EMPTY_PSL) >= 0 {
+    out' = out.push(get_i(m.keys, i, 0));
+  };
+}.out;
+
+/// Returns all live `(key, val)` pairs in deterministic slot order.
+rh_entries(m: RobinHoodMap) -> [(int, int)] = loop i {
+  initial .out: [(int, int)] = [];
+  while i < m.cap;
+  if get_i(m.psl, i, EMPTY_PSL) >= 0 {
+    out' = out.push((get_i(m.keys, i, 0), get_i(m.vals, i, 0)));
+  };
+}.out;
+
+/// Returns the maximum probe sequence length (PSL) across all live entries in [m].
+rh_max_psl(m: RobinHoodMap) -> int = loop i {
+  initial .best = 0;
+  while i < m.cap;
+  sp = get_i(m.psl, i, EMPTY_PSL);
+  if sp > best {
+    best' = sp;
+  };
+}.best;
+
+/// Verifies all Robin Hood structural invariants:
+/// 1. Power-of-2 capacity and exact `mask == cap - 1`.
+/// 2. Live slot count equals `m.len` and zero tombstones (`psl[i] >= EMPTY_PSL`).
+/// 3. Exact PSL formula `psl[i] == bitAnd(i - home(keys[i]), mask)` for every live slot.
+/// 4. Robin Hood ordering: for every occupied slot `i` with `psl[i] > 0`, its predecessor
+///    `prev = bitAnd(i - 1, mask)` is occupied with `psl[prev] >= psl[i] - 1`.
+rh_verify_invariants(m: RobinHoodMap) -> bool {
+  pow2_ok = m.cap >= RH_MIN_CAP && bitAnd(m.cap, m.cap - 1) == 0 && m.mask == m.cap - 1;
+  len_ok = m.keys.len == m.cap && m.vals.len == m.cap && m.psl.len == m.cap;
+  if !pow2_ok || !len_ok { false } else {
+    st = loop i {
+      initial .live = 0;
+      initial .ok = true;
+      while i < m.cap && ok;
+      sp = get_i(m.psl, i, EMPTY_PSL);
+      if sp < EMPTY_PSL {
+        ok' = false;
+      } else if sp >= 0 {
+        live' = live + 1;
+        home = bitAnd(rh_hash(get_i(m.keys, i, 0)), m.mask);
+        expected_psl = bitAnd(i - home, m.mask);
+        if sp != expected_psl {
+          ok' = false;
+        } else if sp > 0 {
+          prev = bitAnd(i - 1, m.mask);
+          prev_psl = get_i(m.psl, prev, EMPTY_PSL);
+          if prev_psl < sp - 1 {
+            ok' = false;
+          };
+        };
+      };
+    };
+    st.ok && st.live == m.len
+  }
+}
