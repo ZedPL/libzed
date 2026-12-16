@@ -10,6 +10,7 @@ import src.tensor.core.{
   contiguous_strides,
   get_f64,
   get_int,
+  is_finite_f64,
   shape_numel,
   tensor_broadcast,
   tensor_flat_offset,
@@ -99,10 +100,14 @@ tensor_log(t: Tensor) -> Tensor = tensor_map(t, (x: f64) -> log(x));
 /// Elementwise square root `sqrt(t)`.
 tensor_sqrt(t: Tensor) -> Tensor = tensor_map(t, (x: f64) -> sqrt(x));
 
-/// Elementwise hyperbolic tangent `tanh(t)` using overflow-safe exponential form.
+/// Small-argument threshold for `tanh(x)` where `tanh(x) == x` within `f64` machine epsilon.
+TANH_SMALL_X = 1.0e-8;
+
+/// Elementwise hyperbolic tangent `tanh(t)` using overflow-safe exponential form without near-zero
+/// cancellation.
 tensor_tanh(t: Tensor) -> Tensor = tensor_map(
   t,
-  (x: f64) -> if x >= 0.0 {
+  (x: f64) -> if fabs(x) < TANH_SMALL_X { x } else if x >= 0.0 {
     e = exp(-2.0 * x);
     (1.0 - e) / (1.0 + e)
   } else {
@@ -136,7 +141,7 @@ tensor_max(t: Tensor) -> f64 | #shapeMismatch {
       initial .mx = first;
       while i < n;
       v = get_f64(t.data, tensor_flat_offset(t, i));
-      if v > mx {
+      if v != v || v > mx {
         mx' = v;
       };
     }.mx
@@ -152,7 +157,7 @@ tensor_min(t: Tensor) -> f64 | #shapeMismatch {
       initial .mn = first;
       while i < n;
       v = get_f64(t.data, tensor_flat_offset(t, i));
-      if v < mn {
+      if v != v || v < mn {
         mn' = v;
       };
     }.mn
@@ -163,7 +168,7 @@ tensor_min(t: Tensor) -> f64 | #shapeMismatch {
 tensor_logsumexp(t: Tensor) -> f64 | #shapeMismatch {
   match tensor_max(t) {
     #shapeMismatch -> #shapeMismatch,
-    mx -> {
+    mx -> if !is_finite_f64(mx) { mx } else {
       n = tensor_numel(t);
       s = loop i {
         initial .acc = 0.0;
@@ -240,8 +245,8 @@ local reduce_axis(t: Tensor, axis: int, op: ReduceOp) -> Tensor | #invalidAxis |
           a' = match op {
             #sum -> a + v,
             #mean -> a + v,
-            #max -> if v > a then v else a,
-            #min -> if v < a then v else a,
+            #max -> if v != v || v > a then v else a,
+            #min -> if v != v || v < a then v else a,
           };
         }.a;
         final_v = match op { #mean -> acc_val / f64(adim), _ -> acc_val };
@@ -286,7 +291,45 @@ tensor_logsumexp_axis(t: Tensor, axis: int) -> Tensor | #invalidAxis | #shapeMis
           initial .m = v0;
           while k < adim;
           v = get_f64(t.data, tensor_flat_offset(t, base + k * inner));
-          if v > m {
+          if v != v || v > m {
+            m' = v;
+          };
+        }.m;
+        val = if !is_finite_f64(mx) { mx } else {
+          s = loop k {
+            initial .acc = 0.0;
+            while k < adim;
+            acc' = acc + exp(get_f64(t.data, tensor_flat_offset(t, base + k * inner)) - mx);
+          }.acc;
+          mx + log(s)
+        };
+        out' = out.push(val);
+      }.out;
+      Tensor(shape: out_sh, strides: contiguous_strides(out_sh), offset: 0, data: buf)
+    }
+  }
+}
+
+/// Numerically stable `O(n)` softmax normalization along [axis] (preserves input shape).
+tensor_softmax_axis(t: Tensor, axis: int) -> Tensor | #invalidAxis | #shapeMismatch {
+  r = t.shape.len;
+  if axis < 0 || axis >= r { #invalidAxis } else {
+    (outer, adim, inner, _out_sh) = axis_decomp(t.shape, axis);
+    if adim <= 0 { #shapeMismatch } else {
+      n_fibers = outer * inner;
+      stats = loop idx {
+        initial .mxs: [f64] = [];
+        initial .sums: [f64] = [];
+        while idx < n_fibers;
+        o = idx div inner else #divByZero -> 0;
+        inn = idx mod inner else #divByZero -> 0;
+        base = o * adim * inner + inn;
+        v0 = get_f64(t.data, tensor_flat_offset(t, base));
+        mx = loop k {
+          initial .m = v0;
+          while k < adim;
+          v = get_f64(t.data, tensor_flat_offset(t, base + k * inner));
+          if v != v || v > m {
             m' = v;
           };
         }.m;
@@ -295,19 +338,9 @@ tensor_logsumexp_axis(t: Tensor, axis: int) -> Tensor | #invalidAxis | #shapeMis
           while k < adim;
           acc' = acc + exp(get_f64(t.data, tensor_flat_offset(t, base + k * inner)) - mx);
         }.acc;
-        out' = out.push(mx + log(s));
-      }.out;
-      Tensor(shape: out_sh, strides: contiguous_strides(out_sh), offset: 0, data: buf)
-    }
-  }
-}
-
-/// Numerically stable softmax normalization along [axis] (preserves input shape).
-tensor_softmax_axis(t: Tensor, axis: int) -> Tensor | #invalidAxis | #shapeMismatch {
-  r = t.shape.len;
-  if axis < 0 || axis >= r { #invalidAxis } else {
-    (_outer, adim, inner, _out_sh) = axis_decomp(t.shape, axis);
-    if adim <= 0 { #shapeMismatch } else {
+        mxs' = mxs.push(mx);
+        sums' = sums.push(s);
+      };
       n = tensor_numel(t);
       buf = loop flat {
         initial .out: [f64] = [];
@@ -315,21 +348,9 @@ tensor_softmax_axis(t: Tensor, axis: int) -> Tensor | #invalidAxis | #shapeMisma
         o = flat div (adim * inner) else #divByZero -> 0;
         rem = flat mod (adim * inner) else #divByZero -> 0;
         inn = rem mod inner else #divByZero -> 0;
-        base = o * adim * inner + inn;
-        v0 = get_f64(t.data, tensor_flat_offset(t, base));
-        mx = loop k {
-          initial .m = v0;
-          while k < adim;
-          v = get_f64(t.data, tensor_flat_offset(t, base + k * inner));
-          if v > m {
-            m' = v;
-          };
-        }.m;
-        s = loop k {
-          initial .acc = 0.0;
-          while k < adim;
-          acc' = acc + exp(get_f64(t.data, tensor_flat_offset(t, base + k * inner)) - mx);
-        }.acc;
+        fidx = o * inner + inn;
+        mx = get_f64(stats.mxs, fidx);
+        s = get_f64(stats.sums, fidx);
         cur = get_f64(t.data, tensor_flat_offset(t, flat));
         out' = out.push(exp(cur - mx) / s);
       }.out;

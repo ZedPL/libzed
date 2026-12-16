@@ -39,12 +39,15 @@ swizzle_eval(s: SwizzleSpec, addr: int) -> int | #invalidSwizzle = swizzle_eval_
   addr,
 );
 
+/// Bitfield geometry for the `O(1)` swizzle fast path (`bits=3, base=3, shift=3`).
+SWIZZLE_O1_CFG = { #srcDiv -> 64, #mask -> 7, #dstMul -> 8 };
+
 /// Constant-time `O(1)` zero-allocation GF(2) XOR swizzle (`bits=3, base=3, shift=3`).
 swizzle_eval_o1(addr: int) -> int {
   // Use `abs` to normalize negative probe values without heap allocation.
   a = abs(addr);
-  hi = bitAnd(a div 64, 7);
-  bitXor(a, hi * 8) + 1
+  hi = bitAnd(a div SWIZZLE_O1_CFG[#srcDiv], SWIZZLE_O1_CFG[#mask]);
+  bitXor(a, hi * SWIZZLE_O1_CFG[#dstMul])
 }
 
 /// Exhaustively certifies involution `swizzle(swizzle(x)) == x` across `0..<domain_size`.
@@ -144,6 +147,9 @@ dual_checked_abs(a: DualF64) -> DualF64 | #notDifferentiable = if a.val == 0.0 |
 // Const, 2 = Add(a, b), 3 = Sub(a, b), 4 = Mul(a, b), 5 = Scale(a, scale_val), 6 = Square(a), 7 = Abs(a)
 // (kink at 0.0 -> #notDifferentiable).
 
+/// Named opcode table for reverse-mode AD tape entries (`0..=7`).
+AD_OP = { #input -> 0, #const -> 1, #add -> 2, #sub -> 3, #mul -> 4, #scale -> 5, #square -> 6, #abs -> 7 };
+
 /// Structure-of-arrays reverse-mode AD tape (`parent < node_id` topological invariant).
 struct AdTape {
   local _tag: #adTape = #adTape,
@@ -171,22 +177,35 @@ local ad_tape_push(t: AdTape, op: int[0..=7], a: int, b: int, val: f64, aux: f64
 ad_tape_new() -> AdTape = AdTape(ops: [], arg_a: [], arg_b: [], primal: [], aux_f: []);
 
 /// Records an independent scalar input `x` (opcode `0`) onto `t`.
-ad_tape_input(t: AdTape, x: f64) -> (AdTape, int) = ad_tape_push(t, 0, -1, -1, x, 0.0);
+ad_tape_input(t: AdTape, x: f64) -> (AdTape, int) = ad_tape_push(t, AD_OP[#input], -1, -1, x, 0.0);
+
+/// Records a constant scalar `c` (opcode `1`) onto `t`.
+ad_tape_const(t: AdTape, c: f64) -> (AdTape, int) = ad_tape_push(t, AD_OP[#const], -1, -1, c, 0.0);
 
 /// Records addition `t[a] + t[b]` (opcode `2`) onto `t`.
 ad_tape_add(t: AdTape, a: int, b: int) -> (AdTape, int) = ad_tape_push(
   t,
-  2,
+  AD_OP[#add],
   a,
   b,
   tad_get_f(t.primal, a, 0.0) + tad_get_f(t.primal, b, 0.0),
   0.0,
 );
 
+/// Records subtraction `t[a] - t[b]` (opcode `3`) onto `t`.
+ad_tape_sub(t: AdTape, a: int, b: int) -> (AdTape, int) = ad_tape_push(
+  t,
+  AD_OP[#sub],
+  a,
+  b,
+  tad_get_f(t.primal, a, 0.0) - tad_get_f(t.primal, b, 0.0),
+  0.0,
+);
+
 /// Records multiplication `t[a] * t[b]` (opcode `4`) onto `t`.
 ad_tape_mul(t: AdTape, a: int, b: int) -> (AdTape, int) = ad_tape_push(
   t,
-  4,
+  AD_OP[#mul],
   a,
   b,
   tad_get_f(t.primal, a, 0.0) * tad_get_f(t.primal, b, 0.0),
@@ -196,7 +215,7 @@ ad_tape_mul(t: AdTape, a: int, b: int) -> (AdTape, int) = ad_tape_push(
 /// Records constant scaling `t[a] * s` (opcode `5`) onto `t`.
 ad_tape_scale(t: AdTape, a: int, s: f64) -> (AdTape, int) = ad_tape_push(
   t,
-  5,
+  AD_OP[#scale],
   a,
   -1,
   tad_get_f(t.primal, a, 0.0) * s,
@@ -206,17 +225,14 @@ ad_tape_scale(t: AdTape, a: int, s: f64) -> (AdTape, int) = ad_tape_push(
 /// Records squaring `t[a]^2` (opcode `6`) onto `t`.
 ad_tape_square(t: AdTape, a: int) -> (AdTape, int) {
   va = tad_get_f(t.primal, a, 0.0);
-  ad_tape_push(t, 6, a, -1, va * va, 0.0)
+  ad_tape_push(t, AD_OP[#square], a, -1, va * va, 0.0)
 }
 
-/// Records absolute value `|t[a]|` (opcode `7`) onto `t`.
+/// Records absolute value `|t[a]|` (opcode `7`) onto `t`, canonicalizing `-0.0` to `+0.0`.
 ad_tape_abs(t: AdTape, a: int) -> (AdTape, int) {
   va = tad_get_f(t.primal, a, 0.0);
-  ad_tape_push(t, 7, a, -1, if va < 0.0 { -va } else { va }, 0.0)
+  ad_tape_push(t, AD_OP[#abs], a, -1, if va <= 0.0 { 0.0 - va } else { va }, 0.0)
 }
-
-/// Single-step accumulator pairing updated adjoint vector `adj` with kink flag `k`.
-struct AdVjpStep { adj: [f64], k: bool }
 
 /// Reverse-mode VJP backward sweep in `O(|tape|)` time; validates topological parent indices fail-closed
 /// (`#invalidTape`) and rejects `abs(0.0)` / NaN kinks (`#notDifferentiable`).
@@ -248,12 +264,21 @@ struct RevolvePlan {
 /// Computes minimal recomputation count `reps` such that `revolve_max_steps(snaps, reps) >= total_steps` and
 /// verifies checkpoint slot conservation (`peak_snaps_used <= snaps`).
 revolve_plan_schedule(total_steps: int, snaps: int) -> RevolvePlan | #invalidRevolve = if total_steps < 1
-  || snaps < 1 { #invalidRevolve } else {
-  // Search upward over `reps = 0..=32` until binomial capacity covers `total_steps`.
+  || snaps < 1 { #invalidRevolve } else if snaps == 1 {
+  RevolvePlan(
+    total_steps:,
+    snaps:,
+    min_reps: max(0, total_steps - 1),
+    max_capacity: total_steps,
+    peak_snaps_used: 1,
+    reverse_steps_scheduled: total_steps,
+  )
+} else {
+  // Search upward over `reps = 0..=total_steps` until binomial capacity covers `total_steps`.
   found = loop {
     initial .reps = 0;
     initial .cap = revolve_max_steps(snaps, 0);
-    while cap < total_steps && reps < 32;
+    while cap < total_steps && reps < total_steps;
     reps' = reps + 1;
     cap' = revolve_max_steps(snaps, reps + 1);
   };

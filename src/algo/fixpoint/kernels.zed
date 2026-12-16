@@ -12,6 +12,7 @@ import src.core.ds.{fill_ints};
 import src.math.num.{
   Bound,
   IntInterval,
+  floor_div,
   iv_add,
   iv_empty,
   iv_is_empty,
@@ -41,18 +42,21 @@ mod_pos(a: int, m: int) -> int = if m > 0 { (a mod m + m) mod m } else { 0 };
 
 // --- Extended-Bound Conversion and Exhaustive Equality ---
 
-/// Projects lower `Bound` to a finite integer (using `-1_000_000_000` for unbounded endpoints).
+/// Finite projection sentinel for unbounded interval endpoints.
+FP_BOUND_INF = 1000000000;
+
+/// Projects lower `Bound` to a finite integer (using `-FP_BOUND_INF` for unbounded endpoints).
 local bound_lo_int(b: Bound) -> int = match b {
   #finite(v) -> v,
-  #negInf -> -1000000000,
-  #posInf -> 1000000000,
+  #negInf -> -FP_BOUND_INF,
+  #posInf -> FP_BOUND_INF,
 };
 
-/// Projects upper `Bound` to a finite integer (using `+1_000_000_000` for unbounded endpoints).
+/// Projects upper `Bound` to a finite integer (using `+FP_BOUND_INF` for unbounded endpoints).
 local bound_hi_int(b: Bound) -> int = match b {
   #finite(v) -> v,
-  #negInf -> -1000000000,
-  #posInf -> 1000000000,
+  #negInf -> -FP_BOUND_INF,
+  #posInf -> FP_BOUND_INF,
 };
 
 /// Returns `1` when `b` is `#posInf`, `0` otherwise (exhaustive, wildcard-free).
@@ -109,6 +113,76 @@ utvpi_bellman_ford_raw(n: int[0..], srcs: [int], dsts: [int], weights: [int], ma
   } else { #fuelExhausted }
 };
 
+/// Computes single-source shortest distance from `src` to `dst` via bounded Bellman-Ford (`#unreachable` if
+/// none).
+local utvpi_sssp(n: int[0..], srcs: [int], dsts: [int], weights: [int], src: int, dst: int) -> int
+  | #unreachable {
+  m = srcs.len;
+  init_reach = fp_set(fill_ints(n, 0), src, 1);
+  init_dist = fill_ints(n, 0);
+  run = loop {
+    initial .round = 0;
+    initial .reach = init_reach;
+    initial .dist = init_dist;
+    initial .changed = true;
+    while round < n && changed;
+    relax = loop {
+      initial ei = 0;
+      initial .r = reach;
+      initial .d = dist;
+      initial .ch = false;
+      while ei < m;
+      u = fp_get(srcs, ei, 0);
+      v = fp_get(dsts, ei, 0);
+      w = fp_get(weights, ei, 0);
+      if fp_get(r, u, 0) == 1 {
+        cand = fp_get(d, u, 0) + w;
+        if fp_get(r, v, 0) == 0 || cand < fp_get(d, v, 0) {
+          r' = fp_set(r, v, 1);
+          d' = fp_set(d, v, cand);
+          ch' = true;
+        };
+      };
+      ei' = ei + 1;
+    };
+    reach' = relax.r;
+    dist' = relax.d;
+    changed' = relax.ch;
+    round' = round + 1;
+  };
+  if fp_get(run.reach, dst, 0) == 1 { fp_get(run.dist, dst, 0) } else { #unreachable }
+}
+
+/// Floor division by 2 for integer UTVPI tightening (`floor(a / 2)`).
+local floor_half(a: int) -> int = floor_div(a, 2) else #divByZero -> 0;
+
+/// Complete integer UTVPI feasibility check over a `2*N`-node doubled graph.
+utvpi_int_feasible_raw(n: int[0..], srcs: [int], dsts: [int], weights: [int], max_rounds: int) -> [int]
+  | #infeasible
+  | #fuelExhausted = match utvpi_bellman_ford_raw(n, srcs, dsts, weights, max_rounds) {
+  #infeasible -> #infeasible,
+  #fuelExhausted -> #fuelExhausted,
+  pot -> {
+    num_vars = n div 2;
+    int_ok = loop {
+      initial v = 0;
+      initial .ok = true;
+      while v < num_vars && ok;
+      xp = 2 * v;
+      xm = 2 * v + 1;
+      d_hi = utvpi_sssp(n, srcs, dsts, weights, xm, xp);
+      d_lo = utvpi_sssp(n, srcs, dsts, weights, xp, xm);
+      pair_ok = match d_hi {
+        #unreachable -> true,
+        hi_val -> match d_lo { #unreachable -> true, lo_val -> floor_half(hi_val) + floor_half(lo_val) >= 0 },
+      };
+      ok' = pair_ok;
+      v' = v + 1;
+    }.ok;
+    if int_ok { pot } else { #infeasible }
+  },
+};
+
 // --- Bourdoncle WTO Interval Chaotic Fixpoint Kernels ---
 
 /// Flattens a Bourdoncle `WtoElem` stream into `(visit_order, is_head_flags)` in `O(|WTO|)`.
@@ -152,21 +226,26 @@ local wto_sweep_once(
     prev = st[u] else #outOfBounds -> iv_empty();
     lo = fp_get(rev.offsets, u, 0);
     hi = fp_get(rev.offsets, u + 1, lo);
-    // Join abstract intervals across all CFG predecessors of `u` (plus `init_iv` at `entry`).
-    joined = loop {
+    // Join abstract intervals across all reachable CFG predecessors of `u` (plus `init_iv` at `entry`).
+    jrun = loop {
       initial ei = lo;
       initial .acc = if u == entry { init_iv } else { iv_empty() };
+      initial .has_reach_pred = false;
       while ei < hi;
       p = fp_get(rev.targets, ei, 0);
       piv = st[p] else #outOfBounds -> iv_empty();
+      if !iv_is_empty(piv) {
+        has_reach_pred' = true;
+      };
       acc' = iv_join(acc, piv);
       ei' = ei + 1;
-    }.acc;
-    // Apply additive transfer function `x + step_add[u]` (no transfer on entry without back-edges).
-    delta = fp_get(step_add, u, 0);
-    transferred = if iv_is_empty(joined) { iv_empty() } else if u == entry && hi == lo { joined } else {
-      iv_add(joined, iv_singleton(delta))
     };
+    joined = jrun.acc;
+    // Apply additive transfer function `x + step_add[u]` (no transfer on entry without reachable back-edges).
+    delta = fp_get(step_add, u, 0);
+    transferred = if iv_is_empty(joined) { iv_empty() } else if u == entry && !jrun.has_reach_pred {
+      joined
+    } else { iv_add(joined, iv_singleton(delta)) };
     // Apply Cousot widening strictly at WTO component heads once `iter >= widen_after`.
     is_h = fp_get(is_head, u, 0) == 1;
     next_iv = if is_h && do_widen { iv_widen(prev, transferred) } else { iv_join(prev, transferred) };
