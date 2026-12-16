@@ -1,0 +1,151 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmark suite for `libzed.tensor` (`PortCaps = []`).
+//!
+//! Proves under live Linux `PERF_COUNT_HW_INSTRUCTIONS`
+//! (`ZED_BENCH_REQUIRE_PMU=1 zedc bench --dot-assign --require-pmu src/tensor/bench_pmu.zed`):
+//! 1. `bench_alloc_tensor_elemwise_reduce`: `O(n)` elementwise add + sum reduction (`<= 9.0x`).
+//! 2. `bench_alloc_quant_q8_gemv`: `O(n)` quantized `Q8_0` GEMV (`<= 9.0x`).
+//! 3. `bench_alloc_quant_q4_gemv`: `O(n)` quantized `Q4_0` GEMV (`<= 9.0x`).
+//! 4. `bench_o1_view_metadata`: `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`) view offset metadata.
+//! 5. `test_pmu_scaling_negative_controls`: verifies `bench_eval_scaling` fails closed on violations.
+
+import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
+
+import src.tensor.core.{Tensor, get_f64, tensor_arange, view_offset_o1};
+
+import src.tensor.ops.{tensor_add, tensor_sum};
+
+import src.tensor.quant.{Q4_0Block, Q8_0Block, q4_0_gemv, q4_0_quantize, q8_0_gemv, q8_0_quantize};
+
+/// Quantized block width (`32`) for PMU scaling row alignment.
+PMU_BLOCK_WIDTH = 32;
+
+/// Minimum `O(n)` benchmark vector length to amortize fixed setup overhead.
+PMU_MIN_N = 64;
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): constructs two length-`n` tensors, adds them elementwise, and computes
+/// their global sum reduction.
+bench_alloc_tensor_elemwise_reduce(n: int) -> int {
+  cnt = max(PMU_MIN_N, n);
+  a = tensor_arange(cnt, 1.0, 0.25);
+  b = tensor_arange(cnt, 0.5, 0.125);
+  c = tensor_add(a, b) else #shapeMismatch -> a, #nonFinite -> a;
+  s = tensor_sum(c);
+  if s > 0.0 then c.data.len else 0
+}
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): quantizes `rows = max(2, n div 32)` rows of width `32` into `Q8_0`
+/// blocks and runs fused `q8_0_gemv`.
+bench_alloc_quant_q8_gemv(n: int) -> int {
+  nrows = max(2, n div PMU_BLOCK_WIDTH);
+  row32 = loop j {
+    initial .out: [f64] = [];
+    while j < PMU_BLOCK_WIDTH;
+    out' = out.push(f64(j - 16) * 0.25);
+  }.out;
+  x32 = loop j {
+    initial .out: [f64] = [];
+    while j < PMU_BLOCK_WIDTH;
+    out' = out.push(1.0 + f64(j) * 0.05);
+  }.out;
+  qrow = q8_0_quantize(row32) else #shapeMismatch -> [], #nonFinite -> [];
+  mat = loop r {
+    initial .rows: [[Q8_0Block]] = [];
+    while r < nrows;
+    rows' = rows.push(qrow);
+  }.rows;
+  y = q8_0_gemv(mat, x32) else #shapeMismatch -> [], #nonFinite -> [];
+  if y.len == nrows && get_f64(y, 0) == get_f64(y, 0) then y.len else 0
+}
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): quantizes `rows = max(2, n div 32)` rows of width `32` into `Q4_0`
+/// nibble-packed blocks and runs fused `q4_0_gemv`.
+bench_alloc_quant_q4_gemv(n: int) -> int {
+  nrows = max(2, n div PMU_BLOCK_WIDTH);
+  row32 = loop j {
+    initial .out: [f64] = [];
+    while j < PMU_BLOCK_WIDTH;
+    out' = out.push(f64(j - 16) * 0.25);
+  }.out;
+  x32 = loop j {
+    initial .out: [f64] = [];
+    while j < PMU_BLOCK_WIDTH;
+    out' = out.push(1.0 + f64(j) * 0.05);
+  }.out;
+  qrow = q4_0_quantize(row32) else #shapeMismatch -> [], #nonFinite -> [];
+  mat = loop r {
+    initial .rows: [[Q4_0Block]] = [];
+    while r < nrows;
+    rows' = rows.push(qrow);
+  }.rows;
+  y = q4_0_gemv(mat, x32) else #shapeMismatch -> [], #nonFinite -> [];
+  if y.len == nrows && get_f64(y, 0) == get_f64(y, 0) then y.len else 0
+}
+
+/// `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`): constant-time zero-allocation strided view offset calculation
+/// (`offset + i * stride0 + j * stride1`) using live `n`-dependent inputs.
+bench_o1_view_metadata(n: int) -> int {
+  k = max(1, n);
+  off1 = view_offset_o1(k, 64, 1, bitAnd(k, 31), bitAnd(shr(k, 5), 63));
+  off2 = view_offset_o1(off1, 1, 64, bitAnd(k, 63), bitAnd(shr(k, 6), 31));
+  off1 + off2
+}
+
+/// Negative controls proving `bench_eval_scaling` rejects quadratic `O(n^2)` drift, over-budget `O(1)`
+/// instruction growth, and unexpected heap allocations on `ExpectZero` benchmarks.
+test_pmu_scaling_negative_controls() -> bool {
+  quad_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(
+        small_work: 10000,
+        large_work: 640000,
+        small_bytes: 1024,
+        large_bytes: 8192,
+        live_after: 0,
+      ),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  o1_slow_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 3200, small_bytes: 0, large_bytes: 0, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  o1_alloc_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 64, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  leak_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 8000, small_bytes: 256, large_bytes: 2048, live_after: 1),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  lin_ok = bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(
+        small_work: 10000,
+        large_work: 80000,
+        small_bytes: 2048,
+        large_bytes: 16384,
+        live_after: 0,
+      ),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  o1_ok = bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 0, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  quad_fail && o1_slow_fail && o1_alloc_fail && leak_fail && lin_ok && o1_ok
+}

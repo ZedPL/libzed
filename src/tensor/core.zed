@@ -1,0 +1,437 @@
+//! Core N-D tensor container, shape/stride descriptors, and zero-copy view engine (`libzed.tensor.core`,
+//! `PortCaps = []`).
+//!
+//! Provides flat immutable IEEE-754 `f64` storage paired with strided metadata (`shape`, `strides`,
+//! `offset`), Perceus `RC=1` in-place updates, zero-copy view transforms (`reshape`, `transpose`, `permute`,
+//! `slice`, `broadcast`, `squeeze`, `unsqueeze`), and explicit typed failure unions (`#shapeMismatch`,
+//! `#outOfBounds`, `#invalidAxis`).
+
+/// Closed union of core tensor, linear algebra, and AD failure atoms.
+type TensorError = #shapeMismatch
+  | #outOfBounds
+  | #invalidAxis
+  | #singularMatrix
+  | #notPositiveDefinite
+  | #notSymmetric
+  | #nonFinite
+  | #invalidPattern
+  | #notDifferentiable;
+
+/// Maximum total `f64` elements permitted in a dense `Tensor` (512 MiB cap).
+TENSOR_MAX_ELEMENTS = 67108864;
+
+/// Strided N-D layout descriptor without backing storage.
+///
+/// ## Fields
+/// - [shape]: Non-negative extent along each axis.
+/// - [strides]: Element stride per axis in backing storage.
+/// - [offset]: Base element offset in backing storage.
+struct TensorLayout { shape: [int], strides: [int], offset: int }
+
+/// Shape-checked N-D dense or strided view tensor backed by a flat `f64` buffer.
+///
+/// ## Fields
+/// - [shape]: Non-negative extent along each axis.
+/// - [strides]: Element stride per axis in [data].
+/// - [offset]: Base element offset into [data].
+/// - [data]: Backing flat IEEE-754 `f64` storage.
+struct Tensor { shape: [int], strides: [int], offset: int, data: [f64] }
+
+/// Reads `int` at [idx] from [xs] with default `0` for bounds-checked internal loops.
+get_int(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> 0;
+
+/// Reads `f64` at [idx] from [xs] with default `0.0` for bounds-checked internal loops.
+get_f64(xs: [f64], idx: int) -> f64 = xs[idx] else #outOfBounds -> 0.0;
+
+/// Updates [xs] at [idx] to [val] while preserving Perceus `RC=1` in-place reuse.
+set_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Updates [xs] at [idx] to [val] while preserving Perceus `RC=1` in-place reuse.
+set_f64(xs: [f64], idx: int, val: f64) -> [f64] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Returns `true` iff scalar [v] is finite (neither `NaN` nor `+/-Inf`).
+is_finite_f64(v: f64) -> bool = v == v && v != 1.0 / 0.0 && v != -1.0 / 0.0;
+
+/// Returns `true` iff every element in [xs] is finite.
+all_finite_f64(xs: [f64]) -> bool = loop i {
+  initial .ok = true;
+  while i < xs.len && ok;
+  if !is_finite_f64(get_f64(xs, i)) {
+    ok' = false;
+  };
+}.ok;
+
+/// Computes total element count for [shape], or `#shapeMismatch` on negative or overflowing dims.
+shape_numel(shape: [int]) -> int | #shapeMismatch {
+  st = loop i {
+    initial .prod = 1;
+    initial .ok = true;
+    while i < shape.len && ok;
+    d = get_int(shape, i);
+    if d < 0 {
+      ok' = false;
+    } else if d == 0 || prod == 0 {
+      prod' = 0;
+    } else if d > TENSOR_MAX_ELEMENTS div prod {
+      ok' = false;
+    } else {
+      prod' = prod * d;
+    };
+  };
+  if st.ok then st.prod else #shapeMismatch
+}
+
+/// Computes row-major C-contiguous strides for [shape] in `O(rank)` time.
+contiguous_strides(shape: [int]) -> [int] {
+  n = shape.len;
+  rev = loop i {
+    initial .acc: [int] = [];
+    initial .stride = 1;
+    while i < n;
+    d = get_int(shape, n - 1 - i);
+    acc' = acc.push(stride);
+    stride' = stride * (if d > 0 then d else 1);
+  };
+  loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(get_int(rev.acc, n - 1 - i));
+  }.out
+}
+
+/// Returns `true` iff [a] and [b] have identical rank and extents.
+shapes_equal(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .eq = true;
+      while i < a.len && eq;
+      if get_int(a, i) != get_int(b, i) {
+        eq' = false;
+      };
+    }.eq
+  }
+}
+
+/// Returns total logical element count of [t].
+tensor_numel(t: Tensor) -> int = shape_numel(t.shape) else #shapeMismatch -> 0;
+
+/// Returns the number of dimensions (rank) of [t].
+tensor_rank(t: Tensor) -> int = t.shape.len;
+
+/// Extracts the [TensorLayout] metadata descriptor from [t] in `O(1)` time.
+tensor_layout(t: Tensor) -> TensorLayout = TensorLayout(shape: t.shape, strides: t.strides, offset: t.offset);
+
+/// Returns `true` iff [t] has zero offset and row-major contiguous strides.
+tensor_is_contiguous(t: Tensor) -> bool {
+  if t.offset != 0 || t.shape.len != t.strides.len { false } else {
+    want = contiguous_strides(t.shape);
+    loop i {
+      initial .ok = true;
+      while i < t.shape.len && ok;
+      d = get_int(t.shape, i);
+      if d > 1 && get_int(t.strides, i) != get_int(want, i) {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Computes right-aligned NumPy-style broadcast shape of [a] and [b].
+broadcast_shape(a: [int], b: [int]) -> [int] | #shapeMismatch {
+  ra = a.len;
+  rb = b.len;
+  out_r = max(ra, rb);
+  st = loop i {
+    initial .ok = true;
+    initial .dims: [int] = [];
+    while i < out_r && ok;
+    ia = i - (out_r - ra);
+    ib = i - (out_r - rb);
+    da = if ia < 0 then 1 else get_int(a, ia);
+    db = if ib < 0 then 1 else get_int(b, ib);
+    if da < 0 || db < 0 || da != db && da != 1 && db != 1 {
+      ok' = false;
+    } else {
+      dims' = dims.push(if da == 1 then db else da);
+    };
+  };
+  if st.ok then st.dims else #shapeMismatch
+}
+
+/// Constructs a validated contiguous [Tensor] from [shape] and flat row-major [data].
+tensor_from_data(shape: [int], data: [f64]) -> Tensor | #shapeMismatch {
+  match shape_numel(shape) {
+    #shapeMismatch -> #shapeMismatch,
+    n -> if n != data.len { #shapeMismatch } else {
+      Tensor(shape:, strides: contiguous_strides(shape), offset: 0, data:)
+    },
+  }
+}
+
+/// Constructs a contiguous [Tensor] of [shape] filled with constant [val].
+tensor_full(shape: [int], val: f64) -> Tensor | #shapeMismatch {
+  match shape_numel(shape) {
+    #shapeMismatch -> #shapeMismatch,
+    n -> {
+      buf = loop i {
+        initial .out: [f64] = [];
+        while i < n;
+        out' = out.push(val);
+      }.out;
+      Tensor(shape:, strides: contiguous_strides(shape), offset: 0, data: buf)
+    },
+  }
+}
+
+/// Constructs a contiguous zero-filled [Tensor] of [shape].
+tensor_zeros(shape: [int]) -> Tensor | #shapeMismatch = tensor_full(shape, 0.0);
+
+/// Constructs a contiguous one-filled [Tensor] of [shape].
+tensor_ones(shape: [int]) -> Tensor | #shapeMismatch = tensor_full(shape, 1.0);
+
+/// Constructs a 1-D [Tensor] of length [n] with entries `start + i * step`.
+tensor_arange(n: int[0..], start: f64, step: f64) -> Tensor {
+  buf = loop i {
+    initial .out: [f64] = [];
+    while i < n;
+    out' = out.push(start + f64(i) * step);
+  }.out;
+  Tensor(shape: [n], strides: [1], offset: 0, data: buf)
+}
+
+/// Constructs an `n x n` identity matrix [Tensor].
+tensor_eye(n: int[1..]) -> Tensor {
+  total = n * n;
+  buf = loop i {
+    initial .out: [f64] = [];
+    while i < total;
+    r = i div n;
+    c = i mod n;
+    out' = out.push(if r == c then 1.0 else 0.0);
+  }.out;
+  Tensor(shape: [n, n], strides: [n, 1], offset: 0, data: buf)
+}
+
+/// Converts logical flat index [flat] into the physical storage offset in [t].
+tensor_flat_offset(t: Tensor, flat: int) -> int {
+  n = t.shape.len;
+  loop i {
+    initial .off = t.offset;
+    initial rem = flat;
+    while i < n;
+    axis = n - 1 - i;
+    dim = get_int(t.shape, axis);
+    coord = if dim > 0 then rem mod dim else 0;
+    rem' = if dim > 0 then rem div dim else 0;
+    off' = off + coord * get_int(t.strides, axis);
+  }.off
+}
+
+/// Constant-time `O(1)` zero-allocation 2-D strided offset computation.
+view_offset_o1(offset: int, stride0: int, stride1: int, i: int, j: int) -> int = offset
+  + i * stride0
+  + j * stride1;
+
+/// Computes the physical storage offset for N-D [indices] in [t], checking rank and bounds.
+tensor_index_offset(t: Tensor, indices: [int]) -> int | #outOfBounds | #shapeMismatch {
+  if indices.len != t.shape.len { #shapeMismatch } else {
+    res = loop i {
+      initial .off = t.offset;
+      initial .ok = true;
+      while i < indices.len && ok;
+      idx = get_int(indices, i);
+      dim = get_int(t.shape, i);
+      if idx < 0 || idx >= dim {
+        ok' = false;
+      } else {
+        off' = off + idx * get_int(t.strides, i);
+      };
+    };
+    if res.ok then res.off else #outOfBounds
+  }
+}
+
+/// Reads scalar element at N-D [indices] in [t].
+tensor_at(t: Tensor, indices: [int]) -> f64 | #outOfBounds | #shapeMismatch {
+  match tensor_index_offset(t, indices) {
+    #outOfBounds -> #outOfBounds,
+    #shapeMismatch -> #shapeMismatch,
+    off -> t.data[off],
+  }
+}
+
+/// Reads scalar element at logical flat index [flat] in [t], respecting strides and offset.
+tensor_get_flat(t: Tensor, flat: int) -> f64 | #outOfBounds {
+  n = tensor_numel(t);
+  if flat < 0 || flat >= n { #outOfBounds } else { t.data[tensor_flat_offset(t, flat)] }
+}
+
+/// Materializes a row-major contiguous copy of [t] (returns [t] unchanged if already contiguous).
+tensor_contiguous(t: Tensor) -> Tensor {
+  n = tensor_numel(t);
+  if tensor_is_contiguous(t) && t.data.len == n { t } else {
+    buf = loop i {
+      initial .out: [f64] = [];
+      while i < n;
+      out' = out.push(get_f64(t.data, tensor_flat_offset(t, i)));
+    }.out;
+    Tensor(shape: t.shape, strides: contiguous_strides(t.shape), offset: 0, data: buf)
+  }
+}
+
+/// Reshapes [t] to [new_shape] (zero-copy when contiguous; materializes if strided).
+tensor_reshape(t: Tensor, new_shape: [int]) -> Tensor | #shapeMismatch {
+  match shape_numel(new_shape) {
+    #shapeMismatch -> #shapeMismatch,
+    n -> if n != tensor_numel(t) { #shapeMismatch } else {
+      src = if tensor_is_contiguous(t) then t else tensor_contiguous(t);
+      Tensor(shape: new_shape, strides: contiguous_strides(new_shape), offset: src.offset, data: src.data)
+    },
+  }
+}
+
+/// Zero-copy swap of [axis0] and [axis1] in [t] via shape/stride metadata exchange.
+tensor_transpose(t: Tensor, axis0: int, axis1: int) -> Tensor | #invalidAxis {
+  r = t.shape.len;
+  if axis0 < 0 || axis0 >= r || axis1 < 0 || axis1 >= r { #invalidAxis } else if axis0 == axis1 { t } else {
+    d0 = get_int(t.shape, axis0);
+    d1 = get_int(t.shape, axis1);
+    s0 = get_int(t.strides, axis0);
+    s1 = get_int(t.strides, axis1);
+    sh = set_int(set_int(t.shape, axis0, d1), axis1, d0);
+    st = set_int(set_int(t.strides, axis0, s1), axis1, s0);
+    Tensor(shape: sh, strides: st, offset: t.offset, data: t.data)
+  }
+}
+
+/// Zero-copy 2-D matrix transpose swapping axes `0` and `1`.
+tensor_transpose_2d(t: Tensor) -> Tensor | #shapeMismatch {
+  if t.shape.len != 2 { #shapeMismatch } else {
+    tensor_transpose(t, 0, 1) else #invalidAxis -> #shapeMismatch
+  }
+}
+
+/// Zero-copy axis permutation of [t] according to bijective axis list [axes].
+tensor_permute(t: Tensor, axes: [int]) -> Tensor | #invalidAxis {
+  r = t.shape.len;
+  if axes.len != r { #invalidAxis } else {
+    init_seen = loop i {
+      initial .s: [int] = [];
+      while i < r;
+      s' = s.push(0);
+    }.s;
+    st = loop i {
+      initial .ok = true;
+      initial .seen = init_seen;
+      initial .sh: [int] = [];
+      initial .sd: [int] = [];
+      while i < r && ok;
+      ax = get_int(axes, i);
+      if ax < 0 || ax >= r || get_int(seen, ax) != 0 {
+        ok' = false;
+      } else {
+        seen' = set_int(seen, ax, 1);
+        sh' = sh.push(get_int(t.shape, ax));
+        sd' = sd.push(get_int(t.strides, ax));
+      };
+    };
+    if st.ok { Tensor(shape: st.sh, strides: st.sd, offset: t.offset, data: t.data) } else { #invalidAxis }
+  }
+}
+
+/// Zero-copy strided slice along [axis] over `[start, stop)` with positive stride [step].
+tensor_slice(t: Tensor, axis: int, start: int, stop: int, step: int = 1) -> Tensor
+  | #invalidAxis
+  | #outOfBounds {
+  r = t.shape.len;
+  if axis < 0 || axis >= r || step <= 0 { #invalidAxis } else {
+    dim = get_int(t.shape, axis);
+    if start < 0 || stop < start || stop > dim { #outOfBounds } else {
+      span = stop - start;
+      new_len = if span == 0 then 0 else (span + step - 1) div step;
+      old_stride = get_int(t.strides, axis);
+      new_offset = t.offset + start * old_stride;
+      new_shape = set_int(t.shape, axis, new_len);
+      new_strides = set_int(t.strides, axis, old_stride * step);
+      Tensor(shape: new_shape, strides: new_strides, offset: new_offset, data: t.data)
+    }
+  }
+}
+
+/// Zero-copy NumPy-style broadcast view of [t] to [target_shape] (`stride = 0` on broadcast axes).
+tensor_broadcast(t: Tensor, target_shape: [int]) -> Tensor | #shapeMismatch {
+  rt = target_shape.len;
+  rs = t.shape.len;
+  if rt < rs { #shapeMismatch } else {
+    pad = rt - rs;
+    st = loop i {
+      initial .ok = true;
+      initial .sd: [int] = [];
+      while i < rt && ok;
+      td = get_int(target_shape, i);
+      if td < 0 {
+        ok' = false;
+      } else if i < pad {
+        sd' = sd.push(0);
+      } else {
+        sd_dim = get_int(t.shape, i - pad);
+        sd_str = get_int(t.strides, i - pad);
+        if sd_dim == td {
+          sd' = sd.push(sd_str);
+        } else if sd_dim == 1 {
+          sd' = sd.push(0);
+        } else {
+          ok' = false;
+        };
+      };
+    };
+    if st.ok { Tensor(shape: target_shape, strides: st.sd, offset: t.offset, data: t.data) } else {
+      #shapeMismatch
+    }
+  }
+}
+
+/// Zero-copy removal of unit-extent [axis] (`shape[axis] == 1`) from [t].
+tensor_squeeze(t: Tensor, axis: int) -> Tensor | #invalidAxis | #shapeMismatch {
+  r = t.shape.len;
+  if axis < 0 || axis >= r { #invalidAxis } else if get_int(t.shape, axis) != 1 { #shapeMismatch } else {
+    res = loop i {
+      initial .sh: [int] = [];
+      initial .sd: [int] = [];
+      while i < r;
+      if i != axis {
+        sh' = sh.push(get_int(t.shape, i));
+        sd' = sd.push(get_int(t.strides, i));
+      };
+    };
+    Tensor(shape: res.sh, strides: res.sd, offset: t.offset, data: t.data)
+  }
+}
+
+/// Zero-copy insertion of a unit-extent axis at [axis] (`0 <= axis <= rank`) in [t].
+tensor_unsqueeze(t: Tensor, axis: int) -> Tensor | #invalidAxis {
+  r = t.shape.len;
+  if axis < 0 || axis > r { #invalidAxis } else {
+    ins_stride = if axis < r then get_int(t.shape, axis) * get_int(t.strides, axis) else 1;
+    res = loop i {
+      initial .sh: [int] = [];
+      initial .sd: [int] = [];
+      while i <= r;
+      if i < axis {
+        sh' = sh.push(get_int(t.shape, i));
+        sd' = sd.push(get_int(t.strides, i));
+      } else if i == axis {
+        sh' = sh.push(1);
+        sd' = sd.push(ins_stride);
+      } else {
+        sh' = sh.push(get_int(t.shape, i - 1));
+        sd' = sd.push(get_int(t.strides, i - 1));
+      };
+    };
+    Tensor(shape: res.sh, strides: res.sd, offset: t.offset, data: t.data)
+  }
+}

@@ -1,0 +1,289 @@
+//! Block-quantized `Q8_0` and `Q4_0` tensor representations and fused dequant/dot/GEMV kernels
+//! (`libzed.tensor.quant`, `PortCaps = []`).
+//!
+//! Implements GGUF-compatible `Q8_0` (32-element blocks) and `Q4_0` (32-element nibble-packed blocks) with
+//! `f16`-quantized scale semantics and iterative fused dot/GEMV loops.
+
+import src.tensor.core.{all_finite_f64, get_f64, get_int, is_finite_f64};
+
+import src.tensor.float_lowbit.{f16_decode, f16_encode};
+
+/// Block-quantization geometry constants matching GGUF `Q8_0` and `Q4_0`.
+QUANT_SPEC = {
+  #q8BlockSize -> 32,
+  #q8MaxInt -> 127,
+  #q4BlockSize -> 32,
+  #q4HalfBytes -> 16,
+  #q4Bias -> 8,
+  #q4NibbleMask -> 15,
+  #q4Shift -> 4,
+};
+
+/// GGUF `Q8_0` block: 32 signed 8-bit integers scaled by `f16` [d_f16].
+///
+/// ## Fields
+/// - [d_f16]: IEEE-754 binary16 scale factor bits (`0..=65535`).
+/// - [qs]: 32 signed quantized weights in `[-127..=127]`.
+struct Q8_0Block { d_f16: int[0..=65535], qs: [int] }
+
+/// GGUF `Q4_0` block: 16 packed nibble bytes (32 4-bit weights, bias 8) scaled by `f16` [d_f16].
+///
+/// ## Fields
+/// - [d_f16]: IEEE-754 binary16 scale factor bits (`0..=65535`).
+/// - [qs]: 16 packed bytes (low nibble = elem `0..15`, high nibble = elem `16..31`).
+struct Q4_0Block { d_f16: int[0..=65535], qs: [int] }
+
+/// Rounds finite `x` to nearest integer clamped to `[lo..=hi]` (half away from zero).
+quant_round_clamp(x: f64, lo: int, hi: int) -> int {
+  if x != x { 0 } else {
+    target = if x >= 0.0 then x + 0.5 else x - 0.5;
+    if target <= f64(lo) { lo } else if target >= f64(hi) { hi } else if x >= 0.0 {
+      loop {
+        initial .l = lo;
+        initial .r = hi;
+        while l < r;
+        m = (l + r + 1) div 2;
+        if f64(m) <= target {
+          l' = m;
+        } else {
+          r' = m - 1;
+        };
+      }.l
+    } else {
+      loop {
+        initial .l = lo;
+        initial .r = hi;
+        while l < r;
+        m = (l + r) div 2;
+        if f64(m) >= target {
+          r' = m;
+        } else {
+          l' = m + 1;
+        };
+      }.l
+    }
+  }
+}
+
+/// Computes `max(|xs[base..base+count]|)`.
+local slice_absmax(xs: [f64], base: int, count: int) -> f64 = loop j {
+  initial .mx = 0.0;
+  while j < count;
+  a = fabs(get_f64(xs, base + j));
+  if a > mx {
+    mx' = a;
+  };
+}.mx;
+
+/// Quantizes a row whose length is a positive multiple of `32` into `Q8_0` blocks.
+q8_0_quantize(xs: [f64]) -> [Q8_0Block] | #shapeMismatch | #nonFinite {
+  bs = QUANT_SPEC[#q8BlockSize];
+  if xs.len == 0 || xs.len mod bs != 0 { #shapeMismatch } else if !all_finite_f64(xs) { #nonFinite } else {
+    nb = xs.len div bs;
+    max_q = QUANT_SPEC[#q8MaxInt];
+    loop b {
+      initial .out: [Q8_0Block] = [];
+      while b < nb;
+      base = b * bs;
+      d_f16 = f16_encode(slice_absmax(xs, base, bs) / f64(max_q));
+      d = f16_decode(d_f16);
+      qs = loop j {
+        initial .vals: [int] = [];
+        while j < bs;
+        v = if d == 0.0 then 0.0 else get_f64(xs, base + j) / d;
+        vals' = vals.push(quant_round_clamp(v, -max_q, max_q));
+      }.vals;
+      out' = out.push(Q8_0Block(d_f16:, qs:));
+    }.out
+  }
+}
+
+/// Dequantizes a slice of `Q8_0` blocks into dense `f64` values (`32 * blocks.len`).
+q8_0_dequantize(blocks: [Q8_0Block]) -> [f64] {
+  bs = QUANT_SPEC[#q8BlockSize];
+  loop b {
+    initial .out: [f64] = [];
+    while b < blocks.len;
+    blk = blocks[b] else #outOfBounds -> Q8_0Block(d_f16: 0, qs: []);
+    d = f16_decode(blk.d_f16);
+    out' = loop j {
+      initial .acc = out;
+      while j < bs;
+      acc' = acc.push(f64(get_int(blk.qs, j)) * d);
+    }.acc;
+  }.out
+}
+
+/// Fused dequant-in-register `Q8_0` dot product between [blocks] and dense vector [x].
+q8_0_dot(blocks: [Q8_0Block], x: [f64]) -> f64 | #shapeMismatch | #nonFinite {
+  bs = QUANT_SPEC[#q8BlockSize];
+  if blocks.len == 0 || x.len != blocks.len * bs { #shapeMismatch } else if !all_finite_f64(x) {
+    #nonFinite
+  } else {
+    st = loop b {
+      initial .acc = 0.0;
+      initial .ok = true;
+      initial .fin = true;
+      while b < blocks.len && ok && fin;
+      blk = blocks[b] else #outOfBounds -> Q8_0Block(d_f16: 0, qs: []);
+      d = f16_decode(blk.d_f16);
+      if blk.qs.len != bs {
+        ok' = false;
+      } else if !is_finite_f64(d) {
+        fin' = false;
+      } else {
+        base = b * bs;
+        bsum = loop j {
+          initial .s = 0.0;
+          while j < bs;
+          s' = s + f64(get_int(blk.qs, j)) * get_f64(x, base + j);
+        }.s;
+        acc' = acc + bsum * d;
+      };
+    };
+    if !st.ok { #shapeMismatch } else if !st.fin || !is_finite_f64(st.acc) { #nonFinite } else { st.acc }
+  }
+}
+
+/// Fused `Q8_0` matrix-vector product `y = W_q8 * x`.
+q8_0_gemv(rows: [[Q8_0Block]], x: [f64]) -> [f64] | #shapeMismatch | #nonFinite {
+  if rows.len == 0 || x.len == 0 { #shapeMismatch } else {
+    st = loop r {
+      initial .out: [f64] = [];
+      initial .ok = true;
+      initial .fin = true;
+      while r < rows.len && ok && fin;
+      row = rows[r] else #outOfBounds -> [];
+      match q8_0_dot(row, x) {
+        #shapeMismatch -> {
+          ok' = false;
+        },
+        #nonFinite -> {
+          fin' = false;
+        },
+        v -> {
+          out' = out.push(v);
+        },
+      };
+    };
+    if !st.ok { #shapeMismatch } else if !st.fin { #nonFinite } else { st.out }
+  }
+}
+
+/// Quantizes a row whose length is a positive multiple of `32` into `Q4_0` nibble-packed blocks.
+q4_0_quantize(xs: [f64]) -> [Q4_0Block] | #shapeMismatch | #nonFinite {
+  bs = QUANT_SPEC[#q4BlockSize];
+  half = QUANT_SPEC[#q4HalfBytes];
+  bias = QUANT_SPEC[#q4Bias];
+  mask = QUANT_SPEC[#q4NibbleMask];
+  sh = QUANT_SPEC[#q4Shift];
+  if xs.len == 0 || xs.len mod bs != 0 { #shapeMismatch } else if !all_finite_f64(xs) { #nonFinite } else {
+    nb = xs.len div bs;
+    loop b {
+      initial .out: [Q4_0Block] = [];
+      while b < nb;
+      base = b * bs;
+      d_f16 = f16_encode(slice_absmax(xs, base, bs) / f64(bias - 1));
+      d = f16_decode(d_f16);
+      qs = loop j {
+        initial .bytes: [int] = [];
+        while j < half;
+        v_lo = if d == 0.0 then 0.0 else get_f64(xs, base + j) / d;
+        v_hi = if d == 0.0 then 0.0 else get_f64(xs, base + half + j) / d;
+        q_lo = quant_round_clamp(v_lo, -bias, bias - 1) + bias;
+        q_hi = quant_round_clamp(v_hi, -bias, bias - 1) + bias;
+        bytes' = bytes.push(bitOr(bitAnd(q_lo, mask), shl(bitAnd(q_hi, mask), sh)));
+      }.bytes;
+      out' = out.push(Q4_0Block(d_f16:, qs:));
+    }.out
+  }
+}
+
+/// Dequantizes a slice of `Q4_0` blocks into dense `f64` values (`32 * blocks.len`).
+q4_0_dequantize(blocks: [Q4_0Block]) -> [f64] {
+  half = QUANT_SPEC[#q4HalfBytes];
+  bias = QUANT_SPEC[#q4Bias];
+  mask = QUANT_SPEC[#q4NibbleMask];
+  sh = QUANT_SPEC[#q4Shift];
+  loop b {
+    initial .out: [f64] = [];
+    while b < blocks.len;
+    blk = blocks[b] else #outOfBounds -> Q4_0Block(d_f16: 0, qs: []);
+    d = f16_decode(blk.d_f16);
+    lo_pass = loop j {
+      initial .acc = out;
+      while j < half;
+      byte = get_int(blk.qs, j);
+      acc' = acc.push(f64(bitAnd(byte, mask) - bias) * d);
+    }.acc;
+    out' = loop j {
+      initial .acc = lo_pass;
+      while j < half;
+      byte = get_int(blk.qs, j);
+      acc' = acc.push(f64(bitAnd(shr(byte, sh), mask) - bias) * d);
+    }.acc;
+  }.out
+}
+
+/// Fused dequant-in-register `Q4_0` dot product between [blocks] and dense vector [x].
+q4_0_dot(blocks: [Q4_0Block], x: [f64]) -> f64 | #shapeMismatch | #nonFinite {
+  bs = QUANT_SPEC[#q4BlockSize];
+  half = QUANT_SPEC[#q4HalfBytes];
+  bias = QUANT_SPEC[#q4Bias];
+  mask = QUANT_SPEC[#q4NibbleMask];
+  sh = QUANT_SPEC[#q4Shift];
+  if blocks.len == 0 || x.len != blocks.len * bs { #shapeMismatch } else if !all_finite_f64(x) {
+    #nonFinite
+  } else {
+    st = loop b {
+      initial .acc = 0.0;
+      initial .ok = true;
+      initial .fin = true;
+      while b < blocks.len && ok && fin;
+      blk = blocks[b] else #outOfBounds -> Q4_0Block(d_f16: 0, qs: []);
+      d = f16_decode(blk.d_f16);
+      if blk.qs.len != half {
+        ok' = false;
+      } else if !is_finite_f64(d) {
+        fin' = false;
+      } else {
+        base = b * bs;
+        bsum = loop j {
+          initial .s = 0.0;
+          while j < half;
+          byte = get_int(blk.qs, j);
+          lo = f64(bitAnd(byte, mask) - bias);
+          hi = f64(bitAnd(shr(byte, sh), mask) - bias);
+          s' = s + lo * get_f64(x, base + j) + hi * get_f64(x, base + half + j);
+        }.s;
+        acc' = acc + bsum * d;
+      };
+    };
+    if !st.ok { #shapeMismatch } else if !st.fin || !is_finite_f64(st.acc) { #nonFinite } else { st.acc }
+  }
+}
+
+/// Fused `Q4_0` matrix-vector product `y = W_q4 * x`.
+q4_0_gemv(rows: [[Q4_0Block]], x: [f64]) -> [f64] | #shapeMismatch | #nonFinite {
+  if rows.len == 0 || x.len == 0 { #shapeMismatch } else {
+    st = loop r {
+      initial .out: [f64] = [];
+      initial .ok = true;
+      initial .fin = true;
+      while r < rows.len && ok && fin;
+      row = rows[r] else #outOfBounds -> [];
+      match q4_0_dot(row, x) {
+        #shapeMismatch -> {
+          ok' = false;
+        },
+        #nonFinite -> {
+          fin' = false;
+        },
+        v -> {
+          out' = out.push(v);
+        },
+      };
+    };
+    if !st.ok { #shapeMismatch } else if !st.fin { #nonFinite } else { st.out }
+  }
+}

@@ -1,0 +1,440 @@
+//! Symmetric eigendecomposition (Jacobi), singular value decomposition (one-sided Jacobi), and
+//! physical-unit-safe vector/matrix operations (`libzed.tensor.eigen`, `PortCaps = []`).
+//!
+//! Uses cyclic Jacobi orthogonal rotations for numerically stable `eigh_jacobi` and `svd_jacobi`, plus
+//! compile-time dimensional-unit checked mechanics operators using Zed's `with units(...)` facet system.
+
+import src.tensor.core.{
+  Tensor,
+  get_f64,
+  get_int,
+  is_finite_f64,
+  set_f64,
+  tensor_contiguous,
+  tensor_transpose_2d,
+};
+
+import src.tensor.linalg.{norm_inf};
+
+/// Maximum cyclic Jacobi sweeps for eigendecomposition and SVD.
+JACOBI_MAX_SWEEPS = 64;
+
+/// Off-diagonal convergence tolerance for Jacobi orthogonal rotations.
+JACOBI_CONVERGENCE_TOL = 1.0e-12;
+
+/// Relative symmetry tolerance for symmetric eigendecomposition.
+EIGH_SYM_TOL = 1.0e-10;
+
+/// Symmetric eigendecomposition `A = V diag(values) V^T`.
+///
+/// ## Fields
+/// - [values]: Real eigenvalues sorted in descending order.
+/// - [vectors]: Orthonormal eigenvector matrix `[n, n]` (column `j` corresponds to `values[j]`).
+struct EigResult { values: [f64], vectors: Tensor }
+
+/// Thin singular value decomposition `A = U diag(s) Vt`.
+///
+/// ## Fields
+/// - [u]: Left singular vectors `[m, k]` with orthonormal columns (`k = min(m, n)`).
+/// - [s]: Non-negative singular values of length `k`, sorted descending.
+/// - [vt]: Right singular vectors `[k, n]` with orthonormal rows.
+struct SvdResult { u: Tensor, s: [f64], vt: Tensor }
+
+/// 2-D physical displacement vector carrying meters (`"m"`).
+///
+/// ## Fields
+/// - [x]: X component in meters.
+/// - [y]: Y component in meters.
+struct Vec2Meters { x: f64 with units("m"), y: f64 with units("m") }
+
+/// 2-D physical force vector carrying Newtons (`"N"`).
+///
+/// ## Fields
+/// - [x]: X component in Newtons.
+/// - [y]: Y component in Newtons.
+struct Vec2Newtons { x: f64 with units("N"), y: f64 with units("N") }
+
+/// 2-D dimensionless rotation matrix `[[c, -s], [s, c]]`.
+///
+/// ## Fields
+/// - [m00]: Row 0, col 0 entry.
+/// - [m01]: Row 0, col 1 entry.
+/// - [m10]: Row 1, col 0 entry.
+/// - [m11]: Row 1, col 1 entry.
+struct Mat2Rot { m00: f64, m01: f64, m10: f64, m11: f64 }
+
+/// Reads `(r, c)` from a flat row-major `[rows, cols]` buffer.
+local mget(buf: [f64], cols: int, r: int, c: int) -> f64 = get_f64(buf, r * cols + c);
+
+/// Writes `(r, c)` in a flat row-major `[rows, cols]` buffer preserving Perceus `RC=1`.
+local mset(buf: [f64], cols: int, r: int, c: int, v: f64) -> [f64] = set_f64(buf, r * cols + c, v);
+
+/// Allocates an `n x n` flat identity matrix buffer.
+local eye_buf(n: int) -> [f64] = loop idx {
+  initial .out: [f64] = [];
+  while idx < n * n;
+  out' = out.push(if idx div n == idx mod n then 1.0 else 0.0);
+}.out;
+
+/// Checks symmetry `|A[i,j] - A[j,i]| <= tol` for `[n, n]` flat buffer [buf].
+local check_sym(buf: [f64], n: int, tol: f64) -> bool = loop i {
+  initial .ok = true;
+  while i < n && ok;
+  ok' = loop j {
+    initial .rok = true;
+    while j < n && rok;
+    if j > i {
+      d = fabs(mget(buf, n, i, j) - mget(buf, n, j, i));
+      if !is_finite_f64(d) || d > tol {
+        rok' = false;
+      };
+    };
+  }.rok;
+}.ok;
+
+/// Applies one symmetric Jacobi Givens rotation on `(p, q)` to matrix `A` and eigenvectors `V`.
+local jacobi_rotate_sym(a: [f64], v: [f64], n: int, p: int, q: int, c: f64, s: f64) -> ([f64], [f64]) {
+  app = mget(a, n, p, p);
+  aqq = mget(a, n, q, q);
+  apq = mget(a, n, p, q);
+  a1 = mset(
+    mset(
+      mset(
+        mset(a, n, p, p, c * c * app - 2.0 * s * c * apq + s * s * aqq),
+        n,
+        q,
+        q,
+        s * s * app + 2.0 * s * c * apq + c * c * aqq,
+      ),
+      n,
+      p,
+      q,
+      0.0,
+    ),
+    n,
+    q,
+    p,
+    0.0,
+  );
+  a2 = loop k {
+    initial .cur = a1;
+    while k < n;
+    if k != p && k != q {
+      akp = mget(cur, n, k, p);
+      akq = mget(cur, n, k, q);
+      np = c * akp - s * akq;
+      nq = s * akp + c * akq;
+      cur' = mset(mset(mset(mset(cur, n, k, p, np), n, p, k, np), n, k, q, nq), n, q, k, nq);
+    };
+  }.cur;
+  v2 = loop k {
+    initial .cur = v;
+    while k < n;
+    vkp = mget(cur, n, k, p);
+    vkq = mget(cur, n, k, q);
+    cur' = mset(mset(cur, n, k, p, c * vkp - s * vkq), n, k, q, s * vkp + c * vkq);
+  }.cur;
+  (a2, v2)
+}
+
+/// Runs one cyclic Jacobi sweep over all upper-triangular pairs `(p, q)` and returns `(a, v, max_off)`.
+local jacobi_sym_sweep(a: [f64], v: [f64], n: int, tol: f64) -> ([f64], [f64], f64) {
+  st = loop p {
+    initial .ca = a;
+    initial .cv = v;
+    initial .mx = 0.0;
+    while p < n;
+    inner = loop q {
+      initial .ia = ca;
+      initial .iv = cv;
+      initial .imx = mx;
+      while q < n;
+      if q > p {
+        apq = mget(ia, n, p, q);
+        abs_apq = fabs(apq);
+        if abs_apq > imx {
+          imx' = abs_apq;
+        };
+        if abs_apq > tol {
+          app = mget(ia, n, p, p);
+          aqq = mget(ia, n, q, q);
+          tau = (aqq - app) / (2.0 * apq);
+          t = if tau >= 0.0 then 1.0 / (tau + sqrt(1.0 + tau * tau)) else -1.0
+            / (-tau + sqrt(1.0 + tau * tau));
+          c = 1.0 / sqrt(1.0 + t * t);
+          s = t * c;
+          (na, nv) = jacobi_rotate_sym(ia, iv, n, p, q, c, s);
+          ia' = na;
+          iv' = nv;
+        };
+      };
+    };
+    ca' = inner.ia;
+    cv' = inner.iv;
+    mx' = inner.imx;
+  };
+  (st.ca, st.cv, st.mx)
+}
+
+/// Sorts eigenvalues descending and permutes eigenvector columns `[n, n]` in lockstep.
+local sort_eig_desc(vals: [f64], vecs: [f64], n: int) -> ([f64], [f64]) {
+  st = loop i {
+    initial .ev = vals;
+    initial .vm = vecs;
+    while i < n;
+    best = loop j {
+      initial .bi = i;
+      initial .bv = get_f64(ev, i);
+      while j < n;
+      if j > i {
+        cand = get_f64(ev, j);
+        if cand > bv {
+          bi' = j;
+          bv' = cand;
+        };
+      };
+    }.bi;
+    if best != i {
+      vi = get_f64(ev, i);
+      vb = get_f64(ev, best);
+      ev' = set_f64(set_f64(ev, i, vb), best, vi);
+      vm' = loop r {
+        initial .cur = vm;
+        while r < n;
+        x = mget(cur, n, r, i);
+        y = mget(cur, n, r, best);
+        cur' = mset(mset(cur, n, r, i, y), n, r, best, x);
+      }.cur;
+    };
+  };
+  (st.ev, st.vm)
+}
+
+/// Computes symmetric eigendecomposition `A = V diag(values) V^T` via cyclic Jacobi rotations.
+eigh_jacobi(a: Tensor) -> EigResult | #shapeMismatch | #notSymmetric {
+  if a.shape.len != 2 || get_int(a.shape, 0) <= 0 || get_int(a.shape, 0) != get_int(a.shape, 1) {
+    #shapeMismatch
+  } else {
+    n = get_int(a.shape, 0);
+    ac = tensor_contiguous(a);
+    scale = norm_inf(ac);
+    sym_tol = if scale > 0.0 then EIGH_SYM_TOL * scale else EIGH_SYM_TOL;
+    if !is_finite_f64(scale) || !check_sym(ac.data, n, sym_tol) { #notSymmetric } else {
+      conv_tol = if scale > 0.0 then JACOBI_CONVERGENCE_TOL * scale else JACOBI_CONVERGENCE_TOL;
+      res = loop sw {
+        initial .ca = ac.data;
+        initial .cv = eye_buf(n);
+        initial .done = false;
+        while sw < JACOBI_MAX_SWEEPS && !done;
+        (na, nv, mx) = jacobi_sym_sweep(ca, cv, n, conv_tol);
+        ca' = na;
+        cv' = nv;
+        if mx <= conv_tol {
+          done' = true;
+        };
+      };
+      raw_vals = loop i {
+        initial .out: [f64] = [];
+        while i < n;
+        out' = out.push(mget(res.ca, n, i, i));
+      }.out;
+      (svals, svecs) = sort_eig_desc(raw_vals, res.cv, n);
+      EigResult(values: svals, vectors: Tensor(shape: [n, n], strides: [n, 1], offset: 0, data: svecs))
+    }
+  }
+}
+
+/// Applies one-sided Jacobi column rotation on columns `(p, q)` of `B [m, n]` and `V [n, n]`.
+local jacobi_rot_cols(b: [f64], v: [f64], m: int, n: int, p: int, q: int, c: f64, s: f64) -> ([f64], [f64]) {
+  b2 = loop r {
+    initial .cur = b;
+    while r < m;
+    bp = mget(cur, n, r, p);
+    bq = mget(cur, n, r, q);
+    cur' = mset(mset(cur, n, r, p, c * bp - s * bq), n, r, q, s * bp + c * bq);
+  }.cur;
+  v2 = loop r {
+    initial .cur = v;
+    while r < n;
+    vp = mget(cur, n, r, p);
+    vq = mget(cur, n, r, q);
+    cur' = mset(mset(cur, n, r, p, c * vp - s * vq), n, r, q, s * vp + c * vq);
+  }.cur;
+  (b2, v2)
+}
+
+/// Runs one cyclic one-sided Jacobi SVD sweep on `B [m, n]` and `V [n, n]`.
+local svd_jacobi_sweep(b: [f64], v: [f64], m: int, n: int, tol: f64) -> ([f64], [f64], bool) {
+  st = loop p {
+    initial .cb = b;
+    initial .cv = v;
+    initial .changed = false;
+    while p < n;
+    inner = loop q {
+      initial .ib = cb;
+      initial .iv = cv;
+      initial .ich = changed;
+      while q < n;
+      if q > p {
+        dots = loop r {
+          initial .app = 0.0;
+          initial .aqq = 0.0;
+          initial .apq = 0.0;
+          while r < m;
+          bp = mget(ib, n, r, p);
+          bq = mget(ib, n, r, q);
+          app' = app + bp * bp;
+          aqq' = aqq + bq * bq;
+          apq' = apq + bp * bq;
+        };
+        denom = sqrt(dots.app * dots.aqq);
+        if denom > 0.0 && fabs(dots.apq) > tol * denom {
+          tau = (dots.aqq - dots.app) / (2.0 * dots.apq);
+          t = if tau >= 0.0 then 1.0 / (tau + sqrt(1.0 + tau * tau)) else -1.0
+            / (-tau + sqrt(1.0 + tau * tau));
+          c = 1.0 / sqrt(1.0 + t * t);
+          s = t * c;
+          (nb, nv) = jacobi_rot_cols(ib, iv, m, n, p, q, c, s);
+          ib' = nb;
+          iv' = nv;
+          ich' = true;
+        };
+      };
+    };
+    cb' = inner.ib;
+    cv' = inner.iv;
+    changed' = inner.ich;
+  };
+  (st.cb, st.cv, st.changed)
+}
+
+/// Sorts singular values descending and permutes columns of `B [m, n]` and `V [n, n]` in lockstep.
+local sort_svd_cols(raw_s: [f64], b: [f64], v: [f64], m: int, n: int) -> ([f64], [f64], [f64]) {
+  st = loop i {
+    initial .ss = raw_s;
+    initial .sb = b;
+    initial .sv = v;
+    while i < n;
+    best = loop j {
+      initial .bi = i;
+      initial .bv = get_f64(ss, i);
+      while j < n;
+      if j > i && get_f64(ss, j) > bv {
+        bi' = j;
+        bv' = get_f64(ss, j);
+      };
+    }.bi;
+    if best != i {
+      si = get_f64(ss, i);
+      sb_v = get_f64(ss, best);
+      ss' = set_f64(set_f64(ss, i, sb_v), best, si);
+      sb' = loop r {
+        initial .cur = sb;
+        while r < m;
+        x = mget(cur, n, r, i);
+        y = mget(cur, n, r, best);
+        cur' = mset(mset(cur, n, r, i, y), n, r, best, x);
+      }.cur;
+      sv' = loop r {
+        initial .cur = sv;
+        while r < n;
+        x = mget(cur, n, r, i);
+        y = mget(cur, n, r, best);
+        cur' = mset(mset(cur, n, r, i, y), n, r, best, x);
+      }.cur;
+    };
+  };
+  (st.ss, st.sb, st.sv)
+}
+
+/// One-sided Jacobi SVD for tall/square `A [m, n]` (`m >= n`), returning `U [m, n]`, `S [n]`, `Vt [n, n]`.
+local svd_tall(a: Tensor) -> SvdResult {
+  m = get_int(a.shape, 0);
+  n = get_int(a.shape, 1);
+  ac = tensor_contiguous(a);
+  res = loop sw {
+    initial .cb = ac.data;
+    initial .cv = eye_buf(n);
+    initial .done = false;
+    while sw < JACOBI_MAX_SWEEPS && !done;
+    (nb, nv, ch) = svd_jacobi_sweep(cb, cv, m, n, JACOBI_CONVERGENCE_TOL);
+    cb' = nb;
+    cv' = nv;
+    if !ch {
+      done' = true;
+    };
+  };
+  raw_s = loop j {
+    initial .out: [f64] = [];
+    while j < n;
+    sn = sqrt(
+      loop r {
+        initial .acc = 0.0;
+        while r < m;
+        val = mget(res.cb, n, r, j);
+        acc' = acc + val * val;
+      }.acc,
+    );
+    out' = out.push(sn);
+  }.out;
+  (ss, sb, sv) = sort_svd_cols(raw_s, res.cb, res.cv, m, n);
+  u_buf = loop idx {
+    initial .out: [f64] = [];
+    while idx < m * n;
+    r = idx div n else #divByZero -> 0;
+    c = idx mod n else #divByZero -> 0;
+    sig = get_f64(ss, c);
+    val = if sig > JACOBI_CONVERGENCE_TOL then mget(sb, n, r, c) / sig else 0.0;
+    out' = out.push(val);
+  }.out;
+  vt_buf = loop idx {
+    initial .out: [f64] = [];
+    while idx < n * n;
+    r = idx div n else #divByZero -> 0;
+    c = idx mod n else #divByZero -> 0;
+    out' = out.push(mget(sv, n, c, r));
+  }.out;
+  SvdResult(
+    u: Tensor(shape: [m, n], strides: [n, 1], offset: 0, data: u_buf),
+    s: ss,
+    vt: Tensor(shape: [n, n], strides: [n, 1], offset: 0, data: vt_buf),
+  )
+}
+
+/// Computes thin singular value decomposition `A = U diag(S) Vt` via one-sided Jacobi rotations.
+svd_jacobi(a: Tensor) -> SvdResult | #shapeMismatch {
+  if a.shape.len != 2 || get_int(a.shape, 0) <= 0 || get_int(a.shape, 1) <= 0 { #shapeMismatch } else {
+    m = get_int(a.shape, 0);
+    n = get_int(a.shape, 1);
+    if m >= n { svd_tall(a) } else {
+      match tensor_transpose_2d(a) {
+        #shapeMismatch -> #shapeMismatch,
+        at -> {
+          res = svd_tall(at);
+          u_t = tensor_transpose_2d(res.vt) else #shapeMismatch -> res.vt;
+          vt_t = tensor_transpose_2d(res.u) else #shapeMismatch -> res.u;
+          SvdResult(u: tensor_contiguous(u_t), s: res.s, vt: tensor_contiguous(vt_t))
+        },
+      }
+    }
+  }
+}
+
+/// Physical-unit-safe 2-D vector addition preserving meters (`"m"`).
+vec2_add_meters(a: Vec2Meters, b: Vec2Meters) -> Vec2Meters = Vec2Meters(x: a.x + b.x, y: a.y + b.y);
+
+/// Physical-unit-safe 2-D rotation of a displacement vector preserving meters (`"m"`).
+mat2_rotate_meters(rot: Mat2Rot, v: Vec2Meters) -> Vec2Meters = Vec2Meters(
+  x: rot.m00 * v.x + rot.m01 * v.y,
+  y: rot.m10 * v.x + rot.m11 * v.y,
+);
+
+/// Physical-unit-safe mechanical work `W = F . d` (`"N" * "m" -> "J"`).
+vec2_work_joules(force: Vec2Newtons, disp: Vec2Meters) -> f64 with units("J") = force.x * disp.x
+  + force.y * disp.y;
+
+/// Physical-unit-safe average speed `v = |d| / t` (`"m" / "s" -> "m/s"`).
+vec2_speed_mps(disp: Vec2Meters, dt: f64 with units("s")) -> f64 with units("m/s") {
+  dist = sqrt(disp.x * disp.x + disp.y * disp.y);
+  dist / dt
+}
