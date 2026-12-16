@@ -2,8 +2,9 @@
 //! `PortCaps = []`, zero external dependencies).
 //!
 //! Dogfoods `libzed.dataframe` (`df_from_csv`, `df_from_json_records`) and `libzed.charting.stats`
-//! (`sort_f64`, `quantile_sorted`) to parse benchmark runs with fail-closed validation and compute
-//! relative-to-C ratios, geometric means, median/IQR/p95 summaries, and `1..16`-core scaling curves.
+//! (`sort_f64`, `quantile_sorted`) to parse benchmark runs with fail-closed validation (rejecting missing
+//! metrics, malformed rows, `NaN`, `+/-Inf`, and non-positive timings) and compute relative-to-C ratios,
+//! geometric means, median/IQR/p95 summaries, and `1..16`-core scaling curves.
 
 import src.charting.stats.{quantile_sorted, sort_f64};
 
@@ -11,7 +12,7 @@ import src.dataframe.codec_csv.{df_from_csv};
 
 import src.dataframe.codec_json.{df_from_json_records};
 
-import src.dataframe.types.{DataFrame, col_get_int, col_get_num, col_get_str, df_col, df_nrows};
+import src.dataframe.types.{Column, DataFrame, col_get_int, col_get_num, col_get_str, df_col, df_nrows};
 
 import src.math.num.{int_to_f64};
 
@@ -34,6 +35,17 @@ struct SummaryStats { count: int = 0, geomean: f64 = 0.0, median: f64 = 0.0, iqr
 
 /// Parallel scaling measurement at a given core count `cores` (`1..=16`).
 struct ScalingPoint { cores: int = 1, wall_ms: f64 = 0.0, speedup: f64 = 0.0, efficiency: f64 = 0.0 }
+
+/// Resolved required benchmark columns for `O(n + c)` row extraction.
+local struct BenchCols {
+  bm: Column,
+  lang: Column,
+  wall: Column,
+  instrs: Column,
+  rss: Column,
+  elf: Column,
+  cores: Column,
+}
 
 /// Auto-total map of loader bounds and sentinel values.
 local LOAD_C = {
@@ -60,38 +72,52 @@ local Q95 = 0.95;
 /// Sentinel negative float for missing numeric extraction.
 local SENTINEL_F64 = -1.0;
 
-/// Extracts a required string column value at [row], returning empty string on error.
-local get_req_str(df: DataFrame, col_name: Utf8String, row: int) -> (Utf8String, bool) {
-  match df_col(df, col_name) {
-    #columnNotFound -> ("", false),
-    col -> match col_get_str(col, row) {
-      (#missing | #typeMismatch | #outOfBounds) -> ("", false),
-      s -> (s, true),
+/// Returns `true` iff [v] is strictly positive and finite (`> 0.0`, neither `NaN` nor `+/-Inf`).
+is_pos_finite(v: f64) -> bool = v > 0.0 && v - v == 0.0;
+
+/// Resolves all 7 required benchmark columns once so row iteration runs in strict `O(n + c)`.
+local resolve_bench_cols(df: DataFrame) -> BenchCols | #missingMetric {
+  match df_col(df, "benchmark") {
+    #columnNotFound -> #missingMetric,
+    bm -> match df_col(df, "language") {
+      #columnNotFound -> #missingMetric,
+      lang -> match df_col(df, "wall_ms") {
+        #columnNotFound -> #missingMetric,
+        wall -> match df_col(df, "retired_instructions") {
+          #columnNotFound -> #missingMetric,
+          instrs -> match df_col(df, "peak_rss_kb") {
+            #columnNotFound -> #missingMetric,
+            rss -> match df_col(df, "stripped_elf_bytes") {
+              #columnNotFound -> #missingMetric,
+              elf -> match df_col(df, "core_count") {
+                #columnNotFound -> #missingMetric,
+                cores -> BenchCols(bm:, lang:, wall:, instrs:, rss:, elf:, cores:),
+              },
+            },
+          },
+        },
+      },
     },
   }
 }
 
-/// Extracts a required numeric column value as `f64` at [row].
-local get_req_num(df: DataFrame, col_name: Utf8String, row: int) -> (f64, bool) {
-  match df_col(df, col_name) {
-    #columnNotFound -> (SENTINEL_F64, false),
-    col -> match col_get_num(col, row) {
-      (#missing | #typeMismatch | #outOfBounds) -> (SENTINEL_F64, false),
-      v -> (v, true),
-    },
-  }
-}
+/// Extracts a required string value from pre-resolved [col] at [row].
+local col_req_str(col: Column, row: int) -> (Utf8String, bool) = match col_get_str(col, row) {
+  (#missing | #typeMismatch | #outOfBounds) -> ("", false),
+  s -> (s, true),
+};
 
-/// Extracts a required integer column value at [row].
-local get_req_int(df: DataFrame, col_name: Utf8String, row: int) -> (int, bool) {
-  match df_col(df, col_name) {
-    #columnNotFound -> (LOAD_C[#sentinelNeg], false),
-    col -> match col_get_int(col, row) {
-      (#missing | #typeMismatch | #outOfBounds) -> (LOAD_C[#sentinelNeg], false),
-      v -> (v, true),
-    },
-  }
-}
+/// Extracts a required numeric `f64` value from pre-resolved [col] at [row].
+local col_req_num(col: Column, row: int) -> (f64, bool) = match col_get_num(col, row) {
+  (#missing | #typeMismatch | #outOfBounds) -> (SENTINEL_F64, false),
+  v -> (v, true),
+};
+
+/// Extracts a required integer value from pre-resolved [col] at [row].
+local col_req_int(col: Column, row: int) -> (int, bool) = match col_get_int(col, row) {
+  (#missing | #typeMismatch | #outOfBounds) -> (LOAD_C[#sentinelNeg], false),
+  v -> (v, true),
+};
 
 /// Maps an internal loader error code into a closed `LoadError` atom.
 local code_to_load_err(code: int) -> LoadError {
@@ -104,40 +130,45 @@ local code_to_load_err(code: int) -> LoadError {
 load_bench_dataframe(df: DataFrame) -> [BenchRecord] | LoadError {
   n = df_nrows(df);
   if n == 0 { #malformedRow } else {
-    st = loop i {
-      initial .acc: [BenchRecord] = [];
-      initial .err = LOAD_C[#codeOk];
-      while i < n && err == LOAD_C[#codeOk];
-      (bm, bm_ok) = get_req_str(df, "benchmark", i);
-      (lang, lang_ok) = get_req_str(df, "language", i);
-      (wall, wall_ok) = get_req_num(df, "wall_ms", i);
-      (instrs, ins_ok) = get_req_int(df, "retired_instructions", i);
-      (rss, rss_ok) = get_req_int(df, "peak_rss_kb", i);
-      (elf_b, elf_ok) = get_req_int(df, "stripped_elf_bytes", i);
-      (cores, core_ok) = get_req_int(df, "core_count", i);
-      all_present = bm_ok && lang_ok && wall_ok && ins_ok && rss_ok && elf_ok && core_ok;
-      bad_timing = all_present && (wall <= 0.0 || instrs <= 0);
-      bad_row = all_present
-        && !bad_timing
-        && (bm.len == 0 || lang.len == 0 || rss < 0 || elf_b < 0 || cores < 1);
-      step_err = if !all_present { LOAD_C[#codeMissing] } else {
-        if bad_timing { LOAD_C[#codeNonPos] } else {
-          if bad_row { LOAD_C[#codeMalformed] } else { LOAD_C[#codeOk] }
-        }
-      };
-      rec = BenchRecord(
-        benchmark: bm,
-        language: lang,
-        wall_ms: wall,
-        retired_instructions: instrs,
-        peak_rss_kb: rss,
-        stripped_elf_bytes: elf_b,
-        core_count: cores,
-      );
-      acc' = if step_err == LOAD_C[#codeOk] { acc.push(rec) } else { acc };
-      err' = step_err;
-    };
-    if st.err != LOAD_C[#codeOk] { code_to_load_err(st.err) } else { st.acc }
+    match resolve_bench_cols(df) {
+      #missingMetric -> #missingMetric,
+      cols -> {
+        st = loop i {
+          initial .acc: [BenchRecord] = [];
+          initial .err = LOAD_C[#codeOk];
+          while i < n && err == LOAD_C[#codeOk];
+          (bm, bm_ok) = col_req_str(cols.bm, i);
+          (lang, lang_ok) = col_req_str(cols.lang, i);
+          (wall, wall_ok) = col_req_num(cols.wall, i);
+          (instrs, ins_ok) = col_req_int(cols.instrs, i);
+          (rss, rss_ok) = col_req_int(cols.rss, i);
+          (elf_b, elf_ok) = col_req_int(cols.elf, i);
+          (cores, core_ok) = col_req_int(cols.cores, i);
+          all_present = bm_ok && lang_ok && wall_ok && ins_ok && rss_ok && elf_ok && core_ok;
+          bad_timing = all_present && (!is_pos_finite(wall) || instrs <= 0);
+          bad_row = all_present
+            && !bad_timing
+            && (bm.len == 0 || lang.len == 0 || rss < 0 || elf_b < 0 || cores < 1);
+          step_err = if !all_present { LOAD_C[#codeMissing] } else {
+            if bad_timing { LOAD_C[#codeNonPos] } else {
+              if bad_row { LOAD_C[#codeMalformed] } else { LOAD_C[#codeOk] }
+            }
+          };
+          rec = BenchRecord(
+            benchmark: bm,
+            language: lang,
+            wall_ms: wall,
+            retired_instructions: instrs,
+            peak_rss_kb: rss,
+            stripped_elf_bytes: elf_b,
+            core_count: cores,
+          );
+          acc' = if step_err == LOAD_C[#codeOk] { acc.push(rec) } else { acc };
+          err' = step_err;
+        };
+        if st.err != LOAD_C[#codeOk] { code_to_load_err(st.err) } else { st.acc }
+      },
+    }
   }
 }
 
@@ -159,30 +190,39 @@ load_bench_json(json_text: Utf8String) -> [BenchRecord] | LoadError {
 
 /// Computes exact relative-to-C speedup ratio (`c_wall_ms / target_wall_ms`; `> 1.0` is faster than C).
 relative_to_c_ratio(c_wall_ms: f64, target_wall_ms: f64) -> f64 | #nonPositiveTiming {
-  if c_wall_ms <= 0.0 || target_wall_ms <= 0.0 { #nonPositiveTiming } else { c_wall_ms / target_wall_ms }
+  if !is_pos_finite(c_wall_ms) || !is_pos_finite(target_wall_ms) { #nonPositiveTiming } else {
+    ratio = c_wall_ms / target_wall_ms;
+    if is_pos_finite(ratio) { ratio } else { #nonPositiveTiming }
+  }
 }
 
-/// Zero-allocation `O(1)` unboxed scalar speedup (`T_1 / T_p`), returning `-1.0` if non-positive.
-scalar_speedup_o1(t1_ms: f64, tp_ms: f64) -> f64 = if t1_ms <= 0.0 || tp_ms <= 0.0 { SENTINEL_F64 } else {
-  t1_ms / tp_ms
-};
+/// Zero-allocation `O(1)` unboxed scalar speedup (`T_1 / T_p`), returning `-1.0` if non-positive/non-finite.
+scalar_speedup_o1(t1_ms: f64, tp_ms: f64) -> f64 {
+  if !is_pos_finite(t1_ms) || !is_pos_finite(tp_ms) { SENTINEL_F64 } else {
+    sp = t1_ms / tp_ms;
+    if is_pos_finite(sp) { sp } else { SENTINEL_F64 }
+  }
+}
 
 /// Zero-allocation `O(1)` unboxed scalar parallel efficiency (`(T_1 / T_p) / cores`), `-1.0` on error.
-scalar_efficiency_o1(t1_ms: f64, tp_ms: f64, cores: int[1..]) -> f64 = if t1_ms <= 0.0 || tp_ms <= 0.0 {
-  SENTINEL_F64
-} else { t1_ms / tp_ms / int_to_f64(cores) };
+scalar_efficiency_o1(t1_ms: f64, tp_ms: f64, cores: int[1..]) -> f64 {
+  if !is_pos_finite(t1_ms) || !is_pos_finite(tp_ms) { SENTINEL_F64 } else {
+    eff = t1_ms / tp_ms / int_to_f64(cores);
+    if is_pos_finite(eff) { eff } else { SENTINEL_F64 }
+  }
+}
 
 /// Zero-allocation `O(1)` scalar speedup and parallel efficiency (`speedup = T_1 / T_p`,
 /// `eff = speedup / p`).
 scalar_speedup_efficiency_o1(t1_ms: f64, tp_ms: f64, cores: int[1..]) -> (f64, f64) | #nonPositiveTiming {
-  if t1_ms <= 0.0 || tp_ms <= 0.0 { #nonPositiveTiming } else {
+  if !is_pos_finite(t1_ms) || !is_pos_finite(tp_ms) { #nonPositiveTiming } else {
     sp = t1_ms / tp_ms;
     eff = sp / int_to_f64(cores);
-    (sp, eff)
+    if is_pos_finite(sp) && is_pos_finite(eff) { (sp, eff) } else { #nonPositiveTiming }
   }
 }
 
-/// Computes exact geometric mean `exp(mean(log(values)))`, failing closed on empty or non-positive inputs.
+/// Computes exact geometric mean `exp(mean(log(values)))`, failing closed on empty/non-positive/non-finite.
 geometric_mean(values: [f64]) -> f64 | #nonPositiveTiming {
   n = values.len;
   if n == 0 { #nonPositiveTiming } else {
@@ -191,11 +231,14 @@ geometric_mean(values: [f64]) -> f64 | #nonPositiveTiming {
       initial .bad = false;
       while i < n && !bad;
       v = values[i] else #outOfBounds -> 0.0;
-      is_bad = v <= 0.0;
+      is_bad = !is_pos_finite(v);
       sum_log' = if is_bad { sum_log } else { sum_log + log(v) };
       bad' = is_bad;
     };
-    if st.bad { #nonPositiveTiming } else { exp(st.sum_log / int_to_f64(n)) }
+    if st.bad { #nonPositiveTiming } else {
+      gm = exp(st.sum_log / int_to_f64(n));
+      if is_pos_finite(gm) { gm } else { #nonPositiveTiming }
+    }
   }
 }
 
@@ -222,10 +265,13 @@ compute_scaling_curve(records: [BenchRecord], benchmark: Utf8String, language: U
     initial .t1 = SENTINEL_F64;
     while i < n;
     r = records[i] else #outOfBounds -> BenchRecord();
-    is_base = r.benchmark == benchmark && r.language == language && r.core_count == 1;
+    is_base = r.benchmark == benchmark
+      && r.language == language
+      && r.core_count == 1
+      && is_pos_finite(r.wall_ms);
     t1' = if is_base { r.wall_ms } else { t1 };
   };
-  if t1_res.t1 <= 0.0 { #missingMetric } else {
+  if !is_pos_finite(t1_res.t1) { #missingMetric } else {
     loop i {
       initial .pts: [ScalingPoint] = [];
       while i < n;
@@ -234,13 +280,14 @@ compute_scaling_curve(records: [BenchRecord], benchmark: Utf8String, language: U
         && r.language == language
         && r.core_count >= 1
         && r.core_count <= LOAD_C[#maxCores]
-        && r.wall_ms > 0.0;
+        && is_pos_finite(r.wall_ms);
       c_raw = r.core_count;
       c_pos = if c_raw >= 1 then c_raw else 1;
       sp = if matches { t1_res.t1 / r.wall_ms } else { 0.0 };
       eff = if matches { sp / int_to_f64(c_pos) } else { 0.0 };
+      ok_pt = matches && is_pos_finite(sp) && is_pos_finite(eff);
       pt = ScalingPoint(cores: c_pos, wall_ms: r.wall_ms, speedup: sp, efficiency: eff);
-      pts' = if matches { pts.push(pt) } else { pts };
+      pts' = if ok_pt { pts.push(pt) } else { pts };
     }.pts
   }
 }

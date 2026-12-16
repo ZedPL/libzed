@@ -1,12 +1,30 @@
-//! Publication-grade SVG benchmark chart generators dogfooding `libzed.charting` (`PortCaps = []`, zero
-//! Python/Seaborn dependency, XML-safe SVG 1.1 output).
+//! Publication-grade SVG benchmark chart generators dogfooding `libzed.charting` v2 ("Beautiful by Default,
+//! by Construction", `PortCaps = []`, zero external dependencies, XML-safe SVG 1.1 output).
 //!
-//! Builds all 4 `Scene2D` statistical plots directly via `libzed.charting` (`barplot`, `lineplot`, `relplot`,
-//! `heatmap`, `compute_plot_box`, `scale_new`, `scale_map`, `scene_push_root`, `style_stroke`, `xml_escape`,
-//! `plot_config_default`) and emits canonical SVG 1.1 using a statement-level-primed stack traversal safe
-//! across `--interp`, JIT, and stripped AOT ELF.
+//! Builds all 4 benchmark `Scene2D` statistical plots on `libzed.charting` v2 (`theme_default()`,
+//! `editorial_palette()`, `render_header_band`, `render_uniform_legend`, `render_clean_panel`,
+//! `render_value_pill`, `measure_text_px`, `decollide_1d`, `plan_x_ticks`, `compute_auto_margins`,
+//! `render_svg`) and exposes fail-closed `audit_bench_scene` / `audit_bench_legend` gates.
 
-import src.charting.layout.{compute_plot_box};
+import src.charting.audit.{SceneAudit, audit_legend_uniformity, audit_scene};
+
+import src.charting.components.{
+  render_clean_panel,
+  render_header_band,
+  render_uniform_legend,
+  render_value_pill,
+};
+
+import src.charting.layout.{DEFAULT_TICK_COUNT, compute_auto_plot_box, format_tick_labels, plot_box_clip};
+
+import src.charting.metrics.{
+  compute_auto_margins,
+  decollide_1d,
+  fmax,
+  measure_text_px,
+  plan_uniform_legend,
+  plan_x_ticks,
+};
 
 import src.charting.plots_cat.{barplot};
 
@@ -14,31 +32,30 @@ import src.charting.plots_matrix.{heatmap};
 
 import src.charting.plots_rel.{lineplot, relplot};
 
-import src.charting.scale.{fmt_f64, scale_map, scale_new};
+import src.charting.scale.{nice_ticks, scale_map, scale_new};
+
+import src.charting.scene.{Scene2D, SceneNode, scene_new, scene_push_group, style_stroke};
+
+import src.charting.stats.{group_summary, min_max_f64};
+
+import src.charting.svg.{render_svg};
+
+import src.charting.theme.{
+  DEFAULT_PLOT_HEIGHT,
+  DEFAULT_PLOT_WIDTH,
+  PlotConfig,
+  editorial_palette,
+  plot_config_default,
+  theme_default,
+};
 
 import src.math.num.{int_to_f64};
 
-import src.charting.scene.{
-  Point2D,
-  Scene2D,
-  SceneNode,
-  Style,
-  TextAnchor,
-  Transform,
-  scene_push_root,
-  style_stroke,
-};
-
-import src.charting.stats.{group_summary};
-
-import src.charting.svg.{xml_escape};
-
-import src.charting.theme.{plot_config_default};
-
-import src.text.text.ascii.{ascii_join_str};
-
 /// Upper headroom factor matching `src.charting.plots_cat.barplot` (`1.10x`).
 local BAR_HEADROOM = 1.1;
+
+/// Continuous axis padding fraction matching `src.charting.plots_rel.lineplot` (`5%`).
+local REL_PAD_FRAC = 0.05;
 
 /// Baseline speedup ratio (`1.0x` = C parity).
 local BASELINE_RATIO = 1.0;
@@ -49,8 +66,8 @@ local REF_STROKE_WIDTH = 1.4;
 /// Dashed reference line opacity.
 local REF_OPACITY = 0.85;
 
-/// Dashed reference line color (neutral dark slate).
-local REF_COLOR = "#555555";
+/// Dashed reference line color (neutral slate matching v2 editorial theme).
+local REF_COLOR = "#64748B";
 
 /// SVG dash pattern for reference baselines.
 local REF_DASH = "6,4";
@@ -58,259 +75,145 @@ local REF_DASH = "6,4";
 /// Minimum linear scale upper bound fallback.
 local MIN_UPPER = 1.0;
 
-/// Decimal places for SVG coordinates.
-local COORD_DEC: int[0..] = 2;
+/// Fail-closed minimum font size floor passed to `audit_scene` (`11.5px` enforcing `>= 12px` typography).
+BENCH_MIN_FONT_FLOOR = 11.5;
 
-/// Auto-total map of fast screen-coordinate formatting bounds (`[-1310.72, 1310.72]`).
-local COORD_C = { #scale100 -> 100, #fastMax -> 131072, #decBase -> 10 };
+/// Fail-closed minimum text bounding-box padding passed to `audit_scene` (`1.5px`).
+BENCH_MIN_TEXT_PAD = 1.5;
 
-/// Fast screen-coordinate float-to-int rounding over `[-131072, 131072]` (18 iterations).
-local fast_round_coord(x: f64) -> int {
-  target = if x >= 0.0 then x + 0.5 else -x + 0.5;
-  mag = loop {
-    initial .lo = 0;
-    initial .hi = COORD_C[#fastMax];
-    while lo < hi;
-    mid = (lo + hi + 1) div 2;
-    lo' = if int_to_f64(mid) <= target then mid else lo;
-    hi' = if int_to_f64(mid) <= target then hi else mid - 1;
-  }.lo;
-  if x >= 0.0 then mag else -mag
-}
+/// Minimum legible typography floor in pixels (`12.0px`).
+local MIN_LEGIBLE_PX = 12.0;
 
-/// Formats a non-negative integer as a decimal string.
-local uint_dec(mag: int) -> Utf8String {
-  if mag == 0 { "0" } else {
-    loop {
-      initial .cur = mag;
-      initial .acc = "";
-      while cur > 0;
-      d = cur mod COORD_C[#decBase];
-      ch = match d {
-        0 -> "0",
-        1 -> "1",
-        2 -> "2",
-        3 -> "3",
-        4 -> "4",
-        5 -> "5",
-        6 -> "6",
-        7 -> "7",
-        8 -> "8",
-        _ -> "9",
-      };
-      acc' = ch ++ acc;
-      cur' = cur div COORD_C[#decBase];
-    }.acc
-  }
-}
+/// Horizontal canvas inset protecting wide headlines from clipping (`40.0px` total).
+local HEADER_SAFETY_PAD_X = 40.0;
 
-/// Formats a floating-point SVG coordinate with 2-decimal precision (fast path for viewport coords).
-local num_s(v: f64) -> Utf8String {
-  if fabs(v) > 1300.0 { fmt_f64(v, COORD_DEC) } else {
-    scaled = fast_round_coord(v * 100.0);
-    if scaled == 0 { "0" } else {
-      neg = scaled < 0;
-      mag = if neg then -scaled else scaled;
-      whole = mag div COORD_C[#scale100];
-      frac = mag mod COORD_C[#scale100];
-      sign = if neg then "-" else "";
-      if frac == 0 { sign ++ uint_dec(whole) } else {
-        d1 = frac div COORD_C[#decBase];
-        d2 = frac mod COORD_C[#decBase];
-        f_str = if d2 == 0 then uint_dec(d1) else uint_dec(d1) ++ uint_dec(d2);
-        sign ++ uint_dec(whole) ++ "." ++ f_str
-      }
-    }
-  }
-}
+/// Minimum plot box width required before overlaying a `"1.0x C"` baseline pill badge.
+local PILL_MIN_BOX_W = 140.0;
 
-/// Formats SVG fill/stroke/opacity/dash attributes from a `Style`.
-local style_attrs(st: Style) -> Utf8String {
-  f = " fill=\"" ++ xml_escape(st.fill) ++ "\"";
-  s = if st.stroke.len > 0 && st.stroke != "none" {
-    " stroke=\"" ++ xml_escape(st.stroke) ++ "\" stroke-width=\"" ++ num_s(st.stroke_width) ++ "\""
-  } else { "" };
-  op = if st.opacity < 0.999 { " opacity=\"" ++ num_s(st.opacity) ++ "\"" } else { "" };
-  da = if st.dash_array.len > 0 { " stroke-dasharray=\"" ++ xml_escape(st.dash_array) ++ "\"" } else { "" };
-  f ++ s ++ op ++ da
-}
+/// Vertical inset from top/bottom of plot box for the `"1.0x C"` baseline pill badge.
+local PILL_EDGE_INSET_Y = 14.0;
 
-/// Formats SVG `transform` attribute for a `#group` node.
-local transform_attr(tr: Transform) -> Utf8String = match tr {
-  #none -> "",
-  #translate(dx:, dy:) -> " transform=\"translate(" ++ num_s(dx) ++ "," ++ num_s(dy) ++ ")\"",
-  #scale(sx:, sy:) -> " transform=\"scale(" ++ num_s(sx) ++ "," ++ num_s(sy) ++ ")\"",
-  #rotate(deg:, cx:, cy:) -> " transform=\"rotate("
-    ++ num_s(deg)
-    ++ " "
-    ++ num_s(cx)
-    ++ " "
-    ++ num_s(cy)
-    ++ ")\"",
-};
+/// Horizontal padding inside a value pill badge (`16.0px` total + `6.0px` right margin).
+local PILL_RIGHT_MARGIN = 22.0;
 
-/// Formats SVG `text-anchor` string from a `TextAnchor`.
-local anchor_str(a: TextAnchor) -> Utf8String = match a {
-  #start -> "start",
-  #middle -> "middle",
-  #end -> "end",
-};
+/// Minimum per-row vertical clearance in pixels for tall heatmaps.
+local HEATMAP_ROW_H_MIN = 26.0;
 
-/// Formats `[Point2D]` into an SVG `points` attribute string in `O(n)`.
-local points_str(pts: [Point2D]) -> Utf8String {
-  n = pts.len;
-  parts = loop i {
-    initial .acc: [Utf8String] = [];
-    while i < n;
-    p = pts[i] else #outOfBounds -> Point2D(x: 0.0, y: 0.0);
-    acc' = acc.push(num_s(p.x) ++ "," ++ num_s(p.y));
-  }.acc;
-  ascii_join_str(parts, " ")
-}
+/// Vertical chrome allowance for tall heatmap titles, ticks, and margins.
+local HEATMAP_CHROME_H = 190.0;
 
-/// Emits a leaf `SceneNode` as an XML-escaped SVG element string.
-local emit_leaf_svg(nd: SceneNode) -> Utf8String = match nd {
-  #rect(x:, y:, width:, height:, rx:, style:) -> "<rect x=\""
-    ++ num_s(x)
-    ++ "\" y=\""
-    ++ num_s(y)
-    ++ "\" width=\""
-    ++ num_s(width)
-    ++ "\" height=\""
-    ++ num_s(height)
-    ++ "\" rx=\""
-    ++ num_s(rx)
-    ++ "\""
-    ++ style_attrs(style)
-    ++ "/>",
-  #circle(cx:, cy:, r:, style:) -> "<circle cx=\""
-    ++ num_s(cx)
-    ++ "\" cy=\""
-    ++ num_s(cy)
-    ++ "\" r=\""
-    ++ num_s(r)
-    ++ "\""
-    ++ style_attrs(style)
-    ++ "/>",
-  #line(x1:, y1:, x2:, y2:, style:) -> "<line x1=\""
-    ++ num_s(x1)
-    ++ "\" y1=\""
-    ++ num_s(y1)
-    ++ "\" x2=\""
-    ++ num_s(x2)
-    ++ "\" y2=\""
-    ++ num_s(y2)
-    ++ "\""
-    ++ style_attrs(style)
-    ++ "/>",
-  #polyline(points:, style:) -> "<polyline points=\""
-    ++ points_str(points)
-    ++ "\""
-    ++ style_attrs(style)
-    ++ "/>",
-  #path(d:, style:) -> "<path d=\"" ++ xml_escape(d) ++ "\"" ++ style_attrs(style) ++ "/>",
-  #text(x:, y:, content:, font_size:, font_weight:, fill:, anchor:, rotate_deg:) -> {
-    rot = if fabs(rotate_deg) > 0.001 {
-      " transform=\"rotate(" ++ num_s(rotate_deg) ++ " " ++ num_s(x) ++ " " ++ num_s(y) ++ ")\""
-    } else { "" };
-    "<text x=\""
-      ++ num_s(x)
-      ++ "\" y=\""
-      ++ num_s(y)
-      ++ "\" font-size=\""
-      ++ num_s(font_size)
-      ++ "\" font-weight=\""
-      ++ xml_escape(font_weight)
-      ++ "\" fill=\""
-      ++ xml_escape(fill)
-      ++ "\" text-anchor=\""
-      ++ anchor_str(anchor)
-      ++ "\""
-      ++ rot
-      ++ ">"
-      ++ xml_escape(content)
-      ++ "</text>"
-  },
-  #group(id:, transform:, clip:, children:) -> {
-    _ = (id, transform, children);
-    _ = match clip { #noClip -> 0, _ -> 1 };
-    ""
-  },
-};
+/// Minimum left-margin ratio factor ensuring long heatmap row labels never collide with the Y-axis title.
+local HEATMAP_LEFT_RATIO = 0.38;
 
-/// Sentinel stack entry indicating closing `</g>` tag during iterative `Scene2D` traversal.
-local LEAVE_GROUP = -1;
+/// Extra left-margin clearance for Y-axis title + tick gap on wide-label heatmaps.
+local HEATMAP_LEFT_PAD = 72.0;
 
-/// Pushes child node indices onto [stack] in reverse order for pre-order iterative traversal.
-local push_rev(stack: [int], children: [int]) -> [int] {
-  n = children.len;
+/// Editorial pill background color (neutral slate matching reference baseline).
+local PILL_BG = "#475569";
+
+/// Editorial pill foreground color (crisp white for WCAG AAA contrast).
+local PILL_FG = "#FFFFFF";
+
+/// Default editorial subtitle for grouped speedup bar charts.
+local SUB_SPEEDUP = "Higher is faster · Dashed line = 1.0x C baseline";
+
+/// Default editorial subtitle for multi-core scaling curves.
+local SUB_SCALING = "Dashed line = ideal linear scaling";
+
+/// Default editorial subtitle for stripped ELF size vs wall time Pareto scatterplots.
+local SUB_PARETO = "Lower-left is better (smaller ELF, faster wall time)";
+
+/// Default editorial subtitle for benchmark x language heatmaps.
+local SUB_HEATMAP = "Normalized speedup vs C (Viridis, colorblind-safe)";
+
+/// Minimum legend strip width in pixels for standalone legend panels.
+local MIN_LEGEND_W = 120.0;
+
+/// Minimum panel width/height in pixels for standalone legend panels.
+local MIN_PANEL_DIM = 80.0;
+
+/// Vertical gap between header band and legend strip in pixels.
+local LEGEND_TOP_GAP = 4.0;
+
+/// Minimum horizontal gap between X-axis ticks in pixels.
+local X_TICK_GAP = 6.0;
+
+/// Replaces non-finite (`NaN`/`+/-Inf`) values in [xs] with `0.0` so SVG geometry stays valid.
+local sanitize_f64s(xs: [f64]) -> [f64] = loop i {
+  initial .acc: [f64] = [];
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0.0;
+  acc' = acc.push(if v - v == 0.0 { v } else { 0.0 });
+}.acc;
+
+/// Replaces non-finite (`NaN`/`+/-Inf`) values across a 2D `[[f64]]` matrix with `0.0`.
+local sanitize_matrix(mat: [[f64]]) -> [[f64]] = loop i {
+  initial .acc: [[f64]] = [];
+  while i < mat.len;
+  acc' = acc.push(sanitize_f64s(mat[i] else #outOfBounds -> []));
+}.acc;
+
+/// Computes the maximum pixel width of [labels] at [font_size].
+local max_label_px(labels: [Utf8String], font_size: f64) -> f64 = loop i {
+  initial .m = 0.0;
+  while i < labels.len;
+  m' = fmax(m, measure_text_px(labels[i] else #outOfBounds -> "", font_size, false));
+}.m;
+
+/// Collects unique non-empty hue labels in first-appearance order matching `plots_rel.unique_hues`.
+local unique_series(hues: [Utf8String], n: int) -> [Utf8String] = if hues.len == 0 || n == 0 { [] } else {
   loop i {
-    initial .acc = stack;
-    while i < n;
-    cid = children[n - 1 - i] else #outOfBounds -> LEAVE_GROUP;
-    acc' = acc.push(cid);
-  }.acc
+    initial .out: [Utf8String] = [];
+    while i < n && i < hues.len;
+    h = hues[i] else #outOfBounds -> "";
+    seen = loop j {
+      initial .found = false;
+      while j < out.len && !found;
+      found' = (out[j] else #outOfBounds -> "") == h;
+    }.found;
+    out' = if !seen && h.len > 0 { out.push(h) } else { out };
+  }.out
+};
+
+/// Pads a continuous `(lo, hi)` domain by `REL_PAD_FRAC` matching `src.charting.plots_rel.pad_domain`.
+local pad_rel_domain(lo: f64, hi: f64) -> (f64, f64) {
+  span = hi - lo;
+  pad = if span <= 0.0 { MIN_UPPER } else { span * REL_PAD_FRAC };
+  (lo - pad, hi + pad)
 }
 
-/// Renders a `libzed.charting` `Scene2D` to an XML-escaped SVG 1.1 string (4-way parity safe).
-render_scene_svg(scene: Scene2D) -> Utf8String {
-  w_s = num_s(scene.width);
-  h_s = num_s(scene.height);
-  hdr = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 "
-    ++ w_s
-    ++ " "
-    ++ h_s
-    ++ "\" width=\""
-    ++ w_s
-    ++ "\" height=\""
-    ++ h_s
-    ++ "\">";
-  t_tag = "<title>" ++ xml_escape(scene.title) ++ "</title>";
-  d_tag = "<desc>" ++ xml_escape(scene.description) ++ "</desc>";
-  bg_tag = if scene.background.len > 0 && scene.background != "none" {
-    "<rect x=\"0\" y=\"0\" width=\""
-      ++ w_s
-      ++ "\" height=\""
-      ++ h_s
-      ++ "\" fill=\""
-      ++ xml_escape(scene.background)
-      ++ "\"/>"
-  } else { "" };
-  init_st = push_rev([], scene.roots);
-  parts = loop {
-    initial .stack = init_st;
-    initial .out: [Utf8String] = [hdr, t_tag, d_tag, bg_tag];
-    while stack.len > 0;
-    top = stack.len - 1;
-    node_id = stack[top] else #outOfBounds -> LEAVE_GROUP;
-    popped = stack.slice(0, top);
-    (next_stack, piece) = if node_id == LEAVE_GROUP { (popped, "</g>") } else {
-      if node_id < 0 || node_id >= scene.nodes.len { (popped, "") } else {
-        nd = scene.nodes[node_id]
-          else #outOfBounds -> #line(
-            x1: 0.0,
-            y1: 0.0,
-            x2: 0.0,
-            y2: 0.0,
-            style: style_stroke("none", stroke_width: 0.0),
-          );
-        match nd {
-          #group(id:, transform:, clip:, children:) -> {
-            _ = match clip { #noClip -> 0, _ -> 1 };
-            id_a = if id.len > 0 { " id=\"" ++ xml_escape(id) ++ "\"" } else { "" };
-            (push_rev(popped.push(LEAVE_GROUP), children), "<g" ++ id_a ++ transform_attr(transform) ++ ">")
-          },
-          leaf -> (popped, emit_leaf_svg(leaf)),
-        }
-      }
-    };
-    stack' = next_stack;
-    out' = if piece.len > 0 { out.push(piece) } else { out };
-  }.out;
-  ascii_join_str(parts.push("</svg>"), "")
+/// Builds a v2 editorial `PlotConfig` with auto-margins and collision-free headline width sizing.
+bench_plot_config(
+  title: Utf8String,
+  x_label: Utf8String,
+  y_label: Utf8String,
+  subtitle: Utf8String = "",
+  min_width: f64 = DEFAULT_PLOT_WIDTH,
+  min_height: f64 = DEFAULT_PLOT_HEIGHT,
+) -> PlotConfig {
+  base = plot_config_default(title:, x_label:, y_label:, subtitle:);
+  title_min_w = measure_text_px(title, MIN_LEGIBLE_PX, true) + HEADER_SAFETY_PAD_X;
+  sub_min_w = measure_text_px(subtitle, MIN_LEGIBLE_PX, false) + HEADER_SAFETY_PAD_X;
+  w = fmax(min_width, fmax(title_min_w, sub_min_w));
+  h = fmax(DEFAULT_PLOT_HEIGHT, min_height);
+  PlotConfig(
+    width: w,
+    height: h,
+    title: base.title,
+    x_label: base.x_label,
+    y_label: base.y_label,
+    x_scale: base.x_scale,
+    y_scale: base.y_scale,
+    theme: theme_default(),
+    show_grid: true,
+    show_legend: true,
+    subtitle: base.subtitle,
+    auto_margins: true,
+  )
 }
 
-/// Computes the y-axis `(lo, hi)` bounds used by `barplot` across [groups] so the `1.0x` reference aligns.
+/// Computes the exact y-axis `(lo, hi)` bounds used by `barplot` across [groups] so the `1.0x` reference
+/// aligns.
 local bar_y_bounds(groups: [[f64]]) -> (f64, f64) {
   n = groups.len;
   res = loop i {
@@ -324,123 +227,244 @@ local bar_y_bounds(groups: [[f64]]) -> (f64, f64) {
   (res.lo, res.hi * BAR_HEADROOM)
 }
 
-/// Computes `(min, max)` bounds over a float slice with safe fallback `(0.0, 1.0)`.
-local slice_min_max(xs: [f64]) -> (f64, f64) {
-  n = xs.len;
-  if n == 0 { (0.0, MIN_UPPER) } else {
-    first = xs[0] else #outOfBounds -> 0.0;
-    res = loop i {
-      initial .lo = first;
-      initial .hi = first;
-      while i < n;
-      v = xs[i] else #outOfBounds -> first;
-      lo' = if v < lo { v } else { lo };
-      hi' = if v > hi { v } else { hi };
-    };
-    if res.hi > res.lo { (res.lo, res.hi) } else { (res.lo, res.lo + MIN_UPPER) }
-  }
-}
-
-/// Renders a grouped speedup barplot (languages vs C `1.0x` baseline) as an XML-safe SVG 1.1 string.
-render_speedup_bars_svg(languages: [Utf8String], speedup_groups: [[f64]], title: Utf8String) -> Utf8String {
-  cfg = plot_config_default(title:, x_label: "Language", y_label: "Speedup vs C (x)");
-  sc0 = barplot(languages, speedup_groups, cfg);
-  box = compute_plot_box(cfg);
-  (ylo, yhi) = bar_y_bounds(speedup_groups);
+/// Builds a v2 grouped speedup barplot `Scene2D` with rounded bars, auto-margins, and aligned `1.0x C`
+/// reference.
+build_speedup_bars_scene(
+  languages: [Utf8String],
+  speedup_groups: [[f64]],
+  title: Utf8String,
+  subtitle: Utf8String = SUB_SPEEDUP,
+) -> Scene2D {
+  safe_groups = sanitize_matrix(speedup_groups);
+  cfg = bench_plot_config(title, "Language", "Speedup vs C (x)", subtitle);
+  sc0 = barplot(languages, safe_groups, cfg);
+  (ylo, yhi) = bar_y_bounds(safe_groups);
+  y_lbls = format_tick_labels(nice_ticks(ylo, yhi, DEFAULT_TICK_COUNT));
+  box = compute_auto_plot_box(cfg, languages, y_lbls, []);
   y_scale = scale_new(cfg.y_scale, ylo, yhi, box.top + box.height, box.top);
   y_ref = scale_map(y_scale, BASELINE_RATIO);
-  ref_line = #line(
-    x1: box.left,
-    y1: y_ref,
-    x2: box.left + box.width,
-    y2: y_ref,
-    style: style_stroke(
-      REF_COLOR,
-      stroke_width: REF_STROKE_WIDTH,
-      opacity: REF_OPACITY,
-      dash_array: REF_DASH,
-    ),
-  );
-  render_scene_svg(scene_push_root(sc0, ref_line))
+  if y_ref >= box.top && y_ref <= box.top + box.height {
+    ref_line = #line(
+      x1: box.left,
+      y1: y_ref,
+      x2: box.left + box.width,
+      y2: y_ref,
+      style: style_stroke(
+        REF_COLOR,
+        stroke_width: REF_STROKE_WIDTH,
+        opacity: REF_OPACITY,
+        dash_array: REF_DASH,
+      ),
+    );
+    sc1 = scene_push_group(sc0, "baseline-ref", #none, plot_box_clip(box), [ref_line]);
+    can_pill = box.width >= PILL_MIN_BOX_W
+      && y_ref >= box.top + PILL_EDGE_INSET_Y
+      && y_ref <= box.top + box.height - PILL_EDGE_INSET_Y;
+    if can_pill {
+      pill_lbl = "1.0x C";
+      pill_w = measure_text_px(pill_lbl, MIN_LEGIBLE_PX, true) + PILL_RIGHT_MARGIN;
+      pill_x = box.left + box.width - pill_w * 0.5;
+      pill_nodes = render_value_pill(pill_x, y_ref, pill_lbl, PILL_BG, PILL_FG, MIN_LEGIBLE_PX);
+      scene_push_group(sc1, "baseline-pill", #none, #noClip, pill_nodes)
+    } else { sc1 }
+  } else { sc0 }
 }
 
-/// Renders multi-core (`1..16`) scaling curves with an overlaid dashed ideal linear scaling reference.
+/// Builds a v2 multi-core scaling `Scene2D` with uniform header legend and aligned ideal linear reference.
+build_multicore_scaling_scene(
+  cores: [f64],
+  speedups: [f64],
+  series_labels: [Utf8String],
+  title: Utf8String,
+  subtitle: Utf8String = SUB_SCALING,
+) -> Scene2D {
+  safe_cores = sanitize_f64s(cores);
+  safe_speedups = sanitize_f64s(speedups);
+  n = min(safe_cores.len, safe_speedups.len);
+  groups = unique_series(series_labels, n);
+  cfg = bench_plot_config(title, "Cores", "Parallel Speedup (x)", subtitle);
+  sc0 = lineplot(safe_cores, safe_speedups, series_labels, cfg);
+  (xlo, xhi) = min_max_f64(safe_cores);
+  (ylo, yhi) = min_max_f64(safe_speedups);
+  (px_lo, px_hi) = pad_rel_domain(xlo, xhi);
+  (py_lo, py_hi) = pad_rel_domain(ylo, yhi);
+  x_lbls = format_tick_labels(nice_ticks(px_lo, px_hi, DEFAULT_TICK_COUNT));
+  y_lbls = format_tick_labels(nice_ticks(py_lo, py_hi, DEFAULT_TICK_COUNT));
+  box = compute_auto_plot_box(cfg, x_lbls, y_lbls, groups);
+  x_scale = scale_new(cfg.x_scale, px_lo, px_hi, box.left, box.left + box.width);
+  y_scale = scale_new(cfg.y_scale, py_lo, py_hi, box.top + box.height, box.top);
+  ideal_lo = fmax(xlo, ylo);
+  ideal_hi = if xhi < yhi { xhi } else { yhi };
+  if ideal_hi > ideal_lo {
+    ideal_line = #line(
+      x1: scale_map(x_scale, ideal_lo),
+      y1: scale_map(y_scale, ideal_lo),
+      x2: scale_map(x_scale, ideal_hi),
+      y2: scale_map(y_scale, ideal_hi),
+      style: style_stroke(
+        REF_COLOR,
+        stroke_width: REF_STROKE_WIDTH,
+        opacity: REF_OPACITY,
+        dash_array: REF_DASH,
+      ),
+    );
+    scene_push_group(sc0, "ideal-scaling-ref", #none, plot_box_clip(box), [ideal_line])
+  } else { sc0 }
+}
+
+/// Builds a v2 stripped ELF size (KiB) vs wall time (ms) Pareto scatterplot `Scene2D`.
+build_size_vs_speed_scene(
+  elf_kib: [f64],
+  wall_ms: [f64],
+  languages: [Utf8String],
+  title: Utf8String,
+  subtitle: Utf8String = SUB_PARETO,
+) -> Scene2D {
+  safe_elf = sanitize_f64s(elf_kib);
+  safe_wall = sanitize_f64s(wall_ms);
+  cfg = bench_plot_config(title, "Stripped ELF Size (KiB)", "Wall Time (ms)", subtitle);
+  relplot(#scatter, safe_elf, safe_wall, languages, cfg)
+}
+
+/// Builds a v2 benchmark x language normalized Viridis heatmap `Scene2D` with collision-free canvas sizing.
+build_language_heatmap_scene(
+  benchmarks: [Utf8String],
+  languages: [Utf8String],
+  norm_matrix: [[f64]],
+  title: Utf8String,
+  subtitle: Utf8String = SUB_HEATMAP,
+) -> Scene2D {
+  safe_mat = sanitize_matrix(norm_matrix);
+  th = theme_default();
+  max_row_w = max_label_px(benchmarks, th.tick_font_size);
+  need_w = fmax(DEFAULT_PLOT_WIDTH, (max_row_w + HEATMAP_LEFT_PAD) / HEATMAP_LEFT_RATIO);
+  need_h = fmax(DEFAULT_PLOT_HEIGHT, int_to_f64(benchmarks.len) * HEATMAP_ROW_H_MIN + HEATMAP_CHROME_H);
+  cfg = bench_plot_config(title, "Language", "Benchmark", subtitle, need_w, need_h);
+  heatmap(benchmarks, languages, safe_mat, cfg)
+}
+
+/// Builds a standalone v2 editorial legend & panel preview scene dogfooding all v2 layout/component
+/// primitives.
+build_bench_legend_panel_scene(title: Utf8String, subtitle: Utf8String, labels: [Utf8String]) -> Scene2D {
+  cfg = bench_plot_config(title, "", "", subtitle);
+  th = cfg.theme;
+  pal = editorial_palette();
+  (hdr_nodes, hdr_y) = render_header_band(cfg);
+  (leg_nodes, leg_plan) = render_uniform_legend(
+    labels,
+    pal,
+    th,
+    cfg.width * 0.5,
+    hdr_y + LEGEND_TOP_GAP,
+    fmax(MIN_LEGEND_W, cfg.width - HEADER_SAFETY_PAD_X),
+  );
+  m = compute_auto_margins(cfg, labels, ["1.00"], leg_plan.height, subtitle.len > 0);
+  panel_w = fmax(MIN_PANEL_DIM, cfg.width - m.left - m.right);
+  panel_h = fmax(MIN_PANEL_DIM, cfg.height - m.top - m.bottom);
+  panel_nodes = render_clean_panel(m.left, m.top, panel_w, panel_h, th, true, [], [m.top + panel_h * 0.5]);
+  _ = plan_x_ticks([m.left + panel_w * 0.5], ["Summary"], th.tick_font_size, X_TICK_GAP);
+  s0 = scene_new(cfg.width, cfg.height, title, "Editorial benchmark legend panel", th.background);
+  s1 = scene_push_group(s0, "panel", #none, #noClip, panel_nodes);
+  s2 = scene_push_group(s1, "header", #none, #noClip, hdr_nodes);
+  scene_push_group(s2, "legend", #none, #noClip, leg_nodes)
+}
+
+/// Renders a `libzed.charting` `Scene2D` to a canonical v2 SVG 1.1 document (`<style>` + `tabular-nums`).
+render_scene_svg(scene: Scene2D) -> Utf8String = render_svg(scene);
+
+/// Renders a grouped speedup barplot (languages vs C `1.0x` baseline) as an XML-safe v2 SVG 1.1 string.
+render_speedup_bars_svg(
+  languages: [Utf8String],
+  speedup_groups: [[f64]],
+  title: Utf8String,
+) -> Utf8String = render_scene_svg(build_speedup_bars_scene(languages, speedup_groups, title));
+
+/// Renders multi-core (`1..16`) scaling curves with an aligned ideal linear scaling reference as v2 SVG 1.1.
 render_multicore_scaling_svg(
   cores: [f64],
   speedups: [f64],
   series_labels: [Utf8String],
   title: Utf8String,
-) -> Utf8String {
-  cfg = plot_config_default(title:, x_label: "Cores", y_label: "Parallel Speedup (x)");
-  sc0 = lineplot(cores, speedups, series_labels, cfg);
-  box = compute_plot_box(cfg);
-  (xlo, xhi) = slice_min_max(cores);
-  (ylo, yhi) = slice_min_max(speedups);
-  x_scale = scale_new(cfg.x_scale, xlo, xhi, box.left, box.left + box.width);
-  y_scale = scale_new(cfg.y_scale, ylo, yhi, box.top + box.height, box.top);
-  ideal_top = if xhi < yhi { xhi } else { yhi };
-  ideal_line = #line(
-    x1: scale_map(x_scale, xlo),
-    y1: scale_map(y_scale, xlo),
-    x2: scale_map(x_scale, ideal_top),
-    y2: scale_map(y_scale, ideal_top),
-    style: style_stroke(
-      REF_COLOR,
-      stroke_width: REF_STROKE_WIDTH,
-      opacity: REF_OPACITY,
-      dash_array: REF_DASH,
-    ),
-  );
-  render_scene_svg(scene_push_root(sc0, ideal_line))
-}
+) -> Utf8String = render_scene_svg(build_multicore_scaling_scene(cores, speedups, series_labels, title));
 
-/// Renders a stripped ELF binary size (KiB) vs execution time Pareto scatterplot as an SVG 1.1 string.
+/// Renders a stripped ELF binary size (KiB) vs execution time Pareto scatterplot as a v2 SVG 1.1 string.
 render_size_vs_speed_svg(
   elf_kib: [f64],
   wall_ms: [f64],
   languages: [Utf8String],
   title: Utf8String,
-) -> Utf8String {
-  cfg = plot_config_default(title:, x_label: "Stripped ELF Size (KiB)", y_label: "Wall Time (ms)");
-  render_scene_svg(relplot(#scatter, elf_kib, wall_ms, languages, cfg))
-}
+) -> Utf8String = render_scene_svg(build_size_vs_speed_scene(elf_kib, wall_ms, languages, title));
 
-/// Renders a benchmark x language normalized performance matrix using the colorblind-safe Viridis palette.
+/// Renders a benchmark x language normalized performance matrix using Viridis as a v2 SVG 1.1 string.
 render_language_heatmap_svg(
   benchmarks: [Utf8String],
   languages: [Utf8String],
   norm_matrix: [[f64]],
   title: Utf8String,
-) -> Utf8String {
-  cfg = plot_config_default(title:, x_label: "Language", y_label: "Benchmark");
-  render_scene_svg(heatmap(benchmarks, languages, norm_matrix, cfg))
+) -> Utf8String = render_scene_svg(build_language_heatmap_scene(benchmarks, languages, norm_matrix, title));
+
+/// Fail-closed v2 beauty audit enforcing `>= 11.5px` typography, canvas bounds, and `>= 1.5px` text padding.
+audit_bench_scene(scene: Scene2D) -> SceneAudit = audit_scene(
+  scene,
+  BENCH_MIN_FONT_FLOOR,
+  BENCH_MIN_TEXT_PAD,
+);
+
+/// Verifies uniform legend cell widths for [labels] under the default v2 editorial theme.
+audit_bench_legend(labels: [Utf8String], max_width: f64 = DEFAULT_PLOT_WIDTH - HEADER_SAFETY_PAD_X) -> bool {
+  th = theme_default();
+  plan = plan_uniform_legend(labels, th.legend_font_size, max_width);
+  audit_legend_uniformity(plan.cell_widths)
 }
+
+/// De-collides 1D benchmark annotation positions via `libzed.charting.metrics.decollide_1d`.
+decollide_bench_labels(
+  targets: [f64],
+  heights: [f64],
+  min_gap: f64,
+  lo: f64,
+  hi: f64,
+) -> [f64] = decollide_1d(targets, heights, min_gap, lo, hi);
 
 /// Checks whether [haystack] contains [needle] in linear time with zero per-byte slice allocations.
 local contains_substr(haystack: Utf8String, needle: Utf8String) -> bool {
-  hn = haystack.len;
-  nn = needle.len;
-  if nn == 0 { true } else {
-    if nn > hn { false } else {
-      first_b = needle.byte_at(0) else #outOfBounds -> 0;
-      limit = hn - nn + 1;
-      loop i {
-        initial .found = false;
-        while i < limit && !found;
-        hb = haystack.byte_at(i) else #outOfBounds -> -1;
-        found' = hb == first_b && haystack.slice(i, i + nn) == needle;
-      }.found
-    }
+  hn = haystack.byte_len;
+  nn = needle.byte_len;
+  if nn == 0 { true } else if nn > hn { false } else {
+    limit = hn - nn;
+    loop {
+      initial i = 0;
+      initial .found = false;
+      while i <= limit && !found;
+      eq = loop {
+        initial j = 0;
+        initial .ok = true;
+        while j < nn && ok;
+        hb = haystack.byte_at(i + j) else #outOfBounds -> 0;
+        nb = needle.byte_at(j) else #outOfBounds -> 1;
+        ok' = hb == nb;
+        j' = j + 1;
+      }.ok;
+      if eq {
+        found' = true;
+      };
+      i' = i + 1;
+    }.found
   }
 }
 
-/// Validates that [svg] has a canonical SVG 1.1 envelope (`<svg ...>` to `</svg>`) and zero raw `<script>`.
+/// Validates canonical v2 SVG 1.1 envelope, `<style>` with `tabular-nums`, zero `<script>`, and `>= 12px`
+/// floor.
 is_valid_svg_document(svg: Utf8String) -> bool {
   prefix = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"";
   suffix = "</svg>";
   has_env = svg.len >= prefix.len + suffix.len
     && svg.slice(0, prefix.len) == prefix
     && svg.slice(svg.len - suffix.len, svg.len) == suffix;
+  has_style = contains_substr(svg, "<style>") && contains_substr(svg, "tabular-nums");
   has_script = contains_substr(svg, "<script");
-  has_env && !has_script
+  has_micro = contains_substr(svg, "font-size=\"9\"")
+    || contains_substr(svg, "font-size=\"10\"")
+    || contains_substr(svg, "font-size=\"11\"");
+  has_env && has_style && !has_script && !has_micro
 }
