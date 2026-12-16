@@ -13,6 +13,34 @@ import src.tla_model.checker.{
 /// Toggleable injected protocol bugs for negative ablation verification.
 type PoolBug = #none | #bugSkipMemoryFence | #bugDoubleSteal | #bugOrphanChild;
 
+/// Symbolic action tags for `heartbeat_pool` and `cancel_group` transitions.
+type PoolAct = #ownerPush
+  | #ownerPop
+  | #thiefBegin
+  | #thiefFinish
+  | #heartbeatPromote
+  | #child0Win
+  | #child1Win
+  | #parentCancel
+  | #child0Cancel
+  | #child1Cancel
+  | #parentJoin;
+
+/// Action ID lookup table for `heartbeat_pool` and `cancel_group` transitions.
+POOL_ACT_IDS = {
+  #ownerPush -> 1,
+  #ownerPop -> 2,
+  #thiefBegin -> 3,
+  #thiefFinish -> 4,
+  #heartbeatPromote -> 5,
+  #child0Win -> 11,
+  #child1Win -> 12,
+  #parentCancel -> 13,
+  #child0Cancel -> 14,
+  #child1Cancel -> 15,
+  #parentJoin -> 16,
+};
+
 /// Bounded maximum number of tasks pushed into the Chase-Lev deque model.
 POOL_MAX_TASKS = 2;
 
@@ -31,38 +59,14 @@ MASK_2BIT = 3;
 /// 1-bit field bitmask (`0b1`) for compact boolean flags.
 MASK_1BIT = 1;
 
-/// Action ID: owner pushes a task onto the deque bottom.
-ACT_OWNER_PUSH = 1;
+/// Encoded child state values (`running=0`, `cancelling=1`, `won=2`, `cancelled=3`).
+CHILD_STATE = { #running -> 0, #cancelling -> 1, #won -> 2, #cancelled -> 3 };
 
-/// Action ID: owner pops a task from the deque bottom.
-ACT_OWNER_POP = 2;
+/// Encoded parent state values (`active=0`, `cancelling=1`, `joined=2`).
+PARENT_STATE = { #active -> 0, #cancelling -> 1, #joined -> 2 };
 
-/// Action ID: thief reads deque bounds to begin a steal attempt.
-ACT_THIEF_BEGIN = 3;
-
-/// Action ID: thief attempts CAS on deque top to complete steal.
-ACT_THIEF_FINISH = 4;
-
-/// Action ID: heartbeat monitor promotes worker epoch.
-ACT_HEARTBEAT_PROMOTE = 5;
-
-/// Action ID: child 0 completes successfully and claims winner slot.
-ACT_CHILD0_WIN = 11;
-
-/// Action ID: child 1 completes successfully and claims winner slot.
-ACT_CHILD1_WIN = 12;
-
-/// Action ID: parent initiates structured cancellation.
-ACT_PARENT_CANCEL = 13;
-
-/// Action ID: child 0 observes cancel token and enters cancelling/cancelled state.
-ACT_CHILD0_CANCEL = 14;
-
-/// Action ID: child 1 observes cancel token and enters cancelling/cancelled state.
-ACT_CHILD1_CANCEL = 15;
-
-/// Action ID: parent joins the cancel group.
-ACT_PARENT_JOIN = 16;
+/// Encoded winner slot values (`none=0`, `child0=1`, `child1=2`).
+WINNER_SLOT = { #none -> 0, #child0 -> 1, #child1 -> 2 };
 
 /// Unpacked state of the bounded `heartbeat_pool` Chase-Lev deque protocol.
 struct PoolState {
@@ -79,6 +83,9 @@ struct PoolState {
 
 /// Unpacked state of the structured `cancel_group` protocol (parent + 2 children).
 struct CancelState { c0: int, c1: int, parent: int, winner: int, cancel_tok: int }
+
+/// Look up integer action ID for a symbolic `PoolAct` tag.
+local pool_act(tag: PoolAct) -> int = POOL_ACT_IDS[tag];
 
 /// Pack `PoolState` bijectively into a non-negative integer key.
 pool_pack(s: PoolState) -> int = bitOr(
@@ -124,12 +131,12 @@ pool_init() -> int = pool_pack(
 );
 
 /// Safety invariant for `heartbeat_pool`: zero double-steal, valid deque bounds, zero torn reads, and exact
-/// task conservation at termination.
+/// per-state task conservation `(bottom - top) + owner_done + thief_done == pushed`.
 pool_invariant(code: int) -> bool {
   s = pool_unpack(code);
   total_done = s.owner_done + s.thief_done;
-  terminal = s.pushed == POOL_MAX_TASKS && s.top == s.bottom && s.thief_pc == 0;
-  s.top <= s.bottom && total_done <= s.pushed && s.corrupt_steal == 0 && (!terminal || total_done == s.pushed)
+  conserved = s.bottom - s.top + total_done == s.pushed;
+  s.top <= s.bottom && total_done <= s.pushed && s.corrupt_steal == 0 && conserved
 }
 
 /// Terminal predicate for `heartbeat_pool` (all bounded tasks pushed, drained, and promoted).
@@ -139,8 +146,8 @@ pool_is_terminal(code: int) -> bool {
 }
 
 /// Append a `Transition` onto `acc` when `cond` holds.
-local add_tr(acc: [Transition], cond: bool, action_id: int, next_state: int) -> [Transition] = if cond {
-  acc.push(Transition(action_id:, next_state:))
+local add_tr(acc: [Transition], cond: bool, tag: PoolAct, next_state: int) -> [Transition] = if cond {
+  acc.push(Transition(action_id: pool_act(tag), next_state:))
 } else { acc };
 
 /// Compute the thief CAS completion transition for `heartbeat_pool` under `bug`.
@@ -158,7 +165,7 @@ local pool_thief_finish(s: PoolState, bug: PoolBug, acc: [Transition]) -> [Trans
     stale_fence: 0,
     corrupt_steal: 1,
   );
-  acc.push(Transition(action_id: ACT_THIEF_FINISH, next_state: pool_pack(ns)))
+  acc.push(Transition(action_id: pool_act(#thiefFinish), next_state: pool_pack(ns)))
 } else if s.top < s.bottom {
   ns = PoolState(
     top: s.top + 1,
@@ -171,7 +178,7 @@ local pool_thief_finish(s: PoolState, bug: PoolBug, acc: [Transition]) -> [Trans
     stale_fence: 0,
     corrupt_steal: s.corrupt_steal,
   );
-  acc.push(Transition(action_id: ACT_THIEF_FINISH, next_state: pool_pack(ns)))
+  acc.push(Transition(action_id: pool_act(#thiefFinish), next_state: pool_pack(ns)))
 } else if bug == #bugDoubleSteal {
   ns = PoolState(
     top: s.top,
@@ -184,7 +191,7 @@ local pool_thief_finish(s: PoolState, bug: PoolBug, acc: [Transition]) -> [Trans
     stale_fence: 0,
     corrupt_steal: s.corrupt_steal,
   );
-  acc.push(Transition(action_id: ACT_THIEF_FINISH, next_state: pool_pack(ns)))
+  acc.push(Transition(action_id: pool_act(#thiefFinish), next_state: pool_pack(ns)))
 } else {
   ns = PoolState(
     top: s.top,
@@ -197,7 +204,7 @@ local pool_thief_finish(s: PoolState, bug: PoolBug, acc: [Transition]) -> [Trans
     stale_fence: 0,
     corrupt_steal: s.corrupt_steal,
   );
-  acc.push(Transition(action_id: ACT_THIEF_FINISH, next_state: pool_pack(ns)))
+  acc.push(Transition(action_id: pool_act(#thiefFinish), next_state: pool_pack(ns)))
 };
 
 /// Enumerate all enabled atomic interleaving transitions from `heartbeat_pool` state `code`.
@@ -248,11 +255,11 @@ pool_step(code: int, bug: PoolBug) -> [Transition] {
     stale_fence: 0,
     corrupt_steal: s.corrupt_steal,
   );
-  t1 = add_tr(t0, s.pushed < POOL_MAX_TASKS && s.bottom < POOL_MAX_TASKS, ACT_OWNER_PUSH, pool_pack(push_st));
-  t2 = add_tr(t1, s.bottom > s.top, ACT_OWNER_POP, pool_pack(pop_st));
-  t3 = add_tr(t2, s.thief_pc == 0 && s.top < s.bottom, ACT_THIEF_BEGIN, pool_pack(steal_st));
+  t1 = add_tr(t0, s.pushed < POOL_MAX_TASKS && s.bottom < POOL_MAX_TASKS, #ownerPush, pool_pack(push_st));
+  t2 = add_tr(t1, s.bottom > s.top, #ownerPop, pool_pack(pop_st));
+  t3 = add_tr(t2, s.thief_pc == 0 && s.top < s.bottom, #thiefBegin, pool_pack(steal_st));
   t4 = pool_thief_finish(s, bug, t3);
-  add_tr(t4, s.epoch < POOL_MAX_EPOCH, ACT_HEARTBEAT_PROMOTE, pool_pack(hb_st))
+  add_tr(t4, s.epoch < POOL_MAX_EPOCH, #heartbeatPromote, pool_pack(hb_st))
 }
 
 /// Model-check `heartbeat_pool` under `bug` (returns `CheckReport` on `#none`, or shortest trace).
@@ -295,27 +302,55 @@ cancel_unpack(code: int) -> CancelState = CancelState(
 /// Initial state of `cancel_group` (both children running, parent active, no winner).
 cancel_init() -> int = cancel_pack(CancelState(c0: 0, c1: 0, parent: 0, winner: 0, cancel_tok: 0));
 
-/// Safety invariant for `cancel_group`: zero orphan tasks on join and deterministic winner validity.
+/// Safety invariant for `cancel_group`: zero orphan tasks on join, deterministic winner validity and
+/// presence, cancel causality for winner/parent/children, and valid state domains.
 cancel_invariant(code: int) -> bool {
   s = cancel_unpack(code);
-  no_orphans = s.parent != 2 || s.c0 >= 2 && s.c1 >= 2;
-  winner_valid = (s.winner != 1 || s.c0 == 2) && (s.winner != 2 || s.c1 == 2);
-  cancel_monotone = s.parent != 1 || s.cancel_tok == 1;
-  no_orphans && winner_valid && cancel_monotone
+  c_cancelling = CHILD_STATE[#cancelling];
+  c_won = CHILD_STATE[#won];
+  c_cancelled = CHILD_STATE[#cancelled];
+  p_cancelling = PARENT_STATE[#cancelling];
+  p_joined = PARENT_STATE[#joined];
+  w_none = WINNER_SLOT[#none];
+  w_c0 = WINNER_SLOT[#child0];
+  w_c1 = WINNER_SLOT[#child1];
+  no_orphans = s.parent != p_joined || s.c0 >= c_won && s.c1 >= c_won;
+  winner_valid = (s.winner != w_c0 || s.c0 == c_won) && (s.winner != w_c1 || s.c1 == c_won);
+  winner_present = s.c0 != c_won && s.c1 != c_won || s.winner != w_none;
+  winner_cancels = s.winner == w_none || s.cancel_tok == 1;
+  cancel_monotone = s.parent != p_cancelling || s.cancel_tok == 1;
+  child_cancel_causal = s.c0 != c_cancelling
+    && s.c0 != c_cancelled
+    && s.c1 != c_cancelling
+    && s.c1 != c_cancelled
+    || s.cancel_tok == 1;
+  valid_domains = s.parent <= p_joined && s.winner <= w_c1;
+  no_orphans
+    && winner_valid
+    && winner_present
+    && winner_cancels
+    && cancel_monotone
+    && child_cancel_causal
+    && valid_domains
 }
 
 /// Terminal predicate for `cancel_group` (parent joined after all children finished).
 cancel_is_terminal(code: int) -> bool {
   s = cancel_unpack(code);
-  s.parent == 2 && s.c0 >= 2 && s.c1 >= 2
+  c_won = CHILD_STATE[#won];
+  p_joined = PARENT_STATE[#joined];
+  s.parent == p_joined && s.c0 >= c_won && s.c1 >= c_won
 }
 
 /// Enumerate all enabled atomic interleaving transitions for `cancel_group` under `bug`.
 cancel_step(code: int, bug: PoolBug) -> [Transition] {
   s = cancel_unpack(code);
   t0: [Transition] = [];
+  c_won = CHILD_STATE[#won];
+  c_cancelled = CHILD_STATE[#cancelled];
+  p_joined = PARENT_STATE[#joined];
   w0 = CancelState(
-    c0: 2,
+    c0: c_won,
     c1: s.c1,
     parent: s.parent,
     winner: if s.winner == 0 { 1 } else { s.winner },
@@ -323,14 +358,14 @@ cancel_step(code: int, bug: PoolBug) -> [Transition] {
   );
   w1 = CancelState(
     c0: s.c0,
-    c1: 2,
+    c1: c_won,
     parent: s.parent,
     winner: if s.winner == 0 { 2 } else { s.winner },
     cancel_tok: 1,
   );
   pc = CancelState(c0: s.c0, c1: s.c1, parent: 1, winner: s.winner, cancel_tok: 1);
   c0c = CancelState(
-    c0: if s.c0 == 0 { 1 } else { 3 },
+    c0: if s.c0 == 0 { 1 } else { c_cancelled },
     c1: s.c1,
     parent: s.parent,
     winner: s.winner,
@@ -338,21 +373,21 @@ cancel_step(code: int, bug: PoolBug) -> [Transition] {
   );
   c1c = CancelState(
     c0: s.c0,
-    c1: if s.c1 == 0 { 1 } else { 3 },
+    c1: if s.c1 == 0 { 1 } else { c_cancelled },
     parent: s.parent,
     winner: s.winner,
     cancel_tok: 1,
   );
-  pj = CancelState(c0: s.c0, c1: s.c1, parent: 2, winner: s.winner, cancel_tok: s.cancel_tok);
-  can_join = if bug == #bugOrphanChild { s.parent < 2 && (s.winner != 0 || s.c0 >= 2 && s.c1 >= 2) } else {
-    s.parent < 2 && s.c0 >= 2 && s.c1 >= 2
-  };
-  t1 = add_tr(t0, s.c0 == 0 && s.parent < 2, ACT_CHILD0_WIN, cancel_pack(w0));
-  t2 = add_tr(t1, s.c1 == 0 && s.parent < 2, ACT_CHILD1_WIN, cancel_pack(w1));
-  t3 = add_tr(t2, s.parent == 0, ACT_PARENT_CANCEL, cancel_pack(pc));
-  t4 = add_tr(t3, s.cancel_tok == 1 && s.c0 < 2, ACT_CHILD0_CANCEL, cancel_pack(c0c));
-  t5 = add_tr(t4, s.cancel_tok == 1 && s.c1 < 2, ACT_CHILD1_CANCEL, cancel_pack(c1c));
-  add_tr(t5, can_join, ACT_PARENT_JOIN, cancel_pack(pj))
+  pj = CancelState(c0: s.c0, c1: s.c1, parent: p_joined, winner: s.winner, cancel_tok: s.cancel_tok);
+  can_join = if bug == #bugOrphanChild {
+    s.parent < p_joined && (s.winner != 0 || s.c0 >= c_won && s.c1 >= c_won)
+  } else { s.parent < p_joined && s.c0 >= c_won && s.c1 >= c_won };
+  t1 = add_tr(t0, s.c0 == 0 && s.parent < p_joined, #child0Win, cancel_pack(w0));
+  t2 = add_tr(t1, s.c1 == 0 && s.parent < p_joined, #child1Win, cancel_pack(w1));
+  t3 = add_tr(t2, s.parent == 0, #parentCancel, cancel_pack(pc));
+  t4 = add_tr(t3, s.cancel_tok == 1 && s.c0 < c_won, #child0Cancel, cancel_pack(c0c));
+  t5 = add_tr(t4, s.cancel_tok == 1 && s.c1 < c_won, #child1Cancel, cancel_pack(c1c));
+  add_tr(t5, can_join, #parentJoin, cancel_pack(pj))
 }
 
 /// Model-check `cancel_group` under `bug` (returns `CheckReport` on `#none`, or shortest trace).

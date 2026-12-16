@@ -2,12 +2,13 @@
 // (`libzed::fuzz_smt::smt_bridge_lia`, `PortCaps = []`).
 //
 // Encodes coupled linear relational constraints `sum_i coeff_i * x[off_i] + addend <op> rhs` over multi-byte
-// input offsets with unsigned byte-width box bounds `0 <= x_i <= width_max(w_i)` and solves via
-// `src.smt.theories.lia_simplex` (`lia_solve_int`) with independent `verify_lia_int_model` checks.
+// input offsets by decomposing every span into shared 8-bit byte variables `0 <= b_j <= 255` with positional
+// weights `256^k`, ensuring exact soundness on overlapping spans, and solves via
+// `src.smt.theories.lia_simplex` (`lia_solve_int`) with independent `verify_lia_int_model` certification.
 
-import src.core.ds.{fill_ints};
+import src.core.ds.{fill_bools, fill_ints};
 
-import src.fuzz_smt.concolic.{SolveResult, write_le_bytes};
+import src.fuzz_smt.concolic.{PathGuard, SolveResult, write_le_bytes};
 
 import src.smt.theories.lia_farkas.{LinIneq, lin_ineq_ints, verify_lia_int_model};
 
@@ -16,8 +17,17 @@ import src.smt.theories.lia_simplex.{lia_solve_int};
 /// Named byte-width upper bounds (`1..=4` bytes unsigned).
 BRIDGE_WIDTH_MAX = { #w1 -> 255, #w2 -> 65535, #w3 -> 16777215, #w4 -> 4294967295 };
 
-/// Named bit-width and sentinel constants for SMT bridge encoding.
-BRIDGE_CONST = { #none -> -1, #zero -> 0, #one -> 1, #negOne -> -1, #bitsPerByte -> 8, #boolWidth -> 1 };
+/// Named bit-width, radix, and sentinel constants for SMT bridge encoding.
+BRIDGE_CONST = {
+  #none -> -1,
+  #zero -> 0,
+  #one -> 1,
+  #negOne -> -1,
+  #bitsPerByte -> 8,
+  #byteRadix -> 256,
+  #boolWidth -> 1,
+  #signedBits -> 64,
+};
 
 /// Supported relational and bitvector guard operators for multi-offset `RelGuard` constraints.
 type RelOp = #opEq
@@ -94,90 +104,104 @@ rel_guard_negate_op(op: RelOp) -> RelOp = match op {
   #opBvEq -> #opBvEq,
 };
 
-/// Finds the index of `(off, w)` in `(offs, widths)`, or `BRIDGE_CONST[#none]` if absent.
-local find_var_slot(offs: [int], widths: [int], off: int, w: int) -> int = loop {
-  initial i = 0;
-  initial .found = BRIDGE_CONST[#none];
-  while i < offs.len && found == BRIDGE_CONST[#none];
-  oi = offs[i] else #outOfBounds -> BRIDGE_CONST[#none];
-  wi = widths[i] else #outOfBounds -> BRIDGE_CONST[#zero];
-  if oi == off && wi == w {
-    found' = i;
-  };
-  i' = i + 1;
-}.found;
-
-/// Collects distinct `(offset, width)` variables across `guards` and checks buffer bounds.
-local collect_lia_vars(buf_len: int[0..], guards: [RelGuard]) -> ([int], [int], bool) {
+/// Collects distinct byte offsets across all `RelTerm` spans in `guards` and checks buffer bounds.
+local collect_lia_byte_vars(buf_len: int[0..], guards: [RelGuard]) -> ([int], Map(int, int), bool) {
   eg = empty_rel_guard();
+  empty_map: Map(int, int) = {};
   res = loop {
     initial gi = 0;
     initial .offs: [int] = [];
-    initial .ws: [int] = [];
+    initial .off_map = empty_map;
     initial .ok = true;
     while gi < guards.len && ok;
     g = guards[gi] else #outOfBounds -> eg;
     inner = loop {
       initial ti = 0;
       initial .o = offs;
-      initial .w = ws;
+      initial .m = off_map;
       initial .tok = true;
       while ti < g.terms.len && tok;
       t = g.terms[ti] else #outOfBounds -> RelTerm(offset: 0, width: 1, coeff: 0);
       if t.offset + t.width > buf_len {
         tok' = false;
-      } else if find_var_slot(o, w, t.offset, t.width) == BRIDGE_CONST[#none] {
-        o' = o.push(t.offset);
-        w' = w.push(t.width);
+      } else {
+        added = loop {
+          initial k = 0;
+          initial .bo = o;
+          initial .bm = m;
+          while k < t.width;
+          byte_off = t.offset + k;
+          if bm[byte_off] is #notFound {
+            bm' = bm.set(byte_off, bo.len);
+            bo' = bo.push(byte_off);
+          };
+          k' = k + 1;
+        };
+        o' = added.bo;
+        m' = added.bm;
       };
       ti' = ti + 1;
     };
     offs' = inner.o;
-    ws' = inner.w;
+    off_map' = inner.m;
     ok' = inner.tok;
     gi' = gi + 1;
   };
-  (res.offs, res.ws, res.ok)
+  (res.offs, res.off_map, res.ok)
 }
 
-/// Builds the dense coefficient vector for `terms` over `(offs, widths)` scaled by `sign`.
-local build_coeff_vec(offs: [int], widths: [int], terms: [RelTerm], sign: int) -> [int] = loop {
+/// Builds the dense byte-variable coefficient vector for `terms` scaled by `sign`.
+local build_coeff_vec(
+  num_vars: int[0..],
+  off_map: Map(int, int),
+  terms: [RelTerm],
+  sign: int,
+) -> [int] = loop {
   initial ti = 0;
-  initial .cs = fill_ints(offs.len, BRIDGE_CONST[#zero]);
+  initial .cs = fill_ints(num_vars, BRIDGE_CONST[#zero]);
   while ti < terms.len;
   t = terms[ti] else #outOfBounds -> RelTerm(offset: 0, width: 1, coeff: 0);
-  slot = find_var_slot(offs, widths, t.offset, t.width);
-  if slot >= 0 && slot < cs.len {
-    cur = cs[slot] else #outOfBounds -> BRIDGE_CONST[#zero];
-    cs' = cs.set(slot, cur + sign * t.coeff) else #outOfBounds -> [];
-  };
+  cs' = loop {
+    initial k = 0;
+    initial .mult = BRIDGE_CONST[#one];
+    initial .acc = cs;
+    while k < t.width;
+    slot = off_map[t.offset + k] else #notFound -> BRIDGE_CONST[#none];
+    if slot >= 0 && slot < acc.len {
+      cur = acc[slot] else #outOfBounds -> BRIDGE_CONST[#zero];
+      acc' = acc.set(slot, cur + sign * t.coeff * mult) else #outOfBounds -> [];
+    };
+    mult' = mult * BRIDGE_CONST[#byteRadix];
+    k' = k + 1;
+  }.acc;
   ti' = ti + 1;
 }.cs;
 
-/// Builds byte-range box bounds `0 <= x_i <= width_max(w_i)` for all `offs.len` variables.
-local build_lia_box_bounds(offs: [int], widths: [int]) -> [LinIneq] = loop {
+/// Builds byte-range box bounds `0 <= b_i <= 255` for all `num_vars` byte variables.
+local build_lia_box_bounds(num_vars: int[0..]) -> [LinIneq] = loop {
   initial i = 0;
   initial .out: [LinIneq] = [];
-  while i < offs.len;
-  w_raw = widths[i] else #outOfBounds -> 1;
-  w_b: int[1..=4] = if w_raw >= 1 && w_raw <= 4 then w_raw else 1;
-  hi_cs = fill_ints(offs.len, BRIDGE_CONST[#zero]).set(i, BRIDGE_CONST[#one]) else #outOfBounds -> [];
-  lo_cs = fill_ints(offs.len, BRIDGE_CONST[#zero]).set(i, BRIDGE_CONST[#negOne]) else #outOfBounds -> [];
+  while i < num_vars;
+  hi_cs = fill_ints(num_vars, BRIDGE_CONST[#zero]).set(i, BRIDGE_CONST[#one]) else #outOfBounds -> [];
+  lo_cs = fill_ints(num_vars, BRIDGE_CONST[#zero]).set(i, BRIDGE_CONST[#negOne]) else #outOfBounds -> [];
   out' = out
     .push(lin_ineq_ints(lo_cs, BRIDGE_CONST[#zero]))
-    .push(lin_ineq_ints(hi_cs, bridge_width_max(w_b)));
+    .push(lin_ineq_ints(hi_cs, BRIDGE_WIDTH_MAX[#w1]));
   i' = i + 1;
 }.out;
 
 /// Appends linear inequalities for one `RelGuard` onto `ineqs`; `ne_dir` selects `<` (`1`) or `>` (`-1`).
-local append_lia_guard(ineqs: [LinIneq], offs: [int], widths: [int], g: RelGuard, ne_dir: int) -> (
-  [LinIneq],
-  bool,
-) {
+local append_lia_guard(
+  ineqs: [LinIneq],
+  num_vars: int[0..],
+  off_map: Map(int, int),
+  g: RelGuard,
+  ne_dir: int,
+) -> ([LinIneq], bool) {
   eff_op = if g.taken then g.op else rel_guard_negate_op(g.op);
   diff = g.rhs - g.addend;
-  pos_c = build_coeff_vec(offs, widths, g.terms, BRIDGE_CONST[#one]);
-  neg_c = build_coeff_vec(offs, widths, g.terms, BRIDGE_CONST[#negOne]);
+  pos_c = build_coeff_vec(num_vars, off_map, g.terms, BRIDGE_CONST[#one]);
+  neg_c = build_coeff_vec(num_vars, off_map, g.terms, BRIDGE_CONST[#negOne]);
   match eff_op {
     #opLe -> (ineqs.push(lin_ineq_ints(pos_c, diff)), true),
     #opLt -> (ineqs.push(lin_ineq_ints(pos_c, diff - BRIDGE_CONST[#one])), true),
@@ -191,12 +215,28 @@ local append_lia_guard(ineqs: [LinIneq], offs: [int], widths: [int], g: RelGuard
   }
 }
 
+/// Returns `true` when at least one guard in `guards` has effective operator `#opNe`.
+local has_ne_guard(guards: [RelGuard]) -> bool {
+  eg = empty_rel_guard();
+  loop {
+    initial i = 0;
+    initial .hit = false;
+    while i < guards.len && !hit;
+    g = guards[i] else #outOfBounds -> eg;
+    eff_op = if g.taken then g.op else rel_guard_negate_op(g.op);
+    if eff_op == #opNe {
+      hit' = true;
+    };
+    i' = i + 1;
+  }.hit
+}
+
 /// Attempts one LIA conjunction solve with fixed `#opNe` direction `ne_dir` (`1` = `<`, `-1` = `>`).
 local try_solve_lia_dir(
   buf: [int],
   guards: [RelGuard],
   offs: [int],
-  widths: [int],
+  off_map: Map(int, int),
   fuel: int[1..],
   ne_dir: int,
   target_branch: int[0..],
@@ -204,11 +244,11 @@ local try_solve_lia_dir(
   eg = empty_rel_guard();
   built = loop {
     initial gi = 0;
-    initial .iqs = build_lia_box_bounds(offs, widths);
+    initial .iqs = build_lia_box_bounds(offs.len);
     initial .ok = true;
     while gi < guards.len && ok;
     g = guards[gi] else #outOfBounds -> eg;
-    (iq2, g_ok) = append_lia_guard(iqs, offs, widths, g, ne_dir);
+    (iq2, g_ok) = append_lia_guard(iqs, offs.len, off_map, g, ne_dir);
     iqs' = iq2;
     ok' = g_ok;
     gi' = gi + 1;
@@ -223,10 +263,8 @@ local try_solve_lia_dir(
           initial .b = buf;
           while i < offs.len;
           off_v = max(0, offs[i] else #outOfBounds -> 0);
-          w_raw = widths[i] else #outOfBounds -> 1;
-          w_b: int[1..=4] = if w_raw >= 1 && w_raw <= 4 then w_raw else 1;
           mv = model[i] else #outOfBounds -> 0;
-          b' = write_le_bytes(b, off_v, w_b, mv);
+          b' = write_le_bytes(b, off_v, 1, mv);
           i' = i + 1;
         }.b;
         SolveResult(solved: true, mutated_buf: mut, flipped_branch: target_branch)
@@ -242,14 +280,81 @@ lia_solve_conjunction(buf: [int], guards: [RelGuard], fuel: int[1..]) -> SolveRe
   eg = empty_rel_guard();
   last_br = if guards.len > 0 { (guards[guards.len - 1] else #outOfBounds -> eg).branch_id } else { 0 };
   if guards.len == 0 { SolveResult(solved: false, mutated_buf: buf, flipped_branch: last_br) } else {
-    (offs, widths, bounds_ok) = collect_lia_vars(buf.len, guards);
+    (offs, off_map, bounds_ok) = collect_lia_byte_vars(buf.len, guards);
     if !bounds_ok || offs.len == 0 {
       SolveResult(solved: false, mutated_buf: buf, flipped_branch: last_br)
     } else {
-      r1 = try_solve_lia_dir(buf, guards, offs, widths, fuel, BRIDGE_CONST[#one], last_br);
-      if r1.solved { r1 } else {
-        try_solve_lia_dir(buf, guards, offs, widths, fuel, BRIDGE_CONST[#negOne], last_br)
+      r1 = try_solve_lia_dir(buf, guards, offs, off_map, fuel, BRIDGE_CONST[#one], last_br);
+      if r1.solved || !has_ne_guard(guards) { r1 } else {
+        try_solve_lia_dir(buf, guards, offs, off_map, fuel, BRIDGE_CONST[#negOne], last_br)
       }
     }
   }
+}
+
+/// Checks whether `target` overlaps any currently selected guard in `guards[0..<k]`.
+local overlaps_any_selected(guards: [PathGuard], sel: [bool], k: int, target: PathGuard) -> bool = loop {
+  initial m = 0;
+  initial .hit = false;
+  while m < k && !hit;
+  if sel[m] else #outOfBounds -> false {
+    gm = guards[m];
+    if !(gm is #outOfBounds) {
+      if spans_overlap(gm.offset, gm.width, target.offset, target.width) {
+        hit' = true;
+      };
+    };
+  };
+  m' = m + 1;
+}.hit;
+
+/// Collects the transitive byte-overlap closure of prefix guards `guards[0..<k]` coupled to `target`.
+collect_transitive_prefix(guards: [PathGuard], k: int, target: PathGuard) -> [PathGuard] {
+  init_sel = loop {
+    initial j = 0;
+    initial .sel = fill_bools(max(0, k), false);
+    while j < k;
+    gj = guards[j];
+    if !(gj is #outOfBounds) {
+      if spans_overlap(gj.offset, gj.width, target.offset, target.width) {
+        sel' = sel.set(j, true) else #outOfBounds -> sel;
+      };
+    };
+    j' = j + 1;
+  }.sel;
+  closed = loop {
+    initial .sel = init_sel;
+    initial .changed = true;
+    while changed;
+    step = loop {
+      initial j = 0;
+      initial .s = sel;
+      initial .ch = false;
+      while j < k;
+      if !(s[j] else #outOfBounds -> false) {
+        gj = guards[j];
+        if !(gj is #outOfBounds) {
+          if overlaps_any_selected(guards, s, k, gj) {
+            s' = s.set(j, true) else #outOfBounds -> s;
+            ch' = true;
+          };
+        };
+      };
+      j' = j + 1;
+    };
+    sel' = step.s;
+    changed' = step.ch;
+  }.sel;
+  loop {
+    initial j = 0;
+    initial .out: [PathGuard] = [];
+    while j < k;
+    if closed[j] else #outOfBounds -> false {
+      gj = guards[j];
+      if !(gj is #outOfBounds) {
+        out' = out.push(gj);
+      };
+    };
+    j' = j + 1;
+  }.out
 }

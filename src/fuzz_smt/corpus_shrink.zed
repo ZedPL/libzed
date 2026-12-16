@@ -20,61 +20,41 @@ struct CorpusEntry { id: int[0..], input: [int], cov_score: int[0..], energy: in
 /// Deterministic coverage-guided frontier corpus.
 struct FuzzCorpus { entries: [CorpusEntry], cov: CovMap, cursor: int[0..] }
 
-/// AFL-style hit-count threshold for bucket 8 (`count < 8`).
-COV_THRESH_8 = 8;
+/// AFL-style hit-count thresholds for bucket classification.
+COV_THRESH = { #t8 -> 8, #t16 -> 16, #t32 -> 32, #t128 -> 128 };
 
-/// AFL-style hit-count threshold for bucket 16 (`count < 16`).
-COV_THRESH_16 = 16;
+/// AFL-style hit-count bucket bitmask values.
+COV_BUCK = {
+  #b0 -> 0,
+  #b1 -> 1,
+  #b2 -> 2,
+  #b4 -> 4,
+  #b8 -> 8,
+  #b16 -> 16,
+  #b32 -> 32,
+  #b64 -> 64,
+  #b128 -> 128,
+};
 
-/// AFL-style hit-count threshold for bucket 32 (`count < 32`).
-COV_THRESH_32 = 32;
-
-/// AFL-style hit-count threshold for bucket 128 (`count < 128`).
-COV_THRESH_128 = 128;
-
-/// AFL-style bucket bitmask value for 0 hits.
-COV_BUCK_0 = 0;
-
-/// AFL-style bucket bitmask value for 1 hit.
-COV_BUCK_1 = 1;
-
-/// AFL-style bucket bitmask value for 2 hits.
-COV_BUCK_2 = 2;
-
-/// AFL-style bucket bitmask value for 3 hits.
-COV_BUCK_4 = 4;
-
-/// AFL-style bucket bitmask value for 4..7 hits.
-COV_BUCK_8 = 8;
-
-/// AFL-style bucket bitmask value for 8..15 hits.
-COV_BUCK_16 = 16;
-
-/// AFL-style bucket bitmask value for 16..31 hits.
-COV_BUCK_32 = 32;
-
-/// AFL-style bucket bitmask value for 32..127 hits.
-COV_BUCK_64 = 64;
-
-/// AFL-style bucket bitmask value for 128+ hits.
-COV_BUCK_128 = 128;
+/// Maximum predicate evaluations per shrink call to guarantee deterministic bounded termination.
+SHRINK_MAX_FUEL = 4096;
 
 /// Classifies large hit counts (`>= 16`) into AFL-style buckets (`32, 64, 128`).
-local cov_bucket_large(count: int[0..]) -> int[0..=128] = if count < COV_THRESH_32 { COV_BUCK_32 } else {
-  if count < COV_THRESH_128 { COV_BUCK_64 } else { COV_BUCK_128 }
-};
+local cov_bucket_large(count: int[0..]) -> int[0..=128] = if count < COV_THRESH[#t32] {
+  COV_BUCK[#b32]
+} else if count < COV_THRESH[#t128] { COV_BUCK[#b64] } else { COV_BUCK[#b128] };
 
 /// Classifies mid-range hit counts (`>= 4`) into AFL-style buckets (`8, 16, 32, 64, 128`).
-local cov_bucket_mid(count: int[0..]) -> int[0..=128] = if count < COV_THRESH_8 { COV_BUCK_8 } else {
-  if count < COV_THRESH_16 { COV_BUCK_16 } else { cov_bucket_large(count) }
-};
+local cov_bucket_mid(count: int[0..]) -> int[0..=128] = if count < COV_THRESH[#t8] {
+  COV_BUCK[#b8]
+} else if count < COV_THRESH[#t16] { COV_BUCK[#b16] } else { cov_bucket_large(count) };
 
 /// Zero-allocation `O(1)` hit-count bucket classifier (`0, 1, 2, 4, 8, 16, 32, 64, 128`).
 cov_bucket(count: int[0..]) -> int[0..=128] = match count {
-  0 -> COV_BUCK_0,
-  1 -> COV_BUCK_1,
-  2 -> COV_BUCK_2,
-  3 -> COV_BUCK_4,
+  0 -> COV_BUCK[#b0],
+  1 -> COV_BUCK[#b1],
+  2 -> COV_BUCK[#b2],
+  3 -> COV_BUCK[#b4],
   _ -> cov_bucket_mid(count),
 };
 
@@ -150,74 +130,130 @@ local remove_range(xs: [int], lo: int[0..], hi: int[0..]) -> [int] {
   codec_append_slice(prefix, xs, hi, tail_len)
 }
 
-/// Deterministic `ddmin` 1-minimal reproducer shrinker preserving `pred(candidate) == true`.
-shrink_ddmin(input: [int], pred: [int] -> bool) -> [int] {
-  after_chunks = loop {
+/// Extracts the half-open slice `[lo, hi)` from `xs`.
+local keep_range(xs: [int], lo: int[0..], hi: int[0..]) -> [int] {
+  len = if hi > lo { hi - lo } else { 0 };
+  codec_append_slice([], xs, lo, len)
+}
+
+/// Runs one `ddmin` subset (`Δ_i`) and complement (`∇_i`) reduction phase with fuel budget.
+local ddmin_chunks(input: [int], pred: [int] -> bool) -> ([int], int) {
+  res = loop {
     initial .cur = input;
     initial .gran = 2;
-    while cur.len >= 2 && gran <= cur.len;
+    initial .fuel = SHRINK_MAX_FUEL;
+    while cur.len >= 2 && gran <= cur.len && fuel > 0;
     q = cur.len div gran else #divByZero -> 1;
     chunk = if q >= 1 { q } else { 1 };
-    step = loop ci {
+    // Try reducing to a single subset `Δ_i`, then try removing complement chunks `∇_i`.
+    sub = loop ci {
       initial .best = cur;
       initial .reduced = false;
-      while ci * chunk < best.len && !reduced;
+      initial .f = fuel;
+      while ci * chunk < best.len && !reduced && f > 0;
       lo = ci * chunk;
       hi = if lo + chunk <= best.len { lo + chunk } else { best.len };
-      cand = remove_range(best, lo, hi);
-      if pred(cand) {
+      cand = keep_range(best, lo, hi);
+      f' = f - 1;
+      if cand.len < best.len && pred(cand) {
         best' = cand;
         reduced' = true;
       };
     };
-    if step.reduced {
-      cur' = step.best;
-      gran' = if gran > 2 { gran - 1 } else { 2 };
+    if sub.reduced {
+      cur' = sub.best;
+      gran' = 2;
+      fuel' = sub.f;
     } else {
-      gran' = gran * 2;
-    };
-  }.cur;
-  loop {
-    initial .cur = after_chunks;
-    initial .changed = true;
-    while changed && cur.len > 0;
-    pass = loop i {
-      initial .best = cur;
-      initial .did = false;
-      while i < best.len && !did;
-      cand = remove_range(best, i, i + 1);
-      if pred(cand) {
-        best' = cand;
-        did' = true;
+      comp = loop ci {
+        initial .best = cur;
+        initial .reduced = false;
+        initial .f = sub.f;
+        while ci * chunk < best.len && !reduced && f > 0;
+        lo = ci * chunk;
+        hi = if lo + chunk <= best.len { lo + chunk } else { best.len };
+        cand = remove_range(best, lo, hi);
+        f' = f - 1;
+        if pred(cand) {
+          best' = cand;
+          reduced' = true;
+        };
+      };
+      fuel' = comp.f;
+      if comp.reduced {
+        cur' = comp.best;
+        gran' = if gran > 2 { gran - 1 } else { 2 };
+      } else {
+        gran' = gran * 2;
       };
     };
-    cur' = pass.best;
-    changed' = pass.did;
-  }.cur
+  };
+  (res.cur, res.fuel)
 }
 
-/// Schema-aware 1-minimal reproducer shrinker: removes payload bytes while recomputing length & CRC32.
-shrink_schema_aware(input: [int], schema: FormatSchema, pred: [int] -> bool) -> [int] {
-  loop {
-    initial .cur = input;
-    initial .changed = true;
-    while changed;
-    p_start = if schema.payload_start <= cur.len { schema.payload_start } else { cur.len };
-    p_end = if cur.len - schema.payload_end_pad >= p_start { cur.len - schema.payload_end_pad } else {
-      p_start
-    };
-    pass = loop i {
-      initial .best = cur;
-      initial .did = false;
-      while p_start + i < p_end && !did;
-      raw = remove_range(best, p_start + i, p_start + i + 1);
-      cand = recompute_schema_fields(raw, schema);
-      if pred(cand) {
-        best' = cand;
-        did' = true;
+/// Deterministic `ddmin` 1-minimal reproducer shrinker preserving `pred(candidate) == true`. Uses
+/// subset/complement `ddmin` chunks followed by linear-pass 1-minimal pruning under a bounded fuel cap.
+shrink_ddmin(input: [int], pred: [int] -> bool) -> [int] {
+  if !pred(input) { input } else {
+    (after_chunks, rem_fuel) = ddmin_chunks(input, pred);
+    loop {
+      initial .cur = after_chunks;
+      initial .changed = true;
+      initial .fuel = rem_fuel;
+      while changed && cur.len > 0 && fuel > 0;
+      pass = loop {
+        initial i = 0;
+        initial .best = cur;
+        initial .did = false;
+        initial .f = fuel;
+        while i < best.len && f > 0;
+        lo = max(0, i);
+        cand = remove_range(best, lo, lo + 1);
+        f' = f - 1;
+        if pred(cand) {
+          best' = cand;
+          did' = true;
+        } else {
+          i' = i + 1;
+        };
       };
-    };
-    cur' = pass.best;
-    changed' = pass.did;
-  }.cur
+      cur' = pass.best;
+      changed' = pass.did;
+      fuel' = pass.f;
+    }.cur
+  }
+}
+
+/// Schema-aware 1-minimal reproducer shrinker: removes payload bytes in linear passes while recomputing
+/// dependent length and checksum fields under a bounded fuel cap.
+shrink_schema_aware(input: [int], schema: FormatSchema, pred: [int] -> bool) -> [int] {
+  if !pred(input) { input } else {
+    loop {
+      initial .cur = input;
+      initial .changed = true;
+      initial .fuel = SHRINK_MAX_FUEL;
+      while changed && fuel > 0;
+      p_start = if schema.payload_start <= cur.len { schema.payload_start } else { cur.len };
+      pass = loop {
+        initial i = 0;
+        initial .best = cur;
+        initial .did = false;
+        initial .f = fuel;
+        while p_start + i + schema.payload_end_pad < best.len && f > 0;
+        lo = max(0, p_start + i);
+        raw = remove_range(best, lo, lo + 1);
+        cand = recompute_schema_fields(raw, schema);
+        f' = f - 1;
+        if pred(cand) {
+          best' = cand;
+          did' = true;
+        } else {
+          i' = i + 1;
+        };
+      };
+      cur' = pass.best;
+      changed' = pass.did;
+      fuel' = pass.f;
+    }.cur
+  }
 }

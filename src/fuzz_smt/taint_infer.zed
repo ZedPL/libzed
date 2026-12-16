@@ -3,8 +3,8 @@
 //
 // Tracks exact input-byte provenance spans (`TaintSpan`) through arithmetic, bitwise, shift, comparison, and
 // slice/index operations over a binary buffer, then infers inter-field structure (magic tags, length/size
-// fields, offset pointers, element counts, discriminated tags, and CRC32/Adler32/XOR-sum checksum spans) from
-// concrete execution traces.
+// fields, offset pointers, element counts, discriminated tags, and CRC32/Adler-32/XOR-sum checksum spans)
+// from concrete execution traces.
 
 import src.codec.crc.{adler32, codec_get_u8, codec_slice_bytes, codec_u16_le, codec_u32_le, crc32_ieee_slice};
 
@@ -50,8 +50,8 @@ struct TraceEvent {
 /// Named field width constants for binary field reads and inference.
 TAINT_WIDTH = { #u8 -> 1, #u16 -> 2, #u32 -> 4 };
 
-/// Bitmask for unsigned 8-bit XOR-sum accumulation.
-XOR_SUM_MASK = 255;
+/// Named bitmask, shift-limit, and deduplication-key stride constants.
+TAINT_CONST = { #xorSumMask -> 255, #maxShift -> 64, #dedupStride -> 65536 };
 
 /// Returns an untainted `TaintSpan` (constant / derived without input dependency).
 taint_none() -> TaintSpan = TaintSpan(start: 0, len: 0, is_tainted: false);
@@ -72,23 +72,26 @@ taint_merge(a: TaintSpan, b: TaintSpan) -> TaintSpan {
   }
 }
 
-/// Reads an unsigned 8-bit byte at `off` with exact 1-byte taint provenance.
-taint_read_u8(buf: [int], off: int[0..]) -> TaintedVal = TaintedVal(
-  val: codec_get_u8(buf, off),
-  taint: taint_span(off, TAINT_WIDTH[#u8]),
-);
+/// Reads an unsigned 8-bit byte at `off` with exact 1-byte taint provenance (untainted if OOB).
+taint_read_u8(buf: [int], off: int[0..]) -> TaintedVal {
+  w = TAINT_WIDTH[#u8];
+  t = if off + w <= buf.len { taint_span(off, w) } else { taint_none() };
+  TaintedVal(val: codec_get_u8(buf, off), taint: t)
+}
 
-/// Reads a little-endian `u16` at `off` with exact 2-byte taint provenance.
-taint_read_u16_le(buf: [int], off: int[0..]) -> TaintedVal = TaintedVal(
-  val: codec_u16_le(buf, off),
-  taint: taint_span(off, TAINT_WIDTH[#u16]),
-);
+/// Reads a little-endian `u16` at `off` with exact 2-byte taint provenance (untainted if OOB).
+taint_read_u16_le(buf: [int], off: int[0..]) -> TaintedVal {
+  w = TAINT_WIDTH[#u16];
+  t = if off + w <= buf.len { taint_span(off, w) } else { taint_none() };
+  TaintedVal(val: codec_u16_le(buf, off), taint: t)
+}
 
-/// Reads a little-endian `u32` at `off` with exact 4-byte taint provenance.
-taint_read_u32_le(buf: [int], off: int[0..]) -> TaintedVal = TaintedVal(
-  val: codec_u32_le(buf, off),
-  taint: taint_span(off, TAINT_WIDTH[#u32]),
-);
+/// Reads a little-endian `u32` at `off` with exact 4-byte taint provenance (untainted if OOB).
+taint_read_u32_le(buf: [int], off: int[0..]) -> TaintedVal {
+  w = TAINT_WIDTH[#u32];
+  t = if off + w <= buf.len { taint_span(off, w) } else { taint_none() };
+  TaintedVal(val: codec_u32_le(buf, off), taint: t)
+}
 
 /// Propagates taint through integer addition.
 taint_add(a: TaintedVal, b: TaintedVal) -> TaintedVal = TaintedVal(
@@ -126,21 +129,25 @@ taint_bitxor(a: TaintedVal, b: TaintedVal) -> TaintedVal = TaintedVal(
   taint: taint_merge(a.taint, b.taint),
 );
 
-/// Propagates taint through right shift by `shift` bits.
-taint_shr(a: TaintedVal, shift: int[0..]) -> TaintedVal = TaintedVal(val: shr(a.val, shift), taint: a.taint);
+/// Propagates taint through right shift by `shift` bits (clamped safely for `shift >= 64`).
+taint_shr(a: TaintedVal, shift: int[0..]) -> TaintedVal = if shift >= TAINT_CONST[#maxShift] {
+  TaintedVal(val: 0, taint: taint_none())
+} else { TaintedVal(val: shr(a.val, shift), taint: a.taint) };
 
-/// Propagates taint through left shift by `shift` bits.
-taint_shl(a: TaintedVal, shift: int[0..]) -> TaintedVal = TaintedVal(val: shl(a.val, shift), taint: a.taint);
+/// Propagates taint through left shift by `shift` bits (clamped safely for `shift >= 64`).
+taint_shl(a: TaintedVal, shift: int[0..]) -> TaintedVal = if shift >= TAINT_CONST[#maxShift] {
+  TaintedVal(val: 0, taint: taint_none())
+} else { TaintedVal(val: shl(a.val, shift), taint: a.taint) };
 
-/// Computes an 8-bit XOR checksum over `buf[start .. start + len)`.
+/// Computes an 8-bit XOR checksum over `buf[start .. start + len)` in `O(len)` time.
 xor_sum_slice(buf: [int], start: int[0..], len: int[0..]) -> int {
   end = if start + len <= buf.len { start + len } else { buf.len };
-  loop i {
+  loop {
+    initial i = start;
     initial .acc = 0;
     while i < end;
-    if i >= start {
-      acc' = bitXor(acc, codec_get_u8(buf, i));
-    };
+    acc' = bitXor(acc, codec_get_u8(buf, i));
+    i' = i + 1;
   }.acc
 }
 
@@ -175,7 +182,7 @@ taint_check_adler32(buf: [int], lhs: TaintedVal, start: int[0..], len: int[0..])
 
 /// Records an XOR-sum check comparing tainted field `lhs` against `xor_sum_slice(buf, start, len)`.
 taint_check_xorsum(buf: [int], lhs: TaintedVal, start: int[0..], len: int[0..]) -> (bool, TraceEvent) {
-  expected = bitAnd(xor_sum_slice(buf, start, len), XOR_SUM_MASK);
+  expected = bitAnd(xor_sum_slice(buf, start, len), TAINT_CONST[#xorSumMask]);
   (
     lhs.val == expected,
     TraceEvent(kind: #evXorSum, lhs:, rhs_val: expected, span_start: start, span_end: start + len),
@@ -261,12 +268,14 @@ local classify_trace_event(buf_len: int[0..], ev: TraceEvent) -> InferredField |
         kind = if is_len { #fieldLength } else {
           if sp.len == TAINT_WIDTH[#u8] { #fieldTag } else { #fieldMagic }
         };
+        t_start = if is_len && ev.rhs_val == rem_after { sp.start + sp.len } else { ev.span_start };
+        t_end = if is_len { buf_len } else { ev.span_end };
         InferredField(
           kind:,
           offset: sp.start,
           width: sp.len,
-          target_start: ev.span_start,
-          target_end: ev.span_end,
+          target_start: t_start,
+          target_end: t_end,
           expected_val: ev.rhs_val,
         )
       },
@@ -274,21 +283,43 @@ local classify_trace_event(buf_len: int[0..], ev: TraceEvent) -> InferredField |
   }
 }
 
+/// Priority rank of an `InferredFieldKind` so richer structural inferences upgrade generic
+/// `#fieldTag`/`#fieldMagic`.
+local field_kind_priority(k: InferredFieldKind) -> int = match k {
+  #fieldPayload -> 0,
+  #fieldTag -> 1,
+  #fieldMagic -> 1,
+  #fieldCount -> 2,
+  #fieldOffset -> 3,
+  #fieldLength -> 4,
+  #fieldCrc32 -> 5,
+  #fieldAdler32 -> 5,
+  #fieldXorSum -> 5,
+};
+
 /// Automatically infers inter-field input relationships from a concrete buffer and `TraceEvent` sequence in
 /// `O(|events|)`.
 infer_fields_from_trace(buf: [int], events: [TraceEvent]) -> [InferredField] = loop i {
   initial .out: [InferredField] = [];
-  initial .seen: Map(int, bool) = Map();
+  initial .seen: Map(int, int) = Map();
   while i < events.len;
   ev_opt = events[i];
   if !(ev_opt is #outOfBounds) {
     inf = classify_trace_event(buf.len, ev_opt);
     if !(inf is #none) {
-      // Deduplicate by `(offset * 16 + width)` so each header field appears once in trace order.
-      key = inf.offset * 16 + inf.width;
-      if !seen.contains(key) {
-        seen' = seen.set(key, true);
-        out' = out.push(inf);
+      key = inf.offset * TAINT_CONST[#dedupStride] + inf.width;
+      match seen.get(key) {
+        #notFound -> {
+          seen' = seen.set(key, out.len);
+          out' = out.push(inf);
+        },
+        prev_idx -> {
+          prev_opt = out[prev_idx];
+          if !(prev_opt is #outOfBounds)
+            && field_kind_priority(inf.kind) > field_kind_priority(prev_opt.kind) {
+            out' = out.set(prev_idx, inf) else #outOfBounds -> out;
+          };
+        },
       };
     };
   };

@@ -1,8 +1,11 @@
 // Exhaustive unit tests and negative ablation controls for `libzed.tla_model` (`PortCaps = []`). Certifies
-// all 4 intact runtime protocols across 100% of reachable states and verifies every injected protocol bug
-// produces a real minimal shortest-path `CounterexampleTrace`.
+// all 4 intact runtime protocols across 100% of reachable states, verifies counterexample trace replay, and
+// verifies checker edge cases (`-1` state key, dynamic table resize, `max_states == 0`, terminal
+// `max_depth`).
 
 import src.tla_model.checker.{
+  CounterexampleStep,
+  CounterexampleTrace,
   NO_PARENT,
   Transition,
   check_deadlock_free,
@@ -13,8 +16,12 @@ import src.tla_model.checker.{
 };
 
 import src.tla_model.heap_iter_drop.{
+  drop_init,
   drop_invariant,
+  drop_step,
+  heap_init,
   heap_invariant,
+  heap_step,
   verify_heap_atomic,
   verify_heap_atomic_deadlock_free,
   verify_iter_drop,
@@ -22,8 +29,12 @@ import src.tla_model.heap_iter_drop.{
 };
 
 import src.tla_model.pool_cancel.{
+  cancel_init,
   cancel_invariant,
+  cancel_step,
+  pool_init,
   pool_invariant,
+  pool_step,
   verify_cancel_group,
   verify_cancel_group_deadlock_free,
   verify_heartbeat_pool,
@@ -36,13 +47,54 @@ SYNTH_LIMIT = 64;
 /// Depth limit for synthetic generic checker tests.
 SYNTH_DEPTH = 16;
 
+/// Number of entries inserted in dynamic-resize `VisitedTable` regression test.
+RESIZE_TEST_COUNT = 64;
+
 /// Synthetic transition function with a deadlock at state `3` (non-terminal).
 local synth_deadlock_step(s: int) -> [Transition] = if s < 3 {
   [Transition(action_id: 1, next_state: s + 1)]
 } else { [] };
 
+/// Synthetic transition function stepping through `-1` (regression for `EMPTY_KEY = -1` collision).
+local synth_neg_one_step(s: int) -> [Transition] = if s == 0 {
+  [Transition(action_id: 1, next_state: -1)]
+} else if s == -1 { [Transition(action_id: 2, next_state: 1)] } else { [] };
+
 /// Synthetic terminal predicate marking only state `99` as terminal.
 local synth_never_terminal(s: int) -> bool = s == 99;
+
+/// Replay every step of `ce` against `step_fn`, verifying start state, valid transitions, and end state.
+local verify_trace_replay(init_state: int, ce: CounterexampleTrace, step_fn: int -> [Transition]) -> bool {
+  if ce.steps.len != ce.depth + 1 { false } else {
+    first = ce.steps[0] else #outOfBounds -> CounterexampleStep(action_id: -1, state: init_state + 1);
+    if first.state != init_state { false } else {
+      ok = loop {
+        initial i = 0;
+        initial .valid = true;
+        while i + 1 < ce.steps.len && valid;
+        cur = ce.steps[i] else #outOfBounds -> first;
+        nxt = ce.steps[i + 1] else #outOfBounds -> first;
+        trans = step_fn(cur.state);
+        matched = loop {
+          initial j = 0;
+          initial .hit = false;
+          while j < trans.len && !hit;
+          tr = trans[j] else #outOfBounds -> Transition(action_id: -1, next_state: 0);
+          if tr.action_id == nxt.action_id && tr.next_state == nxt.state {
+            hit' = true;
+          };
+          j' = j + 1;
+        }.hit;
+        if !matched {
+          valid' = false;
+        };
+        i' = i + 1;
+      }.valid;
+      last = ce.steps[ce.steps.len - 1] else #outOfBounds -> first;
+      ok && last.state == ce.violated_state
+    }
+  }
+}
 
 /// Test `VisitedTable` insert/lookup/dedup, deadlock detection, and shortest trace synthesis.
 test_checker_visited_and_deadlock() -> bool {
@@ -58,7 +110,7 @@ test_checker_visited_and_deadlock() -> bool {
     #counterexample(ce) -> ce.violation_kind == #deadlock
       && ce.violated_state == 3
       && ce.depth == 3
-      && ce.steps.len == 4,
+      && verify_trace_replay(0, ce, synth_deadlock_step),
     _ -> false,
   };
   bound_ok = match check_invariant(0, 2, SYNTH_DEPTH, synth_deadlock_step, _s -> true) {
@@ -66,6 +118,40 @@ test_checker_visited_and_deadlock() -> bool {
     rep -> rep.bound_hit && rep.states_explored == 2,
   };
   vis_ok && dl_ok && bound_ok
+}
+
+/// Regression tests: `-1` state key (no sentinel collision), `VisitedTable` auto-resize, `max_states == 0`,
+/// `init_state` invariant failure, and exact terminal `max_depth` (`bound_hit == false`).
+test_checker_soundness_regressions() -> bool {
+  neg_ok = match check_invariant(0, SYNTH_LIMIT, SYNTH_DEPTH, synth_neg_one_step, s -> s != -1) {
+    #counterexample(ce) -> ce.violated_state == -1
+      && ce.depth == 1
+      && verify_trace_replay(0, ce, synth_neg_one_step),
+    _ -> false,
+  };
+  zero_ok = match check_invariant(0, 0, SYNTH_DEPTH, synth_deadlock_step, _s -> false) {
+    #counterexample(_) -> false,
+    rep -> rep.bound_hit && rep.states_explored == 0,
+  };
+  init_fail_ok = match check_invariant(0, SYNTH_LIMIT, SYNTH_DEPTH, synth_deadlock_step, s -> s != 0) {
+    #counterexample(ce) -> ce.violated_state == 0 && ce.depth == 0 && ce.steps.len == 1,
+    _ -> false,
+  };
+  exact_depth_ok = match check_invariant(0, SYNTH_LIMIT, 3, synth_deadlock_step, _s -> true) {
+    #counterexample(_) -> false,
+    rep -> !rep.bound_hit && rep.states_explored == 4 && rep.max_depth_reached == 3,
+  };
+  grown = loop {
+    initial i = 0;
+    initial .tab = visited_new(1);
+    while i < RESIZE_TEST_COUNT;
+    tab' = visited_insert(tab, i - 10, i);
+    i' = i + 1;
+  }.tab;
+  resize_ok = grown.count == RESIZE_TEST_COUNT
+    && visited_lookup(grown, -1) == 9
+    && visited_lookup(grown, RESIZE_TEST_COUNT - 11) == RESIZE_TEST_COUNT - 1;
+  neg_ok && zero_ok && init_fail_ok && exact_depth_ok && resize_ok
 }
 
 /// Certify intact `heartbeat_pool` across 100% of reachable states and verify deadlock freedom.
@@ -81,20 +167,20 @@ test_heartbeat_pool_intact() -> bool {
   inv_ok && dl_ok
 }
 
-/// Verify `#bugSkipMemoryFence` and `#bugDoubleSteal` each produce a minimal counterexample trace.
+/// Verify `#bugSkipMemoryFence` and `#bugDoubleSteal` each produce a replayable minimal counterexample trace.
 test_heartbeat_pool_negative_ablations() -> bool {
   fence_ok = match verify_heartbeat_pool(#bugSkipMemoryFence) {
     #counterexample(ce) -> ce.violation_kind == #invariantViolation
       && ce.depth > 0
-      && ce.steps.len == ce.depth + 1
-      && !pool_invariant(ce.violated_state),
+      && !pool_invariant(ce.violated_state)
+      && verify_trace_replay(pool_init(), ce, st -> pool_step(st, #bugSkipMemoryFence)),
     _ -> false,
   };
   double_ok = match verify_heartbeat_pool(#bugDoubleSteal) {
     #counterexample(ce) -> ce.violation_kind == #invariantViolation
       && ce.depth > 0
-      && ce.steps.len == ce.depth + 1
-      && !pool_invariant(ce.violated_state),
+      && !pool_invariant(ce.violated_state)
+      && verify_trace_replay(pool_init(), ce, st -> pool_step(st, #bugDoubleSteal)),
     _ -> false,
   };
   fence_ok && double_ok
@@ -113,8 +199,8 @@ test_cancel_group_intact_and_ablation() -> bool {
   orphan_ok = match verify_cancel_group(#bugOrphanChild) {
     #counterexample(ce) -> ce.violation_kind == #invariantViolation
       && ce.depth == 2
-      && ce.steps.len == 3
-      && !cancel_invariant(ce.violated_state),
+      && !cancel_invariant(ce.violated_state)
+      && verify_trace_replay(cancel_init(), ce, st -> cancel_step(st, #bugOrphanChild)),
     _ -> false,
   };
   inv_ok && dl_ok && orphan_ok
@@ -133,20 +219,20 @@ test_heap_atomic_intact() -> bool {
   inv_ok && dl_ok
 }
 
-/// Verify `#bugPrematureReclaim` and `#bugSkipInactiveFlag` each yield a minimal UAF trace.
+/// Verify `#bugPrematureReclaim` and `#bugSkipInactiveFlag` each yield a replayable minimal UAF trace.
 test_heap_atomic_negative_ablations() -> bool {
   premature_ok = match verify_heap_atomic(#bugPrematureReclaim) {
     #counterexample(ce) -> ce.violation_kind == #invariantViolation
       && ce.depth > 0
-      && ce.steps.len == ce.depth + 1
-      && !heap_invariant(ce.violated_state),
+      && !heap_invariant(ce.violated_state)
+      && verify_trace_replay(heap_init(), ce, st -> heap_step(st, #bugPrematureReclaim)),
     _ -> false,
   };
   inactive_ok = match verify_heap_atomic(#bugSkipInactiveFlag) {
     #counterexample(ce) -> ce.violation_kind == #invariantViolation
       && ce.depth > 0
-      && ce.steps.len == ce.depth + 1
-      && !heap_invariant(ce.violated_state),
+      && !heap_invariant(ce.violated_state)
+      && verify_trace_replay(heap_init(), ce, st -> heap_step(st, #bugSkipInactiveFlag)),
     _ -> false,
   };
   premature_ok && inactive_ok
@@ -165,8 +251,8 @@ test_iter_drop_intact_and_ablation() -> bool {
   df_ok = match verify_iter_drop(#bugDoubleFreeDrop) {
     #counterexample(ce) -> ce.violation_kind == #invariantViolation
       && ce.depth > 0
-      && ce.steps.len == ce.depth + 1
-      && !drop_invariant(ce.violated_state),
+      && !drop_invariant(ce.violated_state)
+      && verify_trace_replay(drop_init(), ce, st -> drop_step(st, #bugDoubleFreeDrop)),
     _ -> false,
   };
   inv_ok && dl_ok && df_ok
