@@ -1,0 +1,173 @@
+//! Audited generation-tagged thin C-ABI handle-table kit (`libzed::cache_abi::handle_table`,
+//! `PortCaps = []`).
+//!
+//! Packs `(slot_index: u32, generation: u32)` into an opaque 64-bit C-ABI handle with `0` reserved as
+//! `#nullHandle` and a wrap-safe non-zero generation counter skipping `0` on 32-bit overflow. Prevents
+//! use-after-free, double-free (`#doubleFree`), and ABA reuse (`#staleGeneration`) with bounded capacity,
+//! `O(1)` free-list slot reuse, and live-handle leak auditing.
+
+/// Auto-total map of 64-bit handle bit-packing masks and sentinel constants.
+local HT_C = {
+  #nullHandle -> 0,
+  #u32Mask -> 0xFFFFFFFF,
+  #genShift -> 32,
+  #minGen -> 1,
+  #maxGen -> 0xFFFFFFFF,
+  #nil -> -1,
+};
+
+/// Single slot in `HandleTable` holding live flag, wrap-safe generation, payload, and free-list link.
+struct HandleSlot { live: bool = false, generation: int[1..] = 1, payload: int = 0, free_next: int = -1 }
+
+/// Bounded `O(1)` generation-tagged handle table for `@foreign`-safe C-ABI resource management.
+struct HandleTable {
+  capacity: int[1..] = 16,
+  slots: [HandleSlot] = [],
+  free_head: int = 0,
+  live_count: int[0..] = 0,
+  total_allocs: int[0..] = 0,
+  total_frees: int[0..] = 0,
+}
+
+/// Clamps [v] to `int[0..]`.
+local clamp_nn(v: int) -> int[0..] = if v >= 0 then v else 0;
+
+/// Advances 32-bit generation counter [gen], skipping `0` on overflow (`0xFFFFFFFF -> 1`).
+handle_next_generation(gen: int[1..]) -> int[1..] = if gen >= HT_C[#maxGen] then 1 else gen + 1;
+
+/// Packs `(slot_index: u32, generation: u32)` into a non-zero 64-bit opaque C-ABI handle.
+handle_pack(slot: int[0..], generation: int[1..]) -> int = bitOr(
+  shl(bitAnd(generation, HT_C[#u32Mask]), HT_C[#genShift]),
+  bitAnd(slot, HT_C[#u32Mask]),
+);
+
+/// Extracts the low 32-bit slot index from opaque 64-bit handle [h].
+handle_slot(h: int) -> int[0..] = clamp_nn(bitAnd(h, HT_C[#u32Mask]));
+
+/// Extracts the high 32-bit generation tag from opaque 64-bit handle [h].
+handle_gen(h: int) -> int[0..] = clamp_nn(bitAnd(shr(h, HT_C[#genShift]), HT_C[#u32Mask]));
+
+/// Zero-allocation `O(1)` scalar C-ABI handle validation kernel (`0 -> 0 B` heap). Returns the validated slot
+/// index or `#nullHandle` / `#outOfRange` / `#staleGeneration`.
+handle_validate_o1(raw_handle: int, expected_gen: int[1..], capacity: int[1..], slot_live: bool) -> int[0..]
+  | #nullHandle
+  | #outOfRange
+  | #staleGeneration {
+  if raw_handle == HT_C[#nullHandle] { #nullHandle } else {
+    slot = handle_slot(raw_handle);
+    gen = handle_gen(raw_handle);
+    if slot >= capacity { #outOfRange } else if !slot_live || gen == 0 || gen != expected_gen {
+      #staleGeneration
+    } else { slot }
+  }
+}
+
+/// Reads slot [idx] safely from [slots].
+local get_hslot(slots: [HandleSlot], idx: int) -> HandleSlot = slots[idx] else #outOfBounds -> HandleSlot();
+
+/// Writes [slot] at [idx] in [slots].
+local set_hslot(slots: [HandleSlot], idx: int, slot: HandleSlot) -> [HandleSlot] = slots.set(idx, slot)
+  else #outOfBounds -> slots;
+
+/// Creates a bounded `HandleTable` with [capacity] slots pre-linked into an `O(1)` free list.
+handle_table_new(capacity: int[1..]) -> HandleTable {
+  slots = for i in 0..<capacity {
+    HandleSlot(
+      live: false,
+      generation: 1,
+      payload: 0,
+      free_next: if i + 1 < capacity then i + 1 else HT_C[#nil],
+    )
+  };
+  HandleTable(capacity:, slots:, free_head: 0, live_count: 0, total_allocs: 0, total_frees: 0)
+}
+
+/// Allocates a slot in `O(1)` from the free list, returning `(updated_table, handle)` or `#tableFull`.
+handle_alloc(t: HandleTable, payload: int) -> (HandleTable, int) | #tableFull {
+  idx = t.free_head;
+  if idx == HT_C[#nil] || idx < 0 || idx >= t.capacity { #tableFull } else {
+    s = get_hslot(t.slots, idx);
+    next_free = s.free_next;
+    filled = HandleSlot(live: true, generation: s.generation, payload:, free_next: HT_C[#nil]);
+    t2 = t with {
+      slots = set_hslot(t.slots, idx, filled),
+      free_head = next_free,
+      live_count = t.live_count + 1,
+      total_allocs = t.total_allocs + 1,
+    };
+    (t2, handle_pack(clamp_nn(idx), s.generation))
+  }
+}
+
+/// Reads the payload for opaque handle [h] in `O(1)`, rejecting null, out-of-range, and stale handles.
+handle_get(t: HandleTable, h: int) -> int | #nullHandle | #outOfRange | #staleGeneration {
+  if h == HT_C[#nullHandle] { #nullHandle } else {
+    slot = handle_slot(h);
+    gen = handle_gen(h);
+    if slot >= t.capacity { #outOfRange } else {
+      s = get_hslot(t.slots, slot);
+      if !s.live || gen == 0 || s.generation != gen { #staleGeneration } else { s.payload }
+    }
+  }
+}
+
+/// Updates the payload for live opaque handle [h] in `O(1)` with full generation validation.
+handle_set(t: HandleTable, h: int, new_payload: int) -> HandleTable
+  | #nullHandle
+  | #outOfRange
+  | #staleGeneration {
+  if h == HT_C[#nullHandle] { #nullHandle } else {
+    slot = handle_slot(h);
+    gen = handle_gen(h);
+    if slot >= t.capacity { #outOfRange } else {
+      s = get_hslot(t.slots, slot);
+      if !s.live || gen == 0 || s.generation != gen { #staleGeneration } else {
+        t with { slots = set_hslot(t.slots, slot, s with { payload = new_payload }) }
+      }
+    }
+  }
+}
+
+/// Frees opaque handle [h] in `O(1)`, bumping its generation (skipping `0` on wrap) and returning the slot to
+/// the free list. Distinguishes `#doubleFree` (inactive slot) from `#staleGeneration` (ABA).
+handle_free(t: HandleTable, h: int) -> HandleTable
+  | #nullHandle
+  | #outOfRange
+  | #staleGeneration
+  | #doubleFree {
+  if h == HT_C[#nullHandle] { #nullHandle } else {
+    slot = handle_slot(h);
+    gen = handle_gen(h);
+    if slot >= t.capacity { #outOfRange } else {
+      s = get_hslot(t.slots, slot);
+      if !s.live { #doubleFree } else if gen == 0 || s.generation != gen { #staleGeneration } else {
+        freed = HandleSlot(
+          live: false,
+          generation: handle_next_generation(s.generation),
+          payload: 0,
+          free_next: t.free_head,
+        );
+        t with {
+          slots = set_hslot(t.slots, slot, freed),
+          free_head = slot,
+          live_count = clamp_nn(t.live_count - 1),
+          total_frees = t.total_frees + 1,
+        }
+      }
+    }
+  }
+}
+
+/// Returns the number of currently live handles in [t].
+handle_table_live_count(t: HandleTable) -> int[0..] = t.live_count;
+
+/// Returns `true` iff all allocated handles have been freed (`live_count == 0`).
+handle_table_no_leaks(t: HandleTable) -> bool = t.live_count == 0;
+
+/// Sets the generation of inactive slot [slot] to [gen] (for wraparound boundary tests).
+handle_table_seed_gen(t: HandleTable, slot: int[0..], gen: int[1..]) -> HandleTable {
+  if slot >= t.capacity { t } else {
+    s = get_hslot(t.slots, slot);
+    if s.live { t } else { t with { slots = set_hslot(t.slots, slot, s with { generation = gen }) } }
+  }
+}

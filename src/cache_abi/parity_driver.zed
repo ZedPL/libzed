@@ -1,0 +1,118 @@
+//! End-to-end 4-way differential parity driver for `libzed.cache_abi` (`PortCaps = []`).
+//!
+//! Exercises all 3 subsystems (`lru_cache`, `zedi_cutoff`, `handle_table`) plus negative controls and returns
+//! deterministic checksum `1111` across `--interp`, `--opt off`, `--opt release`, and stripped AOT ELF.
+
+import src.cache_abi.handle_table.{
+  handle_alloc,
+  handle_free,
+  handle_gen,
+  handle_get,
+  handle_next_generation,
+  handle_slot,
+  handle_table_new,
+  handle_table_no_leaks,
+  handle_validate_o1,
+};
+
+import src.cache_abi.lru_cache.{
+  digest256_bytes,
+  lru_contains,
+  lru_corrupt_payload,
+  lru_get,
+  lru_new,
+  lru_put,
+};
+
+import src.cache_abi.zedi_cutoff.{UnitSpec, unit_graph_build, zedi_apply_edit};
+
+/// Auto-total map of parity driver weights and fixture constants.
+local PARITY_C = {
+  #wLru -> 1000,
+  #wZedi -> 100,
+  #wHandle -> 10,
+  #wNeg -> 1,
+  #maxEntries -> 4,
+  #maxBytes -> 10,
+  #maxGen32 -> 0xFFFFFFFF,
+  #valA -> 42,
+  #valB -> 99,
+};
+
+/// Verifies LRU byte-cap eviction, promotion, and tamper detection.
+local check_lru() -> bool {
+  p1: [int] = [1, 2, 3, 4];
+  p2: [int] = [5, 6, 7, 8];
+  p3: [int] = [9, 10, 11, 12];
+  k1 = digest256_bytes(p1);
+  k2 = digest256_bytes(p2);
+  k3 = digest256_bytes(p3);
+  c0 = lru_new(PARITY_C[#maxEntries], PARITY_C[#maxBytes]);
+  c1 = match lru_put(c0, k1, p1) { (#digestMismatch | #oversizedPayload) -> c0, x -> x };
+  c2 = match lru_put(c1, k2, p2) { (#digestMismatch | #oversizedPayload) -> c1, x -> x };
+  (c3, g1) = lru_get(c2, k1);
+  hit1 = match g1 { (#miss | #digestMismatch) -> false, _ -> true };
+  c4 = match lru_put(c3, k3, p3) { (#digestMismatch | #oversizedPayload) -> c3, x -> x };
+  (_, tamper_res) = lru_get(lru_corrupt_payload(c4, k3, p1), k3);
+  tamper_ok = match tamper_res { #digestMismatch -> true, _ -> false };
+  hit1 && lru_contains(c4, k1) && !lru_contains(c4, k2) && lru_contains(c4, k3) && tamper_ok
+}
+
+/// Verifies `.zedi` private-body `O(1)` cutoff and public-signature transitive cone invalidation.
+local check_zedi() -> bool {
+  g = unit_graph_build(
+    [
+      UnitSpec(id: 0, pub_sig_bytes: [1, 2], priv_body_bytes: [10], imports: []),
+      UnitSpec(id: 1, pub_sig_bytes: [3, 4], priv_body_bytes: [20], imports: [0]),
+      UnitSpec(id: 2, pub_sig_bytes: [5, 6], priv_body_bytes: [30], imports: [1]),
+      UnitSpec(id: 3, pub_sig_bytes: [7, 8], priv_body_bytes: [40], imports: []),
+    ],
+  );
+  priv_ok = match zedi_apply_edit(g, 0, [1, 2], [99]) {
+    #unknownUnit -> false,
+    p -> p.cutoff_hit && p.dirty_units.len == 1,
+  };
+  pub_ok = match zedi_apply_edit(g, 0, [1, 99], [10]) {
+    #unknownUnit -> false,
+    p -> !p.cutoff_hit && p.interface_changed && p.dirty_units.len == 3,
+  };
+  priv_ok && pub_ok
+}
+
+/// Verifies handle-table alloc/get/free, ABA generation protection, and zero-leak cleanup.
+local check_handles() -> (bool, bool) {
+  t0 = handle_table_new(2);
+  (t1, h1) = match handle_alloc(t0, PARITY_C[#valA]) { #tableFull -> (t0, 0), p -> p };
+  t2 = match handle_free(t1, h1) {
+    (#nullHandle | #outOfRange | #staleGeneration | #doubleFree) -> t1,
+    x -> x,
+  };
+  df_ok = match handle_free(t2, h1) { #doubleFree -> true, _ -> false };
+  (t3, h2) = match handle_alloc(t2, PARITY_C[#valB]) { #tableFull -> (t2, 0), p -> p };
+  aba_ok = match handle_get(t3, h1) { #staleGeneration -> true, _ -> false };
+  v_ok = match handle_get(t3, h2) {
+    (#nullHandle | #outOfRange | #staleGeneration) -> false,
+    v -> v == PARITY_C[#valB],
+  };
+  t4 = match handle_free(t3, h2) {
+    (#nullHandle | #outOfRange | #staleGeneration | #doubleFree) -> t3,
+    x -> x,
+  };
+  o1_ok = match handle_validate_o1(h2, 2, 2, true) {
+    (#nullHandle | #outOfRange | #staleGeneration) -> false,
+    s -> s == handle_slot(h2) && handle_gen(h2) == 2,
+  };
+  wrap_ok = handle_next_generation(PARITY_C[#maxGen32]) == 1;
+  (v_ok && handle_table_no_leaks(t4) && o1_ok && wrap_ok, df_ok && aba_ok)
+}
+
+/// Entry point for 4-way differential parity verification; returns `1111` when all checks pass.
+main() -> int {
+  lru_ok = check_lru();
+  zedi_ok = check_zedi();
+  (h_ok, neg_ok) = check_handles();
+  (if lru_ok then PARITY_C[#wLru] else 0)
+    + (if zedi_ok then PARITY_C[#wZedi] else 0)
+    + (if h_ok then PARITY_C[#wHandle] else 0)
+    + (if neg_ok then PARITY_C[#wNeg] else 0)
+}

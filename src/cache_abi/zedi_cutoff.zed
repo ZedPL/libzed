@@ -1,0 +1,125 @@
+//! `.zedi` module interface-hash cutoff engine (`libzed::cache_abi::zedi_cutoff`, `PortCaps = []`).
+//!
+//! Computes separate `interface_hash` (public signatures only) and `impl_hash` (public + private bodies) per
+//! compilation unit. Editing a private function body triggers an `O(1)` interface-hash cutoff that rebuilds
+//! ONLY the edited unit without touching downstream importers, whereas editing any public signature
+//! invalidates the exact transitive reverse-dependency cone.
+
+import src.cache_abi.lru_cache.{Digest256, digest256_bytes, digest256_eq};
+
+/// Auto-total map of domain-separation tags for `.zedi` interface vs implementation digests.
+local ZEDI_C = { #tagPub -> 0x5A, #tagPriv -> 0xA5, #sep -> 0xFF };
+
+/// Single compilation unit with separated public signature bytes, private body bytes, and imports.
+struct UnitSpec {
+  id: int[0..] = 0,
+  pub_sig_bytes: [int] = [],
+  priv_body_bytes: [int] = [],
+  imports: [int] = [],
+}
+
+/// Separated `.zedi` interface and implementation digests for a compilation unit.
+struct ZediDigest {
+  unit_id: int[0..] = 0,
+  interface_hash: Digest256 = Digest256(),
+  impl_hash: Digest256 = Digest256(),
+}
+
+/// Compilation unit graph with precomputed reverse-dependency adjacency lists and `.zedi` digests.
+struct UnitGraph { units: [UnitSpec] = [], rev_adj: [[int]] = [], digests: [ZediDigest] = [] }
+
+/// Incremental rebuild plan produced after editing a single unit in `UnitGraph`.
+struct RebuildPlan {
+  graph: UnitGraph = UnitGraph(),
+  dirty_units: [int] = [],
+  interface_changed: bool = false,
+  cutoff_hit: bool = false,
+}
+
+/// Appends [tail] onto [head].
+local concat_i(head: [int], tail: [int]) -> [int] = loop i {
+  initial .out = head;
+  while i < tail.len;
+  out' = out.push(tail[i] else #outOfBounds -> 0);
+}.out;
+
+/// Computes separated `interface_hash` (public signature only) and `impl_hash` (full unit) for [u].
+zedi_compute_digest(u: UnitSpec) -> ZediDigest {
+  pub_buf = concat_i([ZEDI_C[#tagPub]], u.pub_sig_bytes);
+  impl_buf = concat_i(concat_i([ZEDI_C[#tagPriv]], u.pub_sig_bytes).push(ZEDI_C[#sep]), u.priv_body_bytes);
+  ZediDigest(unit_id: u.id, interface_hash: digest256_bytes(pub_buf), impl_hash: digest256_bytes(impl_buf))
+}
+
+/// Builds a `UnitGraph` from [units], precomputing reverse-dependency adjacency lists in `O(V + E)`.
+unit_graph_build(units: [UnitSpec]) -> UnitGraph {
+  n = units.len;
+  empty_adj: [[int]] = for _ in 0..<n { [] };
+  rev_adj = loop i {
+    initial .adj = empty_adj;
+    while i < n;
+    u = units[i] else #outOfBounds -> UnitSpec();
+    adj' = loop j {
+      initial .a = adj;
+      while j < u.imports.len;
+      dep = u.imports[j] else #outOfBounds -> -1;
+      if dep >= 0 && dep < n {
+        cur: [int] = a[dep] else #outOfBounds -> [];
+        a' = a.set(dep, cur.push(i)) else #outOfBounds -> a;
+      };
+    }.a;
+  }.adj;
+  digests = for i in 0..<n { zedi_compute_digest(units[i] else #outOfBounds -> UnitSpec()) };
+  UnitGraph(units:, rev_adj:, digests:)
+}
+
+/// Collects the exact transitive reverse-dependency cone starting at [root] via BFS over `rev_adj`.
+local collect_reverse_cone(rev_adj: [[int]], root: int[0..]) -> [int] {
+  n = rev_adj.len;
+  vis0 = for _ in 0..<n { false };
+  vis1: [bool] = vis0.set(root, true) else #outOfBounds -> vis0;
+  loop {
+    initial .queue: [int] = [root];
+    initial .q_head: int[0..] = 0;
+    initial .vis = vis1;
+    while q_head < queue.len;
+    u = queue[q_head] else #outOfBounds -> 0;
+    nbrs: [int] = rev_adj[u] else #outOfBounds -> [];
+    step = loop j {
+      initial .q = queue;
+      initial .v = vis;
+      while j < nbrs.len;
+      dst = nbrs[j] else #outOfBounds -> -1;
+      seen = v[dst] else #outOfBounds -> true;
+      if dst >= 0 && dst < n && !seen {
+        v' = v.set(dst, true) else #outOfBounds -> v;
+        q' = q.push(dst);
+      };
+    };
+    queue' = step.q;
+    vis' = step.v;
+    q_head' = q_head + 1;
+  }.queue
+}
+
+/// Applies an edit to unit [unit_id] and computes the minimal incremental `RebuildPlan`. Private-body edits
+/// preserve `interface_hash` and cut off in `O(1)` (`dirty_units = [unit_id]`). Public-signature edits
+/// invalidate the exact transitive reverse-dependency cone.
+zedi_apply_edit(g: UnitGraph, unit_id: int[0..], new_pub_sig: [int], new_priv_body: [int]) -> RebuildPlan
+  | #unknownUnit {
+  if unit_id >= g.units.len { #unknownUnit } else {
+    old_u = g.units[unit_id] else #outOfBounds -> UnitSpec();
+    old_d = g.digests[unit_id] else #outOfBounds -> ZediDigest();
+    new_u = old_u with { pub_sig_bytes = new_pub_sig, priv_body_bytes = new_priv_body };
+    new_d = zedi_compute_digest(new_u);
+    units2: [UnitSpec] = g.units.set(unit_id, new_u) else #outOfBounds -> g.units;
+    digests2: [ZediDigest] = g.digests.set(unit_id, new_d) else #outOfBounds -> g.digests;
+    g2 = g with { units = units2, digests = digests2 };
+    if digest256_eq(old_d.interface_hash, new_d.interface_hash) {
+      dirty: [int] = if digest256_eq(old_d.impl_hash, new_d.impl_hash) then [] else [unit_id];
+      RebuildPlan(graph: g2, dirty_units: dirty, interface_changed: false, cutoff_hit: true)
+    } else {
+      cone = collect_reverse_cone(g2.rev_adj, unit_id);
+      RebuildPlan(graph: g2, dirty_units: cone, interface_changed: true, cutoff_hit: false)
+    }
+  }
+}

@@ -1,0 +1,326 @@
+//! Global content-addressed LRU-capped build cache (`libzed::cache_abi::lru_cache`, `PortCaps = []`).
+//!
+//! Keyed by deterministic 256-bit digests (`Digest256`) with strict `max_entries` and `max_bytes` LRU
+//! eviction backed by an `O(1)` intrusive doubly-linked LRU list and `O(1)` intrusive chained hash index
+//! (zero `O(n)` eviction scans), atomic hit/miss/eviction telemetry, and fail-closed tamper detection
+//! (`#digestMismatch`).
+
+/// Auto-total map of 256-bit digest mixing constants and hash-table sizing parameters.
+local LRU_C = {
+  #fnvOffset0 -> 0xCBF29CE484222325,
+  #fnvOffset1 -> 0xAF63DC4C8601EC8C,
+  #fnvOffset2 -> 0x84222325CBF29CE4,
+  #fnvOffset3 -> 0x1B873593E6546B64,
+  #fnvPrime -> 0x100000001B3,
+  #mixMul -> 0x9E3779B97F4A7C15,
+  #mask64 -> 0xFFFFFFFFFFFFFFFF,
+  #byteMask -> 0xFF,
+  #laneShift -> 7,
+  #nil -> -1,
+  #minBuckets -> 4,
+  #loadFactor -> 2,
+};
+
+/// Deterministic 256-bit content digest represented as four 64-bit unsigned lanes.
+struct Digest256 { w0: int = 0, w1: int = 0, w2: int = 0, w3: int = 0 }
+
+/// Single intrusive slot in `LruCache` participating in the LRU list, hash bucket chain, or free list.
+struct LruSlot {
+  occupied: bool = false,
+  digest: Digest256 = Digest256(),
+  payload: [int] = [],
+  byte_len: int[0..] = 0,
+  lru_prev: int = -1,
+  lru_next: int = -1,
+  hash_prev: int = -1,
+  hash_next: int = -1,
+  bucket: int = -1,
+  free_next: int = -1,
+}
+
+/// Atomic telemetry counters for `LruCache` hits, misses, evictions, and tamper rejections.
+struct LruStats {
+  hits: int[0..] = 0,
+  misses: int[0..] = 0,
+  evictions: int[0..] = 0,
+  tamper_rejects: int[0..] = 0,
+}
+
+/// Bounded content-addressed LRU cache with `O(1)` intrusive doubly-linked eviction and lookup.
+struct LruCache {
+  max_entries: int[1..] = 16,
+  max_bytes: int[1..] = 4096,
+  bucket_mask: int[0..] = 31,
+  slots: [LruSlot] = [],
+  buckets: [int] = [],
+  lru_head: int = -1,
+  lru_tail: int = -1,
+  free_head: int = 0,
+  count: int[0..] = 0,
+  used_bytes: int[0..] = 0,
+  stats: LruStats = LruStats(),
+}
+
+/// Clamps [v] to `int[0..]`.
+local clamp_nn(v: int) -> int[0..] = if v >= 0 then v else 0;
+
+/// Mixes 64-bit lane [h] with [v] using FNV-1a + golden-ratio avalanche.
+local mix64(h: int, v: int) -> int = bitAnd(
+  bitXor(h, bitAnd(v, LRU_C[#mask64])) * LRU_C[#fnvPrime],
+  LRU_C[#mask64],
+);
+
+/// Computes a deterministic 256-bit content digest over byte sequence [data].
+digest256_bytes(data: [int]) -> Digest256 {
+  st = loop i {
+    initial .a = LRU_C[#fnvOffset0];
+    initial .b = LRU_C[#fnvOffset1];
+    initial .c = LRU_C[#fnvOffset2];
+    initial .d = LRU_C[#fnvOffset3];
+    while i < data.len;
+    byte = bitAnd(data[i] else #outOfBounds -> 0, LRU_C[#byteMask]);
+    na = mix64(a, byte + i);
+    nb = mix64(b, bitXor(byte, na));
+    nc = mix64(c, bitXor(nb, i * LRU_C[#mixMul]));
+    nd = mix64(d, bitXor(nc, byte + LRU_C[#laneShift]));
+    a' = na;
+    b' = nb;
+    c' = nc;
+    d' = nd;
+  };
+  Digest256(w0: mix64(st.a, data.len), w1: mix64(st.b, st.d), w2: mix64(st.c, st.a), w3: mix64(st.d, st.b))
+}
+
+/// Returns `true` iff two 256-bit digests [a] and [b] are identical in all four lanes.
+digest256_eq(a: Digest256, b: Digest256) -> bool = a.w0 == b.w0
+  && a.w1 == b.w1
+  && a.w2 == b.w2
+  && a.w3 == b.w3;
+
+/// Computes the bucket index for [d] under power-of-two mask [mask].
+local bucket_of(d: Digest256, mask: int[0..]) -> int[0..] = clamp_nn(
+  bitAnd(bitXor(d.w0, bitXor(d.w1, bitXor(d.w2, d.w3))), mask),
+);
+
+/// Computes the smallest power of two `>= max(minBuckets, n * loadFactor)`.
+local next_bucket_count(n: int[1..]) -> int[1..] {
+  target = n * LRU_C[#loadFactor];
+  loop {
+    initial .p: int[1..] = 4;
+    while p < target;
+    p' = p * 2;
+  }.p
+}
+
+/// Reads slot [idx] safely from [slots].
+local get_slot(slots: [LruSlot], idx: int) -> LruSlot = slots[idx] else #outOfBounds -> LruSlot();
+
+/// Writes [slot] at [idx] in [slots].
+local set_slot(slots: [LruSlot], idx: int, slot: LruSlot) -> [LruSlot] = slots.set(idx, slot)
+  else #outOfBounds -> slots;
+
+/// Reads bucket head index [b] from [buckets].
+local get_bucket(buckets: [int], b: int) -> int = buckets[b] else #outOfBounds -> LRU_C[#nil];
+
+/// Writes bucket head [head] at [b] in [buckets].
+local set_bucket(buckets: [int], b: int, head: int) -> [int] = buckets.set(b, head)
+  else #outOfBounds -> buckets;
+
+/// Creates a bounded content-addressed `LruCache` with `O(1)` intrusive slot and bucket tables.
+lru_new(max_entries: int[1..], max_bytes: int[1..]) -> LruCache {
+  nbuckets = next_bucket_count(max_entries);
+  slots = for i in 0..<max_entries { LruSlot(free_next: if i + 1 < max_entries then i + 1 else LRU_C[#nil]) };
+  buckets = for _ in 0..<nbuckets { LRU_C[#nil] };
+  LruCache(
+    max_entries:,
+    max_bytes:,
+    bucket_mask: clamp_nn(nbuckets - 1),
+    slots:,
+    buckets:,
+    lru_head: LRU_C[#nil],
+    lru_tail: LRU_C[#nil],
+    free_head: 0,
+    count: 0,
+    used_bytes: 0,
+    stats: LruStats(),
+  )
+}
+
+/// Searches the hash bucket chain of [key] in `O(1)` expected time, returning slot index or `-1`.
+local find_slot(c: LruCache, key: Digest256) -> int {
+  b = bucket_of(key, c.bucket_mask);
+  loop {
+    initial .cur = get_bucket(c.buckets, b);
+    initial .found = LRU_C[#nil];
+    while cur != LRU_C[#nil] && found == LRU_C[#nil];
+    s = get_slot(c.slots, cur);
+    if s.occupied && digest256_eq(s.digest, key) {
+      found' = cur;
+    } else {
+      cur' = s.hash_next;
+    };
+  }.found
+}
+
+/// Unlinks slot [idx] from the intrusive doubly-linked LRU list in `O(1)`.
+local lru_unlink(c: LruCache, idx: int) -> LruCache {
+  s = get_slot(c.slots, idx);
+  p = s.lru_prev;
+  n = s.lru_next;
+  slots1 = if p != LRU_C[#nil] {
+    sp = get_slot(c.slots, p);
+    set_slot(c.slots, p, sp with { lru_next = n })
+  } else { c.slots };
+  slots2 = if n != LRU_C[#nil] {
+    sn = get_slot(slots1, n);
+    set_slot(slots1, n, sn with { lru_prev = p })
+  } else { slots1 };
+  slots3 = set_slot(
+    slots2,
+    idx,
+    get_slot(slots2, idx) with { lru_prev = LRU_C[#nil], lru_next = LRU_C[#nil] },
+  );
+  new_head = if c.lru_head == idx then n else c.lru_head;
+  new_tail = if c.lru_tail == idx then p else c.lru_tail;
+  c with { slots = slots3, lru_head = new_head, lru_tail = new_tail }
+}
+
+/// Prepends slot [idx] at the MRU head of the intrusive doubly-linked LRU list in `O(1)`.
+local lru_push_front(c: LruCache, idx: int) -> LruCache {
+  old_head = c.lru_head;
+  slots1 = if old_head != LRU_C[#nil] {
+    sh = get_slot(c.slots, old_head);
+    set_slot(c.slots, old_head, sh with { lru_prev = idx })
+  } else { c.slots };
+  s = get_slot(slots1, idx);
+  slots2 = set_slot(slots1, idx, s with { lru_prev = LRU_C[#nil], lru_next = old_head });
+  new_tail = if c.lru_tail == LRU_C[#nil] then idx else c.lru_tail;
+  c with { slots = slots2, lru_head = idx, lru_tail = new_tail }
+}
+
+/// Unlinks slot [idx] from its intrusive hash bucket chain in `O(1)`.
+local hash_unlink(c: LruCache, idx: int) -> LruCache {
+  s = get_slot(c.slots, idx);
+  p = s.hash_prev;
+  n = s.hash_next;
+  buckets1 = if p == LRU_C[#nil] && s.bucket >= 0 { set_bucket(c.buckets, s.bucket, n) } else { c.buckets };
+  slots1 = if p != LRU_C[#nil] {
+    sp = get_slot(c.slots, p);
+    set_slot(c.slots, p, sp with { hash_next = n })
+  } else { c.slots };
+  slots2 = if n != LRU_C[#nil] {
+    sn = get_slot(slots1, n);
+    set_slot(slots1, n, sn with { hash_prev = p })
+  } else { slots1 };
+  slots3 = set_slot(
+    slots2,
+    idx,
+    get_slot(slots2, idx) with { hash_prev = LRU_C[#nil], hash_next = LRU_C[#nil], bucket = LRU_C[#nil] },
+  );
+  c with { slots = slots3, buckets = buckets1 }
+}
+
+/// Links slot [idx] at the head of hash bucket [b] in `O(1)`.
+local hash_link(c: LruCache, idx: int, b: int[0..]) -> LruCache {
+  old_head = get_bucket(c.buckets, b);
+  slots1 = if old_head != LRU_C[#nil] {
+    sh = get_slot(c.slots, old_head);
+    set_slot(c.slots, old_head, sh with { hash_prev = idx })
+  } else { c.slots };
+  s = get_slot(slots1, idx);
+  slots2 = set_slot(slots1, idx, s with { hash_prev = LRU_C[#nil], hash_next = old_head, bucket = b });
+  buckets1 = set_bucket(c.buckets, b, idx);
+  c with { slots = slots2, buckets = buckets1 }
+}
+
+/// Evicts the least-recently-used tail slot in `O(1)` and returns it to the intrusive free list.
+local evict_tail(c: LruCache) -> LruCache {
+  idx = c.lru_tail;
+  if idx == LRU_C[#nil] { c } else {
+    s = get_slot(c.slots, idx);
+    freed_bytes = s.byte_len;
+    c1 = hash_unlink(lru_unlink(c, idx), idx);
+    cleared = LruSlot(occupied: false, free_next: c1.free_head);
+    slots2 = set_slot(c1.slots, idx, cleared);
+    c1 with {
+      slots = slots2,
+      free_head = idx,
+      count = clamp_nn(c1.count - 1),
+      used_bytes = clamp_nn(c1.used_bytes - freed_bytes),
+      stats = c1.stats with { evictions = c1.stats.evictions + 1 },
+    }
+  }
+}
+
+/// Inserts or updates [payload] under content digest [key], enforcing strict byte/entry caps in `O(1)`.
+/// Rejects `#digestMismatch` if `digest256_bytes(payload) != key`, or `#oversizedPayload` if too large.
+lru_put(c: LruCache, key: Digest256, payload: [int]) -> LruCache | #digestMismatch | #oversizedPayload {
+  if !digest256_eq(digest256_bytes(payload), key) { #digestMismatch } else if payload.len > c.max_bytes {
+    #oversizedPayload
+  } else {
+    existing = find_slot(c, key);
+    if existing != LRU_C[#nil] { lru_push_front(lru_unlink(c, existing), existing) } else {
+      c_ev = loop {
+        initial .cur = c;
+        while (cur.count >= cur.max_entries || cur.used_bytes + payload.len > cur.max_bytes)
+          && cur.lru_tail != LRU_C[#nil];
+        cur' = evict_tail(cur);
+      }.cur;
+      idx = c_ev.free_head;
+      if idx == LRU_C[#nil] { c_ev } else {
+        free_slot = get_slot(c_ev.slots, idx);
+        b = bucket_of(key, c_ev.bucket_mask);
+        filled = LruSlot(
+          occupied: true,
+          digest: key,
+          payload:,
+          byte_len: payload.len,
+          free_next: LRU_C[#nil],
+        );
+        c1 = c_ev with {
+          slots = set_slot(c_ev.slots, idx, filled),
+          free_head = free_slot.free_next,
+          count = c_ev.count + 1,
+          used_bytes = c_ev.used_bytes + payload.len,
+        };
+        lru_push_front(hash_link(c1, idx, b), idx)
+      }
+    }
+  }
+}
+
+/// Looks up [key] in `O(1)` expected time, verifying payload digest integrity and promoting to MRU.
+lru_get(c: LruCache, key: Digest256) -> (LruCache, [int] | #miss | #digestMismatch) {
+  idx = find_slot(c, key);
+  if idx == LRU_C[#nil] { (c with { stats = c.stats with { misses = c.stats.misses + 1 } }, #miss) } else {
+    s = get_slot(c.slots, idx);
+    if !digest256_eq(digest256_bytes(s.payload), key) {
+      (c with { stats = c.stats with { tamper_rejects = c.stats.tamper_rejects + 1 } }, #digestMismatch)
+    } else {
+      c1 = lru_push_front(lru_unlink(c, idx), idx);
+      (c1 with { stats = c1.stats with { hits = c1.stats.hits + 1 } }, s.payload)
+    }
+  }
+}
+
+/// Returns `true` iff [key] is currently resident in [c] without modifying LRU order or stats.
+lru_contains(c: LruCache, key: Digest256) -> bool = find_slot(c, key) != LRU_C[#nil];
+
+/// Returns the most-recently-used key in [c], or `#empty`.
+lru_mru_key(c: LruCache) -> Digest256 | #empty = if c.lru_head == LRU_C[#nil] { #empty } else {
+  get_slot(c.slots, c.lru_head).digest
+};
+
+/// Returns the least-recently-used key in [c], or `#empty`.
+lru_lru_key(c: LruCache) -> Digest256 | #empty = if c.lru_tail == LRU_C[#nil] { #empty } else {
+  get_slot(c.slots, c.lru_tail).digest
+};
+
+/// Corrupts the stored payload of [key] in place (for tamper-detection negative-control tests).
+lru_corrupt_payload(c: LruCache, key: Digest256, forged: [int]) -> LruCache {
+  idx = find_slot(c, key);
+  if idx == LRU_C[#nil] { c } else {
+    s = get_slot(c.slots, idx);
+    c with { slots = set_slot(c.slots, idx, s with { payload = forged }) }
+  }
+}
