@@ -1,0 +1,497 @@
+// Deterministic text metrics, bounding-box geometry, auto-margin sizing, 1D PAV de-collision, X-tick
+// planning, and uniform-cell legend layout (`libzed.charting.metrics`, `PortCaps = []`).
+
+import src.math.num.{int_to_f64};
+
+import src.charting.scale.{f64_floor_int};
+
+import src.charting.scene.{TextAnchor};
+
+import src.charting.theme.{PlotConfig};
+
+/// Axis-aligned bounding box in canvas pixel coordinates (`x1 <= x2`, `y1 <= y2`).
+struct BBox { x1: f64, y1: f64, x2: f64, y2: f64 }
+
+/// Computed outer plot margins in canvas pixels.
+struct Margins { top: f64, right: f64, bottom: f64, left: f64 }
+
+/// Collision-free X-axis tick label plan produced by `plan_x_ticks`.
+struct XTickPlan { indices: [int], rotate_deg: f64, anchor: TextAnchor, extra_bottom: f64 }
+
+/// Uniform-cell horizontal legend layout plan produced by `plan_uniform_legend`.
+struct LegendPlan {
+  width: f64,
+  height: f64,
+  cols: int,
+  rows: int,
+  cell_w: f64,
+  row_h: f64,
+  cell_widths: [f64],
+}
+
+/// Internal pair `(val, idx)` for deterministic `O(N log N)` merge sort.
+local struct IndexedF64 { val: f64, idx: int }
+
+/// Internal PAV isotonic regression block representing a merged run.
+local struct PavBlock { sum: f64, count: int }
+
+/// Mathematical constant `pi`.
+local PI = 3.141592653589793;
+
+/// UTF-8 lead-byte thresholds for 1-, 2-, 3-, and 4-byte codepoint sequences.
+local UTF8_B = { #ascii -> 128, #cont -> 192, #two -> 224, #three -> 240 };
+
+/// Legend swatch square width in pixels.
+LEGEND_SWATCH_W = 12.0;
+
+/// Gap between color swatch and label text in pixels.
+LEGEND_SWATCH_GAP = 6.0;
+
+/// Horizontal padding between uniform legend cells in pixels.
+LEGEND_CELL_PAD = 18.0;
+
+/// Minimum legend row height in pixels.
+LEGEND_MIN_ROW_H = 22.0;
+
+/// Text safety multiplier (`+5%`) preventing cross-renderer clipping.
+local TEXT_SAFETY_MULT = 1.05;
+
+/// Bold weight width multiplier (`+7%`).
+local BOLD_WIDTH_MULT = 1.07;
+
+/// Floating-point minimum helper (`f64`).
+fmin(a: f64, b: f64) -> f64 = if a < b { a } else { b };
+
+/// Floating-point maximum helper (`f64`).
+fmax(a: f64, b: f64) -> f64 = if a > b { a } else { b };
+
+/// Proportional width in `em` for an ASCII byte (`b < 128`) under sans-serif tabular-nums typography.
+local ascii_em_width(b: int) -> f64 = if b == 105
+  || b == 73
+  || b == 108
+  || b == 49
+  || b == 124
+  || b == 46
+  || b == 44
+  || b == 58
+  || b == 59
+  || b == 33
+  || b == 39
+  || b == 96 { 0.30 } else if b == 102
+  || b == 106
+  || b == 114
+  || b == 116
+  || b == 40
+  || b == 41
+  || b == 45
+  || b == 47
+  || b == 91
+  || b == 93
+  || b == 123
+  || b == 125
+  || b == 32 { 0.40 } else if b >= 48 && b <= 57 { 0.60 } else if b == 109
+  || b == 119
+  || b == 77
+  || b == 87
+  || b == 64
+  || b == 35
+  || b == 37
+  || b == 38 { 0.86 } else if b >= 65 && b <= 90 { 0.70 } else { 0.56 };
+
+/// Measures the rendered pixel width of `s` at `font_size` (`bold` adds `+7%`, safety factor `1.05x`). Scans
+/// UTF-8 byte sequences in strict `O(byte_len)` with zero heap allocations.
+measure_text_px(s: Utf8String, font_size: f64, bold: bool) -> f64 {
+  byte_n = s.byte_len;
+  em_total = loop {
+    initial bi = 0;
+    initial .acc = 0.0;
+    while bi < byte_n;
+    b = s.byte_at(bi) else #outOfBounds -> 0;
+    if b < UTF8_B[#ascii] {
+      acc' = acc + ascii_em_width(b);
+      bi' = bi + 1;
+    } else if b < UTF8_B[#cont] {
+      bi' = bi + 1;
+    } else if b < UTF8_B[#two] {
+      acc' = acc + 0.62;
+      bi' = bi + 2;
+    } else if b < UTF8_B[#three] {
+      acc' = acc + 0.95;
+      bi' = bi + 3;
+    } else {
+      acc' = acc + 1.05;
+      bi' = bi + 4;
+    };
+  }.acc;
+  em_total * font_size * if bold { BOLD_WIDTH_MULT } else { 1.0 } * TEXT_SAFETY_MULT
+}
+
+/// Computes `(cos(deg), sin(deg))` deterministically in pure Zed using range reduction + 5-term Taylor
+/// series.
+local deg_cos_sin(deg: f64) -> (f64, f64) {
+  turns = int_to_f64(f64_floor_int((deg + 180.0) / 360.0));
+  rad = (deg - turns * 360.0) * PI / 180.0;
+  (r, flip_c) = if rad > PI * 0.5 { (PI - rad, -1.0) } else if rad < -PI * 0.5 { (-PI - rad, -1.0) } else {
+    (rad, 1.0)
+  };
+  r2 = r * r;
+  c = flip_c * (1.0 - r2 * (0.5 - r2 * (1.0 / 24.0 - r2 * (1.0 / 720.0 - r2 / 40320.0))));
+  s = r * (1.0 - r2 * (1.0 / 6.0 - r2 * (1.0 / 120.0 - r2 * (1.0 / 5040.0 - r2 / 362880.0))));
+  (c, s)
+}
+
+/// Computes the exact canvas-space `BBox` of a horizontal or rotated SVG `<text>` element.
+text_bbox(
+  x: f64,
+  y: f64,
+  content: Utf8String,
+  font_size: f64,
+  bold: bool,
+  anchor: TextAnchor,
+  rotate_deg: f64,
+) -> BBox {
+  w = measure_text_px(content, font_size, bold);
+  (lx1, lx2) = match anchor { #start -> (0.0, w), #middle -> (-w * 0.5, w * 0.5), #end -> (-w, 0.0) };
+  ly1 = -font_size * 0.80;
+  ly2 = font_size * 0.22;
+  if fabs(rotate_deg) <= 0.01 { BBox(x1: x + lx1, y1: y + ly1, x2: x + lx2, y2: y + ly2) } else {
+    (c, s) = deg_cos_sin(rotate_deg);
+    rx1 = lx1 * c - ly1 * s;
+    ry1 = lx1 * s + ly1 * c;
+    rx2 = lx2 * c - ly1 * s;
+    ry2 = lx2 * s + ly1 * c;
+    rx3 = lx1 * c - ly2 * s;
+    ry3 = lx1 * s + ly2 * c;
+    rx4 = lx2 * c - ly2 * s;
+    ry4 = lx2 * s + ly2 * c;
+    BBox(
+      x1: x + fmin(fmin(rx1, rx2), fmin(rx3, rx4)),
+      y1: y + fmin(fmin(ry1, ry2), fmin(ry3, ry4)),
+      x2: x + fmax(fmax(rx1, rx2), fmax(rx3, rx4)),
+      y2: y + fmax(fmax(ry1, ry2), fmax(ry3, ry4)),
+    )
+  }
+}
+
+/// Returns `true` when two `BBox`es overlap after inflating each edge by `pad_half`.
+bboxes_overlap(a: BBox, b: BBox, pad_half: f64) -> bool {
+  ox = fmin(a.x2 + pad_half, b.x2 + pad_half) - fmax(a.x1 - pad_half, b.x1 - pad_half);
+  oy = fmin(a.y2 + pad_half, b.y2 + pad_half) - fmax(a.y1 - pad_half, b.y1 - pad_half);
+  ox > 0.0 && oy > 0.0
+}
+
+/// Merges two adjacent sorted runs `src[lo..mid]` and `src[mid..hi]` directly into `out` (zero slicing).
+local merge_indexed_runs(
+  src: [IndexedF64],
+  lo: int,
+  mid: int,
+  hi: int,
+  by_idx: bool,
+  out: [IndexedF64],
+) -> [IndexedF64] = loop {
+  initial i = lo;
+  initial j = mid;
+  initial .acc = out;
+  while i < mid || j < hi;
+  take_l = if i >= mid { false } else if j >= hi { true } else {
+    ai = src[i] else #outOfBounds -> IndexedF64(val: 0.0, idx: 0);
+    bj = src[j] else #outOfBounds -> IndexedF64(val: 0.0, idx: 0);
+    if by_idx { ai.idx <= bj.idx } else { ai.val < bj.val || ai.val == bj.val && ai.idx <= bj.idx }
+  };
+  if take_l {
+    acc' = acc.push(src[i] else #outOfBounds -> IndexedF64(val: 0.0, idx: 0));
+    i' = i + 1;
+  } else {
+    acc' = acc.push(src[j] else #outOfBounds -> IndexedF64(val: 0.0, idx: 0));
+    j' = j + 1;
+  };
+}.acc;
+
+/// Bottom-up iterative `O(N log N)` merge sort for `[IndexedF64]`.
+local sort_indexed(xs: [IndexedF64], by_idx: bool) -> [IndexedF64] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial width = 1;
+      initial .cur = xs;
+      while width < n;
+      cur' = loop {
+        initial lo = 0;
+        initial .buf: [IndexedF64] = [];
+        while lo < n;
+        mid = min(lo + width, n);
+        hi = min(lo + width * 2, n);
+        buf' = merge_indexed_runs(cur, lo, mid, hi, by_idx, buf);
+        lo' = lo + width * 2;
+      }.buf;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Runs `O(N)` Pool-Adjacent-Violators isotonic regression on shifted targets `z`.
+local pav_isotonic(zs: [f64]) -> [f64] {
+  blocks = loop {
+    initial i = 0;
+    initial .st: [PavBlock] = [];
+    while i < zs.len;
+    pushed = st.push(PavBlock(sum: zs[i] else #outOfBounds -> 0.0, count: 1));
+    st' = loop {
+      initial .s = pushed;
+      while s.len >= 2;
+      top = s[s.len - 1] else #outOfBounds -> PavBlock(sum: 0.0, count: 1);
+      prev = s[s.len - 2] else #outOfBounds -> PavBlock(sum: 0.0, count: 1);
+      if prev.sum / int_to_f64(prev.count) > top.sum / int_to_f64(top.count) {
+        s' = s.slice(0, s.len - 2).push(PavBlock(sum: prev.sum + top.sum, count: prev.count + top.count));
+      } else {
+        break;
+      };
+    }.s;
+    i' = i + 1;
+  }.st;
+  loop {
+    initial b = 0;
+    initial .out: [f64] = [];
+    while b < blocks.len;
+    blk = blocks[b] else #outOfBounds -> PavBlock(sum: 0.0, count: 1);
+    mean = blk.sum / int_to_f64(blk.count);
+    out' = loop {
+      initial k = 0;
+      initial .acc = out;
+      while k < blk.count;
+      acc' = acc.push(mean);
+      k' = k + 1;
+    }.acc;
+    b' = b + 1;
+  }.out
+}
+
+/// Deterministically de-collides 1D label centers in `O(N log N)` using sort + PAV isotonic projection so
+/// adjacent labels maintain at least `min_gap` clearance within `[lo, hi]`.
+decollide_1d(targets: [f64], heights: [f64], min_gap: f64, lo: f64, hi: f64) -> [f64] {
+  n = targets.len;
+  if n == 0 { [] } else {
+    pairs = loop {
+      initial i = 0;
+      initial .acc: [IndexedF64] = [];
+      while i < n;
+      acc' = acc.push(IndexedF64(val: targets[i] else #outOfBounds -> 0.0, idx: i));
+      i' = i + 1;
+    }.acc;
+    sorted = sort_indexed(pairs, false);
+    prep = loop {
+      initial i = 0;
+      initial .offs: [f64] = [];
+      initial .zs: [f64] = [];
+      initial .hhs: [f64] = [];
+      initial .cur_off = 0.0;
+      initial .prev_hh = 0.0;
+      while i < n;
+      it = sorted[i] else #outOfBounds -> IndexedF64(val: 0.0, idx: 0);
+      hh = fmax(0.0, heights[it.idx] else #outOfBounds -> 0.0) * 0.5;
+      off_i = if i == 0 { 0.0 } else { cur_off + prev_hh + hh + min_gap };
+      offs' = offs.push(off_i);
+      zs' = zs.push(it.val - off_i);
+      hhs' = hhs.push(hh);
+      cur_off' = off_i;
+      prev_hh' = hh;
+      i' = i + 1;
+    };
+    iso = pav_isotonic(prep.zs);
+    fwd = loop {
+      initial i = 0;
+      initial .ys: [f64] = [];
+      while i < n;
+      raw = (iso[i] else #outOfBounds -> 0.0) + (prep.offs[i] else #outOfBounds -> 0.0);
+      hh = prep.hhs[i] else #outOfBounds -> 0.0;
+      min_y = if i == 0 { lo + hh } else {
+        (ys[i - 1] else #outOfBounds -> lo) + (prep.hhs[i - 1] else #outOfBounds -> 0.0) + hh + min_gap
+      };
+      ys' = ys.push(fmax(raw, min_y));
+      i' = i + 1;
+    }.ys;
+    bwd_rev = loop {
+      initial i = n - 1;
+      initial .rev: [f64] = [];
+      while i >= 0;
+      hh = prep.hhs[i] else #outOfBounds -> 0.0;
+      max_y = if i == n - 1 { hi - hh } else {
+        (rev[rev.len - 1] else #outOfBounds -> hi) - (prep.hhs[i + 1] else #outOfBounds -> 0.0) - hh - min_gap
+      };
+      rev' = rev.push(fmax(lo + hh, fmin(fwd[i] else #outOfBounds -> hi, max_y)));
+      i' = i - 1;
+    }.rev;
+    restored = loop {
+      initial i = 0;
+      initial .acc: [IndexedF64] = [];
+      while i < n;
+      it = sorted[i] else #outOfBounds -> IndexedF64(val: 0.0, idx: 0);
+      acc' = acc.push(IndexedF64(val: bwd_rev[n - 1 - i] else #outOfBounds -> lo, idx: it.idx));
+      i' = i + 1;
+    }.acc;
+    by_orig = sort_indexed(restored, true);
+    loop {
+      initial i = 0;
+      initial .out: [f64] = [];
+      while i < n;
+      out' = out.push((by_orig[i] else #outOfBounds -> IndexedF64(val: 0.0, idx: 0)).val);
+      i' = i + 1;
+    }.out
+  }
+}
+
+/// Checks whether the selected tick indices have zero AABB overlaps under `(rotate_deg, anchor)`.
+local ticks_fit(
+  positions: [f64],
+  labels: [Utf8String],
+  indices: [int],
+  font_size: f64,
+  rotate_deg: f64,
+  anchor: TextAnchor,
+  min_gap: f64,
+) -> bool = loop {
+  initial k = 1;
+  initial .ok = true;
+  while k < indices.len && ok;
+  i0 = indices[k - 1] else #outOfBounds -> 0;
+  i1 = indices[k] else #outOfBounds -> 0;
+  b0 = text_bbox(
+    positions[i0] else #outOfBounds -> 0.0,
+    0.0,
+    labels[i0] else #outOfBounds -> "",
+    font_size,
+    false,
+    anchor,
+    rotate_deg,
+  );
+  b1 = text_bbox(
+    positions[i1] else #outOfBounds -> 0.0,
+    0.0,
+    labels[i1] else #outOfBounds -> "",
+    font_size,
+    false,
+    anchor,
+    rotate_deg,
+  );
+  ok' = !bboxes_overlap(b0, b1, min_gap * 0.5);
+  k' = k + 1;
+}.ok;
+
+/// Builds evenly strided indices `[0, step, 2*step, ...]` within `0..n`.
+local strided_indices(n: int, step: int) -> [int] = loop {
+  initial i = 0;
+  initial .acc: [int] = [];
+  while i < n;
+  acc' = acc.push(i);
+  i' = i + max(1, step);
+}.acc;
+
+/// Computes the maximum pixel width across an array of labels at `font_size`.
+local max_str_px(labels: [Utf8String], font_size: f64) -> f64 = loop {
+  initial i = 0;
+  initial .m = 0.0;
+  while i < labels.len;
+  m' = fmax(m, measure_text_px(labels[i] else #outOfBounds -> "", font_size, false));
+  i' = i + 1;
+}.m;
+
+/// Plans non-overlapping X-axis tick labels: tries horizontal, then `-30 deg` rotated, then strided thinning.
+plan_x_ticks(positions: [f64], labels: [Utf8String], font_size: f64, min_gap: f64) -> XTickPlan {
+  n = min(positions.len, labels.len);
+  if n <= 1 {
+    XTickPlan(indices: strided_indices(n, 1), rotate_deg: 0.0, anchor: #middle, extra_bottom: 0.0)
+  } else {
+    all_idx = strided_indices(n, 1);
+    if ticks_fit(positions, labels, all_idx, font_size, 0.0, #middle, min_gap) {
+      XTickPlan(indices: all_idx, rotate_deg: 0.0, anchor: #middle, extra_bottom: 0.0)
+    } else {
+      rot_extra = max_str_px(labels, font_size) * 0.52 + font_size * 0.35;
+      if ticks_fit(positions, labels, all_idx, font_size, -30.0, #end, min_gap) {
+        XTickPlan(indices: all_idx, rotate_deg: -30.0, anchor: #end, extra_bottom: rot_extra)
+      } else {
+        loop {
+          initial step = 2;
+          initial .found = XTickPlan(indices: [0], rotate_deg: 0.0, anchor: #middle, extra_bottom: 0.0);
+          while step <= n;
+          idxs = strided_indices(n, step);
+          if ticks_fit(positions, labels, idxs, font_size, 0.0, #middle, min_gap) {
+            found' = XTickPlan(indices: idxs, rotate_deg: 0.0, anchor: #middle, extra_bottom: 0.0);
+            break;
+          } else if ticks_fit(positions, labels, idxs, font_size, -30.0, #end, min_gap) {
+            found' = XTickPlan(indices: idxs, rotate_deg: -30.0, anchor: #end, extra_bottom: rot_extra);
+            break;
+          };
+          step' = step + 1;
+        }.found
+      }
+    }
+  }
+}
+
+/// Computes a balanced, uniform-cell horizontal legend strip layout fitting within `max_width`.
+plan_uniform_legend(labels: [Utf8String], font_size: f64, max_width: f64) -> LegendPlan {
+  n = labels.len;
+  if n == 0 {
+    LegendPlan(width: 0.0, height: 0.0, cols: 0, rows: 0, cell_w: 0.0, row_h: 0.0, cell_widths: [])
+  } else {
+    cell_w = max_str_px(labels, font_size) + LEGEND_SWATCH_W + LEGEND_SWATCH_GAP + LEGEND_CELL_PAD;
+    row_h = fmax(LEGEND_MIN_ROW_H, font_size * 1.65);
+    avail = fmax(cell_w, max_width);
+    max_cols = max(1, min(n, f64_floor_int(avail / cell_w)));
+    rows = (n + max_cols - 1) div max_cols;
+    cols = (n + rows - 1) div rows else #divByZero -> 1;
+    cws = loop {
+      initial i = 0;
+      initial .acc: [f64] = [];
+      while i < n;
+      acc' = acc.push(cell_w);
+      i' = i + 1;
+    }.acc;
+    LegendPlan(
+      width: int_to_f64(cols) * cell_w,
+      height: int_to_f64(rows) * row_h,
+      cols:,
+      rows:,
+      cell_w:,
+      row_h:,
+      cell_widths: cws,
+    )
+  }
+}
+
+/// Computes generous, collision-free outer `Margins` from measured tick widths, axis titles, and header
+/// stack.
+compute_auto_margins(
+  cfg: PlotConfig,
+  x_labels: [Utf8String],
+  y_labels: [Utf8String],
+  legend_h: f64,
+  has_subtitle: bool,
+) -> Margins {
+  th = cfg.theme;
+  if !cfg.auto_margins {
+    Margins(top: th.margin_top, right: th.margin_right, bottom: th.margin_bottom, left: th.margin_left)
+  } else {
+    max_y_w = max_str_px(y_labels, th.tick_font_size);
+    max_x_w = max_str_px(x_labels, th.tick_font_size);
+    last_x_w = if x_labels.len == 0 { 0.0 } else {
+      measure_text_px(x_labels[x_labels.len - 1] else #outOfBounds -> "", th.tick_font_size, false)
+    };
+    left_raw = 10.0 + max_y_w + if cfg.y_label.len > 0 { 16.0 + th.label_font_size + 18.0 } else { 20.0 };
+    left = fmax(64.0, fmin(left_raw, cfg.width * 0.42));
+    right = fmax(24.0, fmin(last_x_w * 0.5 + 14.0, cfg.width * 0.25));
+    top_title = if cfg.title.len > 0 { th.title_font_size * 1.25 + 10.0 } else { 0.0 };
+    top_sub = if has_subtitle || cfg.subtitle.len > 0 { th.subtitle_font_size * 1.25 + 8.0 } else { 0.0 };
+    top_leg = if legend_h > 0.0 { legend_h + 12.0 } else { 0.0 };
+    top = fmax(26.0, fmin(20.0 + top_title + top_sub + top_leg + 8.0, cfg.height * 0.48));
+    est_plot_w = fmax(80.0, cfg.width - left - right);
+    needs_rot = x_labels.len > 1 && int_to_f64(x_labels.len) * (max_x_w + 8.0) > est_plot_w;
+    rot_extra = if needs_rot { fmin(max_x_w * 0.52 + th.tick_font_size * 0.35, 96.0) } else { 0.0 };
+    bot_raw = 18.0
+      + th.tick_font_size * 1.15
+      + rot_extra
+      + if cfg.x_label.len > 0 { 16.0 + th.label_font_size + 14.0 } else { 16.0 };
+    bottom = fmax(48.0, fmin(bot_raw, cfg.height * 0.45));
+    Margins(top:, right:, bottom:, left:)
+  }
+}
