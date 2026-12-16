@@ -1,0 +1,383 @@
+// Exact rational Simplex (Dutertre-de Moura tableau with Bland's anti-cycling rule), exact Farkas UNSAT
+// certificate extraction, and iterative Branch-and-Bound integer cuts (`libzed::smt::theories::lia_simplex`,
+// `PortCaps = []`).
+
+import src.core.ds.{fill_bools};
+
+import src.math.num.{
+  Rat,
+  ceil_div,
+  floor_div,
+  rat_add,
+  rat_cmp,
+  rat_div,
+  rat_from_int,
+  rat_mul,
+  rat_neg,
+  rat_sub,
+};
+
+import src.smt.cdcl.types.{NONE_IDX, get_bool, get_int, set_bool, set_int};
+
+import src.smt.theories.lia_farkas.{FarkasCert, LinIneq, verify_lia_int_model, verify_lia_rat_model};
+
+/// Result of rational Simplex (`#sat(model)` / `#unsat(cert)` / `#budgetExhausted`).
+type SimplexRatResult = #sat(model: [Rat]) | #unsat(cert: FarkasCert) | #budgetExhausted;
+
+/// Result of integer Branch-and-Bound LIA solving.
+type LiaIntResult = #sat(model: [int]) | #unsat(certs: [FarkasCert]) | #budgetExhausted;
+
+/// Simplex tableau state: `basic_vars[r] = sum_c rows[r][c] * nonbasic_vars[c]`.
+struct SimplexTableau {
+  local _tag: #simplexTableau = #simplexTableau,
+  num_orig_vars: int[0..],
+  num_ineqs: int[0..],
+  basic_vars: [int],
+  nonbasic_vars: [int],
+  rows: [[Rat]],
+  vals: [Rat],
+  has_upper: [bool],
+  upper: [Rat],
+}
+
+/// Replaces `xs[idx]` with `val` in a `[Rat]` array keeping `RC=1` in-place reuse.
+local set_rat(xs: [Rat], idx: int, val: Rat) -> [Rat] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Reads `xs[idx]` from a `[Rat]` array, returning `0/1` if out of bounds.
+local get_rat(xs: [Rat], idx: int) -> Rat = if idx >= 0 && idx < xs.len {
+  xs[idx] else #outOfBounds -> rat_from_int(0)
+} else { rat_from_int(0) };
+
+/// Builds the initial Simplex tableau for `num_vars` structural vars + `ineqs.len` slack vars.
+local simplex_init(num_vars: int[0..], ineqs: [LinIneq]) -> SimplexTableau {
+  m = ineqs.len;
+  total = num_vars + m;
+  r0 = rat_from_int(0);
+  nb = loop {
+    initial j = 0;
+    initial .out: [int] = [];
+    while j < num_vars;
+    out' = out.push(j);
+    j' = j + 1;
+  }.out;
+  bv = loop {
+    initial i = 0;
+    initial .out: [int] = [];
+    while i < m;
+    out' = out.push(num_vars + i);
+    i' = i + 1;
+  }.out;
+  rows = loop {
+    initial i = 0;
+    initial .out: [[Rat]] = [];
+    while i < m;
+    iq = ineqs[i] else #outOfBounds -> LinIneq(coeffs: [], rhs: r0);
+    row = loop {
+      initial j = 0;
+      initial .r: [Rat] = [];
+      while j < num_vars;
+      r' = r.push(get_rat(iq.coeffs, j));
+      j' = j + 1;
+    }.r;
+    out' = out.push(row);
+    i' = i + 1;
+  }.out;
+  vals = loop {
+    initial k = 0;
+    initial .out: [Rat] = [];
+    while k < total;
+    out' = out.push(r0);
+    k' = k + 1;
+  }.out;
+  hu0 = fill_bools(total, false);
+  up0 = vals;
+  bounds = loop {
+    initial i = 0;
+    initial .hu = hu0;
+    initial .up = up0;
+    while i < m;
+    iq = ineqs[i] else #outOfBounds -> LinIneq(coeffs: [], rhs: r0);
+    hu' = set_bool(hu, num_vars + i, true);
+    up' = set_rat(up, num_vars + i, iq.rhs);
+    i' = i + 1;
+  };
+  SimplexTableau(
+    num_orig_vars: num_vars,
+    num_ineqs: m,
+    basic_vars: bv,
+    nonbasic_vars: nb,
+    rows:,
+    vals:,
+    has_upper: bounds.hu,
+    upper: bounds.up,
+  )
+}
+
+/// Bland's rule row selection: picks the basic row with smallest variable index violating `val > upper`.
+local bland_select_row(tab: SimplexTableau) -> int {
+  loop {
+    initial r = 0;
+    initial .best_r = NONE_IDX;
+    initial .best_v = NONE_IDX;
+    while r < tab.basic_vars.len;
+    v = get_int(tab.basic_vars, r, NONE_IDX);
+    if get_bool(tab.has_upper, v, false) && rat_cmp(get_rat(tab.vals, v), get_rat(tab.upper, v)) == #gt {
+      if best_r == NONE_IDX || v < best_v {
+        best_r' = r;
+        best_v' = v;
+      };
+    };
+    r' = r + 1;
+  }.best_r
+}
+
+/// Bland's rule column selection: picks smallest-index non-basic var that can decrease basic row `r`.
+///
+/// Since variables only have upper bounds (never lower bounds), `x_nb` can decrease `row` iff:
+/// - `coeff > 0` (decreasing `x_nb` decreases `row`; always allowed since no lower bound), or
+/// - `coeff < 0` and `x_nb` can increase (`!has_upper[x_nb]` or `val[x_nb] < upper[x_nb]`).
+local bland_select_col(tab: SimplexTableau, row_idx: int) -> int {
+  r0 = rat_from_int(0);
+  row = tab.rows[row_idx] else #outOfBounds -> [];
+  loop {
+    initial c = 0;
+    initial .best_c = NONE_IDX;
+    initial .best_v = NONE_IDX;
+    while c < tab.nonbasic_vars.len;
+    a = get_rat(row, c);
+    v = get_int(tab.nonbasic_vars, c, NONE_IDX);
+    can_dec = if rat_cmp(a, r0) == #gt { true } else if rat_cmp(a, r0) == #lt {
+      !get_bool(tab.has_upper, v, false) || rat_cmp(get_rat(tab.vals, v), get_rat(tab.upper, v)) == #lt
+    } else { false };
+    if can_dec && (best_c == NONE_IDX || v < best_v) {
+      best_c' = c;
+      best_v' = v;
+    };
+    c' = c + 1;
+  }.best_c
+}
+
+/// Pivots basic variable at `row_idx` with non-basic variable at `col_idx` and clamps `basic` to `upper`.
+local simplex_pivot(tab: SimplexTableau, row_idx: int, col_idx: int) -> SimplexTableau {
+  r0 = rat_from_int(0);
+  r1 = rat_from_int(1);
+  b_var = get_int(tab.basic_vars, row_idx, 0);
+  nb_var = get_int(tab.nonbasic_vars, col_idx, 0);
+  piv_row = tab.rows[row_idx] else #outOfBounds -> [];
+  a_rc = get_rat(piv_row, col_idx);
+  inv_a = rat_div(r1, a_rc) else #divByZero -> r1;
+  // Set leaving basic var `b_var` to its upper bound and update `nb_var` + all other basic vars.
+  target_b = get_rat(tab.upper, b_var);
+  delta_b = rat_sub(target_b, get_rat(tab.vals, b_var));
+  delta_nb = rat_mul(delta_b, inv_a);
+  vals1 = set_rat(set_rat(tab.vals, b_var, target_b), nb_var, rat_add(get_rat(tab.vals, nb_var), delta_nb));
+  vals2 = loop {
+    initial r = 0;
+    initial .vs = vals1;
+    while r < tab.basic_vars.len;
+    if r != row_idx {
+      rv = get_int(tab.basic_vars, r, 0);
+      row_r = tab.rows[r] else #outOfBounds -> [];
+      arc = get_rat(row_r, col_idx);
+      if arc.num != 0 {
+        vs' = set_rat(vs, rv, rat_add(get_rat(vs, rv), rat_mul(arc, delta_nb)));
+      };
+    };
+    r' = r + 1;
+  }.vs;
+  // Express `nb_var` in terms of `b_var` and remaining non-basics.
+  new_piv_row = loop {
+    initial k = 0;
+    initial .out: [Rat] = [];
+    while k < piv_row.len;
+    val = if k == col_idx { inv_a } else { rat_neg(rat_mul(get_rat(piv_row, k), inv_a)) };
+    out' = out.push(val);
+    k' = k + 1;
+  }.out;
+  // Substitute `new_piv_row` into every other row `r != row_idx`.
+  new_rows = loop {
+    initial r = 0;
+    initial .out: [[Rat]] = [];
+    while r < tab.rows.len;
+    if r == row_idx {
+      out' = out.push(new_piv_row);
+    } else {
+      old_r = tab.rows[r] else #outOfBounds -> [];
+      factor = get_rat(old_r, col_idx);
+      upd_r = if factor.num == 0 { old_r } else {
+        loop {
+          initial k = 0;
+          initial .nr: [Rat] = [];
+          while k < old_r.len;
+          base = if k == col_idx then r0 else get_rat(old_r, k);
+          nr' = nr.push(rat_add(base, rat_mul(factor, get_rat(new_piv_row, k))));
+          k' = k + 1;
+        }.nr
+      };
+      out' = out.push(upd_r);
+    };
+    r' = r + 1;
+  }.out;
+  tab with {
+    basic_vars = set_int(tab.basic_vars, row_idx, nb_var),
+    nonbasic_vars = set_int(tab.nonbasic_vars, col_idx, b_var),
+    rows = new_rows,
+    vals = vals2,
+  }
+}
+
+/// Extracts an exact non-negative `FarkasCert` directly from an infeasible Simplex row.
+local extract_simplex_farkas(tab: SimplexTableau, row_idx: int) -> FarkasCert {
+  r0 = rat_from_int(0);
+  r1 = rat_from_int(1);
+  ws0 = loop {
+    initial i = 0;
+    initial .out: [Rat] = [];
+    while i < tab.num_ineqs;
+    out' = out.push(r0);
+    i' = i + 1;
+  }.out;
+  b_var = get_int(tab.basic_vars, row_idx, 0);
+  ws1 = if b_var >= tab.num_orig_vars { set_rat(ws0, b_var - tab.num_orig_vars, r1) } else { ws0 };
+  row = tab.rows[row_idx] else #outOfBounds -> [];
+  ws2 = loop {
+    initial c = 0;
+    initial .ws = ws1;
+    while c < tab.nonbasic_vars.len;
+    nb_v = get_int(tab.nonbasic_vars, c, 0);
+    a = get_rat(row, c);
+    if nb_v >= tab.num_orig_vars && rat_cmp(a, r0) == #lt {
+      idx = nb_v - tab.num_orig_vars;
+      ws' = set_rat(ws, idx, rat_add(get_rat(ws, idx), rat_neg(a)));
+    };
+    c' = c + 1;
+  }.ws;
+  FarkasCert(weights: ws2)
+}
+
+/// Solves rational linear inequalities `ineqs` via exact Simplex with Bland's anti-cycling rule.
+simplex_solve_rat(num_vars: int[0..], ineqs: [LinIneq], fuel: int[1..]) -> SimplexRatResult {
+  tab0 = simplex_init(num_vars, ineqs);
+  res = loop {
+    initial step = 0;
+    initial .tab = tab0;
+    initial .unsat_row = NONE_IDX;
+    initial .exhausted = false;
+    initial done = false;
+    while !done;
+    r = bland_select_row(tab);
+    if r == NONE_IDX {
+      done' = true;
+    } else {
+      c = bland_select_col(tab, r);
+      if c == NONE_IDX {
+        unsat_row' = r;
+        done' = true;
+      } else if step >= fuel {
+        exhausted' = true;
+        done' = true;
+      } else {
+        tab' = simplex_pivot(tab, r, c);
+        step' = step + 1;
+      };
+    };
+  };
+  if res.exhausted { #budgetExhausted } else if res.unsat_row != NONE_IDX {
+    #unsat(cert: extract_simplex_farkas(res.tab, res.unsat_row))
+  } else {
+    model = loop {
+      initial j = 0;
+      initial .out: [Rat] = [];
+      while j < num_vars;
+      out' = out.push(get_rat(res.tab.vals, j));
+      j' = j + 1;
+    }.out;
+    if verify_lia_rat_model(ineqs, model) then #sat(model:) else #budgetExhausted
+  }
+}
+
+// --- Iterative Branch-and-Bound Integer Cuts (`QF_LIA`) ---
+
+/// Builds a single-variable unit bound inequality `sign * x_k <= bound` over `num_vars`.
+local unit_bound_ineq(num_vars: int[0..], var_idx: int, sign: int, bound: int) -> LinIneq {
+  r0 = rat_from_int(0);
+  rs = rat_from_int(sign);
+  cs = loop {
+    initial j = 0;
+    initial .out: [Rat] = [];
+    while j < num_vars;
+    out' = out.push(if j == var_idx then rs else r0);
+    j' = j + 1;
+  }.out;
+  LinIneq(coeffs: cs, rhs: rat_from_int(bound))
+}
+
+/// Finds the smallest-index fractional variable (`den > 1`) in `model`, or `NONE_IDX` if all integral.
+local find_fractional_var(model: [Rat]) -> int = loop {
+  initial j = 0;
+  initial .found = NONE_IDX;
+  while j < model.len && found == NONE_IDX;
+  v = get_rat(model, j);
+  if v.den > 1 {
+    found' = j;
+  };
+  j' = j + 1;
+}.found;
+
+/// Solves integer linear inequalities `ineqs` via Simplex relaxation + iterative Branch-and-Bound cuts.
+lia_solve_int(num_vars: int[0..], ineqs: [LinIneq], fuel: int[1..]) -> LiaIntResult {
+  res = loop {
+    initial .stack: [[LinIneq]] = [ineqs];
+    initial .certs: [FarkasCert] = [];
+    initial .steps_left = fuel;
+    initial .found_model: [int] = [];
+    initial .is_sat = false;
+    initial .exhausted = false;
+    while stack.len > 0 && !is_sat && !exhausted;
+    if steps_left <= 0 {
+      exhausted' = true;
+    } else {
+      cur = stack[stack.len - 1] else #outOfBounds -> ineqs;
+      empty_stack: [[LinIneq]] = [];
+      (popped, _) = stack.pop() else #empty -> (empty_stack, ineqs);
+      match simplex_solve_rat(num_vars, cur, max(1, steps_left)) {
+        #budgetExhausted -> {
+          exhausted' = true;
+        },
+        #unsat(cert:) -> {
+          stack' = popped;
+          certs' = certs.push(cert);
+          steps_left' = steps_left - 1;
+        },
+        #sat(model:) -> {
+          fv = find_fractional_var(model);
+          if fv == NONE_IDX {
+            im = loop {
+              initial j = 0;
+              initial .out: [int] = [];
+              while j < num_vars;
+              out' = out.push(get_rat(model, j).num);
+              j' = j + 1;
+            }.out;
+            found_model' = im;
+            is_sat' = true;
+          } else {
+            rv = get_rat(model, fv);
+            fl = floor_div(rv.num, rv.den) else #divByZero -> 0;
+            ce = ceil_div(rv.num, rv.den) else #divByZero -> 0;
+            // Branch 1: `x_fv <= fl`; Branch 2: `-x_fv <= -ce` (i.e. `x_fv >= ce`).
+            b_lo = cur.push(unit_bound_ineq(num_vars, fv, 1, fl));
+            b_hi = cur.push(unit_bound_ineq(num_vars, fv, -1, -ce));
+            stack' = popped.push(b_hi).push(b_lo);
+            steps_left' = steps_left - 1;
+          };
+        },
+      };
+    };
+  };
+  if res.exhausted { #budgetExhausted } else if res.is_sat {
+    if verify_lia_int_model(ineqs, res.found_model) { #sat(model: res.found_model) } else { #budgetExhausted }
+  } else { #unsat(certs: res.certs) }
+}

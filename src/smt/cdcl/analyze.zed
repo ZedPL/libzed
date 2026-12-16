@@ -1,0 +1,348 @@
+// 1-UIP conflict analysis, LRAT hint collection, clause minimization, subsumption/reduction, and
+// non-chronological backjumping (`libzed::smt::cdcl::analyze`, `PortCaps = []`).
+//
+// Collects resolution hints in ascending trail order so every learned clause and the final empty clause carry
+// a linear-time checkable LRAT RUP proof certificate.
+
+import src.core.ds.{fill_bools};
+
+import src.smt.cdcl.heap.{heap_bump_var, heap_decay, heap_insert};
+
+import src.smt.cdcl.types.{
+  ASSIGN_CODE,
+  CdclState,
+  GLUE_LBD_LIMIT,
+  LratStep,
+  NONE_IDX,
+  VsidsHeap,
+  cdcl_decision_level,
+  get_bool,
+  get_int,
+  lit_not,
+  lit_var,
+  set_bool,
+  set_int,
+};
+
+/// Result of 1-UIP conflict analysis: learned clause, backtrack level, LBD, LRAT hints, updated state.
+struct ConflictAnalysis {
+  local _tag: #conflictAnalysis = #conflictAnalysis,
+  state: CdclState,
+  learnt: [int],
+  bt_level: int[0..],
+  lbd: int[1..],
+  hints: [int],
+}
+
+/// Checks whether `lit` is redundant because its reason clause literals are all marked in `seen` or lvl 0.
+local lit_is_redundant(st: CdclState, seen: [bool], lit: int[0..]) -> bool {
+  v = lit_var(lit);
+  rcid = get_int(st.reason, v, NONE_IDX);
+  if rcid == NONE_IDX { false } else {
+    off = get_int(st.arena.offsets, rcid, 0);
+    clen = get_int(st.arena.lens, rcid, 0);
+    loop {
+      initial j = 1;
+      initial .ok = true;
+      while j < clen && ok;
+      rl = max(0, get_int(st.arena.lits, off + j, 0));
+      rv = lit_var(rl);
+      rlvl = get_int(st.level, rv, 0);
+      if rlvl > 0 && !get_bool(seen, rv, false) {
+        ok' = false;
+      };
+      j' = j + 1;
+    }.ok
+  }
+}
+
+/// Minimizes learned clause `learnt` (keeping asserting `learnt[0]`) and marks minimized vars in `resolved`.
+local minimize_learnt_clause(st: CdclState, learnt: [int], seen: [bool], resolved: [bool]) -> (
+  [int],
+  [bool],
+) {
+  res = loop {
+    initial i = 1;
+    initial .out = [get_int(learnt, 0, 0)];
+    initial .res_v = resolved;
+    while i < learnt.len;
+    l = max(0, get_int(learnt, i, 0));
+    if lit_is_redundant(st, seen, l) {
+      res_v' = set_bool(res_v, lit_var(l), true);
+    } else {
+      out' = out.push(l);
+    };
+    i' = i + 1;
+  };
+  (res.out, res.res_v)
+}
+
+/// Computes the Literal Block Distance (distinct decision levels) of `learnt`.
+local compute_lbd(st: CdclState, learnt: [int]) -> int[1..] {
+  max_lvl = cdcl_decision_level(st) + 1;
+  count = loop {
+    initial i = 0;
+    initial .marks = fill_bools(max_lvl, false);
+    initial .acc = 0;
+    while i < learnt.len;
+    v = lit_var(max(0, get_int(learnt, i, 0)));
+    lvl = get_int(st.level, v, 0);
+    if lvl >= 0 && lvl < marks.len && !get_bool(marks, lvl, false) {
+      marks' = set_bool(marks, lvl, true);
+      acc' = acc + 1;
+    };
+    i' = i + 1;
+  }.acc;
+  max(1, count)
+}
+
+/// Moves the literal with highest decision level in `learnt[1..]` to index `1` for watch attachment.
+local place_second_watch_lit(st: CdclState, learnt: [int]) -> ([int], int[0..]) {
+  if learnt.len <= 1 { (learnt, 0) } else {
+    best = loop {
+      initial i = 1;
+      initial .best_i = 1;
+      initial .best_lvl = get_int(st.level, lit_var(max(0, get_int(learnt, 1, 0))), 0);
+      while i < learnt.len;
+      lvl = get_int(st.level, lit_var(max(0, get_int(learnt, i, 0))), 0);
+      if lvl > best_lvl {
+        best_lvl' = lvl;
+        best_i' = i;
+      };
+      i' = i + 1;
+    };
+    l1 = get_int(learnt, 1, 0);
+    lb = get_int(learnt, best.best_i, 0);
+    swapped = if best.best_i == 1 { learnt } else { set_int(set_int(learnt, 1, lb), best.best_i, l1) };
+    (swapped, max(0, best.best_lvl))
+  }
+}
+
+/// Builds ascending-trail LRAT RUP hints covering all level-0 units + resolved vars + `conflict_cid`.
+local build_lrat_hints(st: CdclState, resolved: [bool], conflict_cid: int) -> [int] {
+  base_hints = loop {
+    initial ti = 0;
+    initial .hs: [int] = [];
+    while ti < st.trail.len;
+    tv = lit_var(max(0, get_int(st.trail, ti, 0)));
+    tlvl = get_int(st.level, tv, 0);
+    if tlvl == 0 || get_bool(resolved, tv, false) {
+      rcid = get_int(st.reason, tv, NONE_IDX);
+      if rcid != NONE_IDX {
+        hs' = hs.push(get_int(st.arena.lrat_ids, rcid, 0));
+      };
+    };
+    ti' = ti + 1;
+  }.hs;
+  base_hints.push(get_int(st.arena.lrat_ids, conflict_cid, 0))
+}
+
+/// Scans literals of clause `cid` during 1-UIP resolution, bumping VSIDS and updating `seen`/`learnt`.
+local scan_conflict_clause(
+  s: CdclState,
+  cid: int,
+  start_j: int,
+  cur_lvl: int,
+  seen: [bool],
+  learnt: [int],
+  path_c: int,
+) -> ([bool], [int], int, VsidsHeap) {
+  off = get_int(s.arena.offsets, cid, 0);
+  clen = get_int(s.arena.lens, cid, 0);
+  res = loop {
+    initial j = start_j;
+    initial .sn = seen;
+    initial .lr = learnt;
+    initial .pc = path_c;
+    initial .hp = s.heap;
+    while j < clen;
+    lit = max(0, get_int(s.arena.lits, off + j, 0));
+    v = lit_var(lit);
+    if !get_bool(sn, v, false) {
+      vlvl = get_int(s.level, v, 0);
+      if vlvl > 0 {
+        sn' = set_bool(sn, v, true);
+        hp' = heap_bump_var(hp, v);
+        if vlvl >= cur_lvl {
+          pc' = pc + 1;
+        } else {
+          lr' = lr.push(lit);
+        };
+      };
+    };
+    j' = j + 1;
+  };
+  (res.sn, res.lr, res.pc, res.hp)
+}
+
+/// Finds the highest trail index `<= start_ti` whose variable is marked in `seen`.
+local find_seen_on_trail(trail: [int], seen: [bool], start_ti: int) -> int = loop {
+  initial .ti = start_ti;
+  while ti >= 0;
+  tl = max(0, get_int(trail, ti, 0));
+  if get_bool(seen, lit_var(tl), false) {
+    break;
+  };
+  ti' = ti - 1;
+}.ti;
+
+/// Performs 1-UIP conflict analysis on `conflict_cid` at decision level `> 0`.
+analyze_conflict(st: CdclState, conflict_cid: int, do_minimize: bool) -> ConflictAnalysis {
+  cur_lvl = cdcl_decision_level(st);
+  step = loop {
+    initial cid = conflict_cid;
+    initial skip_first = false;
+    initial trail_idx = st.trail.len - 1;
+    initial .s = st;
+    initial .seen = fill_bools(st.num_vars, false);
+    initial .resolved = fill_bools(st.num_vars, false);
+    initial .learnt: [int] = [0];
+    initial .path_c = 0;
+    initial .uip_lit = 0;
+    while cid != NONE_IDX;
+    start_j = if skip_first then 1 else 0;
+    (sn1, lr1, pc1, hp1) = scan_conflict_clause(s, cid, start_j, cur_lvl, seen, learnt, path_c);
+    pivot_idx = find_seen_on_trail(s.trail, sn1, trail_idx);
+    pivot_lit = max(0, get_int(s.trail, max(0, pivot_idx), 0));
+    pivot_var = lit_var(pivot_lit);
+    next_pc = pc1 - 1;
+    s' = s with { heap = hp1 };
+    seen' = set_bool(sn1, pivot_var, false);
+    learnt' = lr1;
+    path_c' = next_pc;
+    if next_pc <= 0 {
+      uip_lit' = lit_not(pivot_lit);
+      cid' = NONE_IDX;
+    } else {
+      resolved' = set_bool(resolved, pivot_var, true);
+      cid' = get_int(s.reason, pivot_var, NONE_IDX);
+      skip_first' = true;
+      trail_idx' = pivot_idx - 1;
+    };
+  };
+  learnt0 = set_int(step.learnt, 0, step.uip_lit);
+  (learnt_min, res_final) = if do_minimize {
+    minimize_learnt_clause(step.s, learnt0, step.seen, step.resolved)
+  } else { (learnt0, step.resolved) };
+  (learnt_ord, bt_level) = place_second_watch_lit(step.s, learnt_min);
+  lbd_val = compute_lbd(step.s, learnt_ord);
+  hints = build_lrat_hints(step.s, res_final, conflict_cid);
+  ConflictAnalysis(
+    state: step.s with { heap = heap_decay(step.s.heap) },
+    learnt: learnt_ord,
+    bt_level:,
+    lbd: lbd_val,
+    hints:,
+  )
+}
+
+/// Builds the LRAT RUP hints for a level-0 conflict clause (deriving the empty clause `[]`).
+build_empty_clause_hints(st: CdclState, conflict_cid: int) -> [int] {
+  base = loop {
+    initial ti = 0;
+    initial .hs: [int] = [];
+    while ti < st.trail.len;
+    tv = lit_var(max(0, get_int(st.trail, ti, 0)));
+    rcid = get_int(st.reason, tv, NONE_IDX);
+    if rcid != NONE_IDX {
+      hs' = hs.push(get_int(st.arena.lrat_ids, rcid, 0));
+    };
+    ti' = ti + 1;
+  }.hs;
+  base.push(get_int(st.arena.lrat_ids, conflict_cid, 0))
+}
+
+/// Non-chronologically backjumps `st` to decision level `target_level`, restoring vars to `VsidsHeap`.
+backjump_to(st: CdclState, target_level: int[0..]) -> CdclState {
+  if target_level >= st.trail_lim.len { st } else {
+    cut = max(0, get_int(st.trail_lim, target_level, 0));
+    unwound = loop {
+      initial ti = st.trail.len - 1;
+      initial .assigns = st.assigns;
+      initial .reason = st.reason;
+      initial .heap = st.heap;
+      while ti >= cut;
+      v = lit_var(max(0, get_int(st.trail, ti, 0)));
+      assigns' = set_int(assigns, v, ASSIGN_CODE[#unassigned]);
+      reason' = set_int(reason, v, NONE_IDX);
+      heap' = heap_insert(heap, v);
+      ti' = ti - 1;
+    };
+    trail2 = st.trail.slice(0, cut);
+    lim2 = st.trail_lim.slice(0, target_level);
+    st with {
+      assigns = unwound.assigns,
+      reason = unwound.reason,
+      heap = unwound.heap,
+      trail = trail2,
+      trail_lim = lim2,
+      qhead = cut,
+    }
+  }
+}
+
+/// Checks whether unit/short clause `sub_lits` subsumes active clause `cid` in `st.arena`.
+clause_subsumes(st: CdclState, sub_lits: [int], cid: int) -> bool {
+  off = get_int(st.arena.offsets, cid, 0);
+  clen = get_int(st.arena.lens, cid, 0);
+  if sub_lits.len == 0 || sub_lits.len > clen { false } else {
+    loop {
+      initial i = 0;
+      initial .all_in = true;
+      while i < sub_lits.len && all_in;
+      sl = get_int(sub_lits, i, -1);
+      present = loop {
+        initial j = 0;
+        initial .found = false;
+        while j < clen && !found;
+        if get_int(st.arena.lits, off + j, -2) == sl {
+          found' = true;
+        };
+        j' = j + 1;
+      }.found;
+      if !present {
+        all_in' = false;
+      };
+      i' = i + 1;
+    }.all_in
+  }
+}
+
+/// Reduces inactive high-LBD learned clauses (never deleting locked reason clauses or glue clauses) and
+/// records corresponding LRAT `#del` steps when `emit_lrat` is enabled.
+reduce_learnt_db(st: CdclState, emit_lrat: bool) -> CdclState {
+  n_clauses = st.arena.offsets.len;
+  locked = loop {
+    initial ti = 0;
+    initial .lk = fill_bools(n_clauses, false);
+    while ti < st.trail.len;
+    tv = lit_var(max(0, get_int(st.trail, ti, 0)));
+    rcid = get_int(st.reason, tv, NONE_IDX);
+    if rcid >= 0 && rcid < n_clauses {
+      lk' = set_bool(lk, rcid, true);
+    };
+    ti' = ti + 1;
+  }.lk;
+  swept = loop {
+    initial cid = 0;
+    initial .act = st.arena.active;
+    initial .steps = st.lrat_steps;
+    while cid < n_clauses;
+    is_l = get_bool(st.arena.is_learned, cid, false);
+    is_a = get_bool(act, cid, false);
+    lbd_v = get_int(st.arena.lbd, cid, GLUE_LBD_LIMIT);
+    if is_l && is_a && lbd_v > GLUE_LBD_LIMIT && !get_bool(locked, cid, false) {
+      act' = set_bool(act, cid, false);
+      if emit_lrat {
+        lid = get_int(st.arena.lrat_ids, cid, 0);
+        steps' = steps.push(LratStep(kind: #del, clause_id: lid, lits: [], hints: []));
+      };
+    };
+    cid' = cid + 1;
+  };
+  st with {
+    arena = st.arena with { active = swept.act },
+    lrat_steps = swept.steps,
+    reduce_limit = st.reduce_limit + st.reduce_limit,
+  }
+}

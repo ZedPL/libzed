@@ -1,0 +1,292 @@
+// Core types, literal encoding, flat arenas, and Perceus `RC=1` helpers for the pure-Zed CDCL SAT solver
+// (`libzed::smt::cdcl::types`, `PortCaps = []`).
+//
+// Uses flat `[int]` arenas for clauses, intrusive 2-watched literal lists, trail/level/reason tables, VSIDS
+// binary max-heap, and LRAT proof logs so all hot-loop updates stay uniquely owned (`RC=1`).
+
+import src.core.ds.{fill_bools, fill_ints};
+
+// --- Named Domain Constants (Zero Bare Magic Numbers) ---
+
+/// Assignment arena state codes (`#unassigned = 0`, `#valTrue = 1`, `#valFalse = 2`).
+ASSIGN_CODE = { #unassigned -> 0, #valTrue -> 1, #valFalse -> 2 };
+
+/// Sentinel index indicating no reason clause, no watch-list successor, or absent heap position.
+NONE_IDX = -1;
+
+/// Initial VSIDS integer bump increment (fixed-point scaled for deterministic cross-tier parity).
+VSIDS_INIT_BUMP = 1024;
+
+/// VSIDS rescale threshold preventing 64-bit overflow while keeping exact relative ordering.
+VSIDS_RESCALE_LIMIT = 1073741824;
+
+/// Bit-shift divisor applied during VSIDS activity rescaling (`>> 14`).
+VSIDS_RESCALE_SHIFT = 14;
+
+/// Default Luby restart base conflict unit.
+DEFAULT_LUBY_UNIT = 32;
+
+/// Default deterministic step budget (`@fuel` equivalent) for SAT solving.
+DEFAULT_SAT_FUEL = 200000;
+
+/// Maximum learned-clause database multiplier before triggering LBD-based clause reduction.
+LEARNED_REDUCE_BASE = 256;
+
+/// LBD threshold at or below which learned clauses are treated as glue clauses and retained.
+GLUE_LBD_LIMIT = 2;
+
+// --- Literal Encoding (`lit = 2 * var + sign`, `sign in {0, 1}`) ---
+
+/// Encodes a positive literal for 0-based variable `var_id`.
+lit_pos(var_id: int[0..]) -> int[0..] = var_id * 2;
+
+/// Encodes a negative literal for 0-based variable `var_id`.
+lit_neg(var_id: int[0..]) -> int[0..] = var_id * 2 + 1;
+
+/// Extracts the 0-based variable index from encoded literal `lit`.
+lit_var(lit: int[0..]) -> int[0..] = shr(lit, 1);
+
+/// Returns `true` when encoded literal `lit` is negated.
+lit_is_neg(lit: int[0..]) -> bool = bitAnd(lit, 1) == 1;
+
+/// Returns the logical negation of encoded literal `lit` (`lit ^ 1`).
+lit_not(lit: int[0..]) -> int[0..] = max(0, bitXor(lit, 1));
+
+/// Converts a 1-based signed DIMACS literal (`+k` or `-k`, `k >= 1`) into a 0-based encoded literal.
+lit_from_dimacs(d: int) -> int | #invalidLit = if d > 0 { lit_pos(d - 1) } else if d < 0 {
+  lit_neg(max(0, -d - 1))
+} else { #invalidLit };
+
+/// Converts an encoded literal back into a 1-based signed DIMACS integer.
+lit_to_dimacs(lit: int[0..]) -> int {
+  v = lit_var(lit) + 1;
+  if lit_is_neg(lit) then -v else v
+}
+
+// --- Perceus `RC=1` Flat Array Setters ---
+
+/// Sets `xs[idx] = val` in-place when `0 <= idx < xs.len` (keeping `RC=1` via `-> []` error arm).
+set_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Sets `xs[idx] = val` in-place when `0 <= idx < xs.len` (keeping `RC=1` via `-> []` error arm).
+set_bool(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Reads `xs[idx]`, returning `fallback` when out of bounds.
+get_int(xs: [int], idx: int, fallback: int) -> int = if idx >= 0 && idx < xs.len {
+  xs[idx] else #outOfBounds -> fallback
+} else { fallback };
+
+/// Reads `xs[idx]`, returning `fallback` when out of bounds.
+get_bool(xs: [bool], idx: int, fallback: bool) -> bool = if idx >= 0 && idx < xs.len {
+  xs[idx] else #outOfBounds -> fallback
+} else { fallback };
+
+// --- Assignment Evaluation Helpers ---
+
+/// Evaluates literal `lit` under the flat `assigns` array (`#valTrue`, `#valFalse`, or `#unassigned`).
+lit_eval(assigns: [int], lit: int[0..]) -> #valTrue | #valFalse | #unassigned {
+  v = get_int(assigns, lit_var(lit), ASSIGN_CODE[#unassigned]);
+  if v == ASSIGN_CODE[#unassigned] { #unassigned } else if lit_is_neg(lit) {
+    if v == ASSIGN_CODE[#valTrue] then #valFalse else #valTrue
+  } else { if v == ASSIGN_CODE[#valTrue] then #valTrue else #valFalse }
+}
+
+/// Returns the assignment code (`#valTrue` or `#valFalse`) that makes `lit` evaluate to true.
+lit_true_assign(lit: int[0..]) -> int = if lit_is_neg(lit) { ASSIGN_CODE[#valFalse] } else {
+  ASSIGN_CODE[#valTrue]
+};
+
+// --- Flat Clause Arena, Watch Lists, VSIDS Heap, LRAT Proof, and Solver Config ---
+
+/// Flat contiguous clause arena storing all original and learned clauses in packed `[int]` arrays.
+struct ClauseArena {
+  local _tag: #clauseArena = #clauseArena,
+  lits: [int],
+  offsets: [int],
+  lens: [int],
+  lrat_ids: [int],
+  lbd: [int],
+  is_learned: [bool],
+  active: [bool],
+}
+
+/// Intrusive flat-arena 2-watched literal lists (`watch_head[lit]` -> linked list of watch nodes).
+struct WatchArena {
+  local _tag: #watchArena = #watchArena,
+  heads: [int],
+  clauses: [int],
+  blockers: [int],
+  nexts: [int],
+}
+
+/// Binary max-heap for deterministic integer-scaled VSIDS variable ordering.
+struct VsidsHeap { local _tag: #vsidsHeap = #vsidsHeap, heap: [int], pos: [int], activity: [int], bump: int }
+
+/// Single step in an LRAT UNSAT proof certificate (`#add` with RUP hints or `#del`).
+struct LratStep {
+  local _tag: #lratStep = #lratStep,
+  kind: #add | #del,
+  clause_id: int,
+  lits: [int],
+  hints: [int],
+}
+
+/// Self-contained LRAT UNSAT proof certificate referencing original clause IDs and derivation steps.
+struct LratProof {
+  local _tag: #lratProof = #lratProof,
+  orig_clauses: [[int]],
+  orig_ids: [int],
+  steps: [LratStep],
+}
+
+/// Verification outcome returned by the independent `O(|C|)` LRAT proof checker.
+type LratVerdict = #valid
+  | #missingEmptyClause
+  | #invalidStep(step_idx: int)
+  | #unknownClauseId(clause_id: int);
+
+/// Pluggable SAT solver kernel selector allowing external SAT/MILP backends to swap cleanly.
+type SatBackend = #pureZedCdcl | #externalKernel(tag: int);
+
+/// Deterministic configuration for the CDCL SAT solver (zero wall-clock nondeterminism).
+struct SatConfig {
+  local _tag: #satConfig = #satConfig,
+  fuel: int[1..],
+  luby_unit: int[1..],
+  emit_lrat: bool,
+  minimize: bool,
+  subsumption: bool,
+  backend: SatBackend,
+}
+
+/// Default deterministic configuration for the pure-Zed CDCL SAT solver.
+sat_config_default() -> SatConfig = SatConfig(
+  fuel: DEFAULT_SAT_FUEL,
+  luby_unit: DEFAULT_LUBY_UNIT,
+  emit_lrat: true,
+  minimize: true,
+  subsumption: true,
+  backend: #pureZedCdcl,
+);
+
+/// Outcome of a SAT solve call under a deterministic step budget.
+type SatResult = #sat(model: [bool]) | #unsat(cert: LratProof) | #budgetExhausted;
+
+/// Complete mutable-by-value state of the iterative CDCL SAT solver.
+struct CdclState {
+  local _tag: #cdclState = #cdclState,
+  num_vars: int[0..],
+  arena: ClauseArena,
+  watches: WatchArena,
+  heap: VsidsHeap,
+  assigns: [int],
+  phase: [bool],
+  level: [int],
+  reason: [int],
+  trail: [int],
+  trail_lim: [int],
+  qhead: int[0..],
+  next_lrat_id: int[1..],
+  lrat_steps: [LratStep],
+  orig_clauses: [[int]],
+  orig_ids: [int],
+  conflicts: int[0..],
+  luby_idx: int[1..],
+  restart_limit: int[1..],
+  reduce_limit: int[1..],
+  fuel_left: int[0..],
+}
+
+/// Constructs an empty `ClauseArena`.
+clause_arena_empty() -> ClauseArena = ClauseArena(
+  lits: [],
+  offsets: [],
+  lens: [],
+  lrat_ids: [],
+  lbd: [],
+  is_learned: [],
+  active: [],
+);
+
+/// Constructs an empty `WatchArena` sized for `2 * num_vars` literals.
+watch_arena_new(num_vars: int[0..]) -> WatchArena = WatchArena(
+  heads: fill_ints(shl(num_vars, 1), NONE_IDX),
+  clauses: [],
+  blockers: [],
+  nexts: [],
+);
+
+/// Appends a clause to `arena` and returns `(updated_arena, clause_idx)`.
+clause_arena_add(arena: ClauseArena, lits: [int], lrat_id: int[1..], lbd_val: int[1..], learned: bool) -> (
+  ClauseArena,
+  int[0..],
+) {
+  cid = arena.offsets.len;
+  off = arena.lits.len;
+  l0 = arena.lits;
+  o0 = arena.offsets;
+  ln0 = arena.lens;
+  id0 = arena.lrat_ids;
+  lb0 = arena.lbd;
+  lr0 = arena.is_learned;
+  ac0 = arena.active;
+  next_lits = loop {
+    initial i = 0;
+    initial .out = l0;
+    while i < lits.len;
+    out' = out.push(get_int(lits, i, 0));
+    i' = i + 1;
+  }.out;
+  next_arena = ClauseArena(
+    lits: next_lits,
+    offsets: o0.push(off),
+    lens: ln0.push(lits.len),
+    lrat_ids: id0.push(lrat_id),
+    lbd: lb0.push(lbd_val),
+    is_learned: lr0.push(learned),
+    active: ac0.push(true),
+  );
+  (next_arena, cid)
+}
+
+/// Returns the current decision level of `st`.
+cdcl_decision_level(st: CdclState) -> int[0..] = st.trail_lim.len;
+
+/// Builds a fresh initial `CdclState` for `num_vars` variables and `cfg`.
+cdcl_state_new(num_vars: int[0..], cfg: SatConfig) -> CdclState {
+  h_heap = loop {
+    initial i = 0;
+    initial .out: [int] = [];
+    while i < num_vars;
+    out' = out.push(i);
+    i' = i + 1;
+  }.out;
+  h_pos = h_heap;
+  vsids = VsidsHeap(heap: h_heap, pos: h_pos, activity: fill_ints(num_vars, 0), bump: VSIDS_INIT_BUMP);
+  CdclState(
+    num_vars:,
+    arena: clause_arena_empty(),
+    watches: watch_arena_new(num_vars),
+    heap: vsids,
+    assigns: fill_ints(num_vars, ASSIGN_CODE[#unassigned]),
+    phase: fill_bools(num_vars, false),
+    level: fill_ints(num_vars, 0),
+    reason: fill_ints(num_vars, NONE_IDX),
+    trail: [],
+    trail_lim: [],
+    qhead: 0,
+    next_lrat_id: 1,
+    lrat_steps: [],
+    orig_clauses: [],
+    orig_ids: [],
+    conflicts: 0,
+    luby_idx: 1,
+    restart_limit: cfg.luby_unit,
+    reduce_limit: LEARNED_REDUCE_BASE,
+    fuel_left: cfg.fuel,
+  )
+}

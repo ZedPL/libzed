@@ -1,0 +1,221 @@
+// 2-watched literal propagation (BCP) over flat intrusive `[int]` arenas with Perceus `RC=1` mutation
+// (`libzed::smt::cdcl::propagate`, `PortCaps = []`).
+//
+// Every watch node stores `(clause_idx, blocker_lit, next_watch)` in parallel flat `[int]` arrays so unit
+// propagation scans each falsified literal's watch list in-place without nested vector reallocations.
+
+import src.smt.cdcl.types.{
+  ASSIGN_CODE,
+  CdclState,
+  NONE_IDX,
+  WatchArena,
+  cdcl_decision_level,
+  clause_arena_empty,
+  get_bool,
+  get_int,
+  lit_eval,
+  lit_not,
+  lit_true_assign,
+  lit_var,
+  set_bool,
+  set_int,
+};
+
+/// Result of running unit propagation (`bcp_propagate`) under the deterministic step budget.
+type PropResult = #ok(state: CdclState) | #conflict(state: CdclState, clause_idx: int) | #budgetExhausted;
+
+/// Appends a single watch entry for `watched_lit` observing `clause_idx` with `blocker_lit`.
+watch_add(w: WatchArena, watched_lit: int[0..], clause_idx: int, blocker_lit: int) -> WatchArena {
+  if watched_lit >= w.heads.len { w } else {
+    node_id = w.clauses.len;
+    prev_head = get_int(w.heads, watched_lit, NONE_IDX);
+    h0 = w.heads;
+    c0 = w.clauses;
+    b0 = w.blockers;
+    n0 = w.nexts;
+    WatchArena(
+      heads: set_int(h0, watched_lit, node_id),
+      clauses: c0.push(clause_idx),
+      blockers: b0.push(blocker_lit),
+      nexts: n0.push(prev_head),
+    )
+  }
+}
+
+/// Attaches two watches (`lits[0]` and `lits[1]`) for clause `clause_idx` of length `>= 2`.
+watch_attach_clause(st: CdclState, clause_idx: int) -> CdclState {
+  off = get_int(st.arena.offsets, clause_idx, 0);
+  clen = get_int(st.arena.lens, clause_idx, 0);
+  if clen < 2 { st } else {
+    l0 = max(0, get_int(st.arena.lits, off, 0));
+    l1 = max(0, get_int(st.arena.lits, off + 1, 0));
+    w0 = st.watches;
+    empty_w = WatchArena(heads: [], clauses: [], blockers: [], nexts: []);
+    st_tmp = st with { watches = empty_w };
+    w1 = watch_add(w0, lit_not(l0), clause_idx, l1);
+    w2 = watch_add(w1, lit_not(l1), clause_idx, l0);
+    st_tmp with { watches = w2 }
+  }
+}
+
+/// Enqueues `lit` onto the assignment trail with `reason_cid` (`NONE_IDX` for decisions).
+///
+/// Updates `assigns`, `phase` (phase saving), `level`, `reason`, and `trail` in-place (`RC=1`).
+enqueue_lit(st: CdclState, lit: int[0..], reason_cid: int) -> CdclState {
+  v = lit_var(lit);
+  val = lit_true_assign(lit);
+  lvl = cdcl_decision_level(st);
+  s1 = st with { assigns = set_int(st.assigns, v, val) };
+  s2 = s1 with { phase = set_bool(s1.phase, v, val == ASSIGN_CODE[#valTrue]) };
+  s3 = s2 with { level = set_int(s2.level, v, lvl) };
+  s4 = s3 with { reason = set_int(s3.reason, v, reason_cid) };
+  s4 with { trail = s4.trail.push(lit) }
+}
+
+/// Links existing watch node `node` onto `w.heads[watch_lit]` with updated `blocker`.
+local link_watch_node(w: WatchArena, watch_lit: int[0..], node: int, blocker: int) -> WatchArena {
+  h_cur = get_int(w.heads, watch_lit, NONE_IDX);
+  h0 = w.heads;
+  c0 = w.clauses;
+  b0 = w.blockers;
+  n0 = w.nexts;
+  WatchArena(
+    heads: set_int(h0, watch_lit, node),
+    clauses: c0,
+    blockers: set_int(b0, node, blocker),
+    nexts: set_int(n0, node, h_cur),
+  )
+}
+
+/// Searches clause `cid` from position `2..<clen` for a non-falsified replacement literal.
+local find_replacement_lit(lits: [int], assigns: [int], off: int, clen: int) -> int = loop {
+  initial k = 2;
+  initial .found = NONE_IDX;
+  while k < clen && found == NONE_IDX;
+  cand = max(0, get_int(lits, off + k, 0));
+  if lit_eval(assigns, cand) != #valFalse {
+    found' = k;
+  };
+  k' = k + 1;
+}.found;
+
+/// Re-attaches an unprocessed chain starting at `node` onto `w.heads[watch_lit]`.
+local relink_watch_tail(w: WatchArena, watch_lit: int[0..], node: int) -> WatchArena = loop {
+  initial cur = node;
+  initial .wa = w;
+  while cur != NONE_IDX;
+  nxt = get_int(wa.nexts, cur, NONE_IDX);
+  h = get_int(wa.heads, watch_lit, NONE_IDX);
+  wa' = wa with { nexts = set_int(wa.nexts, cur, h), heads = set_int(wa.heads, watch_lit, cur) };
+  cur' = nxt;
+}.wa;
+
+/// Processes a single active watch node whose blocker was not satisfied; returns `(state, conflict)`.
+local step_watch_clause(s_fuel: CdclState, prop_lit: int[0..], false_lit: int[0..], cur: int, cid: int) -> (
+  CdclState,
+  bool,
+) {
+  off = get_int(s_fuel.arena.offsets, cid, 0);
+  clen = get_int(s_fuel.arena.lens, cid, 0);
+  l0 = max(0, get_int(s_fuel.arena.lits, off, 0));
+  l1 = max(0, get_int(s_fuel.arena.lits, off + 1, 0));
+  ev_first = lit_eval(s_fuel.assigns, if l0 == false_lit then l1 else l0);
+  ar0 = s_fuel.arena;
+  w0 = s_fuel.watches;
+  empty_w = WatchArena(heads: [], clauses: [], blockers: [], nexts: []);
+  s_clr = s_fuel with { arena = clause_arena_empty(), watches = empty_w };
+  (ar1, first, second) = if l0 == false_lit {
+    ls1 = set_int(set_int(ar0.lits, off, l1), off + 1, l0);
+    (ar0 with { lits = ls1 }, l1, l0)
+  } else { (ar0, l0, l1) };
+  if ev_first == #valTrue {
+    (s_clr with { arena = ar1, watches = link_watch_node(w0, prop_lit, cur, first) }, false)
+  } else {
+    rep_k = find_replacement_lit(ar1.lits, s_clr.assigns, off, clen);
+    if rep_k != NONE_IDX {
+      rep_lit = max(0, get_int(ar1.lits, off + rep_k, 0));
+      ls2 = set_int(set_int(ar1.lits, off + 1, rep_lit), off + rep_k, second);
+      w_moved = link_watch_node(w0, lit_not(rep_lit), cur, first);
+      (s_clr with { arena = ar1 with { lits = ls2 }, watches = w_moved }, false)
+    } else {
+      s_kept = s_clr with { arena = ar1, watches = link_watch_node(w0, prop_lit, cur, first) };
+      if ev_first == #valFalse { (s_kept, true) } else { (enqueue_lit(s_kept, first, cid), false) }
+    }
+  }
+}
+
+/// Processes all watch nodes on the watch list of falsified literal `prop_lit`.
+local propagate_lit_watches(st: CdclState, prop_lit: int[0..]) -> PropResult {
+  head_node = get_int(st.watches.heads, prop_lit, NONE_IDX);
+  false_lit = lit_not(prop_lit);
+  w0 = st.watches;
+  empty_w = WatchArena(heads: [], clauses: [], blockers: [], nexts: []);
+  st_clr = st with { watches = empty_w };
+  w1 = w0 with { heads = set_int(w0.heads, prop_lit, NONE_IDX) };
+  st0 = st_clr with { watches = w1 };
+  scan = loop {
+    initial cur: int = head_node;
+    initial .s: CdclState = st0;
+    initial .conflict_cid: int = NONE_IDX;
+    initial .exhausted: bool = false;
+    while cur != NONE_IDX && !exhausted && conflict_cid == NONE_IDX;
+    next_cur = get_int(s.watches.nexts, cur, NONE_IDX);
+    if s.fuel_left == 0 {
+      s' = s with { watches = relink_watch_tail(s.watches, prop_lit, cur) };
+      exhausted' = true;
+    } else {
+      cid = get_int(s.watches.clauses, cur, NONE_IDX);
+      blk = max(0, get_int(s.watches.blockers, cur, 0));
+      s_fuel = s with { fuel_left = max(0, s.fuel_left - 1) };
+      if cid < 0 || !get_bool(s_fuel.arena.active, cid, false) {
+        s' = s_fuel;
+        cur' = next_cur;
+      } else if lit_eval(s_fuel.assigns, blk) == #valTrue {
+        s' = s_fuel with { watches = link_watch_node(s_fuel.watches, prop_lit, cur, blk) };
+        cur' = next_cur;
+      } else {
+        (s_next, is_conf) = step_watch_clause(s_fuel, prop_lit, false_lit, cur, cid);
+        if is_conf {
+          w_rem = if next_cur == NONE_IDX { s_next.watches } else {
+            relink_watch_tail(s_next.watches, prop_lit, next_cur)
+          };
+          s' = s_next with { watches = w_rem };
+          conflict_cid' = cid;
+        } else {
+          s' = s_next;
+          cur' = next_cur;
+        };
+      };
+    };
+  };
+  if scan.exhausted { #budgetExhausted } else if scan.conflict_cid != NONE_IDX {
+    #conflict(state: scan.s, clause_idx: scan.conflict_cid)
+  } else { #ok(state: scan.s) }
+}
+
+/// Runs iterative 2-watched-literal Boolean Constraint Propagation until fixpoint or conflict.
+bcp_propagate(st: CdclState) -> PropResult {
+  res = loop {
+    initial .s = st;
+    initial .conflict_cid = NONE_IDX;
+    initial .exhausted = false;
+    while s.qhead < s.trail.len && conflict_cid == NONE_IDX && !exhausted;
+    prop_lit = max(0, get_int(s.trail, s.qhead, 0));
+    s_adv = s with { qhead = s.qhead + 1 };
+    match propagate_lit_watches(s_adv, prop_lit) {
+      #ok(state:) -> {
+        s' = state;
+      },
+      #conflict(state:, clause_idx:) -> {
+        s' = state;
+        conflict_cid' = clause_idx;
+      },
+      #budgetExhausted -> {
+        exhausted' = true;
+      },
+    };
+  };
+  if res.exhausted { #budgetExhausted } else if res.conflict_cid != NONE_IDX {
+    #conflict(state: res.s, clause_idx: res.conflict_cid)
+  } else { #ok(state: res.s) }
+}

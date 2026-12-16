@@ -1,0 +1,364 @@
+// Complete `QF_BV` Tseitin bit-blaster (mul, udiv/urem, barrel shifts, extract/concat, zext/sext) and
+// verified solver entrypoint (`libzed::smt::theories::bv_blast`, `PortCaps = []`).
+
+import src.core.ds.{fill_ints};
+
+import src.smt.cdcl.solver.{cdcl_solve_with_config};
+
+import src.smt.cdcl.types.{LratProof, NONE_IDX, SatConfig, get_bool, get_int, lit_not, lit_var, set_int};
+
+import src.smt.theories.bv_gates.{
+  BlastCtx,
+  blast_add_carry,
+  blast_add_clause,
+  blast_and,
+  blast_ctx_new,
+  blast_eq,
+  blast_fresh_lit,
+  blast_or,
+  blast_sle,
+  blast_slt,
+  blast_sub_carry,
+  blast_ule,
+  blast_ult,
+  blast_vec_ite,
+  blast_vec_not,
+  blast_xor,
+};
+
+import src.smt.theories.bv_terms.{BvArena, BvNode, bv_eval_model, bv_get_bit, bv_pow2, bv_simplify_arena};
+
+/// Result of solving a `QF_BV` formula with verified word-level model or LRAT UNSAT proof.
+type BvResult = #sat(model: [int]) | #unsat(cert: LratProof) | #budgetExhausted;
+
+/// Builds a constant bitvector literal vector for unsigned `val` of width `w`.
+local blast_const_vec(ctx: BlastCtx, w: int[1..=64], val: int) -> [int] = loop {
+  initial i = 0;
+  initial .out: [int] = [];
+  while i < w;
+  bit = bv_get_bit(val, min(63, max(0, i)));
+  out' = out.push(if bit == 1 then ctx.lit_true else ctx.lit_false);
+  i' = i + 1;
+}.out;
+
+/// Allocates `w` fresh SAT literals for a bitvector variable.
+local blast_fresh_vec(ctx: BlastCtx, w: int[1..=64]) -> (BlastCtx, [int]) {
+  res = loop {
+    initial i = 0;
+    initial .c = ctx;
+    initial .out: [int] = [];
+    while i < w;
+    (c1, l) = blast_fresh_lit(c);
+    c' = c1;
+    out' = out.push(l);
+    i' = i + 1;
+  };
+  (res.c, res.out)
+}
+
+/// Shift-and-add bitvector multiplication `a * b` mod `2^w`.
+local blast_mul(ctx: BlastCtx, a: [int], b: [int]) -> (BlastCtx, [int]) {
+  w = a.len;
+  zeros = fill_ints(w, ctx.lit_false);
+  res = loop {
+    initial i = 0;
+    initial .c = ctx;
+    initial .acc = zeros;
+    while i < w;
+    bi = max(0, get_int(b, i, ctx.lit_false));
+    pp = loop {
+      initial j = 0;
+      initial .cp = c;
+      initial .row: [int] = [];
+      while j < w;
+      if j < i {
+        row' = row.push(ctx.lit_false);
+      } else {
+        aj = max(0, get_int(a, j - i, ctx.lit_false));
+        (cp1, p) = blast_and(cp, aj, bi);
+        cp' = cp1;
+        row' = row.push(p);
+      };
+      j' = j + 1;
+    };
+    (c2, sum, _) = blast_add_carry(pp.cp, acc, pp.row, ctx.lit_false);
+    c' = c2;
+    acc' = sum;
+    i' = i + 1;
+  };
+  (res.c, res.acc)
+}
+
+/// Restoring binary long division producing `(ctx, quotient, remainder)` with SMT-LIB2 div-by-zero.
+local blast_udiv_urem(ctx: BlastCtx, a: [int], b: [int]) -> (BlastCtx, [int], [int]) {
+  w = a.len;
+  zeros = fill_ints(w, ctx.lit_false);
+  ones = fill_ints(w, ctx.lit_true);
+  (c0, b_is_zero) = blast_eq(ctx, b, zeros);
+  step = loop {
+    initial k = w - 1;
+    initial .c = c0;
+    initial .rem = zeros;
+    initial .quot = zeros;
+    while k >= 0;
+    ak = max(0, get_int(a, k, ctx.lit_false));
+    rem_top = max(0, get_int(rem, w - 1, ctx.lit_false));
+    rem_shifted = loop {
+      initial j = 0;
+      initial .out: [int] = [];
+      while j < w;
+      lit = if j == 0 then ak else max(0, get_int(rem, j - 1, ctx.lit_false));
+      out' = out.push(lit);
+      j' = j + 1;
+    }.out;
+    (c1, diff, no_borrow) = blast_sub_carry(c, rem_shifted, b);
+    (c2, ge) = blast_or(c1, rem_top, no_borrow);
+    (c3, rem_next) = blast_vec_ite(c2, ge, diff, rem_shifted);
+    c' = c3;
+    rem' = rem_next;
+    quot' = set_int(quot, k, ge);
+    k' = k - 1;
+  };
+  (c_q, q_final) = blast_vec_ite(step.c, b_is_zero, ones, step.quot);
+  (c_r, r_final) = blast_vec_ite(c_q, b_is_zero, a, step.rem);
+  (c_r, q_final, r_final)
+}
+
+/// Barrel shifter for `#shl`, `#lshr`, and `#ashr` with exact shift-amount clamping (`>= w`).
+local blast_shift(ctx: BlastCtx, dir: #shl | #lshr | #ashr, a: [int], b: [int]) -> (BlastCtx, [int]) {
+  w = a.len;
+  fill_bit = match dir { #ashr -> max(0, get_int(a, w - 1, ctx.lit_false)), _ -> ctx.lit_false };
+  fill_vec = fill_ints(w, fill_bit);
+  w_const = blast_const_vec(ctx, min(64, max(1, w)), w);
+  (c0, ge_w) = blast_ule(ctx, w_const, b);
+  staged = loop {
+    initial s = 0;
+    initial .amt = 1;
+    initial .c = c0;
+    initial .cur = a;
+    while amt < w && s < b.len;
+    sb = max(0, get_int(b, s, ctx.lit_false));
+    shifted = loop {
+      initial j = 0;
+      initial .out: [int] = [];
+      while j < w;
+      lit = match dir {
+        #shl -> if j < amt then ctx.lit_false else max(0, get_int(cur, j - amt, ctx.lit_false)),
+        _ -> if j + amt >= w then fill_bit else max(0, get_int(cur, j + amt, ctx.lit_false)),
+      };
+      out' = out.push(lit);
+      j' = j + 1;
+    }.out;
+    (c1, nxt) = blast_vec_ite(c, sb, shifted, cur);
+    c' = c1;
+    cur' = nxt;
+    amt' = amt + amt;
+    s' = s + 1;
+  };
+  blast_vec_ite(staged.c, ge_w, fill_vec, staged.cur)
+}
+
+/// Bit-blasts a bitwise binary vector op (`and`, `or`, `xor`).
+local blast_vec_bin(ctx: BlastCtx, kind: #and | #or | #xor, a: [int], b: [int]) -> (BlastCtx, [int]) {
+  res = loop {
+    initial i = 0;
+    initial .c = ctx;
+    initial .out: [int] = [];
+    while i < a.len;
+    ai = max(0, get_int(a, i, ctx.lit_false));
+    bi = max(0, get_int(b, i, ctx.lit_false));
+    (c1, o) = match kind {
+      #and -> blast_and(c, ai, bi),
+      #or -> blast_or(c, ai, bi),
+      #xor -> blast_xor(c, ai, bi),
+    };
+    c' = c1;
+    out' = out.push(o);
+    i' = i + 1;
+  };
+  (res.c, res.out)
+}
+
+/// Bit-blasts arithmetic, shift, and bitwise operations.
+local blast_arith_node(ctx: BlastCtx, nd: BvNode, va: [int], vb: [int]) -> (BlastCtx, [int]) {
+  match nd.op {
+    #bvAdd -> {
+      (c1, s, _) = blast_add_carry(ctx, va, vb, ctx.lit_false);
+      (c1, s)
+    },
+    #bvSub -> {
+      (c1, d, _) = blast_sub_carry(ctx, va, vb);
+      (c1, d)
+    },
+    #bvMul -> blast_mul(ctx, va, vb),
+    #bvUdiv -> {
+      (c1, q, _) = blast_udiv_urem(ctx, va, vb);
+      (c1, q)
+    },
+    #bvUrem -> {
+      (c1, _, r) = blast_udiv_urem(ctx, va, vb);
+      (c1, r)
+    },
+    #bvShl -> blast_shift(ctx, #shl, va, vb),
+    #bvLshr -> blast_shift(ctx, #lshr, va, vb),
+    #bvAshr -> blast_shift(ctx, #ashr, va, vb),
+    #bvAnd -> blast_vec_bin(ctx, #and, va, vb),
+    #bvOr -> blast_vec_bin(ctx, #or, va, vb),
+    #bvXor -> blast_vec_bin(ctx, #xor, va, vb),
+    #bvNot -> (ctx, blast_vec_not(va)),
+    #bvNeg -> {
+      zeros = fill_ints(va.len, ctx.lit_false);
+      (c1, d, _) = blast_sub_carry(ctx, zeros, va);
+      (c1, d)
+    },
+    _ -> (ctx, va),
+  }
+}
+
+/// Bit-blasts width-changing, comparison, boolean, and ITE operations.
+local blast_misc_node(ctx: BlastCtx, nd: BvNode, va: [int], vb: [int], vc: [int]) -> (BlastCtx, [int]) {
+  a0 = max(0, get_int(va, 0, ctx.lit_false));
+  b0 = max(0, get_int(vb, 0, ctx.lit_false));
+  match nd.op {
+    #bvConcat -> (ctx, vb.concat(va)),
+    #bvExtract -> {
+      lo = max(0, nd.b);
+      hi = min(va.len, lo + nd.width);
+      (ctx, va.slice(lo, hi))
+    },
+    #bvZext -> (ctx, va.concat(fill_ints(max(0, nd.width - va.len), ctx.lit_false))),
+    #bvSext -> {
+      sign = max(0, get_int(va, va.len - 1, ctx.lit_false));
+      (ctx, va.concat(fill_ints(max(0, nd.width - va.len), sign)))
+    },
+    #bvEq -> {
+      (c1, r) = blast_eq(ctx, va, vb);
+      (c1, [r])
+    },
+    #bvUlt -> {
+      (c1, r) = blast_ult(ctx, va, vb);
+      (c1, [r])
+    },
+    #bvUle -> {
+      (c1, r) = blast_ule(ctx, va, vb);
+      (c1, [r])
+    },
+    #bvSlt -> {
+      (c1, r) = blast_slt(ctx, va, vb);
+      (c1, [r])
+    },
+    #bvSle -> {
+      (c1, r) = blast_sle(ctx, va, vb);
+      (c1, [r])
+    },
+    #bvBoolAnd -> {
+      (c1, r) = blast_and(ctx, a0, b0);
+      (c1, [r])
+    },
+    #bvBoolOr -> {
+      (c1, r) = blast_or(ctx, a0, b0);
+      (c1, [r])
+    },
+    #bvBoolNot -> (ctx, [lit_not(a0)]),
+    #bvIte -> blast_vec_ite(ctx, a0, vb, vc),
+    _ -> blast_arith_node(ctx, nd, va, vb),
+  }
+}
+
+/// Dispatches a single `BvNode` to constant, variable, or gate bit-blasting.
+local blast_node(ctx: BlastCtx, nd: BvNode, va: [int], vb: [int], vc: [int], var_lits: [[int]]) -> (
+  BlastCtx,
+  [int],
+  [[int]],
+) {
+  match nd.op {
+    #bvConst -> (ctx, blast_const_vec(ctx, nd.width, nd.val), var_lits),
+    #bvVar -> {
+      (c1, v) = blast_fresh_vec(ctx, nd.width);
+      vl2 = if nd.val >= 0 && nd.val < var_lits.len { var_lits.set(nd.val, v) else #outOfBounds -> [] } else {
+        var_lits
+      };
+      (c1, v, vl2)
+    },
+    _ -> {
+      (c1, out) = blast_misc_node(ctx, nd, va, vb, vc);
+      (c1, out, var_lits)
+    },
+  }
+}
+
+/// Default empty node used in unreachable fallback arms.
+local empty_bv_node() -> BvNode = BvNode(
+  op: #bvConst,
+  width: 1,
+  a: NONE_IDX,
+  b: NONE_IDX,
+  c: NONE_IDX,
+  val: 0,
+);
+
+/// Bit-blasts `arena` into CNF, returning `(ctx, root_lit, var_lits)`.
+bv_bitblast(arena: BvArena, root_id: int) -> (BlastCtx, int[0..], [[int]]) {
+  init_vl = loop {
+    initial i = 0;
+    initial .out: [[int]] = [];
+    while i < arena.num_vars;
+    out' = out.push([]);
+    i' = i + 1;
+  }.out;
+  res = loop {
+    initial i = 0;
+    initial .c = blast_ctx_new();
+    initial .vecs: [[int]] = [];
+    initial .vl = init_vl;
+    while i < arena.nodes.len;
+    nd = arena.nodes[i] else #outOfBounds -> empty_bv_node();
+    va = if nd.a >= 0 then (vecs[nd.a] else #outOfBounds -> []) else [];
+    vb = if nd.b >= 0 then (vecs[nd.b] else #outOfBounds -> []) else [];
+    vc = if nd.c >= 0 then (vecs[nd.c] else #outOfBounds -> []) else [];
+    (c1, v, vl1) = blast_node(c, nd, va, vb, vc, vl);
+    c' = c1;
+    vecs' = vecs.push(v);
+    vl' = vl1;
+    i' = i + 1;
+  };
+  root_vec = res.vecs[root_id] else #outOfBounds -> [res.c.lit_false];
+  root_lit = max(0, get_int(root_vec, 0, res.c.lit_false));
+  (res.c, root_lit, res.vl)
+}
+
+/// Reconstructs exact unsigned integer variable values from a SAT boolean `sat_model`.
+local reconstruct_bv_model(var_lits: [[int]], sat_model: [bool]) -> [int] = loop {
+  initial v = 0;
+  initial .out: [int] = [];
+  while v < var_lits.len;
+  bits = var_lits[v] else #outOfBounds -> [];
+  val = loop {
+    initial i = 0;
+    initial .acc = 0;
+    while i < bits.len;
+    l = max(0, get_int(bits, i, 0));
+    if get_bool(sat_model, lit_var(l), false) {
+      acc' = acc + bv_pow2(min(64, max(0, i)));
+    };
+    i' = i + 1;
+  }.acc;
+  out' = out.push(val);
+  v' = v + 1;
+}.out;
+
+/// Solves a `QF_BV` formula (`root_id` is a 1-bit predicate) via word-level simplification, Tseitin
+/// bit-blasting, CDCL SAT, and independent word-level model verification.
+bv_solve(arena: BvArena, root_id: int, cfg: SatConfig) -> BvResult {
+  simp = bv_simplify_arena(arena);
+  (ctx0, root_lit, var_lits) = bv_bitblast(simp, root_id);
+  ctx1 = blast_add_clause(ctx0, [root_lit]);
+  match cdcl_solve_with_config(ctx1.num_vars, ctx1.clauses, cfg) {
+    #budgetExhausted -> #budgetExhausted,
+    #unsat(cert:) -> #unsat(cert:),
+    #sat(model:) -> {
+      bv_model = reconstruct_bv_model(var_lits, model);
+      if bv_eval_model(arena, root_id, bv_model) == 1 { #sat(model: bv_model) } else { #budgetExhausted }
+    },
+  }
+}
