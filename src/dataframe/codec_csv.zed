@@ -1,0 +1,425 @@
+// Lossless RFC 4180 CSV and TSV parser and serializer with schema type inference
+// (`libzed::dataframe::codec_csv`, `PortCaps = []`).
+//
+// Handles quoted fields, escaped `""` quotes, embedded delimiters and newlines inside quotes, CRLF/LF
+// endings, missing tokens (`""`, `"NA"`, `"null"`), and automatic
+// `#colInt -> #colFloat -> #colBool -> #colStr` type inference. Fails closed with `#malformedCsv` on unclosed
+// quotes, stray post-quote characters, or ragged row widths.
+
+import src.core.ds.bitset.{bs_words_set};
+
+import src.dataframe.format.{DF_ASCII, df_is_missing_token, df_parse_bool, df_parse_f64, df_parse_int};
+
+import src.dataframe.types.{Column, DataFrame, col_int_dense, col_key_str, df_empty, df_new};
+
+/// Single parsed delimited cell preserving whether it was quoted (for lossless empty-string vs `#missing`).
+local struct CsvCell { text: Utf8String, quoted: bool }
+
+/// Parsed CSV row state returned by `parse_csv_row`.
+local struct CsvRowResult { cells: [CsvCell], next_pos: int, err: bool }
+
+/// Reads one quoted field starting immediately after the opening `"` at `pos`.
+local parse_quoted_field(s: Utf8String, pos: int, delim: int[0..=127]) -> (Utf8String, int, bool) {
+  n = s.byte_len;
+  st = loop {
+    initial .i = pos;
+    initial .out = "";
+    initial .done = false;
+    initial .err = false;
+    while i < n && !done && !err;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    if b == DF_ASCII[#quote] {
+      if i + 1 < n && (s.byte_at(i + 1) else #outOfBounds -> 0) == DF_ASCII[#quote] {
+        out' = out ++ "\"";
+        i' = i + 2;
+      } else {
+        // Closing quote: next byte must be EOF, delim, CR, or LF.
+        after = i + 1;
+        if after < n {
+          nb = s.byte_at(after) else #outOfBounds -> 0;
+          if nb != delim && nb != DF_ASCII[#lf] && nb != DF_ASCII[#cr] {
+            err' = true;
+          } else {
+            done' = true;
+            i' = after;
+          };
+        } else {
+          done' = true;
+          i' = after;
+        };
+      };
+    } else {
+      // Slice contiguous non-quote run in `O(run)` to avoid per-byte concat overhead.
+      seg_end = loop {
+        initial .j = i;
+        while j < n;
+        bj = s.byte_at(j) else #outOfBounds -> 0;
+        if bj == DF_ASCII[#quote] {
+          break;
+        };
+        j' = j + 1;
+      }.j;
+      chunk = s.slice(i, seg_end);
+      out' = out ++ chunk;
+      i' = seg_end;
+    };
+  };
+  if st.err || !st.done { ("", st.i, true) } else { (st.out, st.i, false) }
+}
+
+/// Reads one unquoted field starting at `pos` until `delim`, `\r`, `\n`, or EOF (rejects bare `"`).
+local parse_unquoted_field(s: Utf8String, pos: int, delim: int[0..=127]) -> (Utf8String, int, bool) {
+  n = s.byte_len;
+  st = loop {
+    initial .i = pos;
+    initial .err = false;
+    while i < n && !err;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    if b == delim || b == DF_ASCII[#lf] || b == DF_ASCII[#cr] {
+      break;
+    } else if b == DF_ASCII[#quote] {
+      err' = true;
+    } else {
+      i' = i + 1;
+    };
+  };
+  if st.err { ("", st.i, true) } else { (s.slice(pos, st.i), st.i, false) }
+}
+
+/// Parses one logical CSV/TSV record starting at `pos`, advancing past its line terminator.
+local parse_csv_row(s: Utf8String, pos: int, delim: int[0..=127]) -> CsvRowResult {
+  n = s.byte_len;
+  st = loop {
+    initial .i = pos;
+    initial .cells: [CsvCell] = [];
+    initial .done = false;
+    initial .err = false;
+    while !done && !err;
+    b0 = if i < n { s.byte_at(i) else #outOfBounds -> 0 } else { 0 };
+    is_q = i < n && b0 == DF_ASCII[#quote];
+    (txt, next_i, ferr) = if is_q { parse_quoted_field(s, i + 1, delim) } else {
+      parse_unquoted_field(s, i, delim)
+    };
+    if ferr {
+      err' = true;
+    } else {
+      cells' = cells.push(CsvCell(text: txt, quoted: is_q));
+      if next_i >= n {
+        i' = next_i;
+        done' = true;
+      } else {
+        sep = s.byte_at(next_i) else #outOfBounds -> 0;
+        if sep == delim {
+          i' = next_i + 1;
+        } else if sep == DF_ASCII[#cr] {
+          adv = if next_i + 1 < n && (s.byte_at(next_i + 1) else #outOfBounds -> 0) == DF_ASCII[#lf] {
+            next_i + 2
+          } else { next_i + 1 };
+          i' = adv;
+          done' = true;
+        } else if sep == DF_ASCII[#lf] {
+          i' = next_i + 1;
+          done' = true;
+        } else {
+          err' = true;
+        };
+      };
+    };
+  };
+  CsvRowResult(cells: st.cells, next_pos: st.i, err: st.err)
+}
+
+/// Infers and materializes one typed `Column` from column `col_idx` of parsed `rows`.
+local infer_column(name: Utf8String, rows: [[CsvCell]], col_idx: int[0..]) -> Column {
+  n = rows.len;
+  // Pass 1: check candidate types across all non-missing cells.
+  probe = loop r {
+    initial .can_int = true;
+    initial .can_float = true;
+    initial .can_bool = true;
+    initial .non_null = 0;
+    while r < n;
+    cell = match rows[r] {
+      #outOfBounds -> CsvCell(text: "", quoted: false),
+      row -> row[col_idx] else #outOfBounds -> CsvCell(text: "", quoted: false),
+    };
+    is_miss = !cell.quoted && df_is_missing_token(cell.text);
+    if !is_miss {
+      non_null' = non_null + 1;
+      if cell.quoted {
+        can_int' = false;
+        can_float' = false;
+        can_bool' = false;
+      } else {
+        if can_int && df_parse_int(cell.text) is #parseError {
+          can_int' = false;
+        };
+        if can_float && df_parse_f64(cell.text) is #parseError {
+          can_float' = false;
+        };
+        if can_bool && df_parse_bool(cell.text) is #parseError {
+          can_bool' = false;
+        };
+      };
+    };
+  };
+  if probe.non_null == 0 {
+    Column(
+      name:,
+      kind: #colStr,
+      n_rows: n,
+      valid: [],
+      ints: [],
+      floats: [],
+      bools: [],
+      strs: loop r {
+        initial .out: [Utf8String] = [];
+        while r < n;
+        out' = out.push("");
+      }.out,
+      dict: [],
+    )
+  } else if probe.can_int { materialize_int_col(name, rows, col_idx) } else if probe.can_float {
+    materialize_float_col(name, rows, col_idx)
+  } else if probe.can_bool { materialize_bool_col(name, rows, col_idx) } else {
+    materialize_str_col(name, rows, col_idx)
+  }
+}
+
+/// Materializes an inferred `#colInt` column from parsed CSV rows.
+local materialize_int_col(name: Utf8String, rows: [[CsvCell]], col_idx: int[0..]) -> Column {
+  n = rows.len;
+  st = loop r {
+    initial .vals: [int] = [];
+    initial .valid: [int] = [];
+    while r < n;
+    cell = match rows[r] {
+      #outOfBounds -> CsvCell(text: "", quoted: false),
+      row -> row[col_idx] else #outOfBounds -> CsvCell(text: "", quoted: false),
+    };
+    if !cell.quoted && df_is_missing_token(cell.text) {
+      vals' = vals.push(0);
+    } else {
+      v = df_parse_int(cell.text) else #parseError -> 0;
+      vals' = vals.push(v);
+      valid' = bs_words_set(valid, r);
+    };
+  };
+  Column(
+    name:,
+    kind: #colInt,
+    n_rows: n,
+    valid: st.valid,
+    ints: st.vals,
+    floats: [],
+    bools: [],
+    strs: [],
+    dict: [],
+  )
+}
+
+/// Materializes an inferred `#colFloat` column from parsed CSV rows.
+local materialize_float_col(name: Utf8String, rows: [[CsvCell]], col_idx: int[0..]) -> Column {
+  n = rows.len;
+  st = loop r {
+    initial .vals: [f64] = [];
+    initial .valid: [int] = [];
+    while r < n;
+    cell = match rows[r] {
+      #outOfBounds -> CsvCell(text: "", quoted: false),
+      row -> row[col_idx] else #outOfBounds -> CsvCell(text: "", quoted: false),
+    };
+    if !cell.quoted && df_is_missing_token(cell.text) {
+      vals' = vals.push(0.0);
+    } else {
+      v = df_parse_f64(cell.text) else #parseError -> 0.0;
+      vals' = vals.push(v);
+      valid' = bs_words_set(valid, r);
+    };
+  };
+  Column(
+    name:,
+    kind: #colFloat,
+    n_rows: n,
+    valid: st.valid,
+    ints: [],
+    floats: st.vals,
+    bools: [],
+    strs: [],
+    dict: [],
+  )
+}
+
+/// Materializes an inferred `#colBool` column from parsed CSV rows.
+local materialize_bool_col(name: Utf8String, rows: [[CsvCell]], col_idx: int[0..]) -> Column {
+  n = rows.len;
+  st = loop r {
+    initial .vals: [bool] = [];
+    initial .valid: [int] = [];
+    while r < n;
+    cell = match rows[r] {
+      #outOfBounds -> CsvCell(text: "", quoted: false),
+      row -> row[col_idx] else #outOfBounds -> CsvCell(text: "", quoted: false),
+    };
+    if !cell.quoted && df_is_missing_token(cell.text) {
+      vals' = vals.push(false);
+    } else {
+      v = df_parse_bool(cell.text) else #parseError -> false;
+      vals' = vals.push(v);
+      valid' = bs_words_set(valid, r);
+    };
+  };
+  Column(
+    name:,
+    kind: #colBool,
+    n_rows: n,
+    valid: st.valid,
+    ints: [],
+    floats: [],
+    bools: st.vals,
+    strs: [],
+    dict: [],
+  )
+}
+
+/// Materializes an inferred `#colStr` column from parsed CSV rows.
+local materialize_str_col(name: Utf8String, rows: [[CsvCell]], col_idx: int[0..]) -> Column {
+  n = rows.len;
+  st = loop r {
+    initial .vals: [Utf8String] = [];
+    initial .valid: [int] = [];
+    while r < n;
+    cell = match rows[r] {
+      #outOfBounds -> CsvCell(text: "", quoted: false),
+      row -> row[col_idx] else #outOfBounds -> CsvCell(text: "", quoted: false),
+    };
+    if !cell.quoted && df_is_missing_token(cell.text) {
+      vals' = vals.push("");
+    } else {
+      vals' = vals.push(cell.text);
+      valid' = bs_words_set(valid, r);
+    };
+  };
+  Column(
+    name:,
+    kind: #colStr,
+    n_rows: n,
+    valid: st.valid,
+    ints: [],
+    floats: [],
+    bools: [],
+    strs: st.vals,
+    dict: [],
+  )
+}
+
+/// Parses RFC 4180 delimited text with byte separator `delim_byte` into a schema-typed `DataFrame`.
+df_from_delimited(text: Utf8String, delim_byte: int[0..=127]) -> DataFrame
+  | #malformedCsv
+  | #duplicateColumn
+  | #lengthMismatch {
+  n = text.byte_len;
+  if n == 0 { #malformedCsv } else {
+    hdr = parse_csv_row(text, 0, delim_byte);
+    if hdr.err || hdr.cells.len == 0 { #malformedCsv } else {
+      ncols = hdr.cells.len;
+      body = loop {
+        initial pos = hdr.next_pos;
+        initial .rows: [[CsvCell]] = [];
+        initial .err = false;
+        while pos < n && !err;
+        rr = parse_csv_row(text, pos, delim_byte);
+        if rr.err || rr.cells.len != ncols {
+          err' = true;
+        } else {
+          rows' = rows.push(rr.cells);
+          pos' = rr.next_pos;
+        };
+      };
+      if body.err { #malformedCsv } else {
+        cols = loop c_i {
+          initial .out: [Column] = [];
+          while c_i < ncols;
+          hc = hdr.cells[c_i] else #outOfBounds -> CsvCell(text: "", quoted: false);
+          out' = out.push(infer_column(hc.text, body.rows, c_i));
+        }.out;
+        df_new(cols)
+      }
+    }
+  }
+}
+
+/// Parses RFC 4180 comma-separated values (`','`) into a schema-typed `DataFrame`.
+df_from_csv(text: Utf8String) -> DataFrame
+  | #malformedCsv
+  | #duplicateColumn
+  | #lengthMismatch = df_from_delimited(text, DF_ASCII[#comma]);
+
+/// Parses tab-separated values (`'\t'`) into a schema-typed `DataFrame`.
+df_from_tsv(text: Utf8String) -> DataFrame
+  | #malformedCsv
+  | #duplicateColumn
+  | #lengthMismatch = df_from_delimited(text, DF_ASCII[#tab]);
+
+/// Escapes one field according to RFC 4180 when it contains `delim_byte`, `"`, `\r`, `\n`, or is empty
+/// string.
+local csv_escape_field(s: Utf8String, delim_byte: int[0..=127], force_quote_empty: bool) -> Utf8String {
+  n = s.byte_len;
+  needs_q = force_quote_empty && n == 0
+    || loop i {
+      initial .found = false;
+      while i < n && !found;
+      b = s.byte_at(i) else #outOfBounds -> 0;
+      if b == delim_byte || b == DF_ASCII[#quote] || b == DF_ASCII[#lf] || b == DF_ASCII[#cr] {
+        found' = true;
+      };
+    }.found;
+  if !needs_q { s } else {
+    body = loop i {
+      initial .acc = "";
+      while i < n;
+      b = s.byte_at(i) else #outOfBounds -> 0;
+      ch = s.slice(i, i + 1);
+      acc' = if b == DF_ASCII[#quote] { acc ++ "\"\"" } else { acc ++ ch };
+    }.acc;
+    "\"" ++ body ++ "\""
+  }
+}
+
+/// Serializes `df` to lossless RFC 4180 delimited text (`#missing` emitted as unquoted empty field).
+df_to_delimited(df: DataFrame, delim: Utf8String, delim_byte: int[0..=127]) -> Utf8String {
+  k = df.cols.len;
+  if k == 0 { "" } else {
+    hdr_line = loop c_i {
+      initial .acc = "";
+      while c_i < k;
+      c = df.cols[c_i] else #outOfBounds -> col_int_dense("", []);
+      cell = csv_escape_field(c.name, delim_byte, false);
+      acc' = if c_i == 0 { cell } else { acc ++ delim ++ cell };
+    }.acc;
+    loop r {
+      initial .out = hdr_line;
+      while r < df.n_rows;
+      row_str = loop c_i {
+        initial .acc = "";
+        while c_i < k;
+        c = df.cols[c_i] else #outOfBounds -> col_int_dense("", []);
+        cell = match col_key_str(c, r) {
+          #missing -> "",
+          s -> {
+            is_str_like = c.kind == #colStr || c.kind == #colCat;
+            csv_escape_field(s, delim_byte, is_str_like)
+          },
+        };
+        acc' = if c_i == 0 { cell } else { acc ++ delim ++ cell };
+      }.acc;
+      out' = out ++ "\n" ++ row_str;
+    }.out
+  }
+}
+
+/// Serializes `df` to lossless RFC 4180 CSV (`','` delimiter).
+df_to_csv(df: DataFrame) -> Utf8String = df_to_delimited(df, ",", DF_ASCII[#comma]);
+
+/// Serializes `df` to lossless TSV (`'\t'` delimiter).
+df_to_tsv(df: DataFrame) -> Utf8String = df_to_delimited(df, "\t", DF_ASCII[#tab]);

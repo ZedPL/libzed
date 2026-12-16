@@ -1,0 +1,331 @@
+// `O(n)` hash-indexed GroupBy and aggregation engine (`libzed::dataframe::groupby`, `PortCaps = []`).
+//
+// Groups rows in a single `O(n)` pass using a flat intrusive linked list (`group_first`, `group_last`,
+// `row_next`) keyed by `Map(Utf8String, int)` with zero nested array allocations. Supports all 10
+// aggregations (`#aggCount`, `#aggSum`, `#aggMean`, `#aggMin`, `#aggMax`, `#aggStd`, `#aggVar`, `#aggMedian`,
+// `#aggFirst`, `#aggLast`) with exact `#missing` propagation.
+
+import src.core.ds.arrays.{fill_ints_raw};
+
+import src.core.ds.bitset.{bs_words_set};
+
+import src.dataframe.sort.{df_sort_f64};
+
+import src.dataframe.types.{
+  Column,
+  DataFrame,
+  col_get_num,
+  col_int_dense,
+  col_is_valid,
+  col_take,
+  df_all_valid_mask,
+  df_col,
+  df_empty,
+  df_new,
+  df_row_composite_key_nullable,
+};
+
+import src.math.num.{int_to_f64};
+
+/// Supported group aggregation functions.
+type AggKind = #aggCount
+  | #aggSum
+  | #aggMean
+  | #aggMin
+  | #aggMax
+  | #aggStd
+  | #aggVar
+  | #aggMedian
+  | #aggFirst
+  | #aggLast;
+
+/// Single aggregation specification: apply `op` to column `col` and output under `alias`.
+struct AggSpec { col: Utf8String, op: AggKind, alias: Utf8String }
+
+/// Flat `O(n)` intrusive group index built over `n_rows`.
+struct GroupIndex { n_groups: int[0..], group_first: [int], group_last: [int], row_next: [int] }
+
+/// Sentinel index marking the end of an intrusive group row chain.
+GROUP_END = -1;
+
+/// Builds a flat `O(n)` intrusive group index over `key_cols` in first-seen deterministic group order.
+df_build_group_index(key_cols: [Column], n_rows: int[0..]) -> GroupIndex {
+  st = loop r {
+    initial seen: Map(Utf8String, int) = Map();
+    initial .firsts: [int] = [];
+    initial .lasts: [int] = [];
+    initial .nexts = fill_ints_raw(n_rows, GROUP_END);
+    while r < n_rows;
+    k = df_row_composite_key_nullable(key_cols, r);
+    match seen.get(k) {
+      #notFound -> {
+        gid = firsts.len;
+        seen' = seen.set(k, gid);
+        firsts' = firsts.push(r);
+        lasts' = lasts.push(r);
+      },
+      gid -> {
+        prev = lasts[gid] else #outOfBounds -> GROUP_END;
+        if prev >= 0 && prev < nexts.len {
+          nexts' = nexts.set(prev, r) else #outOfBounds -> [];
+        };
+        if gid >= 0 && gid < lasts.len {
+          lasts' = lasts.set(gid, r) else #outOfBounds -> [];
+        };
+      },
+    };
+  };
+  GroupIndex(n_groups: st.firsts.len, group_first: st.firsts, group_last: st.lasts, row_next: st.nexts)
+}
+
+/// Collects all non-missing numeric `f64` values for group `gid` by walking its intrusive chain.
+local collect_group_nums(c: Column, g: GroupIndex, gid: int) -> [f64] {
+  start = g.group_first[gid] else #outOfBounds -> GROUP_END;
+  loop {
+    initial cur = start;
+    initial .vals: [f64] = [];
+    while cur >= 0;
+    vals' = match col_get_num(c, cur) {
+      #missing -> vals,
+      #typeMismatch -> vals,
+      #outOfBounds -> vals,
+      v -> vals.push(v),
+    };
+    cur' = g.row_next[cur] else #outOfBounds -> GROUP_END;
+  }.vals
+}
+
+/// Computes `#aggCount` (count of non-missing cells per group) as an `#colInt` column.
+local eval_agg_count(c: Column, g: GroupIndex, alias: Utf8String) -> Column {
+  ng = g.n_groups;
+  counts = loop gid {
+    initial .out: [int] = [];
+    while gid < ng;
+    start = g.group_first[gid] else #outOfBounds -> GROUP_END;
+    cnt = loop {
+      initial cur = start;
+      initial .acc = 0;
+      while cur >= 0;
+      if col_is_valid(c, cur) {
+        acc' = acc + 1;
+      };
+      cur' = g.row_next[cur] else #outOfBounds -> GROUP_END;
+    }.acc;
+    out' = out.push(cnt);
+  }.out;
+  Column(
+    name: alias,
+    kind: #colInt,
+    n_rows: ng,
+    valid: df_all_valid_mask(ng),
+    ints: counts,
+    floats: [],
+    bools: [],
+    strs: [],
+    dict: [],
+  )
+}
+
+/// Computes `#aggFirst` or `#aggLast` (first/last non-missing value per group), preserving `c`'s type.
+local eval_agg_first_last(c: Column, g: GroupIndex, alias: Utf8String, want_last: bool) -> Column {
+  ng = g.n_groups;
+  picks = loop gid {
+    initial .out: [int] = [];
+    while gid < ng;
+    start = g.group_first[gid] else #outOfBounds -> GROUP_END;
+    chosen = loop {
+      initial cur = start;
+      initial .best = GROUP_END;
+      while cur >= 0;
+      if col_is_valid(c, cur) {
+        if best == GROUP_END || want_last {
+          best' = cur;
+        };
+      };
+      cur' = g.row_next[cur] else #outOfBounds -> GROUP_END;
+    }.best;
+    out' = out.push(chosen);
+  }.out;
+  col_take(c, picks) with { name = alias }
+}
+
+/// Reduces one group's non-missing numeric slice `vals` for `op`, returning `f64 | #missing`.
+local reduce_nums_one(vals: [f64], op: AggKind) -> f64 | #missing {
+  m = vals.len;
+  if m == 0 { #missing } else {
+    match op {
+      #aggSum -> loop i {
+        initial .s = 0.0;
+        while i < m;
+        s' = s + (vals[i] else #outOfBounds -> 0.0);
+      }.s,
+      #aggMean -> {
+        s = loop i {
+          initial .acc = 0.0;
+          while i < m;
+          acc' = acc + (vals[i] else #outOfBounds -> 0.0);
+        }.acc;
+        s / int_to_f64(m)
+      },
+      #aggMin -> loop i {
+        initial .best = vals[0] else #outOfBounds -> 0.0;
+        while i < m;
+        v = vals[i] else #outOfBounds -> best;
+        if v < best {
+          best' = v;
+        };
+      }.best,
+      #aggMax -> loop i {
+        initial .best = vals[0] else #outOfBounds -> 0.0;
+        while i < m;
+        v = vals[i] else #outOfBounds -> best;
+        if v > best {
+          best' = v;
+        };
+      }.best,
+      #aggVar -> eval_sample_var(vals),
+      #aggStd -> match eval_sample_var(vals) { #missing -> #missing, v -> sqrt(v) },
+      #aggMedian -> eval_median(vals),
+      #aggCount -> int_to_f64(m),
+      #aggFirst -> vals[0] else #outOfBounds -> #missing,
+      #aggLast -> vals[m - 1] else #outOfBounds -> #missing,
+    }
+  }
+}
+
+/// Computes unbiased sample variance (`ddof = 1`); returns `#missing` when fewer than 2 values exist.
+local eval_sample_var(vals: [f64]) -> f64 | #missing {
+  m = vals.len;
+  if m < 2 { #missing } else {
+    mean = loop i {
+      initial .s = 0.0;
+      while i < m;
+      s' = s + (vals[i] else #outOfBounds -> 0.0);
+    }.s
+      / int_to_f64(m);
+    ss = loop i {
+      initial .acc = 0.0;
+      while i < m;
+      d = (vals[i] else #outOfBounds -> mean) - mean;
+      acc' = acc + d * d;
+    }.acc;
+    ss / int_to_f64(m - 1)
+  }
+}
+
+/// Computes exact median of non-empty `[f64]` using `df_sort_f64`.
+local eval_median(vals: [f64]) -> f64 | #missing {
+  m = vals.len;
+  if m == 0 { #missing } else {
+    s = df_sort_f64(vals);
+    mid = m div 2;
+    if m mod 2 == 1 { s[mid] else #outOfBounds -> #missing } else {
+      a = s[mid - 1] else #outOfBounds -> 0.0;
+      b = s[mid] else #outOfBounds -> 0.0;
+      (a + b) / 2.0
+    }
+  }
+}
+
+/// Evaluates a numeric aggregation (`sum`/`mean`/`min`/`max`/`var`/`std`/`median`) across all groups.
+local eval_agg_numeric(c: Column, g: GroupIndex, op: AggKind, alias: Utf8String) -> Column | #typeMismatch {
+  if c.kind != #colInt && c.kind != #colFloat { #typeMismatch } else {
+    ng = g.n_groups;
+    st = loop gid {
+      initial .vals: [f64] = [];
+      initial .valid: [int] = [];
+      while gid < ng;
+      xs = collect_group_nums(c, g, gid);
+      match reduce_nums_one(xs, op) {
+        #missing -> {
+          vals' = vals.push(0.0);
+        },
+        v -> {
+          vals' = vals.push(v);
+          valid' = bs_words_set(valid, gid);
+        },
+      };
+    };
+    Column(
+      name: alias,
+      kind: #colFloat,
+      n_rows: ng,
+      valid: st.valid,
+      ints: [],
+      floats: st.vals,
+      bools: [],
+      strs: [],
+      dict: [],
+    )
+  }
+}
+
+/// Evaluates a single `AggSpec` over group index `g`.
+local eval_one_agg(df: DataFrame, g: GroupIndex, spec: AggSpec) -> Column | #columnNotFound | #typeMismatch {
+  match df_col(df, spec.col) {
+    #columnNotFound -> #columnNotFound,
+    c -> match spec.op {
+      #aggCount -> eval_agg_count(c, g, spec.alias),
+      #aggFirst -> eval_agg_first_last(c, g, spec.alias, false),
+      #aggLast -> eval_agg_first_last(c, g, spec.alias, true),
+      #aggSum -> eval_agg_numeric(c, g, #aggSum, spec.alias),
+      #aggMean -> eval_agg_numeric(c, g, #aggMean, spec.alias),
+      #aggMin -> eval_agg_numeric(c, g, #aggMin, spec.alias),
+      #aggMax -> eval_agg_numeric(c, g, #aggMax, spec.alias),
+      #aggStd -> eval_agg_numeric(c, g, #aggStd, spec.alias),
+      #aggVar -> eval_agg_numeric(c, g, #aggVar, spec.alias),
+      #aggMedian -> eval_agg_numeric(c, g, #aggMedian, spec.alias),
+    },
+  }
+}
+
+/// Groups `df` by `by` columns in `O(n)` time and evaluates every aggregation in `aggs`.
+df_groupby_agg(df: DataFrame, by: [Utf8String], aggs: [AggSpec]) -> DataFrame
+  | #columnNotFound
+  | #typeMismatch
+  | #duplicateColumn {
+  key_st = loop i {
+    initial .cols: [Column] = [];
+    initial .miss = false;
+    while i < by.len && !miss;
+    nm = by[i] else #outOfBounds -> "";
+    match df_col(df, nm) {
+      #columnNotFound -> {
+        miss' = true;
+      },
+      c -> {
+        cols' = cols.push(c);
+      },
+    };
+  };
+  if key_st.miss { #columnNotFound } else {
+    g = df_build_group_index(key_st.cols, df.n_rows);
+    key_out = loop i {
+      initial .out: [Column] = [];
+      while i < key_st.cols.len;
+      c = key_st.cols[i] else #outOfBounds -> col_int_dense("", []);
+      out' = out.push(col_take(c, g.group_first));
+    }.out;
+    agg_st = loop i {
+      initial .out = key_out;
+      initial .err_nf = false;
+      initial .err_tm = false;
+      while i < aggs.len && !err_nf && !err_tm;
+      sp = aggs[i] else #outOfBounds -> AggSpec(col: "", op: #aggCount, alias: "");
+      match eval_one_agg(df, g, sp) {
+        #columnNotFound -> {
+          err_nf' = true;
+        },
+        #typeMismatch -> {
+          err_tm' = true;
+        },
+        col -> {
+          out' = out.push(col);
+        },
+      };
+    };
+    if agg_st.err_nf { #columnNotFound } else if agg_st.err_tm { #typeMismatch } else {
+      df_new(agg_st.out) else #lengthMismatch -> df_empty()
+    }
+  }
+}

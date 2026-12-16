@@ -1,0 +1,469 @@
+// Lossless JSON-records (`[{...}, ...]`) parser and serializer (`libzed::dataframe::codec_json`,
+// `PortCaps = []`).
+//
+// Parses a JSON array of flat objects with exact `#missing` handling for both `null` values and omitted keys
+// across heterogeneous rows, full JSON string escape decoding (`\"`, `\\`, `\/`, `\n`, `\r`, `\t`), and
+// automatic column type inference. Fails closed with `#malformedJson` on syntax or structural errors.
+
+import src.codec.base.{
+  json_begin_arr,
+  json_begin_obj,
+  json_end_arr,
+  json_end_obj,
+  json_field_key,
+  json_finish,
+  json_new,
+  json_val_bool,
+  json_val_int,
+  json_val_null,
+  json_val_str,
+};
+
+import src.core.ds.bitset.{bs_words_set};
+
+import src.dataframe.format.{DF_ASCII, df_f64_to_str, df_parse_f64, df_parse_int};
+
+import src.dataframe.types.{Column, DataFrame, col_int_dense, col_is_valid, df_empty, df_new};
+
+import src.math.num.{int_to_f64};
+
+import src.text.text.ascii.{ascii_is_space};
+
+/// Named JSON structural punctuation bytes.
+JSON_BYTE = {
+  #lbrace -> 123,
+  #rbrace -> 125,
+  #lbrack -> 91,
+  #rbrack -> 93,
+  #colon -> 58,
+  #comma -> 44,
+  #quote -> 34,
+  #backslash -> 92,
+  #slash -> 47,
+  #lowerN -> 110,
+  #lowerR -> 114,
+  #lowerT -> 116,
+};
+
+/// Closed tag for parsed flat JSON scalar values.
+type JsonValKind = #jvNull | #jvBool | #jvInt | #jvFloat | #jvStr;
+
+/// Typed scalar extracted from one JSON object property.
+local struct JsonVal { kind: JsonValKind, ival: int, fval: f64, bval: bool, sval: Utf8String }
+
+/// Advances `pos` past any ASCII JSON whitespace (` `, `\t`, `\r`, `\n`).
+local skip_ws(s: Utf8String, pos: int) -> int {
+  n = s.byte_len;
+  loop {
+    initial .i = pos;
+    while i < n;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    if !ascii_is_space(b) {
+      break;
+    };
+    i' = i + 1;
+  }.i
+}
+
+/// Parses a JSON string literal starting at its opening `"` at `pos`.
+local parse_json_str(s: Utf8String, pos: int) -> (Utf8String, int, bool) {
+  n = s.byte_len;
+  if pos >= n || (s.byte_at(pos) else #outOfBounds -> 0) != JSON_BYTE[#quote] { ("", pos, true) } else {
+    st = loop {
+      initial .i = pos + 1;
+      initial .out = "";
+      initial .done = false;
+      initial .err = false;
+      while i < n && !done && !err;
+      b = s.byte_at(i) else #outOfBounds -> 0;
+      if b == JSON_BYTE[#quote] {
+        i' = i + 1;
+        done' = true;
+      } else if b == JSON_BYTE[#backslash] {
+        if i + 1 >= n {
+          err' = true;
+        } else {
+          esc = s.byte_at(i + 1) else #outOfBounds -> 0;
+          decoded = if esc == JSON_BYTE[#quote] { "\"" } else if esc == JSON_BYTE[#backslash] {
+            "\\"
+          } else if esc == JSON_BYTE[#slash] { "/" } else if esc == JSON_BYTE[#lowerN] { "\n" } else if esc
+            == JSON_BYTE[#lowerR] { "\r" } else if esc == JSON_BYTE[#lowerT] { "\t" } else { "" };
+          if decoded == "" {
+            err' = true;
+          } else {
+            out' = out ++ decoded;
+            i' = i + 2;
+          };
+        };
+      } else {
+        ch = s.slice(i, i + 1);
+        out' = out ++ ch;
+        i' = i + 1;
+      };
+    };
+    if st.err || !st.done { ("", st.i, true) } else { (st.out, st.i, false) }
+  }
+}
+
+/// Parses a bare JSON scalar token (`null`, `true`, `false`, integer, or float) starting at `pos`.
+local parse_json_atom(s: Utf8String, pos: int) -> (JsonVal, int, bool) {
+  n = s.byte_len;
+  end = loop {
+    initial .i = pos;
+    while i < n;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    if ascii_is_space(b) || b == JSON_BYTE[#comma] || b == JSON_BYTE[#rbrace] || b == JSON_BYTE[#rbrack] {
+      break;
+    };
+    i' = i + 1;
+  }.i;
+  tok = s.slice(pos, end);
+  null_v = JsonVal(kind: #jvNull, ival: 0, fval: 0.0, bval: false, sval: "");
+  if tok == "null" { (null_v, end, false) } else if tok == "true" {
+    (JsonVal(kind: #jvBool, ival: 0, fval: 0.0, bval: true, sval: ""), end, false)
+  } else if tok == "false" {
+    (JsonVal(kind: #jvBool, ival: 0, fval: 0.0, bval: false, sval: ""), end, false)
+  } else {
+    match df_parse_int(tok) {
+      #parseError -> match df_parse_f64(tok) {
+        #parseError -> (null_v, end, true),
+        fv -> (JsonVal(kind: #jvFloat, ival: 0, fval: fv, bval: false, sval: ""), end, false),
+      },
+      iv -> (JsonVal(kind: #jvInt, ival: iv, fval: 0.0, bval: false, sval: ""), end, false),
+    }
+  }
+}
+
+/// Parses one JSON scalar value (quoted string or bare atom) at `pos`.
+local parse_json_val(s: Utf8String, pos: int) -> (JsonVal, int, bool) {
+  p = skip_ws(s, pos);
+  null_v = JsonVal(kind: #jvNull, ival: 0, fval: 0.0, bval: false, sval: "");
+  if p >= s.byte_len { (null_v, p, true) } else if (s.byte_at(p) else #outOfBounds -> 0)
+    == JSON_BYTE[#quote] {
+    (sv, nxt, err) = parse_json_str(s, p);
+    if err { (null_v, nxt, true) } else {
+      (JsonVal(kind: #jvStr, ival: 0, fval: 0.0, bval: false, sval: sv), nxt, false)
+    }
+  } else { parse_json_atom(s, p) }
+}
+
+/// Parses one flat JSON object `{ "k": v, ... }` starting at `{`, returning
+/// `(row_map, keys_seen, next_pos, err)`.
+local parse_json_obj(s: Utf8String, pos: int) -> (Map(Utf8String, JsonVal), [Utf8String], int, bool) {
+  n = s.byte_len;
+  p0 = skip_ws(s, pos);
+  if p0 >= n || (s.byte_at(p0) else #outOfBounds -> 0) != JSON_BYTE[#lbrace] { (Map(), [], p0, true) } else {
+    p1 = skip_ws(s, p0 + 1);
+    if p1 < n && (s.byte_at(p1) else #outOfBounds -> 0) == JSON_BYTE[#rbrace] {
+      (Map(), [], p1 + 1, false)
+    } else {
+      st = loop {
+        initial .i = p1;
+        initial .row: Map(Utf8String, JsonVal) = Map();
+        initial .keys: [Utf8String] = [];
+        initial .done = false;
+        initial .err = false;
+        while !done && !err;
+        (k, after_k, kerr) = parse_json_str(s, skip_ws(s, i));
+        p_col = skip_ws(s, after_k);
+        if kerr || p_col >= n || (s.byte_at(p_col) else #outOfBounds -> 0) != JSON_BYTE[#colon] {
+          err' = true;
+        } else {
+          (v, after_v, verr) = parse_json_val(s, p_col + 1);
+          p_sep = skip_ws(s, after_v);
+          if verr || p_sep >= n {
+            err' = true;
+          } else {
+            row' = row.set(k, v);
+            keys' = keys.push(k);
+            sb = s.byte_at(p_sep) else #outOfBounds -> 0;
+            if sb == JSON_BYTE[#comma] {
+              i' = p_sep + 1;
+            } else if sb == JSON_BYTE[#rbrace] {
+              i' = p_sep + 1;
+              done' = true;
+            } else {
+              err' = true;
+            };
+          };
+        };
+      };
+      (st.row, st.keys, st.i, st.err)
+    }
+  }
+}
+
+/// Infers and materializes a typed `Column` for property `name` across parsed JSON record maps.
+local materialize_json_col(name: Utf8String, rows: [Map(Utf8String, JsonVal)]) -> Column {
+  n = rows.len;
+  probe = loop r {
+    initial .has_int = false;
+    initial .has_float = false;
+    initial .has_bool = false;
+    initial .has_str = false;
+    while r < n;
+    rm = rows[r] else #outOfBounds -> Map();
+    jv_opt = rm.get(name);
+    if !(jv_opt is #notFound) {
+      if jv_opt.kind == #jvInt {
+        has_int' = true;
+      } else if jv_opt.kind == #jvFloat {
+        has_float' = true;
+      } else if jv_opt.kind == #jvBool {
+        has_bool' = true;
+      } else if jv_opt.kind == #jvStr {
+        has_str' = true;
+      };
+    };
+  };
+  if probe.has_str || probe.has_bool && (probe.has_int || probe.has_float) {
+    build_json_str_col(name, rows)
+  } else if probe.has_float { build_json_float_col(name, rows) } else if probe.has_int {
+    build_json_int_col(name, rows)
+  } else if probe.has_bool { build_json_bool_col(name, rows) } else { build_json_str_col(name, rows) }
+}
+
+/// Builds an `#colInt` column from parsed JSON record maps.
+local build_json_int_col(name: Utf8String, rows: [Map(Utf8String, JsonVal)]) -> Column {
+  n = rows.len;
+  st = loop r {
+    initial .vals: [int] = [];
+    initial .valid: [int] = [];
+    while r < n;
+    match (rows[r] else #outOfBounds -> Map()).get(name) {
+      #notFound -> {
+        vals' = vals.push(0);
+      },
+      jv -> if jv.kind == #jvNull {
+        vals' = vals.push(0);
+      } else {
+        vals' = vals.push(jv.ival);
+        valid' = bs_words_set(valid, r);
+      },
+    };
+  };
+  Column(
+    name:,
+    kind: #colInt,
+    n_rows: n,
+    valid: st.valid,
+    ints: st.vals,
+    floats: [],
+    bools: [],
+    strs: [],
+    dict: [],
+  )
+}
+
+/// Builds an `#colFloat` column from parsed JSON record maps (promoting ints via `int_to_f64`).
+local build_json_float_col(name: Utf8String, rows: [Map(Utf8String, JsonVal)]) -> Column {
+  n = rows.len;
+  st = loop r {
+    initial .vals: [f64] = [];
+    initial .valid: [int] = [];
+    while r < n;
+    match (rows[r] else #outOfBounds -> Map()).get(name) {
+      #notFound -> {
+        vals' = vals.push(0.0);
+      },
+      jv -> if jv.kind == #jvNull {
+        vals' = vals.push(0.0);
+      } else if jv.kind == #jvInt {
+        vals' = vals.push(int_to_f64(jv.ival));
+        valid' = bs_words_set(valid, r);
+      } else {
+        vals' = vals.push(jv.fval);
+        valid' = bs_words_set(valid, r);
+      },
+    };
+  };
+  Column(
+    name:,
+    kind: #colFloat,
+    n_rows: n,
+    valid: st.valid,
+    ints: [],
+    floats: st.vals,
+    bools: [],
+    strs: [],
+    dict: [],
+  )
+}
+
+/// Builds a `#colBool` column from parsed JSON record maps.
+local build_json_bool_col(name: Utf8String, rows: [Map(Utf8String, JsonVal)]) -> Column {
+  n = rows.len;
+  st = loop r {
+    initial .vals: [bool] = [];
+    initial .valid: [int] = [];
+    while r < n;
+    match (rows[r] else #outOfBounds -> Map()).get(name) {
+      #notFound -> {
+        vals' = vals.push(false);
+      },
+      jv -> if jv.kind == #jvNull {
+        vals' = vals.push(false);
+      } else {
+        vals' = vals.push(jv.bval);
+        valid' = bs_words_set(valid, r);
+      },
+    };
+  };
+  Column(
+    name:,
+    kind: #colBool,
+    n_rows: n,
+    valid: st.valid,
+    ints: [],
+    floats: [],
+    bools: st.vals,
+    strs: [],
+    dict: [],
+  )
+}
+
+/// Builds a `#colStr` column from parsed JSON record maps.
+local build_json_str_col(name: Utf8String, rows: [Map(Utf8String, JsonVal)]) -> Column {
+  n = rows.len;
+  st = loop r {
+    initial .vals: [Utf8String] = [];
+    initial .valid: [int] = [];
+    while r < n;
+    match (rows[r] else #outOfBounds -> Map()).get(name) {
+      #notFound -> {
+        vals' = vals.push("");
+      },
+      jv -> if jv.kind == #jvNull {
+        vals' = vals.push("");
+      } else {
+        vals' = vals.push(jv.sval);
+        valid' = bs_words_set(valid, r);
+      },
+    };
+  };
+  Column(
+    name:,
+    kind: #colStr,
+    n_rows: n,
+    valid: st.valid,
+    ints: [],
+    floats: [],
+    bools: [],
+    strs: st.vals,
+    dict: [],
+  )
+}
+
+/// Parses a JSON-records array (`[{...}, ...]`) into a schema-typed `DataFrame` (`#malformedJson` on error).
+df_from_json_records(text: Utf8String) -> DataFrame | #malformedJson | #duplicateColumn | #lengthMismatch {
+  n = text.byte_len;
+  p0 = skip_ws(text, 0);
+  if p0 >= n || (text.byte_at(p0) else #outOfBounds -> 0) != JSON_BYTE[#lbrack] { #malformedJson } else {
+    p1 = skip_ws(text, p0 + 1);
+    if p1 < n && (text.byte_at(p1) else #outOfBounds -> 0) == JSON_BYTE[#rbrack] {
+      if skip_ws(text, p1 + 1) == n { df_empty() } else { #malformedJson }
+    } else {
+      st = loop {
+        initial .i = p1;
+        initial .rows: [Map(Utf8String, JsonVal)] = [];
+        initial .col_order: [Utf8String] = [];
+        initial .seen_cols: Map(Utf8String, bool) = Map();
+        initial .done = false;
+        initial .err = false;
+        while !done && !err;
+        (rmap, rkeys, nxt, oerr) = parse_json_obj(text, i);
+        p_sep = skip_ws(text, nxt);
+        if oerr || p_sep >= n {
+          err' = true;
+        } else {
+          rows' = rows.push(rmap);
+          merged = loop k_i {
+            initial .co = col_order;
+            initial .sc = seen_cols;
+            while k_i < rkeys.len;
+            kn = rkeys[k_i] else #outOfBounds -> "";
+            if !sc.contains(kn) {
+              sc' = sc.set(kn, true);
+              co' = co.push(kn);
+            };
+          };
+          col_order' = merged.co;
+          seen_cols' = merged.sc;
+          sb = text.byte_at(p_sep) else #outOfBounds -> 0;
+          if sb == JSON_BYTE[#comma] {
+            i' = p_sep + 1;
+          } else if sb == JSON_BYTE[#rbrack] {
+            i' = skip_ws(text, p_sep + 1);
+            done' = true;
+          } else {
+            err' = true;
+          };
+        };
+      };
+      if st.err || st.i != n { #malformedJson } else {
+        cols = loop c_i {
+          initial .out: [Column] = [];
+          while c_i < st.col_order.len;
+          nm = st.col_order[c_i] else #outOfBounds -> "";
+          out' = out.push(materialize_json_col(nm, st.rows));
+        }.out;
+        df_new(cols)
+      }
+    }
+  }
+}
+
+/// Escapes JSON special characters (`"`, `\`, `\n`, `\r`, `\t`) for lossless string serialization.
+local json_escape_str(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  loop i {
+    initial .out = "";
+    while i < n;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    piece = if b == JSON_BYTE[#quote] { "\\\"" } else if b == JSON_BYTE[#backslash] { "\\\\" } else if b
+      == DF_ASCII[#lf] { "\\n" } else if b == DF_ASCII[#cr] { "\\r" } else if b == DF_ASCII[#tab] {
+      "\\t"
+    } else { s.slice(i, i + 1) };
+    out' = out ++ piece;
+  }.out
+}
+
+/// Serializes `df` to a lossless JSON-records array (`[{...}, ...]`, `#missing` emitted as `null`).
+df_to_json_records(df: DataFrame) -> Utf8String {
+  w0 = json_begin_arr(json_new());
+  w_rows = loop r {
+    initial .w = w0;
+    while r < df.n_rows;
+    w_obj0 = json_begin_obj(w);
+    w_obj = loop c_i {
+      initial .wc = w_obj0;
+      while c_i < df.cols.len;
+      c = df.cols[c_i] else #outOfBounds -> col_int_dense("", []);
+      wk = json_field_key(wc, json_escape_str(c.name));
+      if !col_is_valid(c, r) {
+        wc' = json_val_null(wk);
+      } else {
+        wc' = match c.kind {
+          #colInt -> json_val_int(wk, c.ints[r] else #outOfBounds -> 0),
+          #colFloat -> {
+            flags = if wk.need_comma.len > 0 {
+              wk.need_comma.set(wk.need_comma.len - 1, true) else #outOfBounds -> []
+            } else { wk.need_comma };
+            wk with {
+              out = wk.out ++ df_f64_to_str(c.floats[r] else #outOfBounds -> 0.0),
+              need_comma = flags,
+            }
+          },
+          #colBool -> json_val_bool(wk, c.bools[r] else #outOfBounds -> false),
+          #colStr -> json_val_str(wk, json_escape_str(c.strs[r] else #outOfBounds -> "")),
+          #colCat -> {
+            code = c.ints[r] else #outOfBounds -> 0;
+            json_val_str(wk, json_escape_str(c.dict[code] else #outOfBounds -> ""))
+          },
+        };
+      };
+    }.wc;
+    w' = json_end_obj(w_obj);
+  }.w;
+  json_finish(json_end_arr(w_rows))
+}

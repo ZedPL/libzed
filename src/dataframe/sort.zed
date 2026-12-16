@@ -1,0 +1,248 @@
+// Stable `O(n log n)` multi-key DataFrame sorting with ascending/descending and nulls-first/last ordering
+// (`libzed::dataframe::sort`, `PortCaps = []`).
+//
+// Uses iterative bottom-up merge sort over row indices `[0, 1, ..., n - 1]` with `RC = 1` in-place buffer
+// reuse so equal keys preserve their original relative order across all column types.
+
+import src.core.ds.arrays.{fill_ints_raw, iota_ints_raw};
+
+import src.core.ds.bitset.{bs_words_test};
+
+import src.dataframe.ops.{df_take_rows};
+
+import src.dataframe.types.{Column, DataFrame, col_int_dense, df_col};
+
+import src.math.num.{f64_total_cmp};
+
+/// Sort direction (`#asc` ascending or `#desc` descending).
+type SortDir = #asc | #desc;
+
+/// Null placement policy (`#nullsFirst` or `#nullsLast`), independent of sort direction.
+type NullOrder = #nullsFirst | #nullsLast;
+
+/// Single sort key specification for `df_sort`.
+struct SortKey { col: Utf8String, dir: SortDir, nulls: NullOrder }
+
+/// Lexicographical UTF-8 byte comparison returning `-1`, `0`, or `1`.
+local cmp_str(a: Utf8String, b: Utf8String) -> int {
+  la = a.byte_len;
+  lb = b.byte_len;
+  lim = min(la, lb);
+  st = loop i {
+    initial .res = 0;
+    while i < lim && res == 0;
+    ba = a.byte_at(i) else #outOfBounds -> 0;
+    bb = b.byte_at(i) else #outOfBounds -> 0;
+    if ba < bb {
+      res' = -1;
+    } else if ba > bb {
+      res' = 1;
+    };
+  };
+  if st.res != 0 { st.res } else if la < lb { -1 } else if la > lb { 1 } else { 0 }
+}
+
+/// Compares two present (non-missing) cells of column `c` at rows `ra` and `rb`, returning `-1`, `0`, or `1`.
+local cmp_present_cell(c: Column, ra: int, rb: int) -> int = match c.kind {
+  #colInt -> {
+    va = c.ints[ra] else #outOfBounds -> 0;
+    vb = c.ints[rb] else #outOfBounds -> 0;
+    if va < vb { -1 } else if va > vb { 1 } else { 0 }
+  },
+  #colFloat -> {
+    va = c.floats[ra] else #outOfBounds -> 0.0;
+    vb = c.floats[rb] else #outOfBounds -> 0.0;
+    match f64_total_cmp(va, vb) { #lt -> -1, #eq -> 0, #gt -> 1 }
+  },
+  #colBool -> {
+    va = c.bools[ra] else #outOfBounds -> false;
+    vb = c.bools[rb] else #outOfBounds -> false;
+    if va == vb { 0 } else if !va && vb { -1 } else { 1 }
+  },
+  #colStr -> {
+    va = c.strs[ra] else #outOfBounds -> "";
+    vb = c.strs[rb] else #outOfBounds -> "";
+    cmp_str(va, vb)
+  },
+  #colCat -> {
+    ca = c.ints[ra] else #outOfBounds -> 0;
+    cb = c.ints[rb] else #outOfBounds -> 0;
+    va = c.dict[ca] else #outOfBounds -> "";
+    vb = c.dict[cb] else #outOfBounds -> "";
+    cmp_str(va, vb)
+  },
+};
+
+/// Compares rows `ra` and `rb` under one `SortKey`, respecting `#asc`/`#desc` and `#nullsFirst`/`#nullsLast`.
+local cmp_single_key(c: Column, dir: SortDir, nulls: NullOrder, ra: int, rb: int) -> int {
+  va = bs_words_test(c.valid, ra);
+  vb = bs_words_test(c.valid, rb);
+  if !va && !vb { 0 } else if !va { match nulls { #nullsFirst -> -1, #nullsLast -> 1 } } else if !vb {
+    match nulls { #nullsFirst -> 1, #nullsLast -> -1 }
+  } else {
+    raw = cmp_present_cell(c, ra, rb);
+    match dir { #asc -> raw, #desc -> -raw }
+  }
+}
+
+/// Compares rows `ra` and `rb` lexicographically across resolved sort columns and key specs.
+local cmp_rows(cols: [Column], keys: [SortKey], ra: int, rb: int) -> int {
+  k = cols.len;
+  loop i {
+    initial .res = 0;
+    while i < k && res == 0;
+    c = cols[i] else #outOfBounds -> col_int_dense("", []);
+    spec = keys[i] else #outOfBounds -> SortKey(col: "", dir: #asc, nulls: #nullsLast);
+    res' = cmp_single_key(c, spec.dir, spec.nulls, ra, rb);
+  }.res
+}
+
+/// Merges sorted runs `[lo, mid)` and `[mid, hi)` from `src` into `dst` stably (`<=` picks left run first).
+local merge_run(
+  src: [int],
+  dst: [int],
+  lo: int,
+  mid: int,
+  hi: int,
+  cols: [Column],
+  keys: [SortKey],
+) -> [int] = loop {
+  initial i = lo;
+  initial j = mid;
+  initial k = lo;
+  initial .out = dst;
+  while k < hi;
+  take_left = if i >= mid { false } else if j >= hi { true } else {
+    ra = src[i] else #outOfBounds -> 0;
+    rb = src[j] else #outOfBounds -> 0;
+    cmp_rows(cols, keys, ra, rb) <= 0
+  };
+  if take_left {
+    val = src[i] else #outOfBounds -> 0;
+    if k >= 0 && k < out.len {
+      out' = out.set(k, val) else #outOfBounds -> [];
+    };
+    i' = i + 1;
+  } else {
+    val = src[j] else #outOfBounds -> 0;
+    if k >= 0 && k < out.len {
+      out' = out.set(k, val) else #outOfBounds -> [];
+    };
+    j' = j + 1;
+  };
+  k' = k + 1;
+}.out;
+
+/// Performs one full bottom-up merge pass of run width `width` across `n` indices.
+local merge_pass(src: [int], width: int, cols: [Column], keys: [SortKey]) -> [int] {
+  n = src.len;
+  w = max(1, width);
+  loop {
+    initial lo = 0;
+    initial .dst = fill_ints_raw(n, 0);
+    while lo < n;
+    mid = min(lo + w, n);
+    hi = min(lo + w * 2, n);
+    dst' = merge_run(src, dst, lo, mid, hi, cols, keys);
+    lo' = lo + w * 2;
+  }.dst
+}
+
+/// Computes the stable sorted row-index permutation for `df` under `keys` in `O(n log n)` time.
+df_sort_indices(df: DataFrame, keys: [SortKey]) -> [int] | #columnNotFound {
+  n = df.n_rows;
+  st = loop i {
+    initial .cols: [Column] = [];
+    initial .miss = false;
+    while i < keys.len && !miss;
+    spec = keys[i] else #outOfBounds -> SortKey(col: "", dir: #asc, nulls: #nullsLast);
+    match df_col(df, spec.col) {
+      #columnNotFound -> {
+        miss' = true;
+      },
+      c -> {
+        cols' = cols.push(c);
+      },
+    };
+  };
+  if st.miss { #columnNotFound } else if n <= 1 || keys.len == 0 { iota_ints_raw(n) } else {
+    loop {
+      initial .cur = iota_ints_raw(n);
+      initial width = 1;
+      while width < n;
+      cur' = merge_pass(cur, width, st.cols, keys);
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Sorts `df` stably by multi-key `keys` in `O(n log n)` time, failing closed with `#columnNotFound`.
+df_sort(df: DataFrame, keys: [SortKey]) -> DataFrame | #columnNotFound = match df_sort_indices(df, keys) {
+  #columnNotFound -> #columnNotFound,
+  order -> df_take_rows(df, order),
+};
+
+/// Stable `O(n log n)` ascending sort of a finite `[f64]` slice (used by exact `median` aggregation).
+df_sort_f64(vals: [f64]) -> [f64] {
+  n = vals.len;
+  if n <= 1 { vals } else {
+    order = loop {
+      initial .cur = iota_ints_raw(n);
+      initial width = 1;
+      while width < n;
+      cur' = merge_pass_f64(cur, width, vals);
+      width' = width * 2;
+    }.cur;
+    loop i {
+      initial .out: [f64] = [];
+      while i < n;
+      idx = order[i] else #outOfBounds -> 0;
+      out' = out.push(vals[idx] else #outOfBounds -> 0.0);
+    }.out
+  }
+}
+
+/// One bottom-up merge pass sorting indices over a dense `[f64]` array.
+local merge_pass_f64(src: [int], width: int, vals: [f64]) -> [int] {
+  n = src.len;
+  w = max(1, width);
+  loop {
+    initial lo = 0;
+    initial .dst = fill_ints_raw(n, 0);
+    while lo < n;
+    mid = min(lo + w, n);
+    hi = min(lo + w * 2, n);
+    dst' = merge_run_f64(src, dst, lo, mid, hi, vals);
+    lo' = lo + w * 2;
+  }.dst
+}
+
+/// Merges two sorted index runs `[lo, mid)` and `[mid, hi)` by `f64_total_cmp(vals[ra], vals[rb])`.
+local merge_run_f64(src: [int], dst: [int], lo: int, mid: int, hi: int, vals: [f64]) -> [int] = loop {
+  initial i = lo;
+  initial j = mid;
+  initial k = lo;
+  initial .out = dst;
+  while k < hi;
+  take_left = if i >= mid { false } else if j >= hi { true } else {
+    ia = src[i] else #outOfBounds -> 0;
+    ib = src[j] else #outOfBounds -> 0;
+    va = vals[ia] else #outOfBounds -> 0.0;
+    vb = vals[ib] else #outOfBounds -> 0.0;
+    match f64_total_cmp(va, vb) { #gt -> false, #lt -> true, #eq -> true }
+  };
+  if take_left {
+    v = src[i] else #outOfBounds -> 0;
+    if k >= 0 && k < out.len {
+      out' = out.set(k, v) else #outOfBounds -> [];
+    };
+    i' = i + 1;
+  } else {
+    v = src[j] else #outOfBounds -> 0;
+    if k >= 0 && k < out.len {
+      out' = out.set(k, v) else #outOfBounds -> [];
+    };
+    j' = j + 1;
+  };
+  k' = k + 1;
+}.out;

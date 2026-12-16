@@ -1,0 +1,423 @@
+// Relational reshaping and concatenation operators (`pivot`, `melt`, `concat_rows`, `concat_cols`)
+// (`libzed::dataframe::reshape`, `PortCaps = []`).
+//
+// Preserves explicit `#missing` validity bitmasks across vertical/horizontal concatenation, wide-to-long
+// `df_melt`, and long-to-wide `df_pivot` with arbitrary `AggKind` aggregation.
+
+import src.core.ds.bitset.{bs_words_set, bs_words_test};
+
+import src.dataframe.groupby.{AggKind, AggSpec, df_groupby_agg};
+
+import src.dataframe.types.{
+  Column,
+  DataFrame,
+  col_cat_from_strs,
+  col_get_num,
+  col_int_dense,
+  col_key_str,
+  col_take,
+  df_all_valid_mask,
+  df_col,
+  df_empty,
+  df_new,
+};
+
+/// Concatenates two same-kind columns vertically in `O(a.n_rows + b.n_rows)`.
+local concat_two_cols(a: Column, b: Column) -> Column | #typeMismatch = if a.kind != b.kind {
+  #typeMismatch
+} else {
+  base = a.n_rows;
+  total = base + b.n_rows;
+  valid = loop i {
+    initial .ws = a.valid;
+    while i < b.n_rows;
+    if bs_words_test(b.valid, i) {
+      ws' = bs_words_set(ws, base + i);
+    };
+  }.ws;
+  match a.kind {
+    #colInt -> Column(
+      name: a.name,
+      kind: #colInt,
+      n_rows: total,
+      valid:,
+      ints: a.ints.concat(b.ints),
+      floats: [],
+      bools: [],
+      strs: [],
+      dict: [],
+    ),
+    #colFloat -> Column(
+      name: a.name,
+      kind: #colFloat,
+      n_rows: total,
+      valid:,
+      ints: [],
+      floats: a.floats.concat(b.floats),
+      bools: [],
+      strs: [],
+      dict: [],
+    ),
+    #colBool -> Column(
+      name: a.name,
+      kind: #colBool,
+      n_rows: total,
+      valid:,
+      ints: [],
+      floats: [],
+      bools: a.bools.concat(b.bools),
+      strs: [],
+      dict: [],
+    ),
+    #colStr -> Column(
+      name: a.name,
+      kind: #colStr,
+      n_rows: total,
+      valid:,
+      ints: [],
+      floats: [],
+      bools: [],
+      strs: a.strs.concat(b.strs),
+      dict: [],
+    ),
+    #colCat -> concat_cat_cols(a, b, total),
+  }
+};
+
+/// Concatenates two `#colCat` columns by unifying their dictionaries in `O(n + m)`.
+local concat_cat_cols(a: Column, b: Column, total: int[0..]) -> Column {
+  st = loop i {
+    initial .vals: [Utf8String] = [];
+    initial .flags: [bool] = [];
+    while i < total;
+    if i < a.n_rows {
+      ok = bs_words_test(a.valid, i);
+      code = a.ints[i] else #outOfBounds -> 0;
+      vals' = vals.push(if ok { a.dict[code] else #outOfBounds -> "" } else { "" });
+      flags' = flags.push(ok);
+    } else {
+      j = i - a.n_rows;
+      ok = bs_words_test(b.valid, j);
+      code = b.ints[j] else #outOfBounds -> 0;
+      vals' = vals.push(if ok { b.dict[code] else #outOfBounds -> "" } else { "" });
+      flags' = flags.push(ok);
+    };
+  };
+  col_cat_from_strs(a.name, st.vals, st.flags) else #lengthMismatch -> a
+}
+
+/// Vertically concatenates a non-empty list of schema-aligned `DataFrame`s (`#emptyFrame` / `#columnNotFound`
+/// / `#typeMismatch`).
+df_concat_rows(frames: [DataFrame]) -> DataFrame | #emptyFrame | #columnNotFound | #typeMismatch {
+  if frames.len == 0 { #emptyFrame } else {
+    first = frames[0] else #outOfBounds -> df_empty();
+    st = loop f_i {
+      initial .acc = first;
+      initial .err_nf = false;
+      initial .err_tm = false;
+      while f_i < frames.len && !err_nf && !err_tm;
+      if f_i > 0 {
+        cur = frames[f_i] else #outOfBounds -> df_empty();
+        if cur.cols.len != acc.cols.len {
+          err_nf' = true;
+        } else {
+          col_st = loop c_i {
+            initial .out: [Column] = [];
+            initial .c_nf = false;
+            initial .c_tm = false;
+            while c_i < acc.cols.len && !c_nf && !c_tm;
+            ca = acc.cols[c_i] else #outOfBounds -> col_int_dense("", []);
+            match df_col(cur, ca.name) {
+              #columnNotFound -> {
+                c_nf' = true;
+              },
+              cb -> match concat_two_cols(ca, cb) {
+                #typeMismatch -> {
+                  c_tm' = true;
+                },
+                merged -> {
+                  out' = out.push(merged);
+                },
+              },
+            };
+          };
+          if col_st.c_nf {
+            err_nf' = true;
+          } else if col_st.c_tm {
+            err_tm' = true;
+          } else {
+            acc' = DataFrame(n_rows: acc.n_rows + cur.n_rows, cols: col_st.out, col_index: acc.col_index);
+          };
+        };
+      };
+    };
+    if st.err_nf { #columnNotFound } else if st.err_tm { #typeMismatch } else { st.acc }
+  }
+}
+
+/// Horizontally concatenates a non-empty list of equal-height `DataFrame`s (`#emptyFrame` / `#lengthMismatch`
+/// / `#duplicateColumn`).
+df_concat_cols(frames: [DataFrame]) -> DataFrame | #emptyFrame | #lengthMismatch | #duplicateColumn {
+  if frames.len == 0 { #emptyFrame } else {
+    all_cols = loop f_i {
+      initial .out: [Column] = [];
+      while f_i < frames.len;
+      cur = frames[f_i] else #outOfBounds -> df_empty();
+      out' = out.concat(cur.cols);
+    }.out;
+    df_new(all_cols)
+  }
+}
+
+/// Collects melted `(row_idxs, var_strs, val_nums, val_valid)` buffers across `val_cols` in `O(m * n)`.
+local melt_collect_values(val_cols: [Column], n: int[0..]) -> ([int], [Utf8String], [f64], [int]) {
+  m = val_cols.len;
+  st = loop vi {
+    initial .row_idxs: [int] = [];
+    initial .var_strs: [Utf8String] = [];
+    initial .val_nums: [f64] = [];
+    initial .val_valid: [int] = [];
+    while vi < m;
+    vc = val_cols[vi] else #outOfBounds -> col_int_dense("", []);
+    sub = loop r {
+      initial .ri = row_idxs;
+      initial .vs = var_strs;
+      initial .vn = val_nums;
+      initial .vv = val_valid;
+      while r < n;
+      pos = vi * n + r;
+      ri' = ri.push(r);
+      vs' = vs.push(vc.name);
+      match col_get_num(vc, r) {
+        #missing -> {
+          vn' = vn.push(0.0);
+        },
+        #typeMismatch -> {
+          vn' = vn.push(0.0);
+        },
+        #outOfBounds -> {
+          vn' = vn.push(0.0);
+        },
+        x -> {
+          vn' = vn.push(x);
+          vv' = bs_words_set(vv, pos);
+        },
+      };
+    };
+    row_idxs' = sub.ri;
+    var_strs' = sub.vs;
+    val_nums' = sub.vn;
+    val_valid' = sub.vv;
+  };
+  (st.row_idxs, st.var_strs, st.val_nums, st.val_valid)
+}
+
+/// Unpivots `df` from wide to long format over numeric `value_vars`, emitting
+/// `[id_vars..., var_name, val_name]`.
+df_melt(
+  df: DataFrame,
+  id_vars: [Utf8String],
+  value_vars: [Utf8String],
+  var_name: Utf8String = "variable",
+  val_name: Utf8String = "value",
+) -> DataFrame | #columnNotFound | #typeMismatch | #duplicateColumn {
+  id_st = resolve_cols_checked(df, id_vars);
+  val_st = resolve_cols_checked(df, value_vars);
+  match id_st {
+    #columnNotFound -> #columnNotFound,
+    id_cols -> match val_st {
+      #columnNotFound -> #columnNotFound,
+      val_cols -> if !all_numeric_cols(val_cols) { #typeMismatch } else {
+        total = val_cols.len * df.n_rows;
+        (row_idxs, var_strs, val_nums, val_valid) = melt_collect_values(val_cols, df.n_rows);
+        id_out = loop i {
+          initial .out: [Column] = [];
+          while i < id_cols.len;
+          c = id_cols[i] else #outOfBounds -> col_int_dense("", []);
+          out' = out.push(col_take(c, row_idxs));
+        }.out;
+        var_col = Column(
+          name: var_name,
+          kind: #colStr,
+          n_rows: total,
+          valid: df_all_valid_mask(total),
+          ints: [],
+          floats: [],
+          bools: [],
+          strs: var_strs,
+          dict: [],
+        );
+        val_col = Column(
+          name: val_name,
+          kind: #colFloat,
+          n_rows: total,
+          valid: val_valid,
+          ints: [],
+          floats: val_nums,
+          bools: [],
+          strs: [],
+          dict: [],
+        );
+        df_new(id_out.push(var_col).push(val_col)) else #lengthMismatch -> df_empty()
+      },
+    },
+  }
+}
+
+/// Resolves a list of column names against `df`.
+local resolve_cols_checked(df: DataFrame, names: [Utf8String]) -> [Column] | #columnNotFound {
+  st = loop i {
+    initial .out: [Column] = [];
+    initial .miss = false;
+    while i < names.len && !miss;
+    nm = names[i] else #outOfBounds -> "";
+    match df_col(df, nm) {
+      #columnNotFound -> {
+        miss' = true;
+      },
+      c -> {
+        out' = out.push(c);
+      },
+    };
+  };
+  if st.miss { #columnNotFound } else { st.out }
+}
+
+/// Returns `true` iff every column in `cols` is `#colInt` or `#colFloat`.
+local all_numeric_cols(cols: [Column]) -> bool = loop i {
+  initial .ok = true;
+  while i < cols.len && ok;
+  c = cols[i] else #outOfBounds -> col_int_dense("", []);
+  if c.kind != #colInt && c.kind != #colFloat {
+    ok' = false;
+  };
+}.ok;
+
+/// Collects distinct non-missing string keys of `c` in first-seen deterministic order.
+local distinct_col_keys(c: Column) -> [Utf8String] = loop r {
+  initial seen: Map(Utf8String, bool) = Map();
+  initial .out: [Utf8String] = [];
+  while r < c.n_rows;
+  k_opt = col_key_str(c, r);
+  if !(k_opt is #missing) {
+    if !seen.contains(k_opt) {
+      seen' = seen.set(k_opt, true);
+      out' = out.push(k_opt);
+    };
+  };
+}.out;
+
+/// Pivots `df` from long to wide format: unique `index_col` rows, distinct `pivot_col` columns, aggregated
+/// `value_col`.
+df_pivot(
+  df: DataFrame,
+  index_col: Utf8String,
+  pivot_col: Utf8String,
+  value_col: Utf8String,
+  agg: AggKind = #aggSum,
+) -> DataFrame | #columnNotFound | #typeMismatch | #duplicateColumn {
+  match df_col(df, index_col) {
+    #columnNotFound -> #columnNotFound,
+    idx_c -> match df_col(df, pivot_col) {
+      #columnNotFound -> #columnNotFound,
+      piv_c -> match df_col(df, value_col) {
+        #columnNotFound -> #columnNotFound,
+        val_c -> if val_c.kind != #colInt && val_c.kind != #colFloat { #typeMismatch } else {
+          // Pre-aggregate `(index_col, pivot_col) -> value_col` via `df_groupby_agg`.
+          agg_nm = "__pivot_val__";
+          match df_groupby_agg(
+            df,
+            [index_col, pivot_col],
+            [AggSpec(col: value_col, op: agg, alias: agg_nm)],
+          ) {
+            #columnNotFound -> #columnNotFound,
+            #typeMismatch -> #typeMismatch,
+            #duplicateColumn -> #duplicateColumn,
+            grouped -> build_pivot_table(idx_c, piv_c, grouped, index_col, pivot_col, agg_nm),
+          }
+        },
+      },
+    },
+  }
+}
+
+/// Materializes the wide pivot table from pre-aggregated `(index, pivot, agg_val)` triples in `O(R + C)`.
+local build_pivot_table(
+  orig_idx: Column,
+  orig_piv: Column,
+  grouped: DataFrame,
+  index_col: Utf8String,
+  pivot_col: Utf8String,
+  agg_nm: Utf8String,
+) -> DataFrame | #columnNotFound | #duplicateColumn {
+  row_keys = distinct_col_keys(orig_idx);
+  col_keys = distinct_col_keys(orig_piv);
+  row_pos = loop i {
+    initial .m: Map(Utf8String, int) = Map();
+    while i < row_keys.len;
+    m' = m.set(row_keys[i] else #outOfBounds -> "", i);
+  }.m;
+  g_idx = df_col(grouped, index_col) else #columnNotFound -> col_int_dense("", []);
+  g_piv = df_col(grouped, pivot_col) else #columnNotFound -> col_int_dense("", []);
+  g_val = df_col(grouped, agg_nm) else #columnNotFound -> col_int_dense("", []);
+  cell_map = loop r {
+    initial .m: Map(Utf8String, f64) = Map();
+    while r < grouped.n_rows;
+    rk = col_key_str(g_idx, r) else #missing -> "";
+    pk = col_key_str(g_piv, r) else #missing -> "";
+    if rk != "" && pk != "" {
+      m' = match col_get_num(g_val, r) {
+        #missing -> m,
+        #typeMismatch -> m,
+        #outOfBounds -> m,
+        v -> m.set(rk ++ "\0" ++ pk, v),
+      };
+    };
+  }.m;
+  _ = row_pos;
+  idx_out = Column(
+    name: index_col,
+    kind: #colStr,
+    n_rows: row_keys.len,
+    valid: df_all_valid_mask(row_keys.len),
+    ints: [],
+    floats: [],
+    bools: [],
+    strs: row_keys,
+    dict: [],
+  );
+  piv_cols = loop ci {
+    initial .out: [Column] = [idx_out];
+    while ci < col_keys.len;
+    pk = col_keys[ci] else #outOfBounds -> "";
+    col_st = loop ri {
+      initial .vals: [f64] = [];
+      initial .valid: [int] = [];
+      while ri < row_keys.len;
+      rk = row_keys[ri] else #outOfBounds -> "";
+      match cell_map.get(rk ++ "\0" ++ pk) {
+        #notFound -> {
+          vals' = vals.push(0.0);
+        },
+        v -> {
+          vals' = vals.push(v);
+          valid' = bs_words_set(valid, ri);
+        },
+      };
+    };
+    out' = out.push(
+      Column(
+        name: pk,
+        kind: #colFloat,
+        n_rows: row_keys.len,
+        valid: col_st.valid,
+        ints: [],
+        floats: col_st.vals,
+        bools: [],
+        strs: [],
+        dict: [],
+      ),
+    );
+  }.out;
+  df_new(piv_cols) else #lengthMismatch -> df_empty()
+}

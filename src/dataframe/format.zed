@@ -1,0 +1,270 @@
+// Pure-Zed numeric and string formatting/parsing helpers for `libzed::dataframe` (`PortCaps = []`).
+//
+// Provides lossless ASCII decimal integer and finite IEEE 754 `f64` parsing and formatting without sentinel
+// `NaN` hacks, plus byte-level string utilities for CSV/TSV/JSON codecs and composite key encoding.
+
+import src.math.num.{f64_is_inf, f64_is_nan, int_to_f64};
+
+import src.text.text.ascii.{ascii_int_to_dec, ascii_is_digit, ascii_is_space};
+
+/// Named ASCII byte constants used across parsers and formatters.
+DF_ASCII = {
+  #tab -> 9,
+  #lf -> 10,
+  #cr -> 13,
+  #space -> 32,
+  #quote -> 34,
+  #plus -> 43,
+  #comma -> 44,
+  #minus -> 45,
+  #dot -> 46,
+  #zero -> 48,
+  #nine -> 57,
+  #upperE -> 69,
+  #backslash -> 92,
+  #lowerE -> 101,
+};
+
+/// Decimal base radix (`10`).
+DF_BASE_10 = 10;
+
+/// Scale factor for 6 fractional decimal digits (`1_000_000`).
+DF_FRAC_SCALE = 1000000;
+
+/// Number of fractional digits emitted by `df_f64_to_str` before trailing-zero trimming.
+DF_FRAC_DIGITS = 6;
+
+/// Maximum integer magnitude formatted directly via binary-search floor (`10^12`).
+DF_MAX_DIRECT_INT = 1000000000000;
+
+/// Binary-search bound for integer floor extraction (`10^12`).
+DF_MAX_F64_FLOOR = 1000000000000.0;
+
+/// Maximum decimal exponent accepted in `df_parse_f64`.
+DF_MAX_EXP = 300;
+
+/// Computes `10.0^exp` for a non-negative integer exponent using repeated squaring in `O(log exp)`.
+local pow10_pos(exp: int[0..]) -> f64 = loop {
+  initial e = exp;
+  initial base = 10.0;
+  initial .acc = 1.0;
+  while e > 0;
+  if e mod 2 == 1 {
+    acc' = acc * base;
+  };
+  base' = base * base;
+  e' = e div 2;
+}.acc;
+
+/// Binary-searches `floor(x)` for non-negative `x` in `[0.0, hi]` in `O(log hi)` iterations.
+local f64_floor_nonneg(x: f64, hi: int[0..]) -> int[0..] = max(
+  0,
+  loop {
+    initial lo = 0;
+    initial high = hi;
+    initial .best = 0;
+    while lo <= high;
+    mid = lo + (high - lo) div 2;
+    if int_to_f64(mid) <= x {
+      best' = mid;
+      lo' = mid + 1;
+    } else {
+      high' = mid - 1;
+    };
+  }.best,
+);
+
+/// Formats a non-negative integer `v` as a fixed-width zero-padded decimal string of length `width`.
+local pad_dec_digits(v: int[0..], width: int[1..=12]) -> Utf8String {
+  raw = ascii_int_to_dec(v);
+  pad_n = max(0, width - raw.byte_len);
+  prefix = loop i {
+    initial .s = "";
+    while i < pad_n;
+    s' = s ++ "0";
+  }.s;
+  prefix ++ raw
+}
+
+/// Strips trailing `'0'` characters from a fractional digit string, keeping at least one digit.
+local strip_trailing_zeros(s: Utf8String) -> Utf8String {
+  end = loop {
+    initial .idx = s.byte_len;
+    while idx > 1;
+    b = s.byte_at(idx - 1) else #outOfBounds -> 0;
+    if b != DF_ASCII[#zero] {
+      break;
+    };
+    idx' = idx - 1;
+  }.idx;
+  s.slice(0, end)
+}
+
+/// Formats a finite `f64` value as a deterministic decimal string (`"0.0"`, `"-3.25"`, etc.).
+df_f64_to_str(x: f64) -> Utf8String = if f64_is_nan(x) { "NaN" } else if f64_is_inf(x) {
+  if x < 0.0 { "-inf" } else { "inf" }
+} else if x == 0.0 { "0.0" } else if x < 0.0 { "-" ++ df_f64_to_str(-x) } else if x >= DF_MAX_F64_FLOOR {
+  sc = loop {
+    initial .v = x;
+    initial .e = 0;
+    while v >= 10.0 && e < DF_MAX_EXP;
+    v' = v / 10.0;
+    e' = e + 1;
+  };
+  df_f64_to_str(sc.v) ++ "e+" ++ ascii_int_to_dec(sc.e)
+} else {
+  whole = f64_floor_nonneg(x, DF_MAX_DIRECT_INT);
+  rem = x - int_to_f64(whole);
+  scaled_f = rem * int_to_f64(DF_FRAC_SCALE) + 0.5;
+  frac_raw = f64_floor_nonneg(scaled_f, DF_FRAC_SCALE);
+  carry = if frac_raw >= DF_FRAC_SCALE { 1 } else { 0 };
+  whole_adj = whole + carry;
+  frac_adj = if carry == 1 { 0 } else { frac_raw };
+  frac_str = strip_trailing_zeros(pad_dec_digits(frac_adj, DF_FRAC_DIGITS));
+  ascii_int_to_dec(whole_adj) ++ "." ++ frac_str
+};
+
+/// Trims leading and trailing ASCII whitespace from `s`.
+df_trim_ascii(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  lo = loop {
+    initial .i = 0;
+    while i < n;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    if !ascii_is_space(b) {
+      break;
+    };
+    i' = i + 1;
+  }.i;
+  hi = loop {
+    initial .j = n;
+    while j > lo;
+    b = s.byte_at(j - 1) else #outOfBounds -> 0;
+    if !ascii_is_space(b) {
+      break;
+    };
+    j' = j - 1;
+  }.j;
+  s.slice(lo, hi)
+}
+
+/// Parses a signed base-10 integer string (`[+-]?[0-9]+`); returns `#parseError` on invalid input.
+df_parse_int(raw: Utf8String) -> int | #parseError {
+  s = df_trim_ascii(raw);
+  n = s.byte_len;
+  if n == 0 { #parseError } else {
+    b0 = s.byte_at(0) else #outOfBounds -> 0;
+    neg = b0 == DF_ASCII[#minus];
+    start = if b0 == DF_ASCII[#minus] || b0 == DF_ASCII[#plus] { 1 } else { 0 };
+    if start >= n { #parseError } else {
+      st = loop {
+        initial i = start;
+        initial .acc = 0;
+        initial .ok = true;
+        while i < n && ok;
+        b = s.byte_at(i) else #outOfBounds -> 0;
+        if ascii_is_digit(b) {
+          acc' = acc * DF_BASE_10 + (b - DF_ASCII[#zero]);
+          i' = i + 1;
+        } else {
+          ok' = false;
+        };
+      };
+      if !st.ok { #parseError } else if neg { -st.acc } else { st.acc }
+    }
+  }
+}
+
+/// Parses a signed exponent suffix starting at `pos` (`e`/`E` already consumed).
+local parse_exp_part(s: Utf8String, pos: int) -> int | #parseError {
+  n = s.byte_len;
+  if pos < 0 || pos >= n { #parseError } else {
+    b0 = s.byte_at(pos) else #outOfBounds -> 0;
+    neg = b0 == DF_ASCII[#minus];
+    start = if b0 == DF_ASCII[#minus] || b0 == DF_ASCII[#plus] { pos + 1 } else { pos };
+    if start >= n { #parseError } else {
+      st = loop {
+        initial i = start;
+        initial .acc = 0;
+        initial .ok = true;
+        while i < n && ok;
+        b = s.byte_at(i) else #outOfBounds -> 0;
+        if ascii_is_digit(b) {
+          acc' = min(DF_MAX_EXP + 1, acc * DF_BASE_10 + (b - DF_ASCII[#zero]));
+          i' = i + 1;
+        } else {
+          ok' = false;
+        };
+      };
+      if !st.ok || st.acc > DF_MAX_EXP { #parseError } else if neg { -st.acc } else { st.acc }
+    }
+  }
+}
+
+/// Parses a finite decimal or scientific-notation `f64`; returns `#parseError` on invalid input.
+df_parse_f64(raw: Utf8String) -> f64 | #parseError {
+  s = df_trim_ascii(raw);
+  n = s.byte_len;
+  if n == 0 { #parseError } else {
+    b0 = s.byte_at(0) else #outOfBounds -> 0;
+    neg = b0 == DF_ASCII[#minus];
+    start = if b0 == DF_ASCII[#minus] || b0 == DF_ASCII[#plus] { 1 } else { 0 };
+    if start >= n { #parseError } else {
+      st = loop {
+        initial .i = start;
+        initial .mant = 0.0;
+        initial .frac_div = 1.0;
+        initial .seen_dot = false;
+        initial .digits = 0;
+        initial .has_exp = false;
+        initial .ok = true;
+        while i < n && ok && !has_exp;
+        b = s.byte_at(i) else #outOfBounds -> 0;
+        if ascii_is_digit(b) {
+          d = int_to_f64(b - DF_ASCII[#zero]);
+          if seen_dot {
+            frac_div' = frac_div * 10.0;
+            mant' = mant + d / (frac_div * 10.0);
+          } else {
+            mant' = mant * 10.0 + d;
+          };
+          digits' = digits + 1;
+          i' = i + 1;
+        } else if b == DF_ASCII[#dot] && !seen_dot {
+          seen_dot' = true;
+          i' = i + 1;
+        } else if b == DF_ASCII[#lowerE] || b == DF_ASCII[#upperE] {
+          has_exp' = true;
+          i' = i + 1;
+        } else {
+          ok' = false;
+        };
+      };
+      if !st.ok || st.digits == 0 { #parseError } else if !st.has_exp {
+        if neg { -st.mant } else { st.mant }
+      } else {
+        match parse_exp_part(s, st.i) {
+          #parseError -> #parseError,
+          exp -> {
+            val = if exp >= 0 { st.mant * pow10_pos(exp) } else { st.mant / pow10_pos(-exp) };
+            if f64_is_nan(val) || f64_is_inf(val) { #parseError } else if neg { -val } else { val }
+          },
+        }
+      }
+    }
+  }
+}
+
+/// Parses a boolean literal (`"true"` / `"false"`, case-insensitive ASCII); returns `#parseError` otherwise.
+df_parse_bool(raw: Utf8String) -> bool | #parseError {
+  s = df_trim_ascii(raw);
+  if s == "true" || s == "TRUE" || s == "True" { true } else if s == "false" || s == "FALSE" || s == "False" {
+    false
+  } else { #parseError }
+}
+
+/// Returns `true` when an unquoted delimited field represents a missing value (`""`, `"NA"`, `"null"`).
+df_is_missing_token(raw: Utf8String) -> bool {
+  s = df_trim_ascii(raw);
+  s == "" || s == "NA" || s == "null" || s == "NULL" || s == "None"
+}

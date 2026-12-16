@@ -1,0 +1,400 @@
+// `O(n + m)` hash joins (`inner`, `left`, `outer`, `semi`, `anti`) and `asof` temporal join
+// (`libzed::dataframe::join`, `PortCaps = []`).
+//
+// Equi-joins build a flat intrusive hash index (`head: Map(Utf8String, int)` + `next_row: [int]`) over
+// `right` in `O(m)` time and probe in `O(n + output_rows)` with zero nested bucket arrays. `df_join_asof`
+// supports `#asofBackward`, `#asofForward`, and `#asofNearest` via `O(log m)` binary search per partition.
+
+import src.core.ds.arrays.{fill_bools_raw, fill_ints_raw};
+
+import src.dataframe.ops.{df_take_rows};
+
+import src.dataframe.sort.{SortKey, df_sort_indices};
+
+import src.dataframe.types.{
+  Column,
+  DataFrame,
+  col_get_num,
+  col_int_dense,
+  col_take,
+  df_col,
+  df_empty,
+  df_new,
+  df_row_composite_key,
+};
+
+/// Equi-join mode (`inner`, `left`, `outer`, `semi`, `anti`).
+type JoinKind = #joinInner | #joinLeft | #joinOuter | #joinSemi | #joinAnti;
+
+/// Temporal matching direction for `df_join_asof`.
+type AsofDir = #asofBackward | #asofForward | #asofNearest;
+
+/// Flat intrusive hash index over a table's join key columns.
+local struct HashIndex { head: Map(Utf8String, int), next_row: [int] }
+
+/// Sentinel index for unmatched join rows (materializes `#missing` in `col_take`).
+JOIN_NO_ROW = -1;
+
+/// Resolves join key column list `names` against `df`, failing closed with `#columnNotFound`.
+local resolve_join_keys(df: DataFrame, names: [Utf8String]) -> [Column] | #columnNotFound {
+  st = loop i {
+    initial .out: [Column] = [];
+    initial .miss = false;
+    while i < names.len && !miss;
+    nm = names[i] else #outOfBounds -> "";
+    match df_col(df, nm) {
+      #columnNotFound -> {
+        miss' = true;
+      },
+      c -> {
+        out' = out.push(c);
+      },
+    };
+  };
+  if st.miss { #columnNotFound } else { st.out }
+}
+
+/// Builds an `O(m)` flat intrusive hash index preserving forward row order per duplicate key.
+local build_hash_index(key_cols: [Column], n_rows: int[0..]) -> HashIndex {
+  // Walk right-to-left so prepending to each bucket's head yields ascending row order on probe!
+  st = loop k {
+    initial .head: Map(Utf8String, int) = Map();
+    initial .next_row = fill_ints_raw(n_rows, JOIN_NO_ROW);
+    while k < n_rows;
+    r = n_rows - 1 - k;
+    k_opt = df_row_composite_key(key_cols, r);
+    if !(k_opt is #missing) {
+      prev = head.get(k_opt) else #notFound -> JOIN_NO_ROW;
+      if r >= 0 && r < next_row.len {
+        next_row' = next_row.set(r, prev) else #outOfBounds -> [];
+      };
+      head' = head.set(k_opt, r);
+    };
+  };
+  HashIndex(head: st.head, next_row: st.next_row)
+}
+
+/// Emits `(left_idx, right_idx)` pairs for `#joinInner`, `#joinLeft`, and `#joinOuter`.
+local probe_join_pairs(
+  l_keys: [Column],
+  l_rows: int[0..],
+  r_idx: HashIndex,
+  r_rows: int[0..],
+  kind: JoinKind,
+) -> ([int], [int]) {
+  is_left_or_outer = kind == #joinLeft || kind == #joinOuter;
+  st = loop lr {
+    initial .l_out: [int] = [];
+    initial .r_out: [int] = [];
+    initial .r_seen = fill_bools_raw(r_rows, false);
+    while lr < l_rows;
+    match df_row_composite_key(l_keys, lr) {
+      #missing -> {
+        if is_left_or_outer {
+          l_out' = l_out.push(lr);
+          r_out' = r_out.push(JOIN_NO_ROW);
+        };
+      },
+      key -> {
+        start = r_idx.head.get(key) else #notFound -> JOIN_NO_ROW;
+        if start == JOIN_NO_ROW {
+          if is_left_or_outer {
+            l_out' = l_out.push(lr);
+            r_out' = r_out.push(JOIN_NO_ROW);
+          };
+        } else {
+          sub = loop {
+            initial cur = start;
+            initial .lo = l_out;
+            initial .ro = r_out;
+            initial .rs = r_seen;
+            while cur >= 0;
+            lo' = lo.push(lr);
+            ro' = ro.push(cur);
+            if cur < rs.len {
+              rs' = rs.set(cur, true) else #outOfBounds -> [];
+            };
+            cur' = r_idx.next_row[cur] else #outOfBounds -> JOIN_NO_ROW;
+          };
+          l_out' = sub.lo;
+          r_out' = sub.ro;
+          r_seen' = sub.rs;
+        };
+      },
+    };
+  };
+  if kind != #joinOuter { (st.l_out, st.r_out) } else {
+    fin = loop rr {
+      initial .lo = st.l_out;
+      initial .ro = st.r_out;
+      while rr < r_rows;
+      if !(st.r_seen[rr] else #outOfBounds -> false) {
+        lo' = lo.push(JOIN_NO_ROW);
+        ro' = ro.push(rr);
+      };
+    };
+    (fin.lo, fin.ro)
+  }
+}
+
+/// Assembles joined columns from `left` and `right` given aligned `(l_idxs, r_idxs)` and `on` key set.
+local assemble_joined_df(
+  left: DataFrame,
+  right: DataFrame,
+  on_set: Map(Utf8String, bool),
+  l_idxs: [int],
+  r_idxs: [int],
+  kind: JoinKind,
+  suffix: Utf8String,
+) -> DataFrame | #duplicateColumn {
+  l_cols = loop i {
+    initial .out: [Column] = [];
+    while i < left.cols.len;
+    c = left.cols[i] else #outOfBounds -> col_int_dense("", []);
+    c_l = col_take(c, l_idxs);
+    // For outer joins, coalesce key columns from right where left is unmatched (`l_idx == -1`).
+    c_final = if kind == #joinOuter && on_set.contains(c.name) {
+      match df_col(right, c.name) {
+        #columnNotFound -> c_l,
+        rc -> coalesce_key_col(c_l, col_take(rc, r_idxs), l_idxs),
+      }
+    } else { c_l };
+    out' = out.push(c_final);
+  }.out;
+  all_cols = loop i {
+    initial .out = l_cols;
+    while i < right.cols.len;
+    rc = right.cols[i] else #outOfBounds -> col_int_dense("", []);
+    if !on_set.contains(rc.name) {
+      nm = if left.col_index.contains(rc.name) { rc.name ++ suffix } else { rc.name };
+      out' = out.push(col_take(rc, r_idxs) with { name = nm });
+    };
+  }.out;
+  df_new(all_cols) else #lengthMismatch -> df_empty()
+}
+
+/// Coalesces outer-join key column cells from `r_col` where `l_idxs[i] == JOIN_NO_ROW`.
+local coalesce_key_col(l_col: Column, r_col: Column, l_idxs: [int]) -> Column {
+  n = l_idxs.len;
+  // Re-gather from either left or right by rebuilding with explicit validity.
+  if l_col.kind != r_col.kind { l_col } else {
+    // Use `col_take` via index mux over concatenated 2-column buffer? Simpler: direct per-kind loop.
+    match l_col.kind {
+      #colInt -> l_col with {
+        valid = merge_valid_bits(l_col.valid, r_col.valid, l_idxs),
+        ints = loop i {
+          initial .out: [int] = [];
+          while i < n;
+          use_r = (l_idxs[i] else #outOfBounds -> 0) == JOIN_NO_ROW;
+          rv = r_col.ints[i] else #outOfBounds -> 0;
+          lv = l_col.ints[i] else #outOfBounds -> 0;
+          v = if use_r { rv } else { lv };
+          out' = out.push(v);
+        }.out,
+      },
+      #colFloat -> l_col with {
+        valid = merge_valid_bits(l_col.valid, r_col.valid, l_idxs),
+        floats = loop i {
+          initial .out: [f64] = [];
+          while i < n;
+          use_r = (l_idxs[i] else #outOfBounds -> 0) == JOIN_NO_ROW;
+          v = if use_r { r_col.floats[i] else #outOfBounds -> 0.0 } else {
+            l_col.floats[i] else #outOfBounds -> 0.0
+          };
+          out' = out.push(v);
+        }.out,
+      },
+      #colBool -> l_col with {
+        valid = merge_valid_bits(l_col.valid, r_col.valid, l_idxs),
+        bools = loop i {
+          initial .out: [bool] = [];
+          while i < n;
+          use_r = (l_idxs[i] else #outOfBounds -> 0) == JOIN_NO_ROW;
+          v = if use_r { r_col.bools[i] else #outOfBounds -> false } else {
+            l_col.bools[i] else #outOfBounds -> false
+          };
+          out' = out.push(v);
+        }.out,
+      },
+      #colStr -> l_col with {
+        valid = merge_valid_bits(l_col.valid, r_col.valid, l_idxs),
+        strs = loop i {
+          initial .out: [Utf8String] = [];
+          while i < n;
+          use_r = (l_idxs[i] else #outOfBounds -> 0) == JOIN_NO_ROW;
+          v = if use_r { r_col.strs[i] else #outOfBounds -> "" } else {
+            l_col.strs[i] else #outOfBounds -> ""
+          };
+          out' = out.push(v);
+        }.out,
+      },
+      #colCat -> l_col,
+    }
+  }
+}
+
+/// Merges validity bitsets for outer-join key coalescing.
+local merge_valid_bits(l_valid: [int], r_valid: [int], l_idxs: [int]) -> [int] {
+  // Import-free inline bit merge via `col_take`-compatible word count.
+  n = l_idxs.len;
+  loop i {
+    initial .words = l_valid;
+    while i < n;
+    use_r = (l_idxs[i] else #outOfBounds -> 0) == JOIN_NO_ROW;
+    if use_r {
+      wi = i div 60;
+      bit = shl(1, i mod 60);
+      rw = r_valid[wi] else #outOfBounds -> 0;
+      if bitAnd(rw, bit) != 0 {
+        grown = loop {
+          initial .ws = words;
+          while ws.len <= wi;
+          ws' = ws.push(0);
+        }.ws;
+        cur = grown[wi] else #outOfBounds -> 0;
+        words' = grown.set(wi, bitOr(cur, bit)) else #outOfBounds -> [];
+      };
+    };
+  }.words
+}
+
+/// Performs an `O(n + m)` hash join between `left` and `right` on `on` columns (`suffix` disambiguates
+/// collisions).
+df_join(
+  left: DataFrame,
+  right: DataFrame,
+  on: [Utf8String],
+  kind: JoinKind,
+  suffix: Utf8String = "_right",
+) -> DataFrame | #columnNotFound | #duplicateColumn {
+  match resolve_join_keys(left, on) {
+    #columnNotFound -> #columnNotFound,
+    l_keys -> match resolve_join_keys(right, on) {
+      #columnNotFound -> #columnNotFound,
+      r_keys -> {
+        r_idx = build_hash_index(r_keys, right.n_rows);
+        if kind == #joinSemi || kind == #joinAnti {
+          want_hit = kind == #joinSemi;
+          kept = loop lr {
+            initial .out: [int] = [];
+            while lr < left.n_rows;
+            hit = match df_row_composite_key(l_keys, lr) {
+              #missing -> false,
+              key -> r_idx.head.contains(key),
+            };
+            if hit == want_hit {
+              out' = out.push(lr);
+            };
+          }.out;
+          df_take_rows(left, kept)
+        } else {
+          on_set = loop i {
+            initial .m: Map(Utf8String, bool) = Map();
+            while i < on.len;
+            nm = on[i] else #outOfBounds -> "";
+            m' = m.set(nm, true);
+          }.m;
+          (l_idxs, r_idxs) = probe_join_pairs(l_keys, left.n_rows, r_idx, right.n_rows, kind);
+          assemble_joined_df(left, right, on_set, l_idxs, r_idxs, kind, suffix)
+        }
+      },
+    },
+  }
+}
+
+/// Binary-searches sorted numeric `r_col` (indexed by `r_order`) for `target` under `AsofDir`.
+local asof_bsearch(r_col: Column, r_order: [int], target: f64, dir: AsofDir) -> int {
+  m = r_order.len;
+  if m == 0 { JOIN_NO_ROW } else {
+    // Find first position `pos` where `r_val[pos] > target` (`upper_bound`).
+    ub = loop {
+      initial lo = 0;
+      initial hi = m;
+      while lo < hi;
+      mid = lo + (hi - lo) div 2;
+      rr = r_order[mid] else #outOfBounds -> 0;
+      rv = col_get_num(r_col, rr) else #missing -> 0.0, #typeMismatch -> 0.0, #outOfBounds -> 0.0;
+      if rv <= target {
+        lo' = mid + 1;
+      } else {
+        hi' = mid;
+      };
+      lo'
+    };
+    match dir {
+      #asofBackward -> if ub > 0 { r_order[ub - 1] else #outOfBounds -> JOIN_NO_ROW } else { JOIN_NO_ROW },
+      #asofForward -> {
+        // Check exact match at `ub - 1` first; else `ub`.
+        prev_ok = if ub > 0 {
+          pr = r_order[ub - 1] else #outOfBounds -> 0;
+          pv = col_get_num(r_col, pr) else #missing -> 0.0, #typeMismatch -> 0.0, #outOfBounds -> 0.0;
+          pv == target
+        } else { false };
+        if prev_ok { r_order[ub - 1] else #outOfBounds -> JOIN_NO_ROW } else if ub < m {
+          r_order[ub] else #outOfBounds -> JOIN_NO_ROW
+        } else { JOIN_NO_ROW }
+      },
+      #asofNearest -> {
+        if ub == 0 { r_order[0] else #outOfBounds -> JOIN_NO_ROW } else if ub >= m {
+          r_order[m - 1] else #outOfBounds -> JOIN_NO_ROW
+        } else {
+          r_lo = r_order[ub - 1] else #outOfBounds -> 0;
+          r_hi = r_order[ub] else #outOfBounds -> 0;
+          v_lo = col_get_num(r_col, r_lo) else #missing -> 0.0, #typeMismatch -> 0.0, #outOfBounds -> 0.0;
+          v_hi = col_get_num(r_col, r_hi) else #missing -> 0.0, #typeMismatch -> 0.0, #outOfBounds -> 0.0;
+          if target - v_lo <= v_hi - target { r_lo } else { r_hi }
+        }
+      },
+    }
+  }
+}
+
+/// Performs an `asof` temporal join on numeric key `on` (`#asofBackward` / `#asofForward` / `#asofNearest`).
+df_join_asof(
+  left: DataFrame,
+  right: DataFrame,
+  on: Utf8String,
+  dir: AsofDir = #asofBackward,
+  suffix: Utf8String = "_right",
+) -> DataFrame | #columnNotFound | #typeMismatch | #duplicateColumn {
+  match df_col(left, on) {
+    #columnNotFound -> #columnNotFound,
+    l_on -> match df_col(right, on) {
+      #columnNotFound -> #columnNotFound,
+      r_on -> if l_on.kind != #colInt && l_on.kind != #colFloat
+        || r_on.kind != #colInt && r_on.kind != #colFloat { #typeMismatch } else {
+        // Sort right valid rows by `on` ascending in `O(m log m)`.
+        r_sorted_res = df_sort_indices(right, [SortKey(col: on, dir: #asc, nulls: #nullsLast)]);
+        r_valid = match r_sorted_res {
+          #columnNotFound -> [],
+          r_sorted -> loop i {
+            initial .out: [int] = [];
+            while i < r_sorted.len;
+            rr = r_sorted[i] else #outOfBounds -> 0;
+            out' = match col_get_num(r_on, rr) {
+              #missing -> out,
+              #typeMismatch -> out,
+              #outOfBounds -> out,
+              _ -> out.push(rr),
+            };
+          }.out,
+        };
+        pairs = loop lr {
+          initial .lo: [int] = [];
+          initial .ro: [int] = [];
+          while lr < left.n_rows;
+          lo' = lo.push(lr);
+          matched_r = match col_get_num(l_on, lr) {
+            #missing -> JOIN_NO_ROW,
+            #typeMismatch -> JOIN_NO_ROW,
+            #outOfBounds -> JOIN_NO_ROW,
+            tv -> asof_bsearch(r_on, r_valid, tv, dir),
+          };
+          ro' = ro.push(matched_r);
+        };
+        on_set = Map().set(on, true);
+        assemble_joined_df(left, right, on_set, pairs.lo, pairs.ro, #joinLeft, suffix)
+      },
+    },
+  }
+}
