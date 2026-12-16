@@ -1,0 +1,223 @@
+// Coverage-guided frontier corpus and 1-minimal reproducer shrinker (`libzed::fuzz_smt::corpus_shrink`,
+// `PortCaps = []`).
+//
+// Provides AFL-style hit-count bucket edge-coverage bitmaps, deterministic frontier corpus scheduling,
+// generic `ddmin` 1-minimal shrinking, and schema-aware payload shrinking that preserves header/length/
+// checksum invariants while minimizing a crashing reproducer.
+
+import src.codec.crc.{codec_append_slice};
+
+import src.core.ds.arrays.{fill_ints_raw};
+
+import src.fuzz_smt.mutator.{FormatSchema, recompute_schema_fields};
+
+/// Edge-coverage bitmap storing saturating hit-count buckets per edge index.
+struct CovMap { counts: [int], size: int[1..] }
+
+/// Single seed entry in the coverage-guided fuzzing frontier corpus.
+struct CorpusEntry { id: int[0..], input: [int], cov_score: int[0..], energy: int[1..], generation: int[0..] }
+
+/// Deterministic coverage-guided frontier corpus.
+struct FuzzCorpus { entries: [CorpusEntry], cov: CovMap, cursor: int[0..] }
+
+/// AFL-style hit-count threshold for bucket 8 (`count < 8`).
+COV_THRESH_8 = 8;
+
+/// AFL-style hit-count threshold for bucket 16 (`count < 16`).
+COV_THRESH_16 = 16;
+
+/// AFL-style hit-count threshold for bucket 32 (`count < 32`).
+COV_THRESH_32 = 32;
+
+/// AFL-style hit-count threshold for bucket 128 (`count < 128`).
+COV_THRESH_128 = 128;
+
+/// AFL-style bucket bitmask value for 0 hits.
+COV_BUCK_0 = 0;
+
+/// AFL-style bucket bitmask value for 1 hit.
+COV_BUCK_1 = 1;
+
+/// AFL-style bucket bitmask value for 2 hits.
+COV_BUCK_2 = 2;
+
+/// AFL-style bucket bitmask value for 3 hits.
+COV_BUCK_4 = 4;
+
+/// AFL-style bucket bitmask value for 4..7 hits.
+COV_BUCK_8 = 8;
+
+/// AFL-style bucket bitmask value for 8..15 hits.
+COV_BUCK_16 = 16;
+
+/// AFL-style bucket bitmask value for 16..31 hits.
+COV_BUCK_32 = 32;
+
+/// AFL-style bucket bitmask value for 32..127 hits.
+COV_BUCK_64 = 64;
+
+/// AFL-style bucket bitmask value for 128+ hits.
+COV_BUCK_128 = 128;
+
+/// Classifies large hit counts (`>= 16`) into AFL-style buckets (`32, 64, 128`).
+local cov_bucket_large(count: int[0..]) -> int[0..=128] = if count < COV_THRESH_32 { COV_BUCK_32 } else {
+  if count < COV_THRESH_128 { COV_BUCK_64 } else { COV_BUCK_128 }
+};
+
+/// Classifies mid-range hit counts (`>= 4`) into AFL-style buckets (`8, 16, 32, 64, 128`).
+local cov_bucket_mid(count: int[0..]) -> int[0..=128] = if count < COV_THRESH_8 { COV_BUCK_8 } else {
+  if count < COV_THRESH_16 { COV_BUCK_16 } else { cov_bucket_large(count) }
+};
+
+/// Zero-allocation `O(1)` hit-count bucket classifier (`0, 1, 2, 4, 8, 16, 32, 64, 128`).
+cov_bucket(count: int[0..]) -> int[0..=128] = match count {
+  0 -> COV_BUCK_0,
+  1 -> COV_BUCK_1,
+  2 -> COV_BUCK_2,
+  3 -> COV_BUCK_4,
+  _ -> cov_bucket_mid(count),
+};
+
+/// Zero-allocation `O(1)` AFL-style edge index hash `(prev_loc >> 1) ^ cur_loc & mask`.
+cov_edge_index(prev_loc: int[0..], cur_loc: int[0..], mask: int[0..]) -> int[0..] {
+  h = bitAnd(bitXor(shr(prev_loc, 1), cur_loc), mask);
+  if h >= 0 { h } else { 0 }
+}
+
+/// Allocates a fresh zero-initialized `CovMap` of `size` buckets.
+cov_map_new(size: int[1..]) -> CovMap = CovMap(counts: fill_ints_raw(size, 0), size:);
+
+/// Records an execution's `edges` into `cm`, returning `(updated_map, new_buckets_discovered)`.
+cov_record_edges(cm: CovMap, edges: [int]) -> (CovMap, int[0..]) {
+  local_hits = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < edges.len;
+    e = edges[i] else #outOfBounds -> 0;
+    idx = if e >= 0 { e } else { 0 } mod cm.size;
+    prev = m.get(idx) else #notFound -> 0;
+    m' = m.set(idx, prev + 1);
+  }.m;
+  st = loop i {
+    initial .cs = cm.counts;
+    initial .novel = 0;
+    while i < edges.len;
+    e = edges[i] else #outOfBounds -> 0;
+    idx = if e >= 0 { e } else { 0 } mod cm.size;
+    hits = local_hits.get(idx) else #notFound -> 0;
+    b = cov_bucket(if hits >= 0 { hits } else { 0 });
+    old_b = cs[idx] else #outOfBounds -> 0;
+    merged = bitOr(old_b, b);
+    if merged != old_b {
+      novel' = novel + 1;
+      cs' = cs.set(idx, merged) else #outOfBounds -> [];
+    };
+  };
+  n = st.novel;
+  novel_out = if n >= 0 { n } else { 0 };
+  (CovMap(counts: st.cs, size: cm.size), novel_out)
+}
+
+/// Creates a fresh coverage-guided `FuzzCorpus` with `map_size` edge slots.
+corpus_new(map_size: int[1..]) -> FuzzCorpus = FuzzCorpus(entries: [], cov: cov_map_new(map_size), cursor: 0);
+
+/// Submits `input` with its observed `edges` to `c`, adding it to the frontier iff new edge buckets are hit.
+corpus_submit(c: FuzzCorpus, input: [int], edges: [int], generation: int[0..]) -> (FuzzCorpus, bool) {
+  (next_cov, novel) = cov_record_edges(c.cov, edges);
+  if novel == 0 && c.entries.len > 0 { (c with { cov = next_cov }, false) } else {
+    entry = CorpusEntry(
+      id: c.entries.len,
+      input:,
+      cov_score: novel,
+      energy: if novel >= 1 { novel } else { 1 },
+      generation:,
+    );
+    (c with { entries = c.entries.push(entry), cov = next_cov }, true)
+  }
+}
+
+/// Deterministically selects the next frontier seed from `c` in round-robin order (`#emptyCorpus` if empty).
+corpus_next_seed(c: FuzzCorpus) -> (FuzzCorpus, CorpusEntry) | #emptyCorpus {
+  if c.entries.len == 0 { #emptyCorpus } else {
+    idx = c.cursor mod c.entries.len else #divByZero -> 0;
+    match c.entries[idx] { #outOfBounds -> #emptyCorpus, entry -> (c with { cursor = c.cursor + 1 }, entry) }
+  }
+}
+
+/// Removes the half-open slice `[lo, hi)` from `xs`.
+local remove_range(xs: [int], lo: int[0..], hi: int[0..]) -> [int] {
+  prefix = codec_append_slice([], xs, 0, lo);
+  tail_len = if xs.len > hi { xs.len - hi } else { 0 };
+  codec_append_slice(prefix, xs, hi, tail_len)
+}
+
+/// Deterministic `ddmin` 1-minimal reproducer shrinker preserving `pred(candidate) == true`.
+shrink_ddmin(input: [int], pred: [int] -> bool) -> [int] {
+  after_chunks = loop {
+    initial .cur = input;
+    initial .gran = 2;
+    while cur.len >= 2 && gran <= cur.len;
+    q = cur.len div gran else #divByZero -> 1;
+    chunk = if q >= 1 { q } else { 1 };
+    step = loop ci {
+      initial .best = cur;
+      initial .reduced = false;
+      while ci * chunk < best.len && !reduced;
+      lo = ci * chunk;
+      hi = if lo + chunk <= best.len { lo + chunk } else { best.len };
+      cand = remove_range(best, lo, hi);
+      if pred(cand) {
+        best' = cand;
+        reduced' = true;
+      };
+    };
+    if step.reduced {
+      cur' = step.best;
+      gran' = if gran > 2 { gran - 1 } else { 2 };
+    } else {
+      gran' = gran * 2;
+    };
+  }.cur;
+  loop {
+    initial .cur = after_chunks;
+    initial .changed = true;
+    while changed && cur.len > 0;
+    pass = loop i {
+      initial .best = cur;
+      initial .did = false;
+      while i < best.len && !did;
+      cand = remove_range(best, i, i + 1);
+      if pred(cand) {
+        best' = cand;
+        did' = true;
+      };
+    };
+    cur' = pass.best;
+    changed' = pass.did;
+  }.cur
+}
+
+/// Schema-aware 1-minimal reproducer shrinker: removes payload bytes while recomputing length & CRC32.
+shrink_schema_aware(input: [int], schema: FormatSchema, pred: [int] -> bool) -> [int] {
+  loop {
+    initial .cur = input;
+    initial .changed = true;
+    while changed;
+    p_start = if schema.payload_start <= cur.len { schema.payload_start } else { cur.len };
+    p_end = if cur.len - schema.payload_end_pad >= p_start { cur.len - schema.payload_end_pad } else {
+      p_start
+    };
+    pass = loop i {
+      initial .best = cur;
+      initial .did = false;
+      while p_start + i < p_end && !did;
+      raw = remove_range(best, p_start + i, p_start + i + 1);
+      cand = recompute_schema_fields(raw, schema);
+      if pred(cand) {
+        best' = cand;
+        did' = true;
+      };
+    };
+    cur' = pass.best;
+    changed' = pass.did;
+  }.cur
+}

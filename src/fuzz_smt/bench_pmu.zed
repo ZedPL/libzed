@@ -1,0 +1,149 @@
+// Hardware-PMU `1x -> 8x` algorithmic scaling benchmarks for `libzed::fuzz_smt` (`PortCaps = []`).
+//
+// Run with `ZED_BENCH_REQUIRE_PMU=1 zedc bench --dot-assign --require-pmu src/fuzz_smt/bench_pmu.zed`.
+// Verifies:
+// - `bench_alloc_taint_infer`: `O(n)` dynamic byte-taint propagation + inter-field structure inference
+// - `bench_alloc_coherent_mutate`: `O(n)` structure-aware coherent mutation + IEEE CRC32/length recomputation
+// - `bench_alloc_concolic_solve`: `O(n)` symbolic path-constraint negation solve batch
+// - `bench_o1_cov_bucket_update`: `O(1)` zero-alloc (`0 -> 0 B`) AFL edge-index hash + hit-count bucket
+//   update
+
+import src.codec.crc.{crc32_ieee_slice};
+
+import src.core.hash.{prng_new};
+
+import src.fuzz_smt.concolic.{PathGuard, solve_single_guard, write_le_bytes};
+
+import src.fuzz_smt.corpus_shrink.{cov_bucket, cov_edge_index};
+
+import src.fuzz_smt.mutator.{FormatSchema, SchemaField, mutate_coherent};
+
+import src.fuzz_smt.taint_infer.{
+  TraceEvent,
+  infer_fields_from_trace,
+  taint_cmp_eq,
+  taint_read_u16_le,
+  taint_read_u32_le,
+  taint_record_slice,
+};
+
+/// Benchmark packet header length (8 bytes).
+BENCH_HDR_LEN = 8;
+
+/// Benchmark packet trailing CRC32 length (4 bytes).
+BENCH_CRC_LEN = 4;
+
+/// Benchmark magic header bytes `"ZPKT"`.
+BENCH_MAGIC_BYTES = [90, 80, 75, 84];
+
+/// Benchmark magic `u32_le` value (`"ZPKT"`).
+BENCH_MAGIC_LE = 1414221914;
+
+/// Edge-map mask for `64 KB` (`65535`) AFL-style edge hashing.
+BENCH_COV_MASK = 65535;
+
+/// Hit-count bucket modulus for `O(1)` bucket classification benchmark.
+BENCH_BUCKET_MOD = 160;
+
+/// Constructs a valid 16-byte benchmark seed packet.
+local bench_seed_pkt() -> [int] {
+  hdr = write_le_bytes([90, 80, 75, 84, 0, 0, 0, 1, 10, 20, 30, 40], 4, 2, 4);
+  crc = crc32_ieee_slice(hdr, 0, hdr.len);
+  write_le_bytes(hdr.push(0).push(0).push(0).push(0), hdr.len, BENCH_CRC_LEN, crc)
+}
+
+/// Builds the benchmark `FormatSchema` (magic, length, CRC32).
+local bench_schema() -> FormatSchema = FormatSchema(
+  fields: [
+    SchemaField(
+      kind: #sfMagic,
+      offset: 0,
+      width: 4,
+      target_start: 0,
+      target_end: 4,
+      fixed_bytes: BENCH_MAGIC_BYTES,
+    ),
+    SchemaField(kind: #sfLengthOf, offset: 4, width: 2, target_start: 8, target_end: 0, fixed_bytes: []),
+    SchemaField(kind: #sfCrc32, offset: 12, width: 4, target_start: 0, target_end: 0, fixed_bytes: []),
+  ],
+  payload_start: BENCH_HDR_LEN,
+  payload_end_pad: BENCH_CRC_LEN,
+);
+
+/// Benchmarks `O(n)` dynamic byte-taint propagation and field-structure inference across `n` trace events.
+bench_alloc_taint_infer(n: int[0..]) -> int {
+  pkt = bench_seed_pkt();
+  evs = loop i {
+    initial .out: [TraceEvent] = [];
+    while i < n;
+    (_, ev_m) = taint_cmp_eq(taint_read_u32_le(pkt, 0), BENCH_MAGIC_LE);
+    ev = if i mod 2 == 0 { ev_m } else { taint_record_slice(taint_read_u16_le(pkt, 4), BENCH_HDR_LEN, 12) };
+    out' = out.push(ev);
+  }.out;
+  inferred = infer_fields_from_trace(pkt, evs);
+  inferred.len
+}
+
+/// Benchmarks `O(n)` batch of `n` structure-aware mutations with automatic length & IEEE CRC32 recomputation.
+bench_alloc_coherent_mutate(n: int[0..]) -> int {
+  pkt = bench_seed_pkt();
+  schema = bench_schema();
+  st = loop i {
+    initial .cur = pkt;
+    initial .rng = prng_new(777);
+    initial .acc = 0;
+    while i < n;
+    (nxt, rng_n) = mutate_coherent(cur, schema, #mutBitflip, rng, pkt);
+    cur' = nxt;
+    rng' = rng_n;
+    acc' = acc + nxt.len;
+  };
+  st.acc
+}
+
+/// Benchmarks `O(n)` batch of `n` symbolic path-constraint negation solves (affine & bitmask guards).
+bench_alloc_concolic_solve(n: int[0..]) -> int {
+  pkt = bench_seed_pkt();
+  st = loop i {
+    initial .solved = 0;
+    while i < n;
+    g = if i mod 2 == 0 {
+      PathGuard(
+        branch_id: i,
+        offset: BENCH_HDR_LEN,
+        width: 1,
+        op: #opEq,
+        scale: 2,
+        addend: 3,
+        mask_or_shift: 0,
+        rhs: 45,
+        taken: false,
+        generation: 0,
+      )
+    } else {
+      PathGuard(
+        branch_id: i,
+        offset: BENCH_HDR_LEN + 1,
+        width: 1,
+        op: #opBitMaskEq,
+        scale: 1,
+        addend: 0,
+        mask_or_shift: 15,
+        rhs: 10,
+        taken: false,
+        generation: 0,
+      )
+    };
+    if solve_single_guard(pkt, g, true).solved {
+      solved' = solved + 1;
+    };
+  };
+  st.solved
+}
+
+/// Benchmarks `O(1)` zero-allocation AFL edge-index hashing and hit-count bucket classification (`0 -> 0 B`).
+bench_o1_cov_bucket_update(n: int[0..]) -> int {
+  edge = cov_edge_index(n, n + 37, BENCH_COV_MASK);
+  b = cov_bucket(n mod BENCH_BUCKET_MOD);
+  edge + b
+}
