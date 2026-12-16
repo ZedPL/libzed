@@ -1,0 +1,246 @@
+//! Benchmark CSV/JSON loader and exact statistical summary engine (`libzed.bench_charts.loader`,
+//! `PortCaps = []`, zero external dependencies).
+//!
+//! Dogfoods `libzed.dataframe` (`df_from_csv`, `df_from_json_records`) and `libzed.charting.stats`
+//! (`sort_f64`, `quantile_sorted`) to parse benchmark runs with fail-closed validation and compute
+//! relative-to-C ratios, geometric means, median/IQR/p95 summaries, and `1..16`-core scaling curves.
+
+import src.charting.stats.{quantile_sorted, sort_f64};
+
+import src.dataframe.codec_csv.{df_from_csv};
+
+import src.dataframe.codec_json.{df_from_json_records};
+
+import src.dataframe.types.{DataFrame, col_get_int, col_get_num, col_get_str, df_col, df_nrows};
+
+import src.math.num.{int_to_f64};
+
+/// Closed failure atoms returned by benchmark data loaders and metric validators.
+type LoadError = #malformedRow | #missingMetric | #nonPositiveTiming;
+
+/// A single validated benchmark execution measurement.
+struct BenchRecord {
+  benchmark: Utf8String = "",
+  language: Utf8String = "",
+  wall_ms: f64 = 0.0,
+  retired_instructions: int = 0,
+  peak_rss_kb: int = 0,
+  stripped_elf_bytes: int = 0,
+  core_count: int = 1,
+}
+
+/// Summary statistics over a non-empty list of strictly positive benchmark measurements.
+struct SummaryStats { count: int = 0, geomean: f64 = 0.0, median: f64 = 0.0, iqr: f64 = 0.0, p95: f64 = 0.0 }
+
+/// Parallel scaling measurement at a given core count `cores` (`1..=16`).
+struct ScalingPoint { cores: int = 1, wall_ms: f64 = 0.0, speedup: f64 = 0.0, efficiency: f64 = 0.0 }
+
+/// Auto-total map of loader bounds and sentinel values.
+local LOAD_C = {
+  #maxCores -> 16,
+  #sentinelNeg -> -1,
+  #codeOk -> 0,
+  #codeMalformed -> 1,
+  #codeMissing -> 2,
+  #codeNonPos -> 3,
+};
+
+/// Quantile cutpoints for median (`Q50`), quartiles (`Q25`, `Q75`), and 95th percentile (`Q95`).
+local Q25 = 0.25;
+
+/// Median quantile cutpoint (`0.50`).
+local Q50 = 0.5;
+
+/// Upper quartile cutpoint (`0.75`).
+local Q75 = 0.75;
+
+/// 95th percentile cutpoint (`0.95`).
+local Q95 = 0.95;
+
+/// Sentinel negative float for missing numeric extraction.
+local SENTINEL_F64 = -1.0;
+
+/// Extracts a required string column value at [row], returning empty string on error.
+local get_req_str(df: DataFrame, col_name: Utf8String, row: int) -> (Utf8String, bool) {
+  match df_col(df, col_name) {
+    #columnNotFound -> ("", false),
+    col -> match col_get_str(col, row) {
+      (#missing | #typeMismatch | #outOfBounds) -> ("", false),
+      s -> (s, true),
+    },
+  }
+}
+
+/// Extracts a required numeric column value as `f64` at [row].
+local get_req_num(df: DataFrame, col_name: Utf8String, row: int) -> (f64, bool) {
+  match df_col(df, col_name) {
+    #columnNotFound -> (SENTINEL_F64, false),
+    col -> match col_get_num(col, row) {
+      (#missing | #typeMismatch | #outOfBounds) -> (SENTINEL_F64, false),
+      v -> (v, true),
+    },
+  }
+}
+
+/// Extracts a required integer column value at [row].
+local get_req_int(df: DataFrame, col_name: Utf8String, row: int) -> (int, bool) {
+  match df_col(df, col_name) {
+    #columnNotFound -> (LOAD_C[#sentinelNeg], false),
+    col -> match col_get_int(col, row) {
+      (#missing | #typeMismatch | #outOfBounds) -> (LOAD_C[#sentinelNeg], false),
+      v -> (v, true),
+    },
+  }
+}
+
+/// Maps an internal loader error code into a closed `LoadError` atom.
+local code_to_load_err(code: int) -> LoadError {
+  if code == LOAD_C[#codeMissing] { #missingMetric } else {
+    if code == LOAD_C[#codeNonPos] { #nonPositiveTiming } else { #malformedRow }
+  }
+}
+
+/// Validates and converts every row of [df] into `[BenchRecord]`, failing closed on bad metrics.
+load_bench_dataframe(df: DataFrame) -> [BenchRecord] | LoadError {
+  n = df_nrows(df);
+  if n == 0 { #malformedRow } else {
+    st = loop i {
+      initial .acc: [BenchRecord] = [];
+      initial .err = LOAD_C[#codeOk];
+      while i < n && err == LOAD_C[#codeOk];
+      (bm, bm_ok) = get_req_str(df, "benchmark", i);
+      (lang, lang_ok) = get_req_str(df, "language", i);
+      (wall, wall_ok) = get_req_num(df, "wall_ms", i);
+      (instrs, ins_ok) = get_req_int(df, "retired_instructions", i);
+      (rss, rss_ok) = get_req_int(df, "peak_rss_kb", i);
+      (elf_b, elf_ok) = get_req_int(df, "stripped_elf_bytes", i);
+      (cores, core_ok) = get_req_int(df, "core_count", i);
+      all_present = bm_ok && lang_ok && wall_ok && ins_ok && rss_ok && elf_ok && core_ok;
+      bad_timing = all_present && (wall <= 0.0 || instrs <= 0);
+      bad_row = all_present
+        && !bad_timing
+        && (bm.len == 0 || lang.len == 0 || rss < 0 || elf_b < 0 || cores < 1);
+      step_err = if !all_present { LOAD_C[#codeMissing] } else {
+        if bad_timing { LOAD_C[#codeNonPos] } else {
+          if bad_row { LOAD_C[#codeMalformed] } else { LOAD_C[#codeOk] }
+        }
+      };
+      rec = BenchRecord(
+        benchmark: bm,
+        language: lang,
+        wall_ms: wall,
+        retired_instructions: instrs,
+        peak_rss_kb: rss,
+        stripped_elf_bytes: elf_b,
+        core_count: cores,
+      );
+      acc' = if step_err == LOAD_C[#codeOk] { acc.push(rec) } else { acc };
+      err' = step_err;
+    };
+    if st.err != LOAD_C[#codeOk] { code_to_load_err(st.err) } else { st.acc }
+  }
+}
+
+/// Parses a benchmark CSV string via `libzed.dataframe.codec_csv` with fail-closed validation.
+load_bench_csv(csv_text: Utf8String) -> [BenchRecord] | LoadError {
+  match df_from_csv(csv_text) {
+    (#malformedCsv | #duplicateColumn | #lengthMismatch) -> #malformedRow,
+    df -> load_bench_dataframe(df),
+  }
+}
+
+/// Parses a benchmark JSON-records string via `libzed.dataframe.codec_json` with fail-closed validation.
+load_bench_json(json_text: Utf8String) -> [BenchRecord] | LoadError {
+  match df_from_json_records(json_text) {
+    (#malformedJson | #duplicateColumn | #lengthMismatch) -> #malformedRow,
+    df -> load_bench_dataframe(df),
+  }
+}
+
+/// Computes exact relative-to-C speedup ratio (`c_wall_ms / target_wall_ms`; `> 1.0` is faster than C).
+relative_to_c_ratio(c_wall_ms: f64, target_wall_ms: f64) -> f64 | #nonPositiveTiming {
+  if c_wall_ms <= 0.0 || target_wall_ms <= 0.0 { #nonPositiveTiming } else { c_wall_ms / target_wall_ms }
+}
+
+/// Zero-allocation `O(1)` unboxed scalar speedup (`T_1 / T_p`), returning `-1.0` if non-positive.
+scalar_speedup_o1(t1_ms: f64, tp_ms: f64) -> f64 = if t1_ms <= 0.0 || tp_ms <= 0.0 { SENTINEL_F64 } else {
+  t1_ms / tp_ms
+};
+
+/// Zero-allocation `O(1)` unboxed scalar parallel efficiency (`(T_1 / T_p) / cores`), `-1.0` on error.
+scalar_efficiency_o1(t1_ms: f64, tp_ms: f64, cores: int[1..]) -> f64 = if t1_ms <= 0.0 || tp_ms <= 0.0 {
+  SENTINEL_F64
+} else { t1_ms / tp_ms / int_to_f64(cores) };
+
+/// Zero-allocation `O(1)` scalar speedup and parallel efficiency (`speedup = T_1 / T_p`,
+/// `eff = speedup / p`).
+scalar_speedup_efficiency_o1(t1_ms: f64, tp_ms: f64, cores: int[1..]) -> (f64, f64) | #nonPositiveTiming {
+  if t1_ms <= 0.0 || tp_ms <= 0.0 { #nonPositiveTiming } else {
+    sp = t1_ms / tp_ms;
+    eff = sp / int_to_f64(cores);
+    (sp, eff)
+  }
+}
+
+/// Computes exact geometric mean `exp(mean(log(values)))`, failing closed on empty or non-positive inputs.
+geometric_mean(values: [f64]) -> f64 | #nonPositiveTiming {
+  n = values.len;
+  if n == 0 { #nonPositiveTiming } else {
+    st = loop i {
+      initial .sum_log = 0.0;
+      initial .bad = false;
+      while i < n && !bad;
+      v = values[i] else #outOfBounds -> 0.0;
+      is_bad = v <= 0.0;
+      sum_log' = if is_bad { sum_log } else { sum_log + log(v) };
+      bad' = is_bad;
+    };
+    if st.bad { #nonPositiveTiming } else { exp(st.sum_log / int_to_f64(n)) }
+  }
+}
+
+/// Computes geometric mean, median (`p50`), IQR (`p75 - p25`), and `p95` over strictly positive [values].
+compute_summary_stats(values: [f64]) -> SummaryStats | #nonPositiveTiming {
+  match geometric_mean(values) {
+    #nonPositiveTiming -> #nonPositiveTiming,
+    gm -> {
+      sorted = sort_f64(values);
+      q25 = quantile_sorted(sorted, Q25);
+      med = quantile_sorted(sorted, Q50);
+      q75 = quantile_sorted(sorted, Q75);
+      p95 = quantile_sorted(sorted, Q95);
+      SummaryStats(count: values.len, geomean: gm, median: med, iqr: q75 - q25, p95:)
+    },
+  }
+}
+
+/// Computes `1..16`-core parallel speedup and efficiency curves for [benchmark] and [language].
+compute_scaling_curve(records: [BenchRecord], benchmark: Utf8String, language: Utf8String) -> [ScalingPoint]
+  | LoadError {
+  n = records.len;
+  t1_res = loop i {
+    initial .t1 = SENTINEL_F64;
+    while i < n;
+    r = records[i] else #outOfBounds -> BenchRecord();
+    is_base = r.benchmark == benchmark && r.language == language && r.core_count == 1;
+    t1' = if is_base { r.wall_ms } else { t1 };
+  };
+  if t1_res.t1 <= 0.0 { #missingMetric } else {
+    loop i {
+      initial .pts: [ScalingPoint] = [];
+      while i < n;
+      r = records[i] else #outOfBounds -> BenchRecord();
+      matches = r.benchmark == benchmark
+        && r.language == language
+        && r.core_count >= 1
+        && r.core_count <= LOAD_C[#maxCores]
+        && r.wall_ms > 0.0;
+      c_raw = r.core_count;
+      c_pos = if c_raw >= 1 then c_raw else 1;
+      sp = if matches { t1_res.t1 / r.wall_ms } else { 0.0 };
+      eff = if matches { sp / int_to_f64(c_pos) } else { 0.0 };
+      pt = ScalingPoint(cores: c_pos, wall_ms: r.wall_ms, speedup: sp, efficiency: eff);
+      pts' = if matches { pts.push(pt) } else { pts };
+    }.pts
+  }
+}

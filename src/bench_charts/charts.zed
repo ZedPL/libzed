@@ -1,0 +1,446 @@
+//! Publication-grade SVG benchmark chart generators dogfooding `libzed.charting` (`PortCaps = []`, zero
+//! Python/Seaborn dependency, XML-safe SVG 1.1 output).
+//!
+//! Builds all 4 `Scene2D` statistical plots directly via `libzed.charting` (`barplot`, `lineplot`, `relplot`,
+//! `heatmap`, `compute_plot_box`, `scale_new`, `scale_map`, `scene_push_root`, `style_stroke`, `xml_escape`,
+//! `plot_config_default`) and emits canonical SVG 1.1 using a statement-level-primed stack traversal safe
+//! across `--interp`, JIT, and stripped AOT ELF.
+
+import src.charting.layout.{compute_plot_box};
+
+import src.charting.plots_cat.{barplot};
+
+import src.charting.plots_matrix.{heatmap};
+
+import src.charting.plots_rel.{lineplot, relplot};
+
+import src.charting.scale.{fmt_f64, scale_map, scale_new};
+
+import src.math.num.{int_to_f64};
+
+import src.charting.scene.{
+  Point2D,
+  Scene2D,
+  SceneNode,
+  Style,
+  TextAnchor,
+  Transform,
+  scene_push_root,
+  style_stroke,
+};
+
+import src.charting.stats.{group_summary};
+
+import src.charting.svg.{xml_escape};
+
+import src.charting.theme.{plot_config_default};
+
+import src.text.text.ascii.{ascii_join_str};
+
+/// Upper headroom factor matching `src.charting.plots_cat.barplot` (`1.10x`).
+local BAR_HEADROOM = 1.1;
+
+/// Baseline speedup ratio (`1.0x` = C parity).
+local BASELINE_RATIO = 1.0;
+
+/// Dashed reference line stroke width in pixels.
+local REF_STROKE_WIDTH = 1.4;
+
+/// Dashed reference line opacity.
+local REF_OPACITY = 0.85;
+
+/// Dashed reference line color (neutral dark slate).
+local REF_COLOR = "#555555";
+
+/// SVG dash pattern for reference baselines.
+local REF_DASH = "6,4";
+
+/// Minimum linear scale upper bound fallback.
+local MIN_UPPER = 1.0;
+
+/// Decimal places for SVG coordinates.
+local COORD_DEC: int[0..] = 2;
+
+/// Auto-total map of fast screen-coordinate formatting bounds (`[-1310.72, 1310.72]`).
+local COORD_C = { #scale100 -> 100, #fastMax -> 131072, #decBase -> 10 };
+
+/// Fast screen-coordinate float-to-int rounding over `[-131072, 131072]` (18 iterations).
+local fast_round_coord(x: f64) -> int {
+  target = if x >= 0.0 then x + 0.5 else -x + 0.5;
+  mag = loop {
+    initial .lo = 0;
+    initial .hi = COORD_C[#fastMax];
+    while lo < hi;
+    mid = (lo + hi + 1) div 2;
+    lo' = if int_to_f64(mid) <= target then mid else lo;
+    hi' = if int_to_f64(mid) <= target then hi else mid - 1;
+  }.lo;
+  if x >= 0.0 then mag else -mag
+}
+
+/// Formats a non-negative integer as a decimal string.
+local uint_dec(mag: int) -> Utf8String {
+  if mag == 0 { "0" } else {
+    loop {
+      initial .cur = mag;
+      initial .acc = "";
+      while cur > 0;
+      d = cur mod COORD_C[#decBase];
+      ch = match d {
+        0 -> "0",
+        1 -> "1",
+        2 -> "2",
+        3 -> "3",
+        4 -> "4",
+        5 -> "5",
+        6 -> "6",
+        7 -> "7",
+        8 -> "8",
+        _ -> "9",
+      };
+      acc' = ch ++ acc;
+      cur' = cur div COORD_C[#decBase];
+    }.acc
+  }
+}
+
+/// Formats a floating-point SVG coordinate with 2-decimal precision (fast path for viewport coords).
+local num_s(v: f64) -> Utf8String {
+  if fabs(v) > 1300.0 { fmt_f64(v, COORD_DEC) } else {
+    scaled = fast_round_coord(v * 100.0);
+    if scaled == 0 { "0" } else {
+      neg = scaled < 0;
+      mag = if neg then -scaled else scaled;
+      whole = mag div COORD_C[#scale100];
+      frac = mag mod COORD_C[#scale100];
+      sign = if neg then "-" else "";
+      if frac == 0 { sign ++ uint_dec(whole) } else {
+        d1 = frac div COORD_C[#decBase];
+        d2 = frac mod COORD_C[#decBase];
+        f_str = if d2 == 0 then uint_dec(d1) else uint_dec(d1) ++ uint_dec(d2);
+        sign ++ uint_dec(whole) ++ "." ++ f_str
+      }
+    }
+  }
+}
+
+/// Formats SVG fill/stroke/opacity/dash attributes from a `Style`.
+local style_attrs(st: Style) -> Utf8String {
+  f = " fill=\"" ++ xml_escape(st.fill) ++ "\"";
+  s = if st.stroke.len > 0 && st.stroke != "none" {
+    " stroke=\"" ++ xml_escape(st.stroke) ++ "\" stroke-width=\"" ++ num_s(st.stroke_width) ++ "\""
+  } else { "" };
+  op = if st.opacity < 0.999 { " opacity=\"" ++ num_s(st.opacity) ++ "\"" } else { "" };
+  da = if st.dash_array.len > 0 { " stroke-dasharray=\"" ++ xml_escape(st.dash_array) ++ "\"" } else { "" };
+  f ++ s ++ op ++ da
+}
+
+/// Formats SVG `transform` attribute for a `#group` node.
+local transform_attr(tr: Transform) -> Utf8String = match tr {
+  #none -> "",
+  #translate(dx:, dy:) -> " transform=\"translate(" ++ num_s(dx) ++ "," ++ num_s(dy) ++ ")\"",
+  #scale(sx:, sy:) -> " transform=\"scale(" ++ num_s(sx) ++ "," ++ num_s(sy) ++ ")\"",
+  #rotate(deg:, cx:, cy:) -> " transform=\"rotate("
+    ++ num_s(deg)
+    ++ " "
+    ++ num_s(cx)
+    ++ " "
+    ++ num_s(cy)
+    ++ ")\"",
+};
+
+/// Formats SVG `text-anchor` string from a `TextAnchor`.
+local anchor_str(a: TextAnchor) -> Utf8String = match a {
+  #start -> "start",
+  #middle -> "middle",
+  #end -> "end",
+};
+
+/// Formats `[Point2D]` into an SVG `points` attribute string in `O(n)`.
+local points_str(pts: [Point2D]) -> Utf8String {
+  n = pts.len;
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < n;
+    p = pts[i] else #outOfBounds -> Point2D(x: 0.0, y: 0.0);
+    acc' = acc.push(num_s(p.x) ++ "," ++ num_s(p.y));
+  }.acc;
+  ascii_join_str(parts, " ")
+}
+
+/// Emits a leaf `SceneNode` as an XML-escaped SVG element string.
+local emit_leaf_svg(nd: SceneNode) -> Utf8String = match nd {
+  #rect(x:, y:, width:, height:, rx:, style:) -> "<rect x=\""
+    ++ num_s(x)
+    ++ "\" y=\""
+    ++ num_s(y)
+    ++ "\" width=\""
+    ++ num_s(width)
+    ++ "\" height=\""
+    ++ num_s(height)
+    ++ "\" rx=\""
+    ++ num_s(rx)
+    ++ "\""
+    ++ style_attrs(style)
+    ++ "/>",
+  #circle(cx:, cy:, r:, style:) -> "<circle cx=\""
+    ++ num_s(cx)
+    ++ "\" cy=\""
+    ++ num_s(cy)
+    ++ "\" r=\""
+    ++ num_s(r)
+    ++ "\""
+    ++ style_attrs(style)
+    ++ "/>",
+  #line(x1:, y1:, x2:, y2:, style:) -> "<line x1=\""
+    ++ num_s(x1)
+    ++ "\" y1=\""
+    ++ num_s(y1)
+    ++ "\" x2=\""
+    ++ num_s(x2)
+    ++ "\" y2=\""
+    ++ num_s(y2)
+    ++ "\""
+    ++ style_attrs(style)
+    ++ "/>",
+  #polyline(points:, style:) -> "<polyline points=\""
+    ++ points_str(points)
+    ++ "\""
+    ++ style_attrs(style)
+    ++ "/>",
+  #path(d:, style:) -> "<path d=\"" ++ xml_escape(d) ++ "\"" ++ style_attrs(style) ++ "/>",
+  #text(x:, y:, content:, font_size:, font_weight:, fill:, anchor:, rotate_deg:) -> {
+    rot = if fabs(rotate_deg) > 0.001 {
+      " transform=\"rotate(" ++ num_s(rotate_deg) ++ " " ++ num_s(x) ++ " " ++ num_s(y) ++ ")\""
+    } else { "" };
+    "<text x=\""
+      ++ num_s(x)
+      ++ "\" y=\""
+      ++ num_s(y)
+      ++ "\" font-size=\""
+      ++ num_s(font_size)
+      ++ "\" font-weight=\""
+      ++ xml_escape(font_weight)
+      ++ "\" fill=\""
+      ++ xml_escape(fill)
+      ++ "\" text-anchor=\""
+      ++ anchor_str(anchor)
+      ++ "\""
+      ++ rot
+      ++ ">"
+      ++ xml_escape(content)
+      ++ "</text>"
+  },
+  #group(id:, transform:, clip:, children:) -> {
+    _ = (id, transform, children);
+    _ = match clip { #noClip -> 0, _ -> 1 };
+    ""
+  },
+};
+
+/// Sentinel stack entry indicating closing `</g>` tag during iterative `Scene2D` traversal.
+local LEAVE_GROUP = -1;
+
+/// Pushes child node indices onto [stack] in reverse order for pre-order iterative traversal.
+local push_rev(stack: [int], children: [int]) -> [int] {
+  n = children.len;
+  loop i {
+    initial .acc = stack;
+    while i < n;
+    cid = children[n - 1 - i] else #outOfBounds -> LEAVE_GROUP;
+    acc' = acc.push(cid);
+  }.acc
+}
+
+/// Renders a `libzed.charting` `Scene2D` to an XML-escaped SVG 1.1 string (4-way parity safe).
+render_scene_svg(scene: Scene2D) -> Utf8String {
+  w_s = num_s(scene.width);
+  h_s = num_s(scene.height);
+  hdr = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 "
+    ++ w_s
+    ++ " "
+    ++ h_s
+    ++ "\" width=\""
+    ++ w_s
+    ++ "\" height=\""
+    ++ h_s
+    ++ "\">";
+  t_tag = "<title>" ++ xml_escape(scene.title) ++ "</title>";
+  d_tag = "<desc>" ++ xml_escape(scene.description) ++ "</desc>";
+  bg_tag = if scene.background.len > 0 && scene.background != "none" {
+    "<rect x=\"0\" y=\"0\" width=\""
+      ++ w_s
+      ++ "\" height=\""
+      ++ h_s
+      ++ "\" fill=\""
+      ++ xml_escape(scene.background)
+      ++ "\"/>"
+  } else { "" };
+  init_st = push_rev([], scene.roots);
+  parts = loop {
+    initial .stack = init_st;
+    initial .out: [Utf8String] = [hdr, t_tag, d_tag, bg_tag];
+    while stack.len > 0;
+    top = stack.len - 1;
+    node_id = stack[top] else #outOfBounds -> LEAVE_GROUP;
+    popped = stack.slice(0, top);
+    (next_stack, piece) = if node_id == LEAVE_GROUP { (popped, "</g>") } else {
+      if node_id < 0 || node_id >= scene.nodes.len { (popped, "") } else {
+        nd = scene.nodes[node_id]
+          else #outOfBounds -> #line(
+            x1: 0.0,
+            y1: 0.0,
+            x2: 0.0,
+            y2: 0.0,
+            style: style_stroke("none", stroke_width: 0.0),
+          );
+        match nd {
+          #group(id:, transform:, clip:, children:) -> {
+            _ = match clip { #noClip -> 0, _ -> 1 };
+            id_a = if id.len > 0 { " id=\"" ++ xml_escape(id) ++ "\"" } else { "" };
+            (push_rev(popped.push(LEAVE_GROUP), children), "<g" ++ id_a ++ transform_attr(transform) ++ ">")
+          },
+          leaf -> (popped, emit_leaf_svg(leaf)),
+        }
+      }
+    };
+    stack' = next_stack;
+    out' = if piece.len > 0 { out.push(piece) } else { out };
+  }.out;
+  ascii_join_str(parts.push("</svg>"), "")
+}
+
+/// Computes the y-axis `(lo, hi)` bounds used by `barplot` across [groups] so the `1.0x` reference aligns.
+local bar_y_bounds(groups: [[f64]]) -> (f64, f64) {
+  n = groups.len;
+  res = loop i {
+    initial .lo = 0.0;
+    initial .hi = MIN_UPPER;
+    while i < n;
+    sm = group_summary(groups[i] else #outOfBounds -> []);
+    lo' = if sm.mean - sm.ci_half < lo { sm.mean - sm.ci_half } else { lo };
+    hi' = if sm.mean + sm.ci_half > hi { sm.mean + sm.ci_half } else { hi };
+  };
+  (res.lo, res.hi * BAR_HEADROOM)
+}
+
+/// Computes `(min, max)` bounds over a float slice with safe fallback `(0.0, 1.0)`.
+local slice_min_max(xs: [f64]) -> (f64, f64) {
+  n = xs.len;
+  if n == 0 { (0.0, MIN_UPPER) } else {
+    first = xs[0] else #outOfBounds -> 0.0;
+    res = loop i {
+      initial .lo = first;
+      initial .hi = first;
+      while i < n;
+      v = xs[i] else #outOfBounds -> first;
+      lo' = if v < lo { v } else { lo };
+      hi' = if v > hi { v } else { hi };
+    };
+    if res.hi > res.lo { (res.lo, res.hi) } else { (res.lo, res.lo + MIN_UPPER) }
+  }
+}
+
+/// Renders a grouped speedup barplot (languages vs C `1.0x` baseline) as an XML-safe SVG 1.1 string.
+render_speedup_bars_svg(languages: [Utf8String], speedup_groups: [[f64]], title: Utf8String) -> Utf8String {
+  cfg = plot_config_default(title:, x_label: "Language", y_label: "Speedup vs C (x)");
+  sc0 = barplot(languages, speedup_groups, cfg);
+  box = compute_plot_box(cfg);
+  (ylo, yhi) = bar_y_bounds(speedup_groups);
+  y_scale = scale_new(cfg.y_scale, ylo, yhi, box.top + box.height, box.top);
+  y_ref = scale_map(y_scale, BASELINE_RATIO);
+  ref_line = #line(
+    x1: box.left,
+    y1: y_ref,
+    x2: box.left + box.width,
+    y2: y_ref,
+    style: style_stroke(
+      REF_COLOR,
+      stroke_width: REF_STROKE_WIDTH,
+      opacity: REF_OPACITY,
+      dash_array: REF_DASH,
+    ),
+  );
+  render_scene_svg(scene_push_root(sc0, ref_line))
+}
+
+/// Renders multi-core (`1..16`) scaling curves with an overlaid dashed ideal linear scaling reference.
+render_multicore_scaling_svg(
+  cores: [f64],
+  speedups: [f64],
+  series_labels: [Utf8String],
+  title: Utf8String,
+) -> Utf8String {
+  cfg = plot_config_default(title:, x_label: "Cores", y_label: "Parallel Speedup (x)");
+  sc0 = lineplot(cores, speedups, series_labels, cfg);
+  box = compute_plot_box(cfg);
+  (xlo, xhi) = slice_min_max(cores);
+  (ylo, yhi) = slice_min_max(speedups);
+  x_scale = scale_new(cfg.x_scale, xlo, xhi, box.left, box.left + box.width);
+  y_scale = scale_new(cfg.y_scale, ylo, yhi, box.top + box.height, box.top);
+  ideal_top = if xhi < yhi { xhi } else { yhi };
+  ideal_line = #line(
+    x1: scale_map(x_scale, xlo),
+    y1: scale_map(y_scale, xlo),
+    x2: scale_map(x_scale, ideal_top),
+    y2: scale_map(y_scale, ideal_top),
+    style: style_stroke(
+      REF_COLOR,
+      stroke_width: REF_STROKE_WIDTH,
+      opacity: REF_OPACITY,
+      dash_array: REF_DASH,
+    ),
+  );
+  render_scene_svg(scene_push_root(sc0, ideal_line))
+}
+
+/// Renders a stripped ELF binary size (KiB) vs execution time Pareto scatterplot as an SVG 1.1 string.
+render_size_vs_speed_svg(
+  elf_kib: [f64],
+  wall_ms: [f64],
+  languages: [Utf8String],
+  title: Utf8String,
+) -> Utf8String {
+  cfg = plot_config_default(title:, x_label: "Stripped ELF Size (KiB)", y_label: "Wall Time (ms)");
+  render_scene_svg(relplot(#scatter, elf_kib, wall_ms, languages, cfg))
+}
+
+/// Renders a benchmark x language normalized performance matrix using the colorblind-safe Viridis palette.
+render_language_heatmap_svg(
+  benchmarks: [Utf8String],
+  languages: [Utf8String],
+  norm_matrix: [[f64]],
+  title: Utf8String,
+) -> Utf8String {
+  cfg = plot_config_default(title:, x_label: "Language", y_label: "Benchmark");
+  render_scene_svg(heatmap(benchmarks, languages, norm_matrix, cfg))
+}
+
+/// Checks whether [haystack] contains [needle] in linear time with zero per-byte slice allocations.
+local contains_substr(haystack: Utf8String, needle: Utf8String) -> bool {
+  hn = haystack.len;
+  nn = needle.len;
+  if nn == 0 { true } else {
+    if nn > hn { false } else {
+      first_b = needle.byte_at(0) else #outOfBounds -> 0;
+      limit = hn - nn + 1;
+      loop i {
+        initial .found = false;
+        while i < limit && !found;
+        hb = haystack.byte_at(i) else #outOfBounds -> -1;
+        found' = hb == first_b && haystack.slice(i, i + nn) == needle;
+      }.found
+    }
+  }
+}
+
+/// Validates that [svg] has a canonical SVG 1.1 envelope (`<svg ...>` to `</svg>`) and zero raw `<script>`.
+is_valid_svg_document(svg: Utf8String) -> bool {
+  prefix = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"";
+  suffix = "</svg>";
+  has_env = svg.len >= prefix.len + suffix.len
+    && svg.slice(0, prefix.len) == prefix
+    && svg.slice(svg.len - suffix.len, svg.len) == suffix;
+  has_script = contains_substr(svg, "<script");
+  has_env && !has_script
+}

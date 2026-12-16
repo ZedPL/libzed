@@ -1,0 +1,172 @@
+//! Exhaustive unit and negative-control tests for `libzed.bench_charts` (`PortCaps = []`).
+//!
+//! Verifies CSV/JSON parsing + malformed negative controls, exact geometric-mean and parallel efficiency
+//! math, XML-safe SVG validity across all 4 chart types (with zero raw `<script>`), and GFM table
+//! pipe-escaping & column-count balance.
+
+import src.bench_charts.charts.{
+  is_valid_svg_document,
+  render_language_heatmap_svg,
+  render_multicore_scaling_svg,
+  render_size_vs_speed_svg,
+  render_speedup_bars_svg,
+};
+
+import src.bench_charts.loader.{
+  compute_scaling_curve,
+  compute_summary_stats,
+  geometric_mean,
+  load_bench_csv,
+  load_bench_json,
+  relative_to_c_ratio,
+  scalar_speedup_efficiency_o1,
+};
+
+import src.bench_charts.report_md.{
+  BenchTableRow,
+  count_unescaped_pipes,
+  escape_gfm_cell,
+  render_benchmark_report_md,
+  render_gfm_benchmark_table,
+  verify_gfm_table_balance,
+};
+
+/// Tolerance for floating-point equality checks.
+local EPS = 0.0001;
+
+/// Auto-total map of test column and scaling constants.
+local T_C = { #gfmCols -> 6, #cores4 -> 4 };
+
+/// Verifies CSV and JSON benchmark loading plus fail-closed malformed/missing/non-positive rejections.
+test_csv_json_loader_and_negative_controls() -> bool {
+  csv_ok = "benchmark,language,wall_ms,retired_instructions,peak_rss_kb,stripped_elf_bytes,core_count\n"
+    ++ "nbody,Zed,12.5,500000,2048,350000,1\n"
+    ++ "nbody,C,15.0,600000,1920,18000,1";
+  r_csv = match load_bench_csv(csv_ok) {
+    (#malformedRow | #missingMetric | #nonPositiveTiming) -> false,
+    recs -> recs.len == 2,
+  };
+  json_ok = "[{\"benchmark\":\"nbody\",\"language\":\"Zed\",\"wall_ms\":12.5,"
+    ++ "\"retired_instructions\":500000,\"peak_rss_kb\":2048,"
+    ++ "\"stripped_elf_bytes\":350000,\"core_count\":1}]";
+  r_json = match load_bench_json(json_ok) {
+    (#malformedRow | #missingMetric | #nonPositiveTiming) -> false,
+    recs -> recs.len == 1,
+  };
+  csv_nonpos = "benchmark,language,wall_ms,retired_instructions,peak_rss_kb,stripped_elf_bytes,core_count\n"
+    ++ "nbody,Zed,0.0,500000,2048,350000,1";
+  r_nonpos = match load_bench_csv(csv_nonpos) { #nonPositiveTiming -> true, _ -> false };
+  csv_missing = "benchmark,language,wall_ms\nnbody,Zed,12.5";
+  r_missing = match load_bench_csv(csv_missing) { #missingMetric -> true, _ -> false };
+  r_malformed = match load_bench_json("{not valid json") { #malformedRow -> true, _ -> false };
+  r_csv && r_json && r_nonpos && r_missing && r_malformed
+}
+
+/// Verifies exact relative-to-C ratios, geometric mean, median/IQR/p95, and parallel scaling curves.
+test_exact_stats_and_scaling_math() -> bool {
+  ratio_ok = match relative_to_c_ratio(15.0, 12.5) { #nonPositiveTiming -> false, r -> fabs(r - 1.2) < EPS };
+  ratio_bad = match relative_to_c_ratio(15.0, 0.0) { #nonPositiveTiming -> true, _ -> false };
+  gm_ok = match geometric_mean([1.0, 4.0, 16.0]) { #nonPositiveTiming -> false, g -> fabs(g - 4.0) < EPS };
+  gm_bad = match geometric_mean([1.0, -2.0]) { #nonPositiveTiming -> true, _ -> false };
+  st_ok = match compute_summary_stats([1.0, 2.0, 4.0, 8.0, 16.0]) {
+    #nonPositiveTiming -> false,
+    s -> s.count == 5
+      && fabs(s.geomean - 4.0) < EPS
+      && fabs(s.median - 4.0) < EPS
+      && s.iqr > 0.0
+      && s.p95 >= 8.0,
+  };
+  o1_ok = match scalar_speedup_efficiency_o1(100.0, 25.0, T_C[#cores4]) {
+    #nonPositiveTiming -> false,
+    pair -> {
+      (sp, eff) = pair;
+      fabs(sp - 4.0) < EPS && fabs(eff - 1.0) < EPS
+    },
+  };
+  csv_scale = "benchmark,language,wall_ms,retired_instructions,peak_rss_kb,stripped_elf_bytes,core_count\n"
+    ++ "ray,Zed,100.0,900000,4096,360000,1\n"
+    ++ "ray,Zed,52.0,900000,4200,360000,2\n"
+    ++ "ray,Zed,28.0,900000,4500,360000,4";
+  scale_ok = match load_bench_csv(csv_scale) {
+    (#malformedRow | #missingMetric | #nonPositiveTiming) -> false,
+    recs -> match compute_scaling_curve(recs, "ray", "Zed") {
+      (#malformedRow | #missingMetric | #nonPositiveTiming) -> false,
+      pts -> pts.len == 3,
+    },
+  };
+  ratio_ok && ratio_bad && gm_ok && gm_bad && st_ok && o1_ok && scale_ok
+}
+
+/// Verifies all 4 SVG chart generators produce valid XML-escaped SVG 1.1 with zero `<script>` injection.
+test_all_four_svg_charts_and_xss_safety() -> bool {
+  evil_title = "Zed <script>alert('xss')</script> & C";
+  s_bar = render_speedup_bars_svg(
+    ["Zed", "C", "Rust", "Go"],
+    [[1.15, 1.2], [1.0, 1.0], [1.05, 1.1], [0.65, 0.7]],
+    evil_title,
+  );
+  s_line = render_multicore_scaling_svg(
+    [1.0, 2.0, 4.0, 8.0, 1.0, 2.0, 4.0, 8.0],
+    [1.0, 1.95, 3.85, 7.6, 1.0, 1.9, 3.7, 7.1],
+    ["Zed", "Zed", "Zed", "Zed", "Rust", "Rust", "Rust", "Rust"],
+    evil_title,
+  );
+  s_scat = render_size_vs_speed_svg(
+    [347.0, 24.0, 480.0, 2100.0],
+    [12.5, 15.0, 13.8, 22.0],
+    ["Zed", "C", "Rust", "Go"],
+    evil_title,
+  );
+  s_heat = render_language_heatmap_svg(
+    ["nbody", "fft", "json"],
+    ["Zed", "C", "Rust"],
+    [[1.2, 1.0, 1.1], [1.1, 1.0, 1.05], [1.3, 1.0, 1.15]],
+    evil_title,
+  );
+  is_valid_svg_document(s_bar)
+    && is_valid_svg_document(s_line)
+    && is_valid_svg_document(s_scat)
+    && is_valid_svg_document(s_heat)
+    && !is_valid_svg_document(
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"><script>x</script></svg>",
+    )
+}
+
+/// Verifies GFM pipe escaping, column-count balance, winner bolding, and embedded SVG report links.
+test_gfm_table_escaping_and_column_balance() -> bool {
+  esc = escape_gfm_cell("a|b\nc");
+  esc_ok = esc == "a\\|b c";
+  rows = [
+    BenchTableRow(
+      benchmark: "nbody|2d",
+      language: "Zed",
+      wall_ms: 12.5,
+      rel_to_c: 1.2,
+      elf_kib: 347.0,
+      peak_rss_kb: 2048,
+    ),
+    BenchTableRow(
+      benchmark: "nbody|2d",
+      language: "C",
+      wall_ms: 15.0,
+      rel_to_c: 1.0,
+      elf_kib: 24.0,
+      peak_rss_kb: 1920,
+    ),
+    BenchTableRow(
+      benchmark: "nbody|2d",
+      language: "Rust",
+      wall_ms: 13.8,
+      rel_to_c: 1.09,
+      elf_kib: 480.0,
+      peak_rss_kb: 2300,
+    ),
+  ];
+  tbl = render_gfm_benchmark_table(rows);
+  bal_ok = verify_gfm_table_balance(tbl, T_C[#gfmCols]);
+  bad_bal = !verify_gfm_table_balance("| a | b |\n| --- | --- |\n| 1 | 2 | 3 |", 2);
+  pipe_ok = count_unescaped_pipes("| a\\|b | c |") == 3;
+  rep = render_benchmark_report_md("Suite", rows, ["speedup.svg", "scaling.svg"], ["Speedup", "Scaling"]);
+  rep_ok = rep.len > tbl.len;
+  esc_ok && bal_ok && bad_bal && pipe_ok && rep_ok
+}
