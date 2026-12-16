@@ -1,0 +1,359 @@
+// Comprehensive pure-Zed unit and negative-control test suite for `libzed::meta` (`PortCaps = []`).
+//
+// Exercises EVCS 2023 cross-language FFI scope graphs (shadowing, ambiguity, cycles, capture-safe rename),
+// immutable IR/EdgeFact views, O(|C|) Rung-8 certificate verification (Farkas, LRAT, RelSim, Interval) with
+// tampered negative controls, overlapping `RepairEdit` rejection, BLAKE3 cache keys, and fuel exhaustion.
+
+import src.meta.analyzer_api.{
+  AnalyzerDiagnostic,
+  AnalyzerReport,
+  RepairEdit,
+  analyzer_cache_key,
+  analyzer_cache_key_o1,
+  validate_analyzer_report,
+  validate_repair_edits,
+};
+
+import src.meta.cert_check.{
+  FarkasRow,
+  IntervalCert,
+  LratClause,
+  LratStep,
+  RelSimStep,
+  cert_farkas,
+  cert_interval,
+  cert_lrat,
+  cert_relsim,
+  verify_rung8_cert,
+};
+
+import src.meta.ffi_scope.{
+  ScopeDecl,
+  ScopeGraph,
+  abi_sig_foreign,
+  abi_sig_zed,
+  sg_add_decl,
+  sg_add_edge,
+  sg_add_scope,
+  sg_new,
+  sg_resolve,
+  sg_resolve_batch,
+  sg_validate_rename,
+};
+
+import src.meta.ir_view.{
+  AstDeclView,
+  AstModuleView,
+  GrammarRuleView,
+  IR_VIEW_SCHEMA_VERSION,
+  ZirGraphView,
+  ZirNodeView,
+  ZirRegionView,
+  ir_decl_has_attr,
+  ir_default_fact,
+  ir_interval_fact,
+  ir_secret_fact,
+  span_new,
+};
+
+import src.meta.sample_analyzers.{analyze_affine_bounds, analyze_cryptosafe_taint};
+
+/// Helper building a 4-scope cross-language graph: Zed block -> Zed module -> C header + Wasm + GPU scopes.
+local build_demo_scope_graph() -> (ScopeGraph, int[0..], int[0..], int[0..], int[0..], int[0..]) {
+  (g0, mod_s) = sg_add_scope(sg_new(), "mod_app", false);
+  (g1, blk_s) = sg_add_scope(g0, "fn_body", false);
+  (g2, c_s) = sg_add_scope(g1, "c_libc", true);
+  (g3, wasm_s) = sg_add_scope(g2, "wasm_env", true);
+  (g4, gpu_s) = sg_add_scope(g3, "gpu_ptx", true);
+  g5 = sg_add_edge(g4, blk_s, #lex, mod_s) else #invalidScope -> g4;
+  g6 = sg_add_edge(g5, mod_s, #ffiC, c_s) else #invalidScope -> g5;
+  g7 = sg_add_edge(g6, mod_s, #ffiWasm, wasm_s) else #invalidScope -> g6;
+  g8 = sg_add_edge(g7, mod_s, #ffiGpu, gpu_s) else #invalidScope -> g7;
+  // Add a cycle `mod_s --#imp--> mod_s` to verify cycle-safe termination.
+  g9 = sg_add_edge(g8, mod_s, #imp, mod_s) else #invalidScope -> g8;
+  c_abi = abi_sig_foreign(#ccC, [#abiPtr, #abiI64], #abiI32, "b3:libc_open", "fcntl.h");
+  w_abi = abi_sig_foreign(#ccWasm, [#abiI32], #abiI32, "b3:wasm_grow", "env.wit");
+  gpu_abi = abi_sig_foreign(#ccGpuKernel, [#abiPtr], #abiVoid, "b3:ptx_sync", "cuda_runtime.h");
+  g10 = sg_add_decl(
+    g9,
+    blk_s,
+    ScopeDecl(name: "local_x", decl_id: 1, scope_id: blk_s, is_foreign: false, abi: abi_sig_zed()),
+  )
+    else #invalidScope -> g9;
+  g11 = sg_add_decl(
+    g10,
+    mod_s,
+    ScopeDecl(name: "helper", decl_id: 2, scope_id: mod_s, is_foreign: false, abi: abi_sig_zed()),
+  )
+    else #invalidScope -> g10;
+  // Shadowing: `helper` also in `c_s` with lower priority (`#ffiC`), plus `c_open` only in `c_s`.
+  g12 = sg_add_decl(
+    g11,
+    c_s,
+    ScopeDecl(name: "helper", decl_id: 3, scope_id: c_s, is_foreign: true, abi: c_abi),
+  )
+    else #invalidScope -> g11;
+  g13 = sg_add_decl(
+    g12,
+    c_s,
+    ScopeDecl(name: "c_open", decl_id: 4, scope_id: c_s, is_foreign: true, abi: c_abi),
+  )
+    else #invalidScope -> g12;
+  // Ambiguous across FFI boundaries: `sync_mem` in both Wasm and GPU scopes at equal rank.
+  g14 = sg_add_decl(
+    g13,
+    wasm_s,
+    ScopeDecl(name: "sync_mem", decl_id: 5, scope_id: wasm_s, is_foreign: true, abi: w_abi),
+  )
+    else #invalidScope -> g13;
+  g15 = sg_add_decl(
+    g14,
+    gpu_s,
+    ScopeDecl(name: "sync_mem", decl_id: 6, scope_id: gpu_s, is_foreign: true, abi: gpu_abi),
+  )
+    else #invalidScope -> g14;
+  (g15, mod_s, blk_s, c_s, wasm_s, gpu_s)
+}
+
+/// Tests EVCS label-priority shadowing, cycle safety, FFI resolution, and `#ambiguousRef` / `#notFound`.
+test_ffi_scope_resolution_and_shadowing() -> bool {
+  (g, _mod_s, blk_s, _c_s, _w_s, _gpu_s) = build_demo_scope_graph();
+  // `#lex` Zed `helper` (decl_id=2) shadows `#ffiC` `helper` (decl_id=3).
+  r_helper = match sg_resolve(g, blk_s, "helper") {
+    #notFound -> -1,
+    #ambiguousRef -> -2,
+    #invalidScope -> -3,
+    p -> p.decl.decl_id,
+  };
+  // `c_open` resolves across `#lex` + `#ffiC` to foreign decl 4.
+  r_open = match sg_resolve(g, blk_s, "c_open") {
+    #notFound -> -1,
+    #ambiguousRef -> -2,
+    #invalidScope -> -3,
+    p -> if p.decl.is_foreign && p.decl.abi.call_conv == #ccC { p.decl.decl_id } else { -4 },
+  };
+  // `sync_mem` is ambiguous across `#ffiWasm` and `#ffiGpu`.
+  is_ambig = sg_resolve(g, blk_s, "sync_mem") is #ambiguousRef;
+  is_miss = sg_resolve(g, blk_s, "nonexistent") is #notFound;
+  batch = sg_resolve_batch(g, blk_s, ["local_x", "helper", "c_open", "sync_mem"]);
+  batch_ok = batch.len == 4
+    && (batch[0] else #outOfBounds -> 0) == 1
+    && (batch[1] else #outOfBounds -> 0) == 2
+    && (batch[2] else #outOfBounds -> 0) == 4
+    && (batch[3] else #outOfBounds -> 0) == -1;
+  r_helper == 2 && r_open == 4 && is_ambig && is_miss && batch_ok
+} test { test_ffi_scope_resolution_and_shadowing() -> true }
+
+/// Tests capture-safe rename validation across Zed and `@foreign` boundaries.
+test_ffi_capture_safe_rename() -> bool {
+  (g, _mod_s, blk_s, c_s, _w_s, _gpu_s) = build_demo_scope_graph();
+  // Fresh name in `blk_s` is safe.
+  ok_fresh = sg_validate_rename(g, blk_s, "local_x", "fresh_y") == #renameOk;
+  // Renaming a `@foreign` C symbol is rejected fail-closed.
+  no_foreign = sg_validate_rename(g, c_s, "c_open", "c_open_v2") == #foreignImmutable;
+  // Renaming `local_x` to `c_open` would capture/shadow the visible `@foreign` C symbol.
+  no_cap_ffi = sg_validate_rename(g, blk_s, "local_x", "c_open") == #captureShadow;
+  // Renaming `local_x` to `helper` would shadow the outer Zed module symbol.
+  no_cap_lex = sg_validate_rename(g, blk_s, "local_x", "helper") == #captureShadow;
+  // Renaming `local_x` to itself collides in the same scope.
+  no_coll = sg_validate_rename(g, blk_s, "local_x", "local_x") == #nameCollision;
+  ok_fresh && no_foreign && no_cap_ffi && no_cap_lex && no_coll
+} test { test_ffi_capture_safe_rename() -> true }
+
+/// Tests Rung-8 Farkas linear and affine interval certificates with valid + tampered negative controls.
+test_rung8_farkas_and_interval_certs() -> bool {
+  // Valid Farkas proof: `2*x <= 4` (mult=1) and `-1*x <= -3` (mult=2) => `0 <= 4 - 6 = -2 < 0`.
+  fk_good = cert_farkas(
+    [FarkasRow(mult: 1, var_coeff: 2, rhs: 4), FarkasRow(mult: 2, var_coeff: -1, rhs: -3)],
+  );
+  // Negative controls: negative multiplier, non-cancelling variable, non-negative RHS.
+  fk_neg_mult = cert_farkas(
+    [FarkasRow(mult: -1, var_coeff: 1, rhs: 5), FarkasRow(mult: 1, var_coeff: 1, rhs: -2)],
+  );
+  fk_no_cancel = cert_farkas(
+    [FarkasRow(mult: 1, var_coeff: 2, rhs: 1), FarkasRow(mult: 1, var_coeff: -1, rhs: -5)],
+  );
+  fk_nonneg_rhs = cert_farkas(
+    [FarkasRow(mult: 1, var_coeff: 1, rhs: 5), FarkasRow(mult: 1, var_coeff: -1, rhs: -5)],
+  );
+  // Valid affine interval: `x in [2, 10]`, `y = -3*x + 5 in [-25, -1]`.
+  iv_good = cert_interval(
+    IntervalCert(value_id: 1, input_lo: 2, input_hi: 10, scale: -3, offset: 5, proven_lo: -25, proven_hi: -1),
+  );
+  // Tampered interval claiming `proven_hi = -2` (misses `-1`).
+  iv_bad = cert_interval(
+    IntervalCert(value_id: 1, input_lo: 2, input_hi: 10, scale: -3, offset: 5, proven_lo: -25, proven_hi: -2),
+  );
+  verify_rung8_cert(fk_good) == #certValid
+    && verify_rung8_cert(fk_neg_mult) == #certInvalidFarkas
+    && verify_rung8_cert(fk_no_cancel) == #certInvalidFarkas
+    && verify_rung8_cert(fk_nonneg_rhs) == #certInvalidFarkas
+    && verify_rung8_cert(iv_good) == #certValid
+    && verify_rung8_cert(iv_bad) == #certInvalidInterval
+} test { test_rung8_farkas_and_interval_certs() -> true }
+
+/// Tests Rung-8 LRAT UNSAT refutations and RelSim MOp lowering chains with tampered negative controls.
+test_rung8_lrat_and_relsim_certs() -> bool {
+  // UNSAT formula: (1: x1 v x2), (2: x1 v -x2), (3: -x1 v x2), (4: -x1 v -x2). Step 5: derive [1] from hints
+  // [1, 2]; Step 6: derive [] from hints [5, 3, 4].
+  base = [
+    LratClause(clause_id: 1, lits: [1, 2]),
+    LratClause(clause_id: 2, lits: [1, -2]),
+    LratClause(clause_id: 3, lits: [-1, 2]),
+    LratClause(clause_id: 4, lits: [-1, -2]),
+  ];
+  lrat_good = cert_lrat(
+    base,
+    [
+      LratStep(new_id: 5, derived_lits: [1], hint_ids: [1, 2]),
+      LratStep(new_id: 6, derived_lits: [], hint_ids: [5, 3, 4]),
+    ],
+    2,
+  );
+  // Tampered LRAT: missing hint 4 so no conflict is reached.
+  lrat_bad = cert_lrat(
+    base,
+    [
+      LratStep(new_id: 5, derived_lits: [1], hint_ids: [1, 2]),
+      LratStep(new_id: 6, derived_lits: [], hint_ids: [5, 3]),
+    ],
+    2,
+  );
+  // Valid RelSim chain vs broken hash chain.
+  rs_good = cert_relsim(
+    [
+      RelSimStep(src_op_hash: 101, dst_op_hash: 202, rule_id: 12, preserved_mask: 7),
+      RelSimStep(src_op_hash: 202, dst_op_hash: 303, rule_id: 19, preserved_mask: 7),
+    ],
+  );
+  rs_bad = cert_relsim(
+    [
+      RelSimStep(src_op_hash: 101, dst_op_hash: 202, rule_id: 12, preserved_mask: 7),
+      RelSimStep(src_op_hash: 999, dst_op_hash: 303, rule_id: 19, preserved_mask: 7),
+    ],
+  );
+  verify_rung8_cert(lrat_good) == #certValid
+    && verify_rung8_cert(lrat_bad) == #certInvalidLrat
+    && verify_rung8_cert(rs_good) == #certValid
+    && verify_rung8_cert(rs_bad) == #certInvalidRelSim
+} test { test_rung8_lrat_and_relsim_certs() -> true }
+
+/// Tests `RepairEdit` overlap/span validation, report certificate rejection, and BLAKE3 cache keys.
+test_repair_edit_validation_and_cache_key() -> bool {
+  e1 = RepairEdit(span: span_new(1, 10, 20), replacement: "a", description: "first");
+  e2 = RepairEdit(span: span_new(1, 20, 30), replacement: "b", description: "adjacent");
+  e_ov = RepairEdit(span: span_new(1, 15, 25), replacement: "c", description: "overlap");
+  e_bad_sp = RepairEdit(span: span_new(1, 30, 20), replacement: "d", description: "inverted");
+  ok_adj = validate_repair_edits([e1, e2]) == #editsOk;
+  rej_ov = validate_repair_edits([e1, e_ov]) == #overlappingEdits;
+  rej_sp = validate_repair_edits([e_bad_sp]) == #invalidSpan;
+  // Report carrying a tampered Farkas cert must be rejected fail-closed with `#invalidCert`.
+  bad_rep = AnalyzerReport(
+    analyzer_name: "bad_plugin",
+    diagnostics: [],
+    certs: [cert_farkas([FarkasRow(mult: 1, var_coeff: 1, rhs: 10)])],
+    fuel_used: 1,
+  );
+  rej_cert = validate_analyzer_report(bad_rep) == #invalidCert;
+  // Content-addressed BLAKE3 cache key determinism and sensitivity.
+  k1 = analyzer_cache_key("analyzer_v1", "unit_abc");
+  k2 = analyzer_cache_key("analyzer_v1", "unit_abc");
+  k3 = analyzer_cache_key("analyzer_v1", "unit_abd");
+  o1_a = analyzer_cache_key_o1(42, 99);
+  o1_b = analyzer_cache_key_o1(42, 100);
+  ok_adj && rej_ov && rej_sp && rej_cert && k1 == k2 && k1 != k3 && k1.byte_len == 64 && o1_a != o1_b
+} test { test_repair_edit_validation_and_cache_key() -> true }
+
+/// Tests both reference custom analyzers (`@cryptosafe` taint + affine bounds) and `#fuelExhausted`
+/// fail-closed. Builds a sample 3-node ZIR graph with a secret-tainted branch and an interval-bounded
+/// multiply.
+local build_sample_zir_graph() -> ZirGraphView = ZirGraphView(
+  schema_version: IR_VIEW_SCHEMA_VERSION,
+  fn_name: "sign_msg",
+  regions: [ZirRegionView(id: 0, kind: #regEntry, parent_region: -1)],
+  nodes: [
+    ZirNodeView(
+      id: 0,
+      region_id: 0,
+      kind: #zirConst,
+      inputs: [],
+      const_int: 0,
+      label: "secret_key",
+      span: span_new(0, 10, 20),
+      is_branch_cond: false,
+      is_mem_index: false,
+    ),
+    ZirNodeView(
+      id: 1,
+      region_id: 0,
+      kind: #zirBranch,
+      inputs: [0],
+      const_int: 0,
+      label: "branch_on_key",
+      span: span_new(0, 25, 45),
+      is_branch_cond: true,
+      is_mem_index: false,
+    ),
+    ZirNodeView(
+      id: 2,
+      region_id: 0,
+      kind: #zirMul,
+      inputs: [2],
+      const_int: 4,
+      label: "scaled_idx",
+      span: span_new(0, 50, 70),
+      is_branch_cond: false,
+      is_mem_index: false,
+    ),
+  ],
+  facts: [ir_secret_fact(0), ir_default_fact(1), ir_interval_fact(2, 0, 16)],
+);
+
+/// Tests both reference custom analyzers (`@cryptosafe` taint + affine bounds) and `#fuelExhausted`
+/// fail-closed.
+test_sample_analyzers_and_fuel_bounds() -> bool {
+  // Verify AST module view attribute & grammar rule exposure.
+  ast_decl = AstDeclView(
+    id: 1,
+    name: "sign_msg",
+    kind: #declFn,
+    span: span_new(0, 0, 120),
+    attrs: ["@cryptosafe", "@total"],
+    grammar_rules: [GrammarRuleView(field_name: "nonce", constraint_expr: "len == 24", is_total: true)],
+    is_pub: true,
+  );
+  ast_mod = AstModuleView(
+    schema_version: IR_VIEW_SCHEMA_VERSION,
+    unit_name: "crypto_sign",
+    interface_hash: "b3:unit0",
+    decls: [ast_decl],
+  );
+  ast_ok = ast_mod.schema_version == 1 && ir_decl_has_attr(ast_decl, "@cryptosafe");
+  graph = build_sample_zir_graph();
+  crypto_ok = match analyze_cryptosafe_taint(graph, 16) {
+    #fuelExhausted -> false,
+    #overlappingEdits -> false,
+    #invalidSpan -> false,
+    #invalidCert -> false,
+    rep -> rep.diagnostics.len == 1
+      && (rep.diagnostics[0]
+        else #outOfBounds -> AnalyzerDiagnostic(
+          severity: #note,
+          code: "",
+          message: "",
+          span: span_new(0, 0, 0),
+          edits: [],
+        )).edits.len
+        == 1,
+  };
+  affine_ok = match analyze_affine_bounds(graph, 16) {
+    #fuelExhausted -> false,
+    #overlappingEdits -> false,
+    #invalidSpan -> false,
+    #invalidCert -> false,
+    rep -> rep.diagnostics.len == 1 && rep.certs.len == 2,
+  };
+  // Fuel budget of 2 on a 3-node graph MUST fail closed with `#fuelExhausted`.
+  fuel_ok = analyze_cryptosafe_taint(graph, 2) is #fuelExhausted;
+  ast_ok && crypto_ok && affine_ok && fuel_ok
+} test { test_sample_analyzers_and_fuel_bounds() -> true }

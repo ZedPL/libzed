@@ -1,0 +1,308 @@
+// Cross-language EVCS 2023 FFI scope graphs (`libzed::meta::ffi_scope`, `PortCaps = []`).
+//
+// Models Zed lexical/import scopes alongside read-only external `@foreign` C, Wasm, and GPU ABI header
+// scopes. Supports deterministic label-priority shadowing (`#lex` > `#imp` > `#ffi*`), cycle-safe
+// shortest-path lookup, ambiguity detection (`#ambiguousRef`), and capture-safe rename validation across Zed
+// and `@foreign` boundaries.
+
+import src.core.ds.arrays.{fill_bools_raw};
+
+/// Edge label in a cross-language EVCS scope graph.
+type ScopeEdgeLabel = #lex | #imp | #ffiC | #ffiWasm | #ffiGpu;
+
+/// Calling convention for a pinned ABI symbol declaration.
+type AbiCallConv = #ccZed | #ccC | #ccWasm | #ccGpuKernel | #ccGpuDevice;
+
+/// Scalar ABI layout tag for foreign function parameters and return values.
+type AbiScalar = #abiI32 | #abiI64 | #abiF32 | #abiF64 | #abiPtr | #abiVoid;
+
+/// Pinned ABI signature attached to a scope declaration.
+struct AbiSig {
+  call_conv: AbiCallConv,
+  params: [AbiScalar],
+  ret: AbiScalar,
+  symbol_hash: Utf8String,
+  pinned_header: Utf8String,
+}
+
+/// Declaration bound inside a scope node (Zed or read-only `@foreign`).
+struct ScopeDecl { name: Utf8String, decl_id: int[0..], scope_id: int[0..], is_foreign: bool, abi: AbiSig }
+
+/// Directed labeled edge between two scope nodes.
+struct ScopeEdge { label: ScopeEdgeLabel, target: int[0..] }
+
+/// Single node in a cross-language scope graph.
+struct ScopeNode {
+  id: int[0..],
+  name: Utf8String,
+  is_foreign_root: bool,
+  decls: [ScopeDecl],
+  edges: [ScopeEdge],
+}
+
+/// Immutable cross-language scope graph.
+struct ScopeGraph { nodes: [ScopeNode] }
+
+/// Resolved declaration together with its shortest witnessing scope path.
+struct ScopePath { decl: ScopeDecl, node_path: [int], edge_labels: [ScopeEdgeLabel] }
+
+/// Closed failure union for scope-graph path resolution.
+type ResolveError = #notFound | #ambiguousRef | #invalidScope;
+
+/// Result of capture-safe rename validation across Zed and `@foreign` boundaries.
+type RenameCheckResult = #renameOk | #captureShadow | #foreignImmutable | #nameCollision | #invalidScope;
+
+/// Label-priority ranks for EVCS shadowing (`#lex` shadows `#imp`, which shadows `#ffi*`).
+SCOPE_LABEL_RANK = { #lex -> 0, #imp -> 1, #ffiC -> 2, #ffiWasm -> 2, #ffiGpu -> 2 };
+
+/// Sentinel rank larger than any valid edge priority rank.
+SCOPE_RANK_INF = 99;
+
+/// Sentinel declaration ID emitted in batch resolution when a name fails to resolve.
+SCOPE_UNRESOLVED_ID = -1;
+
+/// Returns the default native Zed ABI signature for non-foreign declarations.
+abi_sig_zed() -> AbiSig = AbiSig(
+  call_conv: #ccZed,
+  params: [],
+  ret: #abiVoid,
+  symbol_hash: "",
+  pinned_header: "",
+);
+
+/// Constructs a pinned `@foreign` ABI signature with explicit calling convention and scalar layout.
+abi_sig_foreign(
+  call_conv: AbiCallConv,
+  params: [AbiScalar],
+  ret: AbiScalar,
+  symbol_hash: Utf8String,
+  pinned_header: Utf8String,
+) -> AbiSig = AbiSig(call_conv:, params:, ret:, symbol_hash:, pinned_header:);
+
+/// Creates an empty `ScopeGraph`.
+sg_new() -> ScopeGraph = ScopeGraph(nodes: []);
+
+/// Appends a new scope node (`is_foreign_root = true` for read-only C/Wasm/GPU header scopes) and returns
+/// `(graph, id)`.
+sg_add_scope(g: ScopeGraph, name: Utf8String, is_foreign_root: bool) -> (ScopeGraph, int[0..]) {
+  id = g.nodes.len;
+  node = ScopeNode(id:, name:, is_foreign_root:, decls: [], edges: []);
+  (ScopeGraph(nodes: g.nodes.push(node)), id)
+}
+
+/// Adds a directed labeled edge `src --label--> dst` to `g` (`#invalidScope` if either endpoint is out of
+/// range).
+sg_add_edge(g: ScopeGraph, src: int[0..], label: ScopeEdgeLabel, dst: int[0..]) -> ScopeGraph
+  | #invalidScope {
+  if src >= g.nodes.len || dst >= g.nodes.len { #invalidScope } else {
+    match g.nodes[src] {
+      #outOfBounds -> #invalidScope,
+      node -> {
+        updated = node with { edges = node.edges.push(ScopeEdge(label:, target: dst)) };
+        next_nodes = g.nodes.set(src, updated) else #outOfBounds -> [];
+        ScopeGraph(nodes: next_nodes)
+      },
+    }
+  }
+}
+
+/// Binds a `ScopeDecl` into `scope_id` (`#invalidScope` if `scope_id` is out of range).
+sg_add_decl(g: ScopeGraph, scope_id: int[0..], decl: ScopeDecl) -> ScopeGraph | #invalidScope {
+  if scope_id >= g.nodes.len { #invalidScope } else {
+    match g.nodes[scope_id] {
+      #outOfBounds -> #invalidScope,
+      node -> {
+        fixed = decl with { scope_id = scope_id };
+        updated = node with { decls = node.decls.push(fixed) };
+        next_nodes = g.nodes.set(scope_id, updated) else #outOfBounds -> [];
+        ScopeGraph(nodes: next_nodes)
+      },
+    }
+  }
+}
+
+/// Returns the EVCS shadowing priority rank for `label` (smaller rank shadows larger rank).
+sg_label_rank(label: ScopeEdgeLabel) -> int[0..] = SCOPE_LABEL_RANK[label];
+
+/// Returns `true` iff `label` crosses into an external `@foreign` ABI scope.
+sg_is_ffi_edge(label: ScopeEdgeLabel) -> bool = label == #ffiC || label == #ffiWasm || label == #ffiGpu;
+
+/// Searches `node.decls` for declarations matching `name`.
+local find_decls_in_node(node: ScopeNode, name: Utf8String) -> [ScopeDecl] = loop i {
+  initial .out: [ScopeDecl] = [];
+  while i < node.decls.len;
+  d = node.decls[i]
+    else #outOfBounds -> ScopeDecl(name: "", decl_id: 0, scope_id: 0, is_foreign: false, abi: abi_sig_zed());
+  if d.name == name {
+    out' = out.push(d);
+  };
+}.out;
+
+/// BFS queue entry tracking current scope, path, maximum edge rank seen, and FFI boundary crossing.
+local struct SearchItem {
+  scope_id: int[0..],
+  node_path: [int],
+  edge_labels: [ScopeEdgeLabel],
+  max_rank: int[0..],
+  crossed_ffi: bool,
+}
+
+/// Expands outgoing edges of `node` from `cur`, enforcing cycle safety and non-transitive FFI edges.
+local expand_scope_edges(
+  node: ScopeNode,
+  cur: SearchItem,
+  visited: [bool],
+  queue: [SearchItem],
+) -> [SearchItem] = loop ei {
+  initial .q = queue;
+  while ei < node.edges.len;
+  e = node.edges[ei] else #outOfBounds -> ScopeEdge(label: #lex, target: 0);
+  is_ffi = sg_is_ffi_edge(e.label);
+  // Well-formedness regex `lex* (imp | ffiC | ffiWasm | ffiGpu)*` with single FFI hop (no foreign->foreign).
+  allow = !(cur.crossed_ffi && is_ffi) && !(cur.crossed_ffi && e.label == #imp);
+  seen = visited[e.target] else #outOfBounds -> true;
+  if allow && !seen {
+    erank = sg_label_rank(e.label);
+    next_rank = if erank > cur.max_rank { erank } else { cur.max_rank };
+    item = SearchItem(
+      scope_id: e.target,
+      node_path: cur.node_path.push(e.target),
+      edge_labels: cur.edge_labels.push(e.label),
+      max_rank: next_rank,
+      crossed_ffi: cur.crossed_ffi || is_ffi,
+    );
+    q' = q.push(item);
+  };
+}.q;
+
+/// Resolves `name` starting from `start_scope` with EVCS label-priority shadowing, cycle safety, and
+/// ambiguity checks.
+sg_resolve(g: ScopeGraph, start_scope: int[0..], name: Utf8String) -> ScopePath
+  | #notFound
+  | #ambiguousRef
+  | #invalidScope {
+  if start_scope >= g.nodes.len { #invalidScope } else {
+    empty_node = ScopeNode(id: 0, name: "", is_foreign_root: false, decls: [], edges: []);
+    init_item = SearchItem(
+      scope_id: start_scope,
+      node_path: [start_scope],
+      edge_labels: [],
+      max_rank: 0,
+      crossed_ffi: false,
+    );
+    st = loop {
+      initial .q: [SearchItem] = [init_item];
+      initial .head = 0;
+      initial .visited = fill_bools_raw(g.nodes.len, false);
+      initial .best_rank = SCOPE_RANK_INF;
+      initial .best_dist = SCOPE_RANK_INF;
+      initial .hits: [ScopePath] = [];
+      while head < q.len;
+      cur = q[head] else #outOfBounds -> init_item;
+      head' = head + 1;
+      already = visited[cur.scope_id] else #outOfBounds -> true;
+      if !already {
+        visited' = visited.set(cur.scope_id, true) else #outOfBounds -> [];
+        node = g.nodes[cur.scope_id] else #outOfBounds -> empty_node;
+        matches = find_decls_in_node(node, name);
+        dist = cur.edge_labels.len;
+        if matches.len > 0 {
+          better = cur.max_rank < best_rank || cur.max_rank == best_rank && dist < best_dist;
+          same = cur.max_rank == best_rank && dist == best_dist;
+          if better {
+            best_rank' = cur.max_rank;
+            best_dist' = dist;
+            hits' = wrap_matches(matches, cur.node_path, cur.edge_labels);
+          } else if same {
+            hits' = append_matches(hits, matches, cur.node_path, cur.edge_labels);
+          };
+        };
+        // Only continue traversing if we haven't already found a strictly higher-priority hit.
+        if cur.max_rank <= best_rank {
+          q' = expand_scope_edges(node, cur, visited', q);
+        };
+      };
+    };
+    if st.hits.len == 0 { #notFound } else if st.hits.len > 1 { #ambiguousRef } else {
+      st.hits[0] else #outOfBounds -> #notFound
+    }
+  }
+}
+
+/// Wraps matching declarations from one scope into `ScopePath` entries.
+local wrap_matches(
+  decls: [ScopeDecl],
+  node_path: [int],
+  edge_labels: [ScopeEdgeLabel],
+) -> [ScopePath] = loop i {
+  initial .out: [ScopePath] = [];
+  while i < decls.len;
+  d = decls[i]
+    else #outOfBounds -> ScopeDecl(name: "", decl_id: 0, scope_id: 0, is_foreign: false, abi: abi_sig_zed());
+  out' = out.push(ScopePath(decl: d, node_path:, edge_labels:));
+}.out;
+
+/// Appends matching declarations from one scope onto an existing `ScopePath` list.
+local append_matches(
+  base: [ScopePath],
+  decls: [ScopeDecl],
+  node_path: [int],
+  edge_labels: [ScopeEdgeLabel],
+) -> [ScopePath] = loop i {
+  initial .out = base;
+  while i < decls.len;
+  d = decls[i]
+    else #outOfBounds -> ScopeDecl(name: "", decl_id: 0, scope_id: 0, is_foreign: false, abi: abi_sig_zed());
+  out' = out.push(ScopePath(decl: d, node_path:, edge_labels:));
+}.out;
+
+/// Resolves a batch of `names` from `start_scope` in `O(names.len * |G|)`, returning `decl_id` or `-1`.
+sg_resolve_batch(g: ScopeGraph, start_scope: int[0..], names: [Utf8String]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < names.len;
+  nm = names[i] else #outOfBounds -> "";
+  rid = match sg_resolve(g, start_scope, nm) {
+    #notFound -> SCOPE_UNRESOLVED_ID,
+    #ambiguousRef -> SCOPE_UNRESOLVED_ID,
+    #invalidScope -> SCOPE_UNRESOLVED_ID,
+    p -> p.decl.decl_id,
+  };
+  out' = out.push(rid);
+}.out;
+
+/// Validates capture-safe renaming of `old_name` to `new_name` in `scope_id` across Zed and `@foreign`
+/// scopes.
+sg_validate_rename(
+  g: ScopeGraph,
+  scope_id: int[0..],
+  old_name: Utf8String,
+  new_name: Utf8String,
+) -> RenameCheckResult {
+  if scope_id >= g.nodes.len { #invalidScope } else {
+    node = g.nodes[scope_id]
+      else #outOfBounds -> ScopeNode(id: 0, name: "", is_foreign_root: false, decls: [], edges: []);
+    old_hits = find_decls_in_node(node, old_name);
+    if old_hits.len == 0 { #invalidScope } else {
+      target_decl = old_hits[0]
+        else #outOfBounds -> ScopeDecl(
+          name: "",
+          decl_id: 0,
+          scope_id: 0,
+          is_foreign: false,
+          abi: abi_sig_zed(),
+        );
+      if node.is_foreign_root || target_decl.is_foreign { #foreignImmutable } else {
+        same_scope_hits = find_decls_in_node(node, new_name);
+        if same_scope_hits.len > 0 { #nameCollision } else {
+          // Check whether `new_name` already resolves to an outer or `@foreign` binding (capture/shadow).
+          match sg_resolve(g, scope_id, new_name) {
+            #notFound -> #renameOk,
+            #invalidScope -> #invalidScope,
+            #ambiguousRef -> #captureShadow,
+            existing -> if existing.decl.decl_id != target_decl.decl_id { #captureShadow } else { #renameOk },
+          }
+        }
+      }
+    }
+  }
+}

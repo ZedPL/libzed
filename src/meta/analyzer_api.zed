@@ -1,0 +1,179 @@
+// Sandboxed analyzer output API, `RepairEdit` validation, fuel runner, and cache keys
+// (`libzed::meta::analyzer_api`, `PortCaps = []`).
+//
+// Third-party analyzers run strictly outside the compiler TCB under deterministic `@fuel` budgets and may
+// emit ONLY structured `AnalyzerDiagnostic` records (with non-overlapping machine-applicable `RepairEdit`
+// menus) and compact `Rung8Cert` proofs verified fail-closed by `verify_rung8_cert`.
+
+import src.core.hash.{digest_to_hex, hasher_finalize, hasher_new, hasher_write_u8_slice};
+
+import src.meta.cert_check.{Rung8Cert, verify_rung8_cert};
+
+import src.meta.ir_view.{SourceSpan, ZirGraphView, span_is_valid, span_overlaps};
+
+/// Severity tier for a structured analyzer diagnostic.
+type DiagSeverity = #error | #warning | #note | #remark;
+
+/// Machine-applicable text replacement edit attached to an `AnalyzerDiagnostic`.
+struct RepairEdit { span: SourceSpan, replacement: Utf8String, description: Utf8String }
+
+/// Structured diagnostic emitted by a sandboxed custom analyzer.
+struct AnalyzerDiagnostic {
+  severity: DiagSeverity,
+  code: Utf8String,
+  message: Utf8String,
+  span: SourceSpan,
+  edits: [RepairEdit],
+}
+
+/// Strictly sandboxed output envelope returned by a custom analyzer pass.
+struct AnalyzerReport {
+  analyzer_name: Utf8String,
+  diagnostics: [AnalyzerDiagnostic],
+  certs: [Rung8Cert],
+  fuel_used: int[0..],
+}
+
+/// Closed failure union for `validate_repair_edits`.
+type EditValidationResult = #editsOk | #overlappingEdits | #invalidSpan;
+
+/// Closed failure union for `validate_analyzer_report` and `run_analyzer_with_fuel`.
+type AnalyzerRunError = #fuelExhausted | #overlappingEdits | #invalidSpan | #invalidCert;
+
+/// Prime multiplier A for zero-allocation `O(1)` cache-key mixing.
+CACHE_MIX_MUL_A = 4294967291;
+
+/// Prime multiplier B for zero-allocation `O(1)` cache-key mixing.
+CACHE_MIX_MUL_B = 2654435761;
+
+/// Bit-shift fold width for zero-allocation `O(1)` cache-key mixing.
+CACHE_MIX_SHIFT = 31;
+
+/// Non-negative 63-bit output mask for zero-allocation `O(1)` cache-key mixing.
+CACHE_MIX_MASK63 = 9223372036854775807;
+
+/// Separator byte written between `analyzer_hash` and `unit_interface_hash` in BLAKE3 cache keys.
+CACHE_KEY_SEP_BYTE = 58;
+
+/// Converts a `Utf8String` to a byte array for framed BLAKE3 hashing.
+local utf8_to_u8(s: Utf8String) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < s.byte_len;
+  out' = out.push(s.byte_at(i) else #outOfBounds -> 0);
+}.out;
+
+/// Validates that every `RepairEdit` has a valid span and no two edits overlap on the same compilation unit.
+validate_repair_edits(edits: [RepairEdit]) -> EditValidationResult {
+  n = edits.len;
+  empty_edit = RepairEdit(
+    span: SourceSpan(unit_id: 0, start_byte: 0, end_byte: 0),
+    replacement: "",
+    description: "",
+  );
+  st = loop i {
+    initial .status: EditValidationResult = #editsOk;
+    while i < n && status == #editsOk;
+    ea = edits[i] else #outOfBounds -> empty_edit;
+    if !span_is_valid(ea.span) {
+      status' = #invalidSpan;
+    } else {
+      inner = loop j {
+        initial .st_in: EditValidationResult = #editsOk;
+        while j < i && st_in == #editsOk;
+        eb = edits[j] else #outOfBounds -> empty_edit;
+        if span_overlaps(ea.span, eb.span) {
+          st_in' = #overlappingEdits;
+        };
+      }.st_in;
+      status' = inner;
+    };
+  };
+  st.status
+}
+
+/// Validates every diagnostic span, `RepairEdit` menu, and attached Rung-8 certificate in `report`
+/// (fail-closed).
+validate_analyzer_report(report: AnalyzerReport) -> #reportOk
+  | #overlappingEdits
+  | #invalidSpan
+  | #invalidCert {
+  empty_diag = AnalyzerDiagnostic(
+    severity: #note,
+    code: "",
+    message: "",
+    span: SourceSpan(unit_id: 0, start_byte: 0, end_byte: 0),
+    edits: [],
+  );
+  // Step 1: validate every diagnostic span and its repair-edit menu.
+  diag_st = loop i {
+    initial .err_kind: #reportOk | #overlappingEdits | #invalidSpan = #reportOk;
+    while i < report.diagnostics.len && err_kind == #reportOk;
+    d = report.diagnostics[i] else #outOfBounds -> empty_diag;
+    if !span_is_valid(d.span) {
+      err_kind' = #invalidSpan;
+    } else {
+      match validate_repair_edits(d.edits) {
+        #editsOk -> {
+          err_kind' = #reportOk;
+        },
+        #invalidSpan -> {
+          err_kind' = #invalidSpan;
+        },
+        #overlappingEdits -> {
+          err_kind' = #overlappingEdits;
+        },
+      };
+    };
+  }.err_kind;
+  if diag_st != #reportOk { diag_st } else {
+    // Step 2: independently verify every Rung-8 certificate in `O(|C|)` time.
+    cert_ok = loop ci {
+      initial .ok = true;
+      while ci < report.certs.len && ok;
+      c_opt = report.certs[ci];
+      if !(c_opt is #outOfBounds) {
+        if verify_rung8_cert(c_opt) != #certValid {
+          ok' = false;
+        };
+      };
+    }.ok;
+    if cert_ok { #reportOk } else { #invalidCert }
+  }
+}
+
+/// Executes a custom analyzer `runner` over `graph` under deterministic `fuel_budget`, validating outputs
+/// fail-closed.
+run_analyzer_with_fuel(
+  graph: ZirGraphView,
+  fuel_budget: int[0..],
+  runner: (ZirGraphView, int[0..]) -> AnalyzerReport | #fuelExhausted,
+) -> AnalyzerReport | #fuelExhausted | #overlappingEdits | #invalidSpan | #invalidCert {
+  match runner(graph, fuel_budget) {
+    #fuelExhausted -> #fuelExhausted,
+    report -> if report.fuel_used > fuel_budget { #fuelExhausted } else {
+      match validate_analyzer_report(report) {
+        #reportOk -> report,
+        #overlappingEdits -> #overlappingEdits,
+        #invalidSpan -> #invalidSpan,
+        #invalidCert -> #invalidCert,
+      }
+    },
+  }
+}
+
+/// Builds a domain-separated BLAKE3-256 content-addressed cache key from
+/// `(analyzer_hash, unit_interface_hash)`.
+analyzer_cache_key(analyzer_hash: Utf8String, unit_interface_hash: Utf8String) -> Utf8String {
+  h0 = hasher_new(#cert);
+  h1 = hasher_write_u8_slice(h0, utf8_to_u8(analyzer_hash));
+  h2 = hasher_write_u8_slice(h1, [CACHE_KEY_SEP_BYTE]);
+  h3 = hasher_write_u8_slice(h2, utf8_to_u8(unit_interface_hash));
+  digest_to_hex(hasher_finalize(h3))
+}
+
+/// Zero-allocation `O(1)` deterministic cache-key mixer over pre-hashed 64-bit `(analyzer_tag, unit_tag)`.
+analyzer_cache_key_o1(analyzer_tag: int, unit_tag: int) -> int {
+  mixed = bitXor(analyzer_tag * CACHE_MIX_MUL_A, unit_tag * CACHE_MIX_MUL_B);
+  folded = bitXor(mixed, shr(mixed, CACHE_MIX_SHIFT));
+  bitAnd(folded, CACHE_MIX_MASK63)
+}

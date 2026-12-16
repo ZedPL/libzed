@@ -1,0 +1,145 @@
+// Standalone end-to-end 4-way differential parity driver for `libzed::meta` (`PortCaps = []`).
+//
+// Exercises all subsystems (EVCS cross-language FFI scope graph resolution + capture-safe rename,
+// `@cryptosafe` taint analyzer + `RepairEdit` validation, affine bounds analyzer + Rung-8 Farkas/LRAT/
+// RelSim/Interval certificate verification, and BLAKE3 content-addressed cache keys) and returns a single
+// deterministic integer checksum identical across `--interp`, `--opt off`, `--opt release`, and stripped AOT
+// ELF.
+
+import src.meta.analyzer_api.{analyzer_cache_key};
+
+import src.meta.cert_check.{LratClause, LratStep, RelSimStep, cert_lrat, cert_relsim, verify_rung8_cert};
+
+import src.meta.ffi_scope.{
+  ScopeDecl,
+  abi_sig_foreign,
+  abi_sig_zed,
+  sg_add_decl,
+  sg_add_edge,
+  sg_add_scope,
+  sg_new,
+  sg_resolve,
+  sg_validate_rename,
+};
+
+import src.meta.ir_view.{
+  IR_VIEW_SCHEMA_VERSION,
+  ZirGraphView,
+  ZirNodeView,
+  ZirRegionView,
+  ir_default_fact,
+  ir_interval_fact,
+  ir_secret_fact,
+  span_new,
+};
+
+import src.meta.sample_analyzers.{analyze_affine_bounds, analyze_cryptosafe_taint};
+
+/// Deterministic checksum weights for each verified subsystem in `meta_parity_pipeline`.
+META_PARITY_WEIGHT = { #scope -> 1000, #crypto -> 100, #affine -> 10, #lrat -> 1 };
+
+/// Runs the full `libzed.meta` end-to-end verification pipeline and returns a deterministic checksum
+/// (`4122`). Builds the 3-node ZIR graph used by `meta_parity_pipeline`.
+local build_parity_zir_graph() -> ZirGraphView = ZirGraphView(
+  schema_version: IR_VIEW_SCHEMA_VERSION,
+  fn_name: "kdf_step",
+  regions: [ZirRegionView(id: 0, kind: #regEntry, parent_region: -1)],
+  nodes: [
+    ZirNodeView(
+      id: 0,
+      region_id: 0,
+      kind: #zirConst,
+      inputs: [],
+      const_int: 0,
+      label: "sk",
+      span: span_new(0, 0, 8),
+      is_branch_cond: false,
+      is_mem_index: false,
+    ),
+    ZirNodeView(
+      id: 1,
+      region_id: 0,
+      kind: #zirBranch,
+      inputs: [0],
+      const_int: 0,
+      label: "sk_br",
+      span: span_new(0, 12, 24),
+      is_branch_cond: true,
+      is_mem_index: false,
+    ),
+    ZirNodeView(
+      id: 2,
+      region_id: 0,
+      kind: #zirAdd,
+      inputs: [2],
+      const_int: 8,
+      label: "off_idx",
+      span: span_new(0, 28, 40),
+      is_branch_cond: false,
+      is_mem_index: false,
+    ),
+  ],
+  facts: [ir_secret_fact(0), ir_default_fact(1), ir_interval_fact(2, 0, 64)],
+);
+
+/// Runs the full `libzed.meta` end-to-end verification pipeline and returns a deterministic checksum
+/// (`4122`).
+meta_parity_pipeline() -> int {
+  // 1. EVCS cross-language FFI scope graph (Zed -> C + Wasm + GPU) + capture-safe rename.
+  (g0, mod_s) = sg_add_scope(sg_new(), "mod_core", false);
+  (g1, blk_s) = sg_add_scope(g0, "fn_inner", false);
+  (g2, c_s) = sg_add_scope(g1, "c_hdr", true);
+  g3 = sg_add_edge(g2, blk_s, #lex, mod_s) else #invalidScope -> g2;
+  g4 = sg_add_edge(g3, mod_s, #ffiC, c_s) else #invalidScope -> g3;
+  c_abi = abi_sig_foreign(#ccC, [#abiI64], #abiI64, "b3:c_abs", "stdlib.h");
+  g5 = sg_add_decl(
+    g4,
+    blk_s,
+    ScopeDecl(name: "x", decl_id: 1, scope_id: blk_s, is_foreign: false, abi: abi_sig_zed()),
+  )
+    else #invalidScope -> g4;
+  g6 = sg_add_decl(g5, c_s, ScopeDecl(name: "c_abs", decl_id: 4, scope_id: c_s, is_foreign: true, abi: c_abi))
+    else #invalidScope -> g5;
+  c_id = match sg_resolve(g6, blk_s, "c_abs") {
+    #notFound -> 0,
+    #ambiguousRef -> 0,
+    #invalidScope -> 0,
+    p -> p.decl.decl_id,
+  };
+  ren_ok = sg_validate_rename(g6, blk_s, "x", "c_abs") == #captureShadow;
+  scope_score = if ren_ok { c_id } else { 0 };
+  // 2. Reference `@cryptosafe` taint + affine bounds analyzers with Rung-8 cert verification.
+  graph = build_parity_zir_graph();
+  crypto_cnt = match analyze_cryptosafe_taint(graph, 32) {
+    #fuelExhausted -> 0,
+    #overlappingEdits -> 0,
+    #invalidSpan -> 0,
+    #invalidCert -> 0,
+    rep -> rep.diagnostics.len,
+  };
+  affine_certs = match analyze_affine_bounds(graph, 32) {
+    #fuelExhausted -> 0,
+    #overlappingEdits -> 0,
+    #invalidSpan -> 0,
+    #invalidCert -> 0,
+    rep -> rep.certs.len,
+  };
+  // 3. LRAT + RelSim Rung-8 verification + BLAKE3 cache key check.
+  lrat_c = cert_lrat(
+    [LratClause(clause_id: 1, lits: [1]), LratClause(clause_id: 2, lits: [-1])],
+    [LratStep(new_id: 3, derived_lits: [], hint_ids: [1, 2])],
+    1,
+  );
+  rs_c = cert_relsim([RelSimStep(src_op_hash: 7, dst_op_hash: 11, rule_id: 3, preserved_mask: 1)]);
+  key_hex = analyzer_cache_key("meta_v1", "unit_kdf");
+  cert_score = if verify_rung8_cert(lrat_c) == #certValid
+    && verify_rung8_cert(rs_c) == #certValid
+    && key_hex.byte_len == 64 { 2 } else { 0 };
+  scope_score * META_PARITY_WEIGHT[#scope]
+    + crypto_cnt * META_PARITY_WEIGHT[#crypto]
+    + affine_certs * META_PARITY_WEIGHT[#affine]
+    + cert_score * META_PARITY_WEIGHT[#lrat]
+}
+
+/// Entrypoint for 4-way differential parity verification (`expected = 4122`).
+main() -> int = meta_parity_pipeline();

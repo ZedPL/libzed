@@ -1,0 +1,159 @@
+// Reference custom analyzers built on `libzed.meta` (`libzed::meta::sample_analyzers`, `PortCaps = []`).
+//
+// Demonstrates two self-contained, fuel-bounded, sandboxed static analyzers operating strictly on read-only
+// `ZirGraphView` snapshots:
+// 1. `analyze_cryptosafe_taint`: audits `@cryptosafe` secret-taint leaks into branch conditions or
+//    memory-index operations and emits machine-applicable `RepairEdit` menus.
+// 2. `analyze_affine_bounds`: derives tight affine interval bounds and emits Rung-8 `#intervalBound` and
+//    `#farkasLinear` proof certificates verified fail-closed by `verify_rung8_cert`.
+
+import src.meta.analyzer_api.{AnalyzerDiagnostic, AnalyzerReport, RepairEdit, run_analyzer_with_fuel};
+
+import src.meta.cert_check.{FarkasRow, IntervalCert, Rung8Cert, cert_farkas, cert_interval};
+
+import src.meta.ir_view.{ZirGraphView, ZirNodeView, ir_default_fact, ir_fact_for_value, span_new};
+
+/// Stable diagnostic code emitted on `@cryptosafe` secret-dependent control/memory leaks.
+CRYPTO_LEAK_CODE = "META_CRYPTO_LEAK";
+
+/// Stable diagnostic code emitted when affine interval bounds are certified at Rung-8.
+AFFINE_CERT_CODE = "META_AFFINE_CERT";
+
+/// Checks whether any input value of `node` carries `#taintSecret` in `graph`.
+local node_uses_secret(graph: ZirGraphView, node: ZirNodeView) -> bool = loop i {
+  initial .leaked = false;
+  while i < node.inputs.len && !leaked;
+  vid = node.inputs[i] else #outOfBounds -> -1;
+  if vid >= 0 {
+    fact = ir_fact_for_value(graph, vid) else #notFound -> ir_default_fact(0);
+    if fact.taint == #taintSecret {
+      leaked' = true;
+    };
+  };
+}.leaked;
+
+/// Raw fuel-bounded `@cryptosafe` taint-leak pass over `graph` (1 fuel unit per ZIR node).
+local cryptosafe_taint_pass(graph: ZirGraphView, fuel_budget: int[0..]) -> AnalyzerReport | #fuelExhausted {
+  n = graph.nodes.len;
+  if n > fuel_budget { #fuelExhausted } else {
+    empty_node: ZirNodeView = ZirNodeView(
+      id: 0,
+      region_id: 0,
+      kind: #zirConst,
+      inputs: [],
+      const_int: 0,
+      label: "",
+      span: span_new(0, 0, 0),
+      is_branch_cond: false,
+      is_mem_index: false,
+    );
+    diags = loop i {
+      initial .out: [AnalyzerDiagnostic] = [];
+      while i < n;
+      node = graph.nodes[i] else #outOfBounds -> empty_node;
+      is_sink = node.is_branch_cond || node.is_mem_index;
+      if is_sink && node_uses_secret(graph, node) {
+        repl = if node.is_branch_cond { "ct_select(cond, then_val, else_val)" } else {
+          "ct_table_lookup(tbl, idx)"
+        };
+        edit_desc = if node.is_branch_cond {
+          "Replace secret-dependent branch with constant-time `ct_select`"
+        } else { "Replace secret-indexed load/store with constant-time table scan" };
+        edit = RepairEdit(span: node.span, replacement: repl, description: edit_desc);
+        diag = AnalyzerDiagnostic(
+          severity: #error,
+          code: CRYPTO_LEAK_CODE,
+          message: "Secret-tainted value flows into non-constant-time sink `" ++ node.label ++ "`",
+          span: node.span,
+          edits: [edit],
+        );
+        out' = out.push(diag);
+      };
+    }.out;
+    AnalyzerReport(analyzer_name: "cryptosafe_taint_auditor", diagnostics: diags, certs: [], fuel_used: n)
+  }
+}
+
+/// Runs the sandboxed `@cryptosafe` secret-taint leak auditor under deterministic `fuel_budget`.
+analyze_cryptosafe_taint(graph: ZirGraphView, fuel_budget: int[0..]) -> AnalyzerReport
+  | #fuelExhausted
+  | #overlappingEdits
+  | #invalidSpan
+  | #invalidCert = run_analyzer_with_fuel(graph, fuel_budget, cryptosafe_taint_pass);
+
+/// Raw fuel-bounded affine bounds analyzer emitting verified Rung-8 `#intervalBound` + `#farkasLinear` certs.
+local affine_bounds_pass(graph: ZirGraphView, fuel_budget: int[0..]) -> AnalyzerReport | #fuelExhausted {
+  n = graph.nodes.len;
+  if n > fuel_budget { #fuelExhausted } else {
+    empty_node: ZirNodeView = ZirNodeView(
+      id: 0,
+      region_id: 0,
+      kind: #zirConst,
+      inputs: [],
+      const_int: 0,
+      label: "",
+      span: span_new(0, 0, 0),
+      is_branch_cond: false,
+      is_mem_index: false,
+    );
+    st = loop i {
+      initial .diags: [AnalyzerDiagnostic] = [];
+      initial .certs: [Rung8Cert] = [];
+      while i < n;
+      node = graph.nodes[i] else #outOfBounds -> empty_node;
+      if (node.kind == #zirMul || node.kind == #zirAdd) && node.inputs.len >= 1 {
+        in_id = node.inputs[0] else #outOfBounds -> -1;
+        if in_id >= 0 {
+          fact = ir_fact_for_value(graph, in_id) else #notFound -> ir_default_fact(0);
+          if fact.has_interval && fact.interval_lo <= fact.interval_hi {
+            scale = if node.kind == #zirMul { node.const_int } else { 1 };
+            offset = if node.kind == #zirAdd { node.const_int } else { 0 };
+            e1 = scale * fact.interval_lo + offset;
+            e2 = scale * fact.interval_hi + offset;
+            lo = if e1 < e2 { e1 } else { e2 };
+            hi = if e1 > e2 { e1 } else { e2 };
+            iv_cert = cert_interval(
+              IntervalCert(
+                value_id: node.id,
+                input_lo: fact.interval_lo,
+                input_hi: fact.interval_hi,
+                scale:,
+                offset:,
+                proven_lo: lo,
+                proven_hi: hi,
+              ),
+            );
+            // Companion Farkas witness proving `y >= hi + 1` contradicts `y <= hi` (`1*y <= hi` and
+            // `-1*y <= -(hi + 1)`).
+            fk_cert = cert_farkas(
+              [FarkasRow(mult: 1, var_coeff: 1, rhs: hi), FarkasRow(mult: 1, var_coeff: -1, rhs: -(hi + 1))],
+            );
+            diag = AnalyzerDiagnostic(
+              severity: #remark,
+              code: AFFINE_CERT_CODE,
+              message: "Certified Rung-8 affine bound for `" ++ node.label ++ "`",
+              span: node.span,
+              edits: [],
+            );
+            diags' = diags.push(diag);
+            certs' = certs.push(iv_cert).push(fk_cert);
+          };
+        };
+      };
+    };
+    AnalyzerReport(
+      analyzer_name: "affine_bounds_certifier",
+      diagnostics: st.diags,
+      certs: st.certs,
+      fuel_used: n,
+    )
+  }
+}
+
+/// Runs the sandboxed affine bounds analyzer under `fuel_budget` and verifies every emitted Rung-8
+/// certificate.
+analyze_affine_bounds(graph: ZirGraphView, fuel_budget: int[0..]) -> AnalyzerReport
+  | #fuelExhausted
+  | #overlappingEdits
+  | #invalidSpan
+  | #invalidCert = run_analyzer_with_fuel(graph, fuel_budget, affine_bounds_pass);
