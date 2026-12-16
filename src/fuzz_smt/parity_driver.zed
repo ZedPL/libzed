@@ -1,9 +1,11 @@
-// Standalone end-to-end 4-way differential parity driver for `libzed::fuzz_smt` (`PortCaps = []`).
+// Standalone end-to-end 4-way differential parity driver for `libzed::fuzz_smt` + `libzed::smt`
+// (`PortCaps = []`).
 //
-// Exercises all four subsystems (dynamic byte-taint propagation + field inference, generational concolic
-// branch-negation solving, structure-aware mutation with automatic length/CRC32 recomputation, and
-// coverage-guided frontier corpus + schema-aware 1-minimal shrinking) and returns a single deterministic
-// integer checksum identical across `--interp`, `--opt off`, `--opt release`, and stripped AOT ELF.
+// Exercises all five subsystems (dynamic byte-taint propagation + field inference, generational concolic
+// branch-negation solving, coupled multi-constraint `QF_LIA` / `QF_BV` SMT solving via `smt_bridge`,
+// structure-aware mutation with automatic length/CRC32 recomputation, and coverage-guided frontier corpus
+// + schema-aware 1-minimal shrinking) and returns a single deterministic integer checksum identical across
+//   `--interp`, `--opt off`, `--opt release`, and stripped AOT ELF (`< 1 MB`, `0` compiler symbols).
 
 import src.codec.crc.{codec_get_u8, crc32_ieee_slice};
 
@@ -27,6 +29,8 @@ import src.fuzz_smt.corpus_shrink.{
 
 import src.fuzz_smt.mutator.{FormatSchema, SchemaField, mutate_coherent, recompute_schema_fields};
 
+import src.fuzz_smt.smt_bridge_lia.{RelGuard, RelTerm, lia_solve_conjunction};
+
 import src.fuzz_smt.taint_infer.{
   infer_fields_from_trace,
   taint_check_crc32,
@@ -36,29 +40,30 @@ import src.fuzz_smt.taint_infer.{
   taint_record_slice,
 };
 
-/// Parity checksum weight for field inference.
-PARITY_W_INFER = 1000;
+/// Parity checksum weights across all 5 subsystems (`10000` SMT + `1000` infer + `100` concolic + `10`
+/// mutate + `1` shrink).
+PARITY_WEIGHTS = { #smt -> 10000, #infer -> 1000, #concolic -> 100, #mutate -> 10, #shrink -> 1 };
 
-/// Parity checksum weight for concolic solver penetration.
-PARITY_W_CONCOLIC = 100;
-
-/// Parity checksum weight for coherent CRC32/length mutation.
-PARITY_W_MUTATE = 10;
-
-/// Parity checksum weight for corpus + 1-minimal shrinking.
-PARITY_W_SHRINK = 1;
-
-/// Magic header `"ZPKT"` (`0x544B505A`).
-PARITY_MAGIC_LE = 1414221914;
+/// Named packet layout and coupled-SMT constants for the parity driver.
+PARITY_CFG = {
+  #magicLe -> 1414221914,
+  #hdrLen -> 8,
+  #crcLen -> 4,
+  #minCrashLen -> 13,
+  #triggerByte -> 42,
+  #affineScale -> 2,
+  #affineRhs -> 85,
+  #liaFuel -> 200,
+  #sumXY -> 100,
+  #diffXY -> 24,
+  #wantX -> 62,
+  #wantY -> 38,
+  #covCap -> 256,
+  #covMask -> 255,
+};
 
 /// Magic header bytes `"ZPKT"`.
 PARITY_MAGIC_BYTES = [90, 80, 75, 84];
-
-/// Header length (8 bytes).
-PARITY_HDR_LEN = 8;
-
-/// Trailing CRC32 width in bytes.
-PARITY_CRC_LEN = 4;
 
 /// Clamps an arbitrary integer to `int[0..]`.
 local nonneg(x: int) -> int[0..] = if x >= 0 { x } else { 0 };
@@ -73,26 +78,55 @@ local make_parity_pkt(payload: [int]) -> [int] {
     out' = out.push(b);
   }.out;
   crc = crc32_ieee_slice(body, 0, body.len);
-  write_le_bytes(body.push(0).push(0).push(0).push(0), body.len, PARITY_CRC_LEN, crc)
+  write_le_bytes(body.push(0).push(0).push(0).push(0), body.len, PARITY_CFG[#crcLen], crc)
 }
 
 /// Checks whether `buf` has valid magic, length, trailing CRC32, and trigger byte `buf[8] == 42`.
 local parity_crash_pred(buf: [int]) -> bool {
-  if buf.len < 13 { false } else {
-    crc_off = nonneg(buf.len - PARITY_CRC_LEN);
-    magic_ok = taint_read_u32_le(buf, 0).val == PARITY_MAGIC_LE;
-    len_ok = taint_read_u16_le(buf, 4).val == crc_off - PARITY_HDR_LEN;
+  if buf.len < PARITY_CFG[#minCrashLen] { false } else {
+    crc_off = nonneg(buf.len - PARITY_CFG[#crcLen]);
+    magic_ok = taint_read_u32_le(buf, 0).val == PARITY_CFG[#magicLe];
+    len_ok = taint_read_u16_le(buf, 4).val == crc_off - PARITY_CFG[#hdrLen];
     crc_ok = taint_read_u32_le(buf, crc_off).val == crc32_ieee_slice(buf, 0, crc_off);
-    magic_ok && len_ok && crc_ok && codec_get_u8(buf, PARITY_HDR_LEN) == 42
+    magic_ok && len_ok && crc_ok && codec_get_u8(buf, PARITY_CFG[#hdrLen]) == PARITY_CFG[#triggerByte]
   }
 }
 
-/// Executes the full `libzed.fuzz_smt` 4-subsystem pipeline and returns a deterministic integer digest.
+/// Exercises coupled multi-variable `QF_LIA` SMT solving (`x + y == 100 && x - y == 24` => `62, 38`).
+local parity_smt_coupled_stage(seed: [int]) -> int {
+  h0 = PARITY_CFG[#hdrLen];
+  g1 = RelGuard(
+    branch_id: 10,
+    terms: [RelTerm(offset: h0, width: 1, coeff: 1), RelTerm(offset: h0 + 1, width: 1, coeff: 1)],
+    addend: 0,
+    op: #opEq,
+    mask_or_shift: 0,
+    rhs: PARITY_CFG[#sumXY],
+    taken: true,
+    generation: 0,
+  );
+  g2 = RelGuard(
+    branch_id: 11,
+    terms: [RelTerm(offset: h0, width: 1, coeff: 1), RelTerm(offset: h0 + 1, width: 1, coeff: -1)],
+    addend: 0,
+    op: #opEq,
+    mask_or_shift: 0,
+    rhs: PARITY_CFG[#diffXY],
+    taken: true,
+    generation: 0,
+  );
+  res = lia_solve_conjunction(seed, [g1, g2], PARITY_CFG[#liaFuel]);
+  x = codec_get_u8(res.mutated_buf, h0);
+  y = codec_get_u8(res.mutated_buf, h0 + 1);
+  if res.solved && x == PARITY_CFG[#wantX] && y == PARITY_CFG[#wantY] { 1 } else { 0 }
+}
+
+/// Executes the full `libzed.fuzz_smt` + `libzed.smt` pipeline and returns a deterministic digest.
 fuzz_parity_pipeline() -> int {
   seed = make_parity_pkt([1, 2, 3, 4, 5, 6]);
-  crc_off = nonneg(seed.len - PARITY_CRC_LEN);
-  (_, ev_m) = taint_cmp_eq(taint_read_u32_le(seed, 0), PARITY_MAGIC_LE);
-  ev_l = taint_record_slice(taint_read_u16_le(seed, 4), PARITY_HDR_LEN, crc_off);
+  crc_off = nonneg(seed.len - PARITY_CFG[#crcLen]);
+  (_, ev_m) = taint_cmp_eq(taint_read_u32_le(seed, 0), PARITY_CFG[#magicLe]);
+  ev_l = taint_record_slice(taint_read_u16_le(seed, 4), PARITY_CFG[#hdrLen], crc_off);
   (crc_ok, ev_c) = taint_check_crc32(seed, taint_read_u32_le(seed, crc_off), 0, crc_off);
   inferred = infer_fields_from_trace(seed, [ev_m, ev_l, ev_c]);
   infer_score = if crc_ok { inferred.len } else { 0 };
@@ -106,21 +140,28 @@ fuzz_parity_pipeline() -> int {
         target_end: 4,
         fixed_bytes: PARITY_MAGIC_BYTES,
       ),
-      SchemaField(kind: #sfLengthOf, offset: 4, width: 2, target_start: 8, target_end: 0, fixed_bytes: []),
-      SchemaField(kind: #sfCrc32, offset: 14, width: 4, target_start: 0, target_end: 0, fixed_bytes: []),
+      SchemaField(
+        kind: #sfLengthOf,
+        offset: 4,
+        width: 2,
+        target_start: PARITY_CFG[#hdrLen],
+        target_end: 0,
+        fixed_bytes: [],
+      ),
+      SchemaField(kind: #sfCrc32, offset: crc_off, width: 4, target_start: 0, target_end: 0, fixed_bytes: []),
     ],
-    payload_start: PARITY_HDR_LEN,
-    payload_end_pad: PARITY_CRC_LEN,
+    payload_start: PARITY_CFG[#hdrLen],
+    payload_end_pad: PARITY_CFG[#crcLen],
   );
   g = PathGuard(
     branch_id: 1,
-    offset: PARITY_HDR_LEN,
+    offset: PARITY_CFG[#hdrLen],
     width: 1,
     op: #opEq,
-    scale: 2,
+    scale: PARITY_CFG[#affineScale],
     addend: 1,
     mask_or_shift: 0,
-    rhs: 85,
+    rhs: PARITY_CFG[#affineRhs],
     taken: false,
     generation: 0,
   );
@@ -131,20 +172,23 @@ fuzz_parity_pipeline() -> int {
   };
   concolic_score = if parity_crash_pred(solved_pkt) { 1 } else { 0 };
   (mut_pkt, _) = mutate_coherent(seed, schema, #mutResizePayload, prng_new(99), seed);
-  mut_crc_off = nonneg(mut_pkt.len - PARITY_CRC_LEN);
+  mut_crc_off = nonneg(mut_pkt.len - PARITY_CFG[#crcLen]);
   mut_ok = taint_read_u32_le(mut_pkt, mut_crc_off).val == crc32_ieee_slice(mut_pkt, 0, mut_crc_off);
   mut_score = if mut_ok && mut_pkt.len > seed.len { 1 } else { 0 };
-  e_idx = cov_edge_index(7, 19, 255);
-  (corp1, added) = corpus_submit(corpus_new(256), solved_pkt, [e_idx, e_idx], 1);
+  e_idx = cov_edge_index(7, 19, PARITY_CFG[#covMask]);
+  (corp1, added) = corpus_submit(corpus_new(PARITY_CFG[#covCap]), solved_pkt, [e_idx, e_idx], 1);
   shrunk = shrink_schema_aware(solved_pkt, schema, parity_crash_pred);
-  shrink_score = if added && corp1.entries.len == 1 && shrunk.len == 13 && cov_bucket(2) == 2 { 1 } else {
-    0
-  };
-  infer_score * PARITY_W_INFER
-    + concolic_score * PARITY_W_CONCOLIC
-    + mut_score * PARITY_W_MUTATE
-    + shrink_score * PARITY_W_SHRINK
+  shrink_score = if added
+    && corp1.entries.len == 1
+    && shrunk.len == PARITY_CFG[#minCrashLen]
+    && cov_bucket(2) == 2 { 1 } else { 0 };
+  smt_score = parity_smt_coupled_stage(seed);
+  smt_score * PARITY_WEIGHTS[#smt]
+    + infer_score * PARITY_WEIGHTS[#infer]
+    + concolic_score * PARITY_WEIGHTS[#concolic]
+    + mut_score * PARITY_WEIGHTS[#mutate]
+    + shrink_score * PARITY_WEIGHTS[#shrink]
 }
 
-/// Entrypoint returning the deterministic 4-way differential parity digest (`3111`).
+/// Entrypoint returning the deterministic 4-way differential parity digest (`13111`).
 main() -> int = fuzz_parity_pipeline();

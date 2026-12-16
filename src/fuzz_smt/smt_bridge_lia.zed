@@ -1,0 +1,255 @@
+// Pure-Zed `QF_LIA` relational guard types and Simplex/Branch-and-Bound conjunction solver
+// (`libzed::fuzz_smt::smt_bridge_lia`, `PortCaps = []`).
+//
+// Encodes coupled linear relational constraints `sum_i coeff_i * x[off_i] + addend <op> rhs` over multi-byte
+// input offsets with unsigned byte-width box bounds `0 <= x_i <= width_max(w_i)` and solves via
+// `src.smt.theories.lia_simplex` (`lia_solve_int`) with independent `verify_lia_int_model` checks.
+
+import src.core.ds.{fill_ints};
+
+import src.fuzz_smt.concolic.{SolveResult, write_le_bytes};
+
+import src.smt.theories.lia_farkas.{LinIneq, lin_ineq_ints, verify_lia_int_model};
+
+import src.smt.theories.lia_simplex.{lia_solve_int};
+
+/// Named byte-width upper bounds (`1..=4` bytes unsigned).
+BRIDGE_WIDTH_MAX = { #w1 -> 255, #w2 -> 65535, #w3 -> 16777215, #w4 -> 4294967295 };
+
+/// Named bit-width and sentinel constants for SMT bridge encoding.
+BRIDGE_CONST = { #none -> -1, #zero -> 0, #one -> 1, #negOne -> -1, #bitsPerByte -> 8, #boolWidth -> 1 };
+
+/// Supported relational and bitvector guard operators for multi-offset `RelGuard` constraints.
+type RelOp = #opEq
+  | #opNe
+  | #opLt
+  | #opLe
+  | #opGt
+  | #opGe
+  | #opBitMaskEq
+  | #opShiftEq
+  | #opBvXorEq
+  | #opBvAddEq
+  | #opBvUlt
+  | #opBvEq;
+
+/// Single linear or bitvector term `coeff * x[offset..offset+width]` inside a `RelGuard`.
+struct RelTerm { offset: int[0..], width: int[1..=4], coeff: int }
+
+/// Multi-offset relational or bitvector path guard (`sum_i coeff_i * x[off_i] + addend <op> rhs`).
+struct RelGuard {
+  branch_id: int[0..],
+  terms: [RelTerm],
+  addend: int,
+  op: RelOp,
+  mask_or_shift: int,
+  rhs: int,
+  taken: bool,
+  generation: int[0..],
+}
+
+/// Returns a canonical empty `RelGuard` placeholder for total array indexing fallbacks.
+empty_rel_guard() -> RelGuard {
+  empty_terms: [RelTerm] = [];
+  RelGuard(
+    branch_id: 0,
+    terms: empty_terms,
+    addend: 0,
+    op: #opEq,
+    mask_or_shift: 0,
+    rhs: 0,
+    taken: true,
+    generation: 0,
+  )
+}
+
+/// Returns the unsigned maximum value representable in `w` bytes (`1..=4`).
+bridge_width_max(w: int[1..=4]) -> int = match w {
+  1 -> BRIDGE_WIDTH_MAX[#w1],
+  2 -> BRIDGE_WIDTH_MAX[#w2],
+  3 -> BRIDGE_WIDTH_MAX[#w3],
+  _ -> BRIDGE_WIDTH_MAX[#w4],
+};
+
+/// Returns the bit width (`8`, `16`, `24`, or `32`) for a `1..=4` byte field.
+bridge_bits(w: int[1..=4]) -> int[1..=64] = match w { 1 -> 8, 2 -> 16, 3 -> 24, _ -> 32 };
+
+/// Returns `true` when byte intervals `[off1, off1 + w1)` and `[off2, off2 + w2)` overlap.
+spans_overlap(off1: int[0..], w1: int[1..=4], off2: int[0..], w2: int[1..=4]) -> bool = off1 < off2 + w2
+  && off2 < off1 + w1;
+
+/// Returns the logical negation of a relational comparison operator `op`.
+rel_guard_negate_op(op: RelOp) -> RelOp = match op {
+  #opEq -> #opNe,
+  #opNe -> #opEq,
+  #opLt -> #opGe,
+  #opLe -> #opGt,
+  #opGt -> #opLe,
+  #opGe -> #opLt,
+  #opBitMaskEq -> #opBitMaskEq,
+  #opShiftEq -> #opShiftEq,
+  #opBvXorEq -> #opBvXorEq,
+  #opBvAddEq -> #opBvAddEq,
+  #opBvUlt -> #opBvUlt,
+  #opBvEq -> #opBvEq,
+};
+
+/// Finds the index of `(off, w)` in `(offs, widths)`, or `BRIDGE_CONST[#none]` if absent.
+local find_var_slot(offs: [int], widths: [int], off: int, w: int) -> int = loop {
+  initial i = 0;
+  initial .found = BRIDGE_CONST[#none];
+  while i < offs.len && found == BRIDGE_CONST[#none];
+  oi = offs[i] else #outOfBounds -> BRIDGE_CONST[#none];
+  wi = widths[i] else #outOfBounds -> BRIDGE_CONST[#zero];
+  if oi == off && wi == w {
+    found' = i;
+  };
+  i' = i + 1;
+}.found;
+
+/// Collects distinct `(offset, width)` variables across `guards` and checks buffer bounds.
+local collect_lia_vars(buf_len: int[0..], guards: [RelGuard]) -> ([int], [int], bool) {
+  eg = empty_rel_guard();
+  res = loop {
+    initial gi = 0;
+    initial .offs: [int] = [];
+    initial .ws: [int] = [];
+    initial .ok = true;
+    while gi < guards.len && ok;
+    g = guards[gi] else #outOfBounds -> eg;
+    inner = loop {
+      initial ti = 0;
+      initial .o = offs;
+      initial .w = ws;
+      initial .tok = true;
+      while ti < g.terms.len && tok;
+      t = g.terms[ti] else #outOfBounds -> RelTerm(offset: 0, width: 1, coeff: 0);
+      if t.offset + t.width > buf_len {
+        tok' = false;
+      } else if find_var_slot(o, w, t.offset, t.width) == BRIDGE_CONST[#none] {
+        o' = o.push(t.offset);
+        w' = w.push(t.width);
+      };
+      ti' = ti + 1;
+    };
+    offs' = inner.o;
+    ws' = inner.w;
+    ok' = inner.tok;
+    gi' = gi + 1;
+  };
+  (res.offs, res.ws, res.ok)
+}
+
+/// Builds the dense coefficient vector for `terms` over `(offs, widths)` scaled by `sign`.
+local build_coeff_vec(offs: [int], widths: [int], terms: [RelTerm], sign: int) -> [int] = loop {
+  initial ti = 0;
+  initial .cs = fill_ints(offs.len, BRIDGE_CONST[#zero]);
+  while ti < terms.len;
+  t = terms[ti] else #outOfBounds -> RelTerm(offset: 0, width: 1, coeff: 0);
+  slot = find_var_slot(offs, widths, t.offset, t.width);
+  if slot >= 0 && slot < cs.len {
+    cur = cs[slot] else #outOfBounds -> BRIDGE_CONST[#zero];
+    cs' = cs.set(slot, cur + sign * t.coeff) else #outOfBounds -> [];
+  };
+  ti' = ti + 1;
+}.cs;
+
+/// Builds byte-range box bounds `0 <= x_i <= width_max(w_i)` for all `offs.len` variables.
+local build_lia_box_bounds(offs: [int], widths: [int]) -> [LinIneq] = loop {
+  initial i = 0;
+  initial .out: [LinIneq] = [];
+  while i < offs.len;
+  w_raw = widths[i] else #outOfBounds -> 1;
+  w_b: int[1..=4] = if w_raw >= 1 && w_raw <= 4 then w_raw else 1;
+  hi_cs = fill_ints(offs.len, BRIDGE_CONST[#zero]).set(i, BRIDGE_CONST[#one]) else #outOfBounds -> [];
+  lo_cs = fill_ints(offs.len, BRIDGE_CONST[#zero]).set(i, BRIDGE_CONST[#negOne]) else #outOfBounds -> [];
+  out' = out
+    .push(lin_ineq_ints(lo_cs, BRIDGE_CONST[#zero]))
+    .push(lin_ineq_ints(hi_cs, bridge_width_max(w_b)));
+  i' = i + 1;
+}.out;
+
+/// Appends linear inequalities for one `RelGuard` onto `ineqs`; `ne_dir` selects `<` (`1`) or `>` (`-1`).
+local append_lia_guard(ineqs: [LinIneq], offs: [int], widths: [int], g: RelGuard, ne_dir: int) -> (
+  [LinIneq],
+  bool,
+) {
+  eff_op = if g.taken then g.op else rel_guard_negate_op(g.op);
+  diff = g.rhs - g.addend;
+  pos_c = build_coeff_vec(offs, widths, g.terms, BRIDGE_CONST[#one]);
+  neg_c = build_coeff_vec(offs, widths, g.terms, BRIDGE_CONST[#negOne]);
+  match eff_op {
+    #opLe -> (ineqs.push(lin_ineq_ints(pos_c, diff)), true),
+    #opLt -> (ineqs.push(lin_ineq_ints(pos_c, diff - BRIDGE_CONST[#one])), true),
+    #opGe -> (ineqs.push(lin_ineq_ints(neg_c, -diff)), true),
+    #opGt -> (ineqs.push(lin_ineq_ints(neg_c, -diff - BRIDGE_CONST[#one])), true),
+    #opEq -> (ineqs.push(lin_ineq_ints(pos_c, diff)).push(lin_ineq_ints(neg_c, -diff)), true),
+    #opNe -> if ne_dir >= 0 { (ineqs.push(lin_ineq_ints(pos_c, diff - BRIDGE_CONST[#one])), true) } else {
+      (ineqs.push(lin_ineq_ints(neg_c, -diff - BRIDGE_CONST[#one])), true)
+    },
+    _ -> (ineqs, false),
+  }
+}
+
+/// Attempts one LIA conjunction solve with fixed `#opNe` direction `ne_dir` (`1` = `<`, `-1` = `>`).
+local try_solve_lia_dir(
+  buf: [int],
+  guards: [RelGuard],
+  offs: [int],
+  widths: [int],
+  fuel: int[1..],
+  ne_dir: int,
+  target_branch: int[0..],
+) -> SolveResult {
+  eg = empty_rel_guard();
+  built = loop {
+    initial gi = 0;
+    initial .iqs = build_lia_box_bounds(offs, widths);
+    initial .ok = true;
+    while gi < guards.len && ok;
+    g = guards[gi] else #outOfBounds -> eg;
+    (iq2, g_ok) = append_lia_guard(iqs, offs, widths, g, ne_dir);
+    iqs' = iq2;
+    ok' = g_ok;
+    gi' = gi + 1;
+  };
+  if !built.ok { SolveResult(solved: false, mutated_buf: buf, flipped_branch: target_branch) } else {
+    match lia_solve_int(offs.len, built.iqs, fuel) {
+      #sat(model:) -> if !verify_lia_int_model(built.iqs, model) {
+        SolveResult(solved: false, mutated_buf: buf, flipped_branch: target_branch)
+      } else {
+        mut = loop {
+          initial i = 0;
+          initial .b = buf;
+          while i < offs.len;
+          off_v = max(0, offs[i] else #outOfBounds -> 0);
+          w_raw = widths[i] else #outOfBounds -> 1;
+          w_b: int[1..=4] = if w_raw >= 1 && w_raw <= 4 then w_raw else 1;
+          mv = model[i] else #outOfBounds -> 0;
+          b' = write_le_bytes(b, off_v, w_b, mv);
+          i' = i + 1;
+        }.b;
+        SolveResult(solved: true, mutated_buf: mut, flipped_branch: target_branch)
+      },
+      _ -> SolveResult(solved: false, mutated_buf: buf, flipped_branch: target_branch),
+    }
+  }
+}
+
+/// Solves a coupled `QF_LIA` conjunction of `RelGuard`s via pure-Zed Simplex + Branch-and-Bound
+/// (`lia_solve_int`) with independent `verify_lia_int_model` certification.
+lia_solve_conjunction(buf: [int], guards: [RelGuard], fuel: int[1..]) -> SolveResult {
+  eg = empty_rel_guard();
+  last_br = if guards.len > 0 { (guards[guards.len - 1] else #outOfBounds -> eg).branch_id } else { 0 };
+  if guards.len == 0 { SolveResult(solved: false, mutated_buf: buf, flipped_branch: last_br) } else {
+    (offs, widths, bounds_ok) = collect_lia_vars(buf.len, guards);
+    if !bounds_ok || offs.len == 0 {
+      SolveResult(solved: false, mutated_buf: buf, flipped_branch: last_br)
+    } else {
+      r1 = try_solve_lia_dir(buf, guards, offs, widths, fuel, BRIDGE_CONST[#one], last_br);
+      if r1.solved { r1 } else {
+        try_solve_lia_dir(buf, guards, offs, widths, fuel, BRIDGE_CONST[#negOne], last_br)
+      }
+    }
+  }
+}

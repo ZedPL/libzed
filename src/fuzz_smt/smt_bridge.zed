@@ -1,0 +1,436 @@
+// Pure-Zed SMT bridge wiring `libzed.smt` (`QF_LIA` + `QF_BV`) behind `libzed.fuzz_smt`
+// (`libzed::fuzz_smt::smt_bridge`, `PortCaps = []`).
+//
+// Provides `solve_path_conjunction_lia`, `solve_path_conjunction_bv`, `solve_rel_conjunction_bv`, and
+// `concolic_smt_generational_candidates` with byte-granular overlap tracking and certified models.
+
+import src.codec.crc.{codec_set_i};
+
+import src.fuzz_smt.concolic.{
+  GuardOp,
+  PathGuard,
+  PathTrace,
+  SolveResult,
+  negate_guard_op,
+  solve_single_guard,
+};
+
+import src.fuzz_smt.smt_bridge_lia.{
+  BRIDGE_CONST,
+  BRIDGE_WIDTH_MAX,
+  RelGuard,
+  RelTerm,
+  bridge_bits,
+  empty_rel_guard,
+  lia_solve_conjunction,
+  spans_overlap,
+};
+
+import src.smt.cdcl.types.{SatConfig, sat_config_default};
+
+import src.smt.core.{smt_solve_bv_certified};
+
+import src.smt.theories.bv_terms.{BvArena, bv_arena_new, bv_bin, bv_const, bv_un, bv_var};
+
+/// Solves a coupled `QF_LIA` conjunction of `RelGuard`s using pure-Zed Simplex + Branch-and-Bound
+/// (`lia_solve_int`) with independent `verify_lia_int_model` certification.
+solve_path_conjunction_lia(
+  buf: [int],
+  guards: [RelGuard],
+  fuel: int[1..],
+) -> SolveResult = lia_solve_conjunction(buf, guards, fuel);
+
+/// Finds byte offset `off` in `byte_offs`, returning its index or `BRIDGE_CONST[#none]`.
+local find_byte_idx(byte_offs: [int], off: int) -> int = loop {
+  initial i = 0;
+  initial .found = BRIDGE_CONST[#none];
+  while i < byte_offs.len && found == BRIDGE_CONST[#none];
+  if (byte_offs[i] else #outOfBounds -> BRIDGE_CONST[#none]) == off {
+    found' = i;
+  };
+  i' = i + 1;
+}.found;
+
+/// Registers all byte offsets `[off, off + w)` into `byte_offs`, returning `(updated, in_bounds)`.
+local register_span_bytes(byte_offs: [int], buf_len: int[0..], off: int[0..], w: int[1..=4]) -> (
+  [int],
+  bool,
+) {
+  if off + w > buf_len { (byte_offs, false) } else {
+    out = loop {
+      initial k = 0;
+      initial .bo = byte_offs;
+      while k < w;
+      if find_byte_idx(bo, off + k) == BRIDGE_CONST[#none] {
+        bo' = bo.push(off + k);
+      };
+      k' = k + 1;
+    }.bo;
+    (out, true)
+  }
+}
+
+/// Allocates one 8-bit `BvArena` variable per distinct touched byte offset.
+local alloc_byte_bv_vars(byte_offs: [int]) -> (BvArena, [int]) {
+  res = loop {
+    initial i = 0;
+    initial .ar = bv_arena_new();
+    initial .nids: [int] = [];
+    while i < byte_offs.len;
+    (ar1, nid, _) = bv_var(ar, 8);
+    ar' = ar1;
+    nids' = nids.push(nid);
+    i' = i + 1;
+  };
+  (res.ar, res.nids)
+}
+
+/// Assembles a little-endian `w`-byte (`8*w`-bit) `BvArena` term from individual 8-bit byte variables.
+local assemble_le_bv_term(
+  arena: BvArena,
+  byte_offs: [int],
+  byte_nids: [int],
+  off: int[0..],
+  w: int[1..=4],
+) -> (BvArena, int) {
+  idx0 = find_byte_idx(byte_offs, off);
+  n0 = byte_nids[idx0] else #outOfBounds -> 0;
+  res = loop {
+    initial k = 1;
+    initial .ar = arena;
+    initial .cur = n0;
+    while k < w;
+    ik = find_byte_idx(byte_offs, off + k);
+    nk = byte_nids[ik] else #outOfBounds -> 0;
+    lo_bits = k * BRIDGE_CONST[#bitsPerByte];
+    out_bits: int[1..=64] = match k { 1 -> 16, 2 -> 24, _ -> 32 };
+    (ar1, cat_id) = bv_bin(ar, #bvConcat, out_bits, nk, cur, lo_bits);
+    ar' = ar1;
+    cur' = cat_id;
+    k' = k + 1;
+  };
+  (res.ar, res.cur)
+}
+
+/// Writes solved 8-bit model values back into `buf` at each offset listed in `byte_offs`.
+local write_bv_byte_model(buf: [int], byte_offs: [int], model: [int]) -> [int] = loop {
+  initial i = 0;
+  initial .b = buf;
+  while i < byte_offs.len;
+  off_v = max(0, byte_offs[i] else #outOfBounds -> 0);
+  bv_val = model[i] else #outOfBounds -> 0;
+  b' = codec_set_i(b, off_v, bitAnd(bv_val, BRIDGE_WIDTH_MAX[#w1]));
+  i' = i + 1;
+}.b;
+
+/// Encodes an unsigned comparison `lhs <op> rhs_val` at width `bits` into a 1-bit `BvArena` predicate.
+local encode_bv_cmp(arena: BvArena, bits: int[1..=64], op: GuardOp, lhs: int, rhs_val: int) -> (
+  BvArena,
+  int,
+) {
+  (a1, rc) = bv_const(arena, bits, rhs_val);
+  match op {
+    #opEq -> bv_bin(a1, #bvEq, 1, lhs, rc),
+    #opNe -> {
+      (a2, eq_id) = bv_bin(a1, #bvEq, 1, lhs, rc);
+      bv_un(a2, #bvBoolNot, 1, eq_id)
+    },
+    #opLt -> bv_bin(a1, #bvUlt, 1, lhs, rc),
+    #opLe -> bv_bin(a1, #bvUle, 1, lhs, rc),
+    #opGt -> {
+      (a2, le_id) = bv_bin(a1, #bvUle, 1, lhs, rc);
+      bv_un(a2, #bvBoolNot, 1, le_id)
+    },
+    #opGe -> {
+      (a2, lt_id) = bv_bin(a1, #bvUlt, 1, lhs, rc);
+      bv_un(a2, #bvBoolNot, 1, lt_id)
+    },
+    _ -> bv_const(a1, 1, BRIDGE_CONST[#zero]),
+  }
+}
+
+/// Encodes one `PathGuard` (honoring `g.taken`) as a 1-bit predicate inside `arena`.
+local encode_path_guard_bv(arena: BvArena, byte_offs: [int], byte_nids: [int], g: PathGuard) -> (
+  BvArena,
+  int,
+) {
+  bits = bridge_bits(g.width);
+  (a1, x_id) = assemble_le_bv_term(arena, byte_offs, byte_nids, g.offset, g.width);
+  match g.op {
+    #opBitMaskEq -> {
+      (a2, mc) = bv_const(a1, bits, g.mask_or_shift);
+      (a3, masked) = bv_bin(a2, #bvAnd, bits, x_id, mc);
+      (a4, rc) = bv_const(a3, bits, g.rhs);
+      (a5, eq_id) = bv_bin(a4, #bvEq, 1, masked, rc);
+      if g.taken { (a5, eq_id) } else { bv_un(a5, #bvBoolNot, 1, eq_id) }
+    },
+    #opShiftEq -> {
+      (a2, sc) = bv_const(a1, bits, max(0, g.mask_or_shift));
+      (a3, shifted) = bv_bin(a2, #bvLshr, bits, x_id, sc);
+      (a4, rc) = bv_const(a3, bits, g.rhs);
+      (a5, eq_id) = bv_bin(a4, #bvEq, 1, shifted, rc);
+      if g.taken { (a5, eq_id) } else { bv_un(a5, #bvBoolNot, 1, eq_id) }
+    },
+    _ -> {
+      eff_op = if g.taken then g.op else negate_guard_op(g.op);
+      simple = g.scale == BRIDGE_CONST[#one] && g.addend == BRIDGE_CONST[#zero];
+      calc_bits: int[1..=64] = if simple { bits } else { match g.width { 1 -> 16, 2 -> 24, _ -> 32 } };
+      (a2, xw) = if simple { (a1, x_id) } else { bv_un(a1, #bvZext, calc_bits, x_id) };
+      (a3, scaled) = if g.scale == BRIDGE_CONST[#one] { (a2, xw) } else {
+        (a2a, sc) = bv_const(a2, calc_bits, g.scale);
+        bv_bin(a2a, #bvMul, calc_bits, xw, sc)
+      };
+      (a4, lhs) = if g.addend == BRIDGE_CONST[#zero] { (a3, scaled) } else {
+        (a3a, ac) = bv_const(a3, calc_bits, g.addend);
+        bv_bin(a3a, #bvAdd, calc_bits, scaled, ac)
+      };
+      encode_bv_cmp(a4, calc_bits, eff_op, lhs, g.rhs)
+    },
+  }
+}
+
+/// Solves a coupled `QF_BV` conjunction of `PathGuard`s (including overlapping masks, shifts, affine ops, and
+/// bounds) using `smt_solve_bv_certified` and writes solved bytes back into `buf`.
+solve_path_conjunction_bv(buf: [int], guards: [PathGuard], fuel: int[1..]) -> SolveResult {
+  eg = PathGuard(
+    branch_id: 0,
+    offset: 0,
+    width: 1,
+    op: #opEq,
+    scale: 1,
+    addend: 0,
+    mask_or_shift: 0,
+    rhs: 0,
+    taken: true,
+    generation: 0,
+  );
+  last_br = if guards.len > 0 { (guards[guards.len - 1] else #outOfBounds -> eg).branch_id } else { 0 };
+  reg = loop {
+    initial i = 0;
+    initial .bo: [int] = [];
+    initial .ok = guards.len > 0;
+    while i < guards.len && ok;
+    g = guards[i] else #outOfBounds -> eg;
+    (bo2, g_ok) = register_span_bytes(bo, buf.len, g.offset, g.width);
+    bo' = bo2;
+    ok' = g_ok;
+    i' = i + 1;
+  };
+  if !reg.ok || reg.bo.len == 0 {
+    SolveResult(solved: false, mutated_buf: buf, flipped_branch: last_br)
+  } else {
+    (ar0, nids) = alloc_byte_bv_vars(reg.bo);
+    (ar1, true_id) = bv_const(ar0, 1, BRIDGE_CONST[#one]);
+    enc = loop {
+      initial i = 0;
+      initial .ar = ar1;
+      initial .root = true_id;
+      while i < guards.len;
+      g = guards[i] else #outOfBounds -> eg;
+      (ar_g, p_id) = encode_path_guard_bv(ar, reg.bo, nids, g);
+      (ar_c, next_root) = bv_bin(ar_g, #bvBoolAnd, 1, root, p_id);
+      ar' = ar_c;
+      root' = next_root;
+      i' = i + 1;
+    };
+    cfg = sat_config_default() with { fuel = fuel };
+    match smt_solve_bv_certified(enc.ar, enc.root, cfg) {
+      #satVerified(model:) -> SolveResult(
+        solved: true,
+        mutated_buf: write_bv_byte_model(buf, reg.bo, model),
+        flipped_branch: last_br,
+      ),
+      _ -> SolveResult(solved: false, mutated_buf: buf, flipped_branch: last_br),
+    }
+  }
+}
+
+/// Encodes one bitvector `RelGuard` operator given resolved operands `(x0, x1_opt, has_x1)`.
+local encode_rel_bv_op(a: BvArena, bits: int[1..=64], g: RelGuard, x0: int, x1_opt: int, has_x1: bool) -> (
+  BvArena,
+  int,
+  bool,
+) = match g.op {
+  #opBitMaskEq -> {
+    (b1, mc) = bv_const(a, bits, g.mask_or_shift);
+    (b2, m) = bv_bin(b1, #bvAnd, bits, x0, mc);
+    (b3, rc) = bv_const(b2, bits, g.rhs);
+    (b4, eq) = bv_bin(b3, #bvEq, 1, m, rc);
+    (b4, eq, true)
+  },
+  #opShiftEq -> {
+    (b1, sc) = bv_const(a, bits, max(0, g.mask_or_shift));
+    (b2, s) = bv_bin(b1, #bvLshr, bits, x0, sc);
+    (b3, rc) = bv_const(b2, bits, g.rhs);
+    (b4, eq) = bv_bin(b3, #bvEq, 1, s, rc);
+    (b4, eq, true)
+  },
+  #opBvXorEq -> {
+    (b1, rhs_op) = if has_x1 { (a, x1_opt) } else { bv_const(a, bits, g.mask_or_shift) };
+    (b2, xr) = bv_bin(b1, #bvXor, bits, x0, rhs_op);
+    (b3, rc) = bv_const(b2, bits, g.rhs);
+    (b4, eq) = bv_bin(b3, #bvEq, 1, xr, rc);
+    (b4, eq, true)
+  },
+  #opBvAddEq -> {
+    (b1, rhs_op) = if has_x1 { (a, x1_opt) } else { bv_const(a, bits, g.addend) };
+    (b2, sm) = bv_bin(b1, #bvAdd, bits, x0, rhs_op);
+    (b3, rc) = bv_const(b2, bits, g.rhs);
+    (b4, eq) = bv_bin(b3, #bvEq, 1, sm, rc);
+    (b4, eq, true)
+  },
+  #opBvUlt -> {
+    (b1, rhs_op) = if has_x1 { (a, x1_opt) } else { bv_const(a, bits, g.rhs) };
+    (b2, lt) = bv_bin(b1, #bvUlt, 1, x0, rhs_op);
+    (b2, lt, true)
+  },
+  #opBvEq -> {
+    (b1, rhs_op) = if has_x1 { (a, x1_opt) } else { bv_const(a, bits, g.rhs) };
+    (b2, eq) = bv_bin(b1, #bvEq, 1, x0, rhs_op);
+    (b2, eq, true)
+  },
+  _ -> {
+    (b1, z) = bv_const(a, 1, BRIDGE_CONST[#zero]);
+    (b1, z, false)
+  },
+};
+
+/// Encodes a bitvector `RelGuard` over 1 or 2 multi-byte `RelTerm`s as a 1-bit `BvArena` predicate.
+local encode_rel_guard_bv(arena: BvArena, byte_offs: [int], byte_nids: [int], g: RelGuard) -> (
+  BvArena,
+  int,
+  bool,
+) {
+  if g.terms.len == 0 {
+    (a1, f_id) = bv_const(arena, 1, BRIDGE_CONST[#zero]);
+    (a1, f_id, false)
+  } else {
+    t0 = g.terms[0] else #outOfBounds -> RelTerm(offset: 0, width: 1, coeff: 1);
+    bits = bridge_bits(t0.width);
+    (a1, x0) = assemble_le_bv_term(arena, byte_offs, byte_nids, t0.offset, t0.width);
+    (a2, x1_opt, has_x1) = if g.terms.len >= 2 {
+      t1 = g.terms[1] else #outOfBounds -> t0;
+      (a1a, x1) = assemble_le_bv_term(a1, byte_offs, byte_nids, t1.offset, t0.width);
+      (a1a, x1, true)
+    } else { (a1, x0, false) };
+    (a3, pred_id, ok) = encode_rel_bv_op(a2, bits, g, x0, x1_opt, has_x1);
+    if !ok { (a3, pred_id, false) } else if g.taken { (a3, pred_id, true) } else {
+      (a4, neg) = bv_un(a3, #bvBoolNot, 1, pred_id);
+      (a4, neg, true)
+    }
+  }
+}
+
+/// Solves a coupled multi-offset bitvector `RelGuard` conjunction via `smt_solve_bv_certified`.
+solve_rel_conjunction_bv(buf: [int], guards: [RelGuard], fuel: int[1..]) -> SolveResult {
+  eg = empty_rel_guard();
+  last_br = if guards.len > 0 { (guards[guards.len - 1] else #outOfBounds -> eg).branch_id } else { 0 };
+  reg = loop {
+    initial gi = 0;
+    initial .bo: [int] = [];
+    initial .ok = guards.len > 0;
+    while gi < guards.len && ok;
+    g = guards[gi] else #outOfBounds -> eg;
+    inner = loop {
+      initial ti = 0;
+      initial .b = bo;
+      initial .tok = true;
+      while ti < g.terms.len && tok;
+      t = g.terms[ti] else #outOfBounds -> RelTerm(offset: 0, width: 1, coeff: 1);
+      (b2, t_ok) = register_span_bytes(b, buf.len, t.offset, t.width);
+      b' = b2;
+      tok' = t_ok;
+      ti' = ti + 1;
+    };
+    bo' = inner.b;
+    ok' = inner.tok;
+    gi' = gi + 1;
+  };
+  if !reg.ok || reg.bo.len == 0 {
+    SolveResult(solved: false, mutated_buf: buf, flipped_branch: last_br)
+  } else {
+    (ar0, nids) = alloc_byte_bv_vars(reg.bo);
+    (ar1, true_id) = bv_const(ar0, 1, BRIDGE_CONST[#one]);
+    enc = loop {
+      initial i = 0;
+      initial .ar = ar1;
+      initial .root = true_id;
+      initial .ok = true;
+      while i < guards.len && ok;
+      g = guards[i] else #outOfBounds -> eg;
+      (ar_g, p_id, g_ok) = encode_rel_guard_bv(ar, reg.bo, nids, g);
+      (ar_c, next_root) = bv_bin(ar_g, #bvBoolAnd, 1, root, p_id);
+      ar' = ar_c;
+      root' = next_root;
+      ok' = g_ok;
+      i' = i + 1;
+    };
+    if !enc.ok { SolveResult(solved: false, mutated_buf: buf, flipped_branch: last_br) } else {
+      cfg = sat_config_default() with { fuel = fuel };
+      match smt_solve_bv_certified(enc.ar, enc.root, cfg) {
+        #satVerified(model:) -> SolveResult(
+          solved: true,
+          mutated_buf: write_bv_byte_model(buf, reg.bo, model),
+          flipped_branch: last_br,
+        ),
+        _ -> SolveResult(solved: false, mutated_buf: buf, flipped_branch: last_br),
+      }
+    }
+  }
+}
+
+/// Checks whether any prefix guard `guards[0..<k]` shares an overlapping byte span with `target`.
+local has_overlapping_prefix(guards: [PathGuard], k: int, target: PathGuard) -> bool = loop {
+  initial j = 0;
+  initial .hit = false;
+  while j < k && !hit;
+  gj_opt = guards[j];
+  if !(gj_opt is #outOfBounds) {
+    if spans_overlap(gj_opt.offset, gj_opt.width, target.offset, target.width) {
+      hit' = true;
+    };
+  };
+  j' = j + 1;
+}.hit;
+
+/// Generational concolic path-negation solver backed by pure-Zed `libzed.smt`.
+///
+/// For each guard `g_k` at `generation >= min_gen`: uses the `O(1)` algebraic fast path when no prefix guard
+/// overlaps `g_k`'s byte span, and otherwise solves the full prefix conjunction
+/// `g_0 && ... && g_{k-1} && !g_k` via certified `QF_BV` SMT solving so prefix invariants hold.
+concolic_smt_generational_candidates(
+  buf: [int],
+  trace: PathTrace,
+  min_gen: int[0..],
+  cfg: SatConfig,
+) -> [SolveResult] = loop {
+  initial k = 0;
+  initial .out: [SolveResult] = [];
+  while k < trace.guards.len;
+  gk_opt = trace.guards[k];
+  if !(gk_opt is #outOfBounds) {
+    if gk_opt.generation >= min_gen {
+      res = if !has_overlapping_prefix(trace.guards, k, gk_opt) {
+        solve_single_guard(buf, gk_opt, !gk_opt.taken)
+      } else {
+        conj = loop {
+          initial j = 0;
+          initial .gs: [PathGuard] = [];
+          while j < k;
+          gj_opt = trace.guards[j];
+          if !(gj_opt is #outOfBounds) {
+            if spans_overlap(gj_opt.offset, gj_opt.width, gk_opt.offset, gk_opt.width) {
+              gs' = gs.push(gj_opt);
+            };
+          };
+          j' = j + 1;
+        }.gs.push(gk_opt with { taken = !gk_opt.taken });
+        solve_path_conjunction_bv(buf, conj, cfg.fuel)
+      };
+      if res.solved {
+        out' = out.push(res);
+      };
+    };
+  };
+  k' = k + 1;
+}.out;

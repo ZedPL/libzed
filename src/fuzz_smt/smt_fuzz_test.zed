@@ -1,0 +1,475 @@
+// Comprehensive pure-Zed end-to-end tests for the `libzed.fuzz_smt` <-> `libzed.smt` multi-constraint
+// concolic bridge (`libzed::fuzz_smt::smt_fuzz_test`, `PortCaps = []`).
+//
+// Exercises coupled `QF_LIA` multi-variable path solving, 3-variable coupled header + CRC32 cracking &
+// 1-minimal shrinking, coupled `QF_BV` overlapping single/multi-byte guards, prefix preservation in
+// `concolic_smt_generational_candidates`, and UNSAT fail-closed behavior.
+
+import src.codec.crc.{codec_get_u8, crc32_ieee_slice};
+
+import src.core.hash.{prng_new};
+
+import src.fuzz_smt.concolic.{PathGuard, trace_new, trace_push, write_le_bytes};
+
+import src.fuzz_smt.corpus_shrink.{shrink_schema_aware};
+
+import src.fuzz_smt.mutator.{FormatSchema, SchemaField, mutate_coherent, recompute_schema_fields};
+
+import src.fuzz_smt.smt_bridge.{
+  concolic_smt_generational_candidates,
+  solve_path_conjunction_bv,
+  solve_path_conjunction_lia,
+  solve_rel_conjunction_bv,
+};
+
+import src.fuzz_smt.smt_bridge_lia.{RelGuard, RelTerm};
+
+import src.fuzz_smt.taint_infer.{taint_read_u16_le, taint_read_u32_le};
+
+import src.smt.cdcl.types.{sat_config_default};
+
+/// Named constants for `smt_fuzz_test` packet layout and solver budgets.
+TEST_CFG = {
+  #magicLe -> 1414221914,
+  #hdrLen -> 8,
+  #crcLen -> 4,
+  #liaFuel -> 300,
+  #bvFuel -> 80000,
+  #blindRounds -> 32,
+  #min3VarPktLen -> 15,
+};
+
+/// Magic header bytes `"ZPKT"`.
+TEST_MAGIC_BYTES = [90, 80, 75, 84];
+
+/// Expected coupled solutions and test target constants.
+TEST_VALS = {
+  #sumXY -> 100,
+  #diffXY -> 24,
+  #wantX -> 62,
+  #wantY -> 38,
+  #sum3A -> 100,
+  #sum3B -> 110,
+  #sum3C -> 90,
+  #want3X -> 40,
+  #want3Y -> 60,
+  #want3Z -> 50,
+  #lowNibbleMask -> 15,
+  #lowNibbleVal -> 10,
+  #hiShift -> 4,
+  #hiNibbleVal -> 11,
+  #wantByteBA -> 186,
+  #affineScale -> 2,
+  #affineAdd -> 3,
+  #affineGtRhs -> 25,
+  #affineLtRhs -> 40,
+  #xorTarget -> 114,
+  #addTarget -> 124,
+  #ultBound -> 64,
+  #unsatA -> 10,
+  #unsatB -> 11,
+  #maskTwoBits -> 3,
+  #seedByte -> 7,
+  #uncoupledRhs -> 77,
+};
+
+/// Clamps an integer to `int[0..]`.
+local nonneg(x: int) -> int[0..] = if x >= 0 { x } else { 0 };
+
+/// Builds a valid `ZPKT` packet with header, payload, and trailing IEEE CRC32.
+local build_test_pkt(payload: [int]) -> [int] {
+  hdr = write_le_bytes([90, 80, 75, 84, 0, 0, 0, 1], 4, 2, payload.len);
+  body = loop i {
+    initial .out = hdr;
+    while i < payload.len;
+    out' = out.push(payload[i] else #outOfBounds -> 0);
+  }.out;
+  crc = crc32_ieee_slice(body, 0, body.len);
+  write_le_bytes(body.push(0).push(0).push(0).push(0), body.len, TEST_CFG[#crcLen], crc)
+}
+
+/// Builds the `FormatSchema` for `ZPKT` packets.
+local test_pkt_schema(crc_off: int[0..]) -> FormatSchema = FormatSchema(
+  fields: [
+    SchemaField(
+      kind: #sfMagic,
+      offset: 0,
+      width: 4,
+      target_start: 0,
+      target_end: 4,
+      fixed_bytes: TEST_MAGIC_BYTES,
+    ),
+    SchemaField(
+      kind: #sfLengthOf,
+      offset: 4,
+      width: 2,
+      target_start: TEST_CFG[#hdrLen],
+      target_end: 0,
+      fixed_bytes: [],
+    ),
+    SchemaField(kind: #sfCrc32, offset: crc_off, width: 4, target_start: 0, target_end: 0, fixed_bytes: []),
+  ],
+  payload_start: TEST_CFG[#hdrLen],
+  payload_end_pad: TEST_CFG[#crcLen],
+);
+
+/// Crash predicate requiring valid magic, length, CRC32, and 3-variable coupled payload relation.
+local coupled_3var_crash_pred(buf: [int]) -> bool {
+  if buf.len < TEST_CFG[#min3VarPktLen] { false } else {
+    crc_off = nonneg(buf.len - TEST_CFG[#crcLen]);
+    magic_ok = taint_read_u32_le(buf, 0).val == TEST_CFG[#magicLe];
+    len_ok = taint_read_u16_le(buf, 4).val == crc_off - TEST_CFG[#hdrLen];
+    crc_ok = taint_read_u32_le(buf, crc_off).val == crc32_ieee_slice(buf, 0, crc_off);
+    x = codec_get_u8(buf, TEST_CFG[#hdrLen]);
+    y = codec_get_u8(buf, TEST_CFG[#hdrLen] + 1);
+    z = codec_get_u8(buf, TEST_CFG[#hdrLen] + 2);
+    rel_ok = x + y == TEST_VALS[#sum3A] && y + z == TEST_VALS[#sum3B] && x + z == TEST_VALS[#sum3C];
+    magic_ok && len_ok && crc_ok && rel_ok
+  }
+}
+
+/// Test 1: Coupled 2-variable `QF_LIA` path solving (`x + y == 100 && x - y == 24` => `x=62, y=38`).
+test_lia_coupled_two_var() -> bool {
+  buf = [0, 0, 0, 0];
+  g1 = RelGuard(
+    branch_id: 1,
+    terms: [RelTerm(offset: 0, width: 1, coeff: 1), RelTerm(offset: 1, width: 1, coeff: 1)],
+    addend: 0,
+    op: #opEq,
+    mask_or_shift: 0,
+    rhs: TEST_VALS[#sumXY],
+    taken: true,
+    generation: 0,
+  );
+  g2 = RelGuard(
+    branch_id: 2,
+    terms: [RelTerm(offset: 0, width: 1, coeff: 1), RelTerm(offset: 1, width: 1, coeff: -1)],
+    addend: 0,
+    op: #opEq,
+    mask_or_shift: 0,
+    rhs: TEST_VALS[#diffXY],
+    taken: true,
+    generation: 0,
+  );
+  res = solve_path_conjunction_lia(buf, [g1, g2], TEST_CFG[#liaFuel]);
+  x = codec_get_u8(res.mutated_buf, 0);
+  y = codec_get_u8(res.mutated_buf, 1);
+  res.solved && res.flipped_branch == 2 && x == TEST_VALS[#wantX] && y == TEST_VALS[#wantY]
+}
+
+/// Test 2: 3-variable coupled header guard + CRC32 recomputation + 1-minimal shrinking.
+test_lia_3var_header_crc_and_shrink() -> bool {
+  seed = build_test_pkt([1, 2, 3, 4, 5, 6]);
+  crc_off = nonneg(seed.len - TEST_CFG[#crcLen]);
+  schema = test_pkt_schema(crc_off);
+  // Blind fuzzing over coherent mutations fails to crack the 3-variable exact coupled relation.
+  blind_hits = loop i {
+    initial .cur = seed;
+    initial .rng = prng_new(1337);
+    initial .hits = 0;
+    while i < TEST_CFG[#blindRounds];
+    (nxt, rng2) = mutate_coherent(cur, schema, #mutBitflip, rng, seed);
+    if coupled_3var_crash_pred(nxt) {
+      hits' = hits + 1;
+    };
+    cur' = nxt;
+    rng' = rng2;
+  }.hits;
+  h0 = TEST_CFG[#hdrLen];
+  gs = [
+    RelGuard(
+      branch_id: 10,
+      terms: [RelTerm(offset: h0, width: 1, coeff: 1), RelTerm(offset: h0 + 1, width: 1, coeff: 1)],
+      addend: 0,
+      op: #opEq,
+      mask_or_shift: 0,
+      rhs: TEST_VALS[#sum3A],
+      taken: true,
+      generation: 0,
+    ),
+    RelGuard(
+      branch_id: 11,
+      terms: [RelTerm(offset: h0 + 1, width: 1, coeff: 1), RelTerm(offset: h0 + 2, width: 1, coeff: 1)],
+      addend: 0,
+      op: #opEq,
+      mask_or_shift: 0,
+      rhs: TEST_VALS[#sum3B],
+      taken: true,
+      generation: 0,
+    ),
+    RelGuard(
+      branch_id: 12,
+      terms: [RelTerm(offset: h0, width: 1, coeff: 1), RelTerm(offset: h0 + 2, width: 1, coeff: 1)],
+      addend: 0,
+      op: #opEq,
+      mask_or_shift: 0,
+      rhs: TEST_VALS[#sum3C],
+      taken: true,
+      generation: 0,
+    ),
+  ];
+  res = solve_path_conjunction_lia(seed, gs, TEST_CFG[#liaFuel]);
+  pkt_fixed = recompute_schema_fields(res.mutated_buf, schema);
+  shrunk = shrink_schema_aware(pkt_fixed, schema, coupled_3var_crash_pred);
+  x = codec_get_u8(shrunk, h0);
+  y = codec_get_u8(shrunk, h0 + 1);
+  z = codec_get_u8(shrunk, h0 + 2);
+  blind_hits == 0
+    && res.solved
+    && coupled_3var_crash_pred(pkt_fixed)
+    && coupled_3var_crash_pred(shrunk)
+    && shrunk.len == TEST_CFG[#min3VarPktLen]
+    && x == TEST_VALS[#want3X]
+    && y == TEST_VALS[#want3Y]
+    && z == TEST_VALS[#want3Z]
+}
+
+/// Test 3: Coupled `QF_BV` overlapping guards on the same byte (nibble mask+shift & affine+mask+bounds).
+test_bv_coupled_overlapping_guards() -> bool {
+  buf = [0, 0, 0, 0];
+  // Case A: `(b0 & 0x0F) == 0x0A && (b0 >> 4) == 0x0B && b0 != 0` => uniquely `b0 == 0xBA (186)`.
+  gs_a = [
+    PathGuard(
+      branch_id: 1,
+      offset: 0,
+      width: 1,
+      op: #opBitMaskEq,
+      scale: 1,
+      addend: 0,
+      mask_or_shift: TEST_VALS[#lowNibbleMask],
+      rhs: TEST_VALS[#lowNibbleVal],
+      taken: true,
+      generation: 0,
+    ),
+    PathGuard(
+      branch_id: 2,
+      offset: 0,
+      width: 1,
+      op: #opShiftEq,
+      scale: 1,
+      addend: 0,
+      mask_or_shift: TEST_VALS[#hiShift],
+      rhs: TEST_VALS[#hiNibbleVal],
+      taken: true,
+      generation: 0,
+    ),
+    PathGuard(
+      branch_id: 3,
+      offset: 0,
+      width: 1,
+      op: #opNe,
+      scale: 1,
+      addend: 0,
+      mask_or_shift: 0,
+      rhs: 0,
+      taken: true,
+      generation: 0,
+    ),
+  ];
+  res_a = solve_path_conjunction_bv(buf, gs_a, TEST_CFG[#bvFuel]);
+  ok_a = res_a.solved && codec_get_u8(res_a.mutated_buf, 0) == TEST_VALS[#wantByteBA];
+  // Case B: `2*x + 3 > 25 && (x & 15) == 10 && x < 40` => `x == 26`.
+  gs_b = [
+    PathGuard(
+      branch_id: 4,
+      offset: 1,
+      width: 1,
+      op: #opGt,
+      scale: TEST_VALS[#affineScale],
+      addend: TEST_VALS[#affineAdd],
+      mask_or_shift: 0,
+      rhs: TEST_VALS[#affineGtRhs],
+      taken: true,
+      generation: 0,
+    ),
+    PathGuard(
+      branch_id: 5,
+      offset: 1,
+      width: 1,
+      op: #opBitMaskEq,
+      scale: 1,
+      addend: 0,
+      mask_or_shift: TEST_VALS[#lowNibbleMask],
+      rhs: TEST_VALS[#lowNibbleVal],
+      taken: true,
+      generation: 0,
+    ),
+    PathGuard(
+      branch_id: 6,
+      offset: 1,
+      width: 1,
+      op: #opLt,
+      scale: 1,
+      addend: 0,
+      mask_or_shift: 0,
+      rhs: TEST_VALS[#affineLtRhs],
+      taken: true,
+      generation: 0,
+    ),
+  ];
+  res_b = solve_path_conjunction_bv(buf, gs_b, TEST_CFG[#bvFuel]);
+  xb = codec_get_u8(res_b.mutated_buf, 1);
+  ok_b = res_b.solved
+    && TEST_VALS[#affineScale] * xb + TEST_VALS[#affineAdd] > TEST_VALS[#affineGtRhs]
+    && bitAnd(xb, TEST_VALS[#lowNibbleMask]) == TEST_VALS[#lowNibbleVal]
+    && xb < TEST_VALS[#affineLtRhs];
+  ok_a && ok_b
+}
+
+/// Test 4: Coupled multi-offset `QF_BV` `RelGuard` conjunction (`xor` + `add` + `ult`).
+test_bv_rel_xor_add_multi_offset() -> bool {
+  buf = [0, 0, 0, 0];
+  gs = [
+    RelGuard(
+      branch_id: 20,
+      terms: [RelTerm(offset: 0, width: 1, coeff: 1), RelTerm(offset: 1, width: 1, coeff: 1)],
+      addend: 0,
+      op: #opBvXorEq,
+      mask_or_shift: 0,
+      rhs: TEST_VALS[#xorTarget],
+      taken: true,
+      generation: 0,
+    ),
+    RelGuard(
+      branch_id: 21,
+      terms: [RelTerm(offset: 0, width: 1, coeff: 1), RelTerm(offset: 1, width: 1, coeff: 1)],
+      addend: 0,
+      op: #opBvAddEq,
+      mask_or_shift: 0,
+      rhs: TEST_VALS[#addTarget],
+      taken: true,
+      generation: 0,
+    ),
+    RelGuard(
+      branch_id: 22,
+      terms: [RelTerm(offset: 0, width: 1, coeff: 1)],
+      addend: 0,
+      op: #opBvUlt,
+      mask_or_shift: 0,
+      rhs: TEST_VALS[#ultBound],
+      taken: true,
+      generation: 0,
+    ),
+  ];
+  res = solve_rel_conjunction_bv(buf, gs, TEST_CFG[#bvFuel]);
+  b0 = codec_get_u8(res.mutated_buf, 0);
+  b1 = codec_get_u8(res.mutated_buf, 1);
+  res.solved
+    && bitXor(b0, b1) == TEST_VALS[#xorTarget]
+    && bitAnd(b0 + b1, 255) == TEST_VALS[#addTarget]
+    && b0 < TEST_VALS[#ultBound]
+}
+
+/// Test 5: Prefix preservation in `concolic_smt_generational_candidates` (coupled + uncoupled fast path).
+test_concolic_smt_prefix_preservation() -> bool {
+  // Seed has `buf[0] = 0x0A` (passes guard 0 `(b0 & 0x0F) == 0x0A`, fails guard 1 `(b0 >> 4) == 0x0B`).
+  seed = [TEST_VALS[#lowNibbleVal], 0, 0, 0];
+  g0 = PathGuard(
+    branch_id: 1,
+    offset: 0,
+    width: 1,
+    op: #opBitMaskEq,
+    scale: 1,
+    addend: 0,
+    mask_or_shift: TEST_VALS[#lowNibbleMask],
+    rhs: TEST_VALS[#lowNibbleVal],
+    taken: true,
+    generation: 0,
+  );
+  g1 = PathGuard(
+    branch_id: 2,
+    offset: 0,
+    width: 1,
+    op: #opShiftEq,
+    scale: 1,
+    addend: 0,
+    mask_or_shift: TEST_VALS[#hiShift],
+    rhs: TEST_VALS[#hiNibbleVal],
+    taken: false,
+    generation: 1,
+  );
+  g2 = PathGuard(
+    branch_id: 3,
+    offset: 1,
+    width: 1,
+    op: #opEq,
+    scale: 1,
+    addend: 0,
+    mask_or_shift: 0,
+    rhs: TEST_VALS[#uncoupledRhs],
+    taken: false,
+    generation: 1,
+  );
+  tr = trace_push(trace_push(trace_push(trace_new(), g0), g1), g2);
+  cands = concolic_smt_generational_candidates(seed, tr, 1, sat_config_default());
+  c_coupled = cands[0];
+  c_fast = cands[1];
+  ok_coupled = match c_coupled {
+    #outOfBounds -> false,
+    sr -> sr.solved && sr.flipped_branch == 2 && codec_get_u8(sr.mutated_buf, 0) == TEST_VALS[#wantByteBA],
+  };
+  ok_fast = match c_fast {
+    #outOfBounds -> false,
+    sr -> sr.solved && sr.flipped_branch == 3 && codec_get_u8(sr.mutated_buf, 1) == TEST_VALS[#uncoupledRhs],
+  };
+  cands.len == 2 && ok_coupled && ok_fast
+}
+
+/// Test 6: UNSAT fail-closed behavior for contradictory LIA and contradictory BV bitmasks.
+test_unsat_fail_closed() -> bool {
+  seed = [TEST_VALS[#seedByte], TEST_VALS[#seedByte], 0, 0];
+  lia_unsat = [
+    RelGuard(
+      branch_id: 30,
+      terms: [RelTerm(offset: 0, width: 1, coeff: 1), RelTerm(offset: 1, width: 1, coeff: 1)],
+      addend: 0,
+      op: #opEq,
+      mask_or_shift: 0,
+      rhs: TEST_VALS[#unsatA],
+      taken: true,
+      generation: 0,
+    ),
+    RelGuard(
+      branch_id: 31,
+      terms: [RelTerm(offset: 0, width: 1, coeff: 1), RelTerm(offset: 1, width: 1, coeff: 1)],
+      addend: 0,
+      op: #opEq,
+      mask_or_shift: 0,
+      rhs: TEST_VALS[#unsatB],
+      taken: true,
+      generation: 0,
+    ),
+  ];
+  r_lia = solve_path_conjunction_lia(seed, lia_unsat, TEST_CFG[#liaFuel]);
+  bv_unsat = [
+    PathGuard(
+      branch_id: 32,
+      offset: 0,
+      width: 1,
+      op: #opBitMaskEq,
+      scale: 1,
+      addend: 0,
+      mask_or_shift: TEST_VALS[#maskTwoBits],
+      rhs: 1,
+      taken: true,
+      generation: 0,
+    ),
+    PathGuard(
+      branch_id: 33,
+      offset: 0,
+      width: 1,
+      op: #opBitMaskEq,
+      scale: 1,
+      addend: 0,
+      mask_or_shift: TEST_VALS[#maskTwoBits],
+      rhs: 2,
+      taken: true,
+      generation: 0,
+    ),
+  ];
+  r_bv = solve_path_conjunction_bv(seed, bv_unsat, TEST_CFG[#bvFuel]);
+  !r_lia.solved
+    && codec_get_u8(r_lia.mutated_buf, 0) == TEST_VALS[#seedByte]
+    && !r_bv.solved
+    && codec_get_u8(r_bv.mutated_buf, 0) == TEST_VALS[#seedByte]
+}
