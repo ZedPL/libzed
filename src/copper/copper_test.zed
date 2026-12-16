@@ -1,0 +1,378 @@
+//! Unit, property, AD-vs-FD oracle, and fail-closed corruption tests for `libzed.copper` (`PortCaps = []`).
+
+import src.copper.traj_opt.{traj_cost_grad, traj_cost_hvp, traj_stage_cost};
+
+import src.copper.control_ekf.{
+  EkfState2,
+  Mat2,
+  PidConfig,
+  PidState,
+  ekf_dyn_x0,
+  ekf_dyn_x1,
+  ekf_dynamics_jacobian,
+  ekf_meas_jacobian,
+  ekf_meas_range,
+  ekf_meas_vjp,
+  ekf_predict,
+  ekf_update,
+  lqr_solve_dare_2x2,
+  pid_step,
+  pid_step_o1_scalar,
+};
+
+import src.copper.copperlist.{
+  CopperCycleRecord,
+  CopperEdge,
+  CopperGraph,
+  CopperNode,
+  copper_plan_compile,
+  copper_plan_step,
+  copperlist_get,
+  copperlist_len,
+  copperlist_new,
+  copperlist_push,
+};
+
+import src.copper.flight_log.{flight_log_decode, flight_log_encode, flight_log_replay_matches};
+
+import src.copper.lie_groups.{
+  JointAngles3Units,
+  Quat,
+  Se3,
+  Twist6,
+  Vec3,
+  arm_tip_velocity,
+  fk_arm_3dof,
+  ik_arm_2dof,
+  mat3_mul_vec3,
+  quat_conj,
+  quat_exp,
+  quat_log,
+  quat_mul,
+  quat_norm,
+  quat_normalize,
+  quat_rotate_vec3,
+  quat_slerp,
+  quat_to_mat3,
+  se3_adjoint_apply,
+  se3_compose,
+  se3_exp,
+  se3_inverse,
+  se3_log,
+  se3_transform_point,
+  vec3_norm,
+  vec3_sub,
+};
+
+/// Auto-total map of test tolerances, step sizes, and fixture constants.
+local T_C = {
+  #fdH -> 1.0e-6,
+  #two -> 2.0,
+  #adTol -> 1.0e-6,
+  #lieTol -> 1.0e-9,
+  #ikTol -> 1.0e-6,
+  #one -> 1.0,
+  #half -> 0.5,
+  #badMagicByte -> 0x00,
+  #badVerByte -> 99,
+  #verOffset -> 4,
+  #flipMask -> 0x01,
+  #ringCap -> 3,
+  #cycles -> 5,
+  #dtUs -> 1000,
+  #sensorBase -> 420,
+  #lqrSteps -> 40,
+  #ekfSteps -> 15,
+};
+
+/// Returns `true` iff `|a - b| <= tol`.
+local near(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Returns `true` iff two 3D vectors agree within [tol].
+local vec3_near(a: Vec3, b: Vec3, tol: f64) -> bool = vec3_norm(vec3_sub(a, b)) <= tol;
+
+/// Builds a canonical 5-node acyclic robotics task graph for scheduler tests.
+local sample_robotics_graph() -> CopperGraph = CopperGraph(
+  nodes: [
+    CopperNode(id: 0, kind: #src, slot: #imu, budget_us: 200, gain_u: 3),
+    CopperNode(id: 1, kind: #task, slot: #pose, budget_us: 300, gain_u: 5),
+    CopperNode(id: 2, kind: #task, slot: #pose, budget_us: 250, gain_u: 4),
+    CopperNode(id: 3, kind: #task, slot: #control, budget_us: 150, gain_u: 2),
+    CopperNode(id: 4, kind: #sink, slot: #telemetry, budget_us: 100, gain_u: 1),
+  ],
+  edges: [
+    CopperEdge(src: 0, dst: 1, slot: #imu),
+    CopperEdge(src: 0, dst: 2, slot: #imu),
+    CopperEdge(src: 1, dst: 3, slot: #pose),
+    CopperEdge(src: 2, dst: 3, slot: #pose),
+    CopperEdge(src: 3, dst: 4, slot: #control),
+  ],
+);
+
+/// Verifies acyclic topological compilation, cycle rejection (`#cycleDetected`), and invalid-edge rejection.
+@test
+test_copperlist_toposort_and_cycle_rejection() -> bool {
+  g = sample_robotics_graph();
+  acyclic_ok = match copper_plan_compile(g) {
+    (#cycleDetected | #invalidEdge) -> false,
+    plan -> plan.order.len == 5 && plan.total_budget_us == 1000,
+  };
+  g_cyc = CopperGraph(nodes: g.nodes, edges: g.edges.push(CopperEdge(src: 4, dst: 1, slot: #telemetry)));
+  cycle_rejected = match copper_plan_compile(g_cyc) { #cycleDetected -> true, _ -> false };
+  g_bad = CopperGraph(nodes: g.nodes, edges: g.edges.push(CopperEdge(src: 0, dst: 9, slot: #imu)));
+  invalid_rejected = match copper_plan_compile(g_bad) { #invalidEdge -> true, _ -> false };
+  acyclic_ok && cycle_rejected && invalid_rejected
+}
+
+/// Verifies ring-buffer wraparound, monotonic timestamp enforcement, and branch-order invariance.
+@test
+test_copperlist_ring_monotonic_and_branch_invariance() -> bool {
+  g_a = sample_robotics_graph();
+  g_b = CopperGraph(
+    nodes: [
+      CopperNode(id: 0, kind: #src, slot: #imu, budget_us: 200, gain_u: 3),
+      CopperNode(id: 1, kind: #task, slot: #pose, budget_us: 250, gain_u: 4),
+      CopperNode(id: 2, kind: #task, slot: #pose, budget_us: 300, gain_u: 5),
+      CopperNode(id: 3, kind: #task, slot: #control, budget_us: 150, gain_u: 2),
+      CopperNode(id: 4, kind: #sink, slot: #telemetry, budget_us: 100, gain_u: 1),
+    ],
+    edges: [
+      CopperEdge(src: 0, dst: 2, slot: #imu),
+      CopperEdge(src: 0, dst: 1, slot: #imu),
+      CopperEdge(src: 2, dst: 3, slot: #pose),
+      CopperEdge(src: 1, dst: 3, slot: #pose),
+      CopperEdge(src: 3, dst: 4, slot: #control),
+    ],
+  );
+  inv_ok = match copper_plan_compile(g_a) {
+    (#cycleDetected | #invalidEdge) -> false,
+    plan_a -> match copper_plan_compile(g_b) {
+      (#cycleDetected | #invalidEdge) -> false,
+      plan_b -> {
+        ra = copper_plan_step(plan_a, 7, 7000, T_C[#sensorBase]);
+        rb = copper_plan_step(plan_b, 7, 7000, T_C[#sensorBase]);
+        ra.estimate_u == rb.estimate_u
+          && ra.control_u == rb.control_u
+          && ra.actuator_u == rb.actuator_u
+          && ra.digest == rb.digest
+      },
+    },
+  };
+  ring_ok = match copper_plan_compile(g_a) {
+    (#cycleDetected | #invalidEdge) -> false,
+    plan -> {
+      filled = loop i {
+        initial .cl = copperlist_new(T_C[#ringCap]);
+        initial .ok = true;
+        while i < T_C[#cycles] && ok;
+        rec = copper_plan_step(plan, i, (i + 1) * T_C[#dtUs], T_C[#sensorBase] + i);
+        pushed = copperlist_push(cl, rec);
+        cl' = match pushed { #nonMonotonicTime -> cl, cl2 -> cl2 };
+        ok' = match pushed { #nonMonotonicTime -> false, _ -> ok };
+      };
+      oldest_ok = match copperlist_get(filled.cl, 0) { #outOfBounds -> false, r0 -> r0.cycle_id == 2 };
+      back_rec = copper_plan_step(plan, 6, 100, T_C[#sensorBase]);
+      mono_rejected = match copperlist_push(filled.cl, back_rec) { #nonMonotonicTime -> true, _ -> false };
+      filled.ok && copperlist_len(filled.cl) == T_C[#ringCap] && oldest_ok && mono_rejected
+    },
+  };
+  inv_ok && ring_ok
+}
+
+/// Verifies `SO(3)` quaternion algebra, `exp`/`log` round-trip, SLERP, and `Mat3` rotation parity.
+@test
+test_so3_quaternion_algebra_and_mat3() -> bool {
+  w = Vec3(x: 0.3, y: -0.5, z: 0.4);
+  q = quat_exp(w);
+  w_back = quat_log(q);
+  w_small = Vec3(x: 1.0e-9, y: -2.0e-9, z: 3.0e-9);
+  w_small_back = quat_log(quat_exp(w_small));
+  id_q = quat_mul(q, quat_conj(q));
+  v = Vec3(x: 1.2, y: -0.7, z: 2.5);
+  v_q = quat_rotate_vec3(q, v);
+  v_m = mat3_mul_vec3(quat_to_mat3(q), v);
+  q_mid = quat_slerp(quat_normalize(Quat(w: 1.0, x: 0.0, y: 0.0, z: 0.0)), q, T_C[#half]);
+  q_half = quat_exp(Vec3(x: 0.15, y: -0.25, z: 0.2));
+  near(quat_norm(q), T_C[#one], T_C[#lieTol])
+    && vec3_near(w, w_back, T_C[#lieTol])
+    && vec3_near(w_small, w_small_back, T_C[#lieTol])
+    && near(id_q.w, T_C[#one], T_C[#lieTol])
+    && vec3_near(v_q, v_m, T_C[#lieTol])
+    && near(quat_norm(q_mid), T_C[#one], T_C[#lieTol])
+    && near(q_mid.w, q_half.w, T_C[#lieTol])
+    && near(q_mid.x, q_half.x, T_C[#lieTol])
+}
+
+/// Verifies `SE(3)` compose/inverse, `exp`/`log` round-trip, and adjoint equivariance `Ad_T(log(B))`.
+@test
+test_se3_compose_inverse_exp_log_adjoint() -> bool {
+  xi_a = Twist6(lin: Vec3(x: 0.4, y: -0.2, z: 0.7), ang: Vec3(x: 0.2, y: -0.35, z: 0.5));
+  xi_b = Twist6(lin: Vec3(x: -0.15, y: 0.3, z: 0.1), ang: Vec3(x: -0.1, y: 0.25, z: -0.2));
+  ta = se3_exp(xi_a);
+  tb = se3_exp(xi_b);
+  xi_a_back = se3_log(ta);
+  id_t = se3_compose(ta, se3_inverse(ta));
+  p = Vec3(x: 1.5, y: -2.0, z: 0.5);
+  p_rt = se3_transform_point(se3_inverse(ta), se3_transform_point(ta, p));
+  conj_t = se3_compose(se3_compose(ta, tb), se3_inverse(ta));
+  xi_conj_log = se3_log(conj_t);
+  xi_adj = se3_adjoint_apply(ta, xi_b);
+  vec3_near(xi_a.lin, xi_a_back.lin, T_C[#lieTol])
+    && vec3_near(xi_a.ang, xi_a_back.ang, T_C[#lieTol])
+    && vec3_near(id_t.pos, Vec3(), T_C[#lieTol])
+    && near(id_t.rot.w, T_C[#one], T_C[#lieTol])
+    && vec3_near(p, p_rt, T_C[#lieTol])
+    && vec3_near(xi_conj_log.lin, xi_adj.lin, T_C[#lieTol])
+    && vec3_near(xi_conj_log.ang, xi_adj.ang, T_C[#lieTol])
+}
+
+/// Verifies 3-DOF FK, 2-DOF analytical IK, `#unreachable` detection, and compile-time physical units.
+@test
+test_kinematics_fk_ik_and_physical_units() -> bool {
+  l1 = 1.0 with units("m");
+  l2 = 0.8 with units("m");
+  l3 = 0.0 with units("m");
+  tx = 1.1 with units("m");
+  ty = 0.7 with units("m");
+  ik_ok = match ik_arm_2dof(l1, l2, tx, ty) {
+    #unreachable -> false,
+    (q1, q2) -> {
+      pose = fk_arm_3dof(l1, l2, l3, JointAngles3Units(q1:, q2:, q3: 0.0 with units("rad")));
+      near(pose.x without units("m"), tx without units("m"), T_C[#ikTol])
+        && near(pose.y without units("m"), ty without units("m"), T_C[#ikTol])
+    },
+  };
+  unreach_ok = match ik_arm_2dof(l1, l2, 3.5 with units("m"), 0.0 with units("m")) {
+    #unreachable -> true,
+    _ -> false,
+  };
+  p0 = fk_arm_3dof(
+    l1,
+    l2,
+    0.3 with units("m"),
+    JointAngles3Units(q1: 0.2 with units("rad"), q2: 0.3 with units("rad"), q3: 0.1 with units("rad")),
+  );
+  p1 = fk_arm_3dof(
+    l1,
+    l2,
+    0.3 with units("m"),
+    JointAngles3Units(q1: 0.25 with units("rad"), q2: 0.35 with units("rad"), q3: 0.12 with units("rad")),
+  );
+  vel = arm_tip_velocity(p0, p1, 0.05 with units("s"));
+  vel_ok = near(vel.omega without units("rad/s"), 2.4, T_C[#ikTol])
+    && fabs(vel.vx without units("m/s")) > 0.0;
+  ik_ok && unreach_ok && vel_ok
+}
+
+/// Verifies PID anti-windup clamping, `pid_step_o1_scalar`, and DARE LQR closed-loop stabilization.
+@test
+test_pid_anti_windup_and_lqr_dare() -> bool {
+  cfg = PidConfig(kp: 3.0, ki: 1.0, kd: 0.2, out_min: -5.0, out_max: 5.0, integ_min: -2.0, integ_max: 2.0);
+  (u1, s1) = pid_step(cfg, PidState(integral: 0.5), 10.0, 0.1);
+  anti_windup_ok = near(u1, 5.0, T_C[#ikTol]) && near(s1.integral, 0.5, T_C[#ikTol]);
+  u_o1 = pid_step_o1_scalar(0.4, 0.35, 0.1, 0.02);
+  a = Mat2(m00: 1.0, m01: 0.1, m10: 0.0, m11: 1.0);
+  q = Mat2(m00: 2.0, m01: 0.0, m10: 0.0, m11: 0.5);
+  sol = lqr_solve_dare_2x2(a, 0.005, 0.1, q, 0.2);
+  sim = loop k {
+    initial .x0 = 1.0;
+    initial .x1 = -0.5;
+    while k < T_C[#lqrSteps];
+    u = -(sol.k0 * x0 + sol.k1 * x1);
+    nx0 = a.m00 * x0 + a.m01 * x1 + 0.005 * u;
+    nx1 = a.m10 * x0 + a.m11 * x1 + 0.1 * u;
+    x0' = nx0;
+    x1' = nx1;
+  };
+  anti_windup_ok
+    && u_o1 > 0.0
+    && sol.iters > 0
+    && sol.k0 > 0.0
+    && sol.k1 > 0.0
+    && fabs(sim.x0) < 0.05
+    && fabs(sim.x1) < 0.05
+}
+
+/// Verifies built-in compiler AD (`jvp`/`grad`/`vjp`/`hvp`) against finite-difference oracles (`< 1e-6`) and
+/// confirms nonlinear EKF state estimation convergence.
+@test
+test_ekf_and_ad_vs_fd_oracle() -> bool {
+  h = T_C[#fdH];
+  x0 = 0.6;
+  x1 = -0.35;
+  u = 0.25;
+  dt = 0.05;
+  f_ad = ekf_dynamics_jacobian(x0, x1, u, dt);
+  fd00 = (ekf_dyn_x0(x0 + h, x1, u, dt) - ekf_dyn_x0(x0 - h, x1, u, dt)) / (T_C[#two] * h);
+  fd01 = (ekf_dyn_x0(x0, x1 + h, u, dt) - ekf_dyn_x0(x0, x1 - h, u, dt)) / (T_C[#two] * h);
+  fd10 = (ekf_dyn_x1(x0 + h, x1, u, dt) - ekf_dyn_x1(x0 - h, x1, u, dt)) / (T_C[#two] * h);
+  fd11 = (ekf_dyn_x1(x0, x1 + h, u, dt) - ekf_dyn_x1(x0, x1 - h, u, dt)) / (T_C[#two] * h);
+  jvp_ok = near(f_ad.m00, fd00, T_C[#adTol])
+    && near(f_ad.m01, fd01, T_C[#adTol])
+    && near(f_ad.m10, fd10, T_C[#adTol])
+    && near(f_ad.m11, fd11, T_C[#adTol]);
+  (h0, h1) = ekf_meas_jacobian(x0, x1);
+  fd_h0 = (ekf_meas_range(x0 + h, x1) - ekf_meas_range(x0 - h, x1)) / (T_C[#two] * h);
+  fd_h1 = (ekf_meas_range(x0, x1 + h) - ekf_meas_range(x0, x1 - h)) / (T_C[#two] * h);
+  (val_vjp, v_pair) = ekf_meas_vjp(x0, x1, 2.5);
+  (v0, v1) = v_pair;
+  meas_ok = near(h0, fd_h0, T_C[#adTol])
+    && near(h1, fd_h1, T_C[#adTol])
+    && near(val_vjp, ekf_meas_range(x0, x1), T_C[#adTol])
+    && near(v0, 2.5 * h0, T_C[#adTol])
+    && near(v1, 2.5 * h1, T_C[#adTol]);
+  (g0, g1, g2) = traj_cost_grad(x0, x1, u);
+  fg0 = (traj_stage_cost(x0 + h, x1, u) - traj_stage_cost(x0 - h, x1, u)) / (T_C[#two] * h);
+  fg1 = (traj_stage_cost(x0, x1 + h, u) - traj_stage_cost(x0, x1 - h, u)) / (T_C[#two] * h);
+  fg2 = (traj_stage_cost(x0, x1, u + h) - traj_stage_cost(x0, x1, u - h)) / (T_C[#two] * h);
+  (hv0, hv1, hv2) = traj_cost_hvp(x0, x1, u, 0.4, -0.3, 0.5);
+  (gp0, gp1, gp2) = traj_cost_grad(x0 + h * 0.4, x1 - h * 0.3, u + h * 0.5);
+  (gm0, gm1, gm2) = traj_cost_grad(x0 - h * 0.4, x1 + h * 0.3, u - h * 0.5);
+  cost_ok = near(g0, fg0, T_C[#adTol])
+    && near(g1, fg1, T_C[#adTol])
+    && near(g2, fg2, T_C[#adTol])
+    && near(hv0, (gp0 - gm0) / (T_C[#two] * h), T_C[#adTol])
+    && near(hv1, (gp1 - gm1) / (T_C[#two] * h), T_C[#adTol])
+    && near(hv2, (gp2 - gm2) / (T_C[#two] * h), T_C[#adTol]);
+  q_proc = Mat2(m00: 1.0e-4, m01: 0.0, m10: 0.0, m11: 1.0e-4);
+  ekf_res = loop k {
+    initial .tx0 = 0.5;
+    initial .tx1 = 0.1;
+    initial .st = EkfState2(x0: 0.1, x1: 0.0, p: Mat2(m00: 1.0, m01: 0.0, m10: 0.0, m11: 1.0));
+    while k < T_C[#ekfSteps];
+    ntx0 = ekf_dyn_x0(tx0, tx1, u, dt);
+    ntx1 = ekf_dyn_x1(tx0, tx1, u, dt);
+    z = ekf_meas_range(ntx0, ntx1);
+    st' = ekf_update(ekf_predict(st, u, dt, q_proc), z, 0.01);
+    tx0' = ntx0;
+    tx1' = ntx1;
+  };
+  ekf_ok = ekf_res.st.p.m00 < 0.25 && fabs(ekf_res.st.x0 - ekf_res.tx0) < 0.25;
+  jvp_ok && meas_ok && cost_ok && ekf_ok
+}
+
+/// Verifies bit-exact flight-log encode/decode replay and fail-closed rejection of corrupted streams.
+@test
+test_flight_log_roundtrip_and_corruption_negative_controls() -> bool {
+  live = match copper_plan_compile(sample_robotics_graph()) {
+    (#cycleDetected | #invalidEdge) -> [],
+    plan -> [
+      copper_plan_step(plan, 0, 1000, -123456),
+      copper_plan_step(plan, 1, 2000, 987654321),
+      copper_plan_step(plan, 2, 3000, -9876543),
+    ],
+  };
+  raw = flight_log_encode(live);
+  replay_ok = live.len == 3 && flight_log_replay_matches(live, raw);
+  bad_magic: [int] = raw.set(0, T_C[#badMagicByte]) else #outOfBounds -> raw;
+  magic_ok = match flight_log_decode(bad_magic) { #badMagic -> true, _ -> false };
+  bad_ver: [int] = raw.set(T_C[#verOffset], T_C[#badVerByte]) else #outOfBounds -> raw;
+  ver_ok = match flight_log_decode(bad_ver) { #badVersion -> true, _ -> false };
+  trunc = for i in 0..<raw.len - 2 { raw[i] else #outOfBounds -> 0 };
+  trunc_ok = match flight_log_decode(trunc) { #truncated -> true, _ -> false };
+  last_i = raw.len - 1;
+  cur_last = raw[last_i] else #outOfBounds -> 0;
+  bad_crc: [int] = raw.set(last_i, bitXor(cur_last, T_C[#flipMask])) else #outOfBounds -> raw;
+  crc_ok = match flight_log_decode(bad_crc) { #badChecksum -> true, _ -> false };
+  replay_ok && magic_ok && ver_ok && trunc_ok && crc_ok
+}
