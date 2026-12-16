@@ -1,0 +1,262 @@
+//! End-to-end Systems + Codec + Proto + HTTP/Net-Server cross-package integration pipeline
+//! (`libzed.integration_tests.e2e_sys_codec_http_test`, `PortCaps = []`).
+//!
+//! Composes `codec/{archive_base,zip,base}`, `proto/json_rpc`,
+//! `sys/event_loop/{backpressure,channel,supervision}`, `net_server/{conn,router_static}`, and
+//! `http_arena_server/endpoints`, validating archive traversal guards, HTTP/1.1 smuggling/traversal
+//! rejection, backpressure byte-cap hysteresis, and request -> response -> JSON-RPC/ZIP round-trip framing.
+
+import src.codec.archive_base.{archive_validate_path};
+
+import src.codec.base.{base64_decode_u8, base64_encode_u8, hex_decode_u8, hex_encode_u8};
+
+import src.codec.zip.{zip_pack_single, zip_unpack_default};
+
+import src.http_arena_server.endpoints.{default_static_assets, query_get_param, split_path_query};
+
+import src.net_server.conn.{
+  HttpHeader,
+  HttpResponse,
+  conn_feed_bytes,
+  conn_new,
+  conn_parse_pipeline,
+  format_http1_response,
+  parse_http1_request,
+};
+
+import src.net_server.router_static.{RouteDef, confine_static_path, route_lookup, serve_static_asset};
+
+import src.proto.json_rpc.{json_parse_strict, rpc_decode_frame, rpc_encode_frame};
+
+import src.sys.event_loop.backpressure.{
+  gp_is_overloaded,
+  gp_is_recovered,
+  gp_new,
+  gp_on_dequeue,
+  gp_on_enqueue,
+  sq_at_high_water,
+  sq_new,
+  sq_pop,
+  sq_push,
+};
+
+import src.sys.event_loop.channel.{chan_len, chan_new, default_channel_policy};
+
+import src.sys.event_loop.heap.{EventRecord};
+
+import src.sys.event_loop.supervision.{backoff_exp_base_o1, io_reason_is_transient};
+
+import src.sys.event_loop.types.{ArrivalStamp, LoopBounds, QueueBounds, SourceId};
+
+/// Named integration constants avoiding bare magic literals.
+local SYS_K = {
+  #maxLine -> 1024,
+  #maxHeaders -> 32,
+  #maxBody -> 4096,
+  #rpcMaxFrame -> 4096,
+  #rpcDepth -> 16,
+  #statusOk -> 200,
+  #handlerItems -> 7,
+  #highWater -> 4,
+  #lowWater -> 1,
+  #maxBytes -> 256,
+  #lowBytes -> 64,
+  #evBytes -> 150,
+  #maxPorts -> 16,
+  #maxBatch -> 32,
+  #backoffBase -> 100,
+  #backoffFactorNum -> 2,
+  #backoffFactorDen -> 1,
+  #backoffMax -> 5000,
+  #rawB0 -> 0xDE,
+  #rawB1 -> 0xAD,
+  #rawB2 -> 0xBE,
+  #rawB3 -> 0xEF,
+};
+
+/// Converts a UTF-8 string into its byte list `[int]`.
+local str_to_bytes(s: Utf8String) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < s.byte_len;
+  b = s.byte_at(i) else #outOfBounds -> 0;
+  out' = out.push(b);
+}.out;
+
+/// Verifies hardened `codec/{archive_base,zip,base}` path traversal guards, hex/base64 round-trips, and
+/// `proto/json_rpc` framing round-trips.
+test_e2e_codec_archive_and_json_rpc() -> bool {
+  good_path = str_to_bytes("reports/summary.json");
+  trav_path = str_to_bytes("../etc/passwd");
+  abs_path = str_to_bytes("/etc/shadow");
+  bslash_path = str_to_bytes("a\\b.txt");
+  path_ok = archive_validate_path(good_path)
+    && !archive_validate_path(trav_path)
+    && !archive_validate_path(abs_path)
+    && !archive_validate_path(bslash_path);
+  payload = str_to_bytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"ok\"}");
+  j_ok = match json_parse_strict(payload, SYS_K[#rpcDepth]) {
+    #invalidJson -> false,
+    #nestingTooDeep -> false,
+    st -> st.token_count >= 1,
+  };
+  framed = rpc_encode_frame(payload);
+  rpc_ok = match rpc_decode_frame(framed, SYS_K[#rpcMaxFrame], SYS_K[#rpcDepth]) {
+    #malformedHeader -> false,
+    #frameTooLarge -> false,
+    #invalidJson -> false,
+    #nestingTooDeep -> false,
+    fr -> fr.content_length == payload.len && fr.body_end - fr.body_start == payload.len,
+  };
+  zip_ok = match zip_pack_single(good_path, framed, false) {
+    #unsafeArchivePath -> false,
+    #limitExceeded -> false,
+    zbytes -> match zip_unpack_default(zbytes) {
+      #badZip -> false,
+      #encryptedArchive -> false,
+      #unsupportedMethod -> false,
+      #unsafeArchivePath -> false,
+      #corruptChecksum -> false,
+      #limitExceeded -> false,
+      entries -> match entries[0] {
+        #outOfBounds -> false,
+        e0 -> entries.len == 1 && e0.data.len == framed.len,
+      },
+    },
+  };
+  raw_b = [SYS_K[#rawB0], SYS_K[#rawB1], SYS_K[#rawB2], SYS_K[#rawB3]];
+  hx = hex_encode_u8(raw_b);
+  hx_ok = match hex_decode_u8(str_to_bytes(hx)) { #badEncoding(_, _, _) -> false, dec -> dec == raw_b };
+  b64 = base64_encode_u8(raw_b);
+  b64_ok = match base64_decode_u8(str_to_bytes(b64)) { #badEncoding(_, _, _) -> false, dec -> dec == raw_b };
+  path_ok && j_ok && rpc_ok && zip_ok && hx_ok && b64_ok
+}
+
+/// Verifies `sys/event_loop/{backpressure,channel,supervision}` byte-cap high/low water hysteresis and
+/// bounded backoff invariants.
+test_e2e_event_loop_backpressure_and_supervision() -> bool {
+  qb = QueueBounds(
+    high_water: SYS_K[#highWater],
+    low_water: SYS_K[#lowWater],
+    max_bytes: SYS_K[#maxBytes],
+    low_water_bytes: SYS_K[#lowBytes],
+    overflow: #reject,
+  );
+  sq0 = sq_new(qb, true);
+  ev1 = EventRecord(
+    stamp: ArrivalStamp(at_ms: 10, seq: 1, priority: 0, source: SourceId(raw: 1)),
+    payload_id: 101,
+    payload_bytes: SYS_K[#evBytes],
+    key_id: 1,
+    is_liveness: false,
+    kind_tag: "http",
+  );
+  ev2 = EventRecord(
+    stamp: ArrivalStamp(at_ms: 11, seq: 2, priority: 0, source: SourceId(raw: 1)),
+    payload_id: 102,
+    payload_bytes: SYS_K[#evBytes],
+    key_id: 1,
+    is_liveness: false,
+    kind_tag: "http",
+  );
+  (sq1, out1) = sq_push(sq0, ev1);
+  (sq2, out2) = sq_push(sq1, ev2);
+  (sq3, popped, _) = sq_pop(sq2);
+  pop_ok = match popped { #empty -> false, _ -> true };
+  lb = LoopBounds(
+    max_total_events: SYS_K[#highWater],
+    low_total_events: SYS_K[#lowWater],
+    max_total_bytes: SYS_K[#maxBytes],
+    low_total_bytes: SYS_K[#lowBytes],
+    max_open_ports: SYS_K[#maxPorts],
+    max_batch_per_tick: SYS_K[#maxBatch],
+  );
+  gp0 = gp_new(lb, SYS_K[#highWater]);
+  gp1 = gp_on_enqueue(gp0, 2, SYS_K[#maxBytes], 0);
+  gp2 = gp_on_dequeue(gp1, 2, SYS_K[#maxBytes]);
+  ch_ok = match chan_new(default_channel_policy(#spsc), 0) {
+    #invalidQueueBounds -> false,
+    ch -> chan_len(ch) == 0,
+  };
+  d0 = backoff_exp_base_o1(
+    SYS_K[#backoffBase],
+    SYS_K[#backoffFactorNum],
+    SYS_K[#backoffFactorDen],
+    SYS_K[#backoffMax],
+    0,
+  );
+  d3 = backoff_exp_base_o1(
+    SYS_K[#backoffBase],
+    SYS_K[#backoffFactorNum],
+    SYS_K[#backoffFactorDen],
+    SYS_K[#backoffMax],
+    3,
+  );
+  out1 == #ok
+    && (out2 == #rejected || out2 == #backpressured || sq_at_high_water(sq2))
+    && pop_ok
+    && sq3.len < sq2.len
+    && gp_is_overloaded(gp1)
+    && gp_is_recovered(gp2)
+    && ch_ok
+    && d0 == SYS_K[#backoffBase]
+    && d3 > d0
+    && io_reason_is_transient(#busy)
+    && !io_reason_is_transient(#denied)
+}
+
+/// Verifies `net_server` + `http_arena_server` HTTP/1.1 smuggling/traversal rejection and end-to-end request
+/// -> response -> JSON-RPC/ZIP framing.
+test_e2e_http_net_server_and_zip_framing() -> bool {
+  req_raw = "GET /items/42?fmt=json HTTP/1.1\r\nHost: example.test\r\n\r\n";
+  c1 = conn_feed_bytes(conn_new(1), req_raw);
+  pipe_ok = match conn_parse_pipeline(c1) {
+    #headerTooLarge -> false,
+    #tooManyHeaders -> false,
+    #bodyTooLarge -> false,
+    #requestTimeout -> false,
+    #malformedRequest -> false,
+    (_, reqs) -> match reqs[0] {
+      #outOfBounds -> false,
+      r0 -> {
+        (clean_path, query) = split_path_query(r0.path);
+        fmt_v = query_get_param(query, "fmt");
+        routes = [RouteDef(method: "GET", pattern: "/items/:id", handler_id: SYS_K[#handlerItems])];
+        rm_ok = match route_lookup(routes, r0.method, clean_path) {
+          #pathTraversal -> false,
+          #notFound -> false,
+          #methodNotAllowed -> false,
+          rm -> rm.handler_id == SYS_K[#handlerItems] && rm.param_val == "42",
+        };
+        resp = HttpResponse(
+          status: SYS_K[#statusOk],
+          headers: [HttpHeader(name: "Content-Type", value: "application/json")],
+          body: "{\"id\":42}",
+          keep_alive: true,
+        );
+        wire = format_http1_response(resp);
+        wire_b = str_to_bytes(wire);
+        z_ok = match zip_pack_single(str_to_bytes("resp/http.txt"), wire_b, false) {
+          #unsafeArchivePath -> false,
+          #limitExceeded -> false,
+          z -> z.len > wire_b.len,
+        };
+        rm_ok && fmt_v == "json" && wire.byte_len > 20 && z_ok
+      },
+    },
+  };
+  // HTTP/1.1 CL+TE smuggling rejection
+  smug = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+  smug_rej = match parse_http1_request(smug, SYS_K[#maxLine], SYS_K[#maxHeaders], SYS_K[#maxBody]) {
+    #malformedRequest -> true,
+    _ -> false,
+  };
+  trav_rej = match confine_static_path("../secret.key") { #pathTraversal -> true, _ -> false };
+  assets = default_static_assets();
+  stat_ok = match serve_static_asset(assets, "/hello.txt", "", true) {
+    #pathTraversal -> false,
+    #notFound -> false,
+    #methodNotAllowed -> false,
+    resp -> resp.status == SYS_K[#statusOk],
+  };
+  pipe_ok && smug_rej && trav_rej && stat_ok
+}
