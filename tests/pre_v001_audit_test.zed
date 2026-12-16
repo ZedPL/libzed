@@ -1,0 +1,272 @@
+// Pre-v0.0.1 adversarial security, correctness, and RFC audit regression suite (`PortCaps = []`).
+//
+// Exercises positive controls and adversarial regressions for all fixes across `core.hash`, `codec.zip`,
+// `codec.tar`, `codec.xz`, `vfs.zip_view`, `vfs.tar_view`, `sys.arch.os.posix`, `sys.arch.os.windows.proc`,
+// and `sys.fs`.
+
+import src.codec.archive_base.{ArchiveEntry, archive_limits_default};
+
+import src.codec.crc.{
+  codec_append,
+  codec_empty,
+  codec_push_u16_le,
+  codec_push_u32_le,
+  codec_set_i,
+  codec_zeros,
+  crc32_ieee,
+};
+
+import src.codec.tar.header.{tar_parse_octal};
+
+import src.codec.xz.block.{xz_decode_block};
+
+import src.codec.zip.{zip_extract_at, zip_open, zip_pack};
+
+import src.codec.zip.headers.{zip_resolve_cd};
+
+import src.core.hash.{Digest256, blake3_u8, digest_eq};
+
+import src.sys.arch.os.contract.{ProcRequest};
+
+import src.sys.arch.os.posix.{posix_resolve, posix_search_dirs};
+
+import src.sys.arch.os.windows.proc.{proc_spawn_plan};
+
+import src.sys.arch.spec.{target_x86_64_windows};
+
+import src.sys.fs.{fs_cap_new, stage_commit, stage_new, stage_write_checked, vfs_new, vfs_write};
+
+import src.vfs.slice.{vfs_slice_from_bytes};
+
+import src.vfs.tar_view.header.{vt_parse_num};
+
+import src.vfs.zip_view.{vfs_mount_zip};
+
+import src.vfs.zip_view.headers.{vz_resolve_cd};
+
+/// Verifies `digest_eq` rejects truncated and over-long word arrays in constant time while matching valid
+/// 8-word digests.
+test_audit_digest_eq_length_bounds() -> bool {
+  zero8 = Digest256(words: [0, 0, 0, 0, 0, 0, 0, 0]);
+  empty_d = Digest256(words: []);
+  short_d = Digest256(words: [0, 0, 0]);
+  d = blake3_u8([1, 2, 3]);
+  long_d = Digest256(words: d.words.push(0));
+  short_prefix = Digest256(words: d.words.slice(0, 7));
+  digest_eq(d, d)
+    && digest_eq(zero8, zero8)
+    && !digest_eq(empty_d, zero8)
+    && !digest_eq(zero8, empty_d)
+    && !digest_eq(empty_d, empty_d)
+    && !digest_eq(short_d, zero8)
+    && !digest_eq(long_d, d)
+    && !digest_eq(short_prefix, d)
+}
+
+/// Verifies both `codec.zip` and `vfs.zip_view` reject LFH/CD data-descriptor bit-3 flag desyncs (`#badZip`).
+test_audit_zip_dd_flag_parity() -> bool {
+  entries = [ArchiveEntry(path: [97, 46, 116, 120, 116], data: [104, 105], is_dir: false)];
+  match zip_pack(entries, false) {
+    (#unsafeArchivePath | #limitExceeded) -> false,
+    packed -> {
+      // Locate Central Directory signature `PK\x01\x02` (`80, 75, 1, 2`) and flip CD bit 3 (`flags |= 8`).
+      cd_off = loop {
+        initial i = 0;
+        initial .pos = -1;
+        while i + 4 <= packed.len && pos < 0;
+        b0 = packed[i] else #outOfBounds -> 0;
+        b1 = packed[i + 1] else #outOfBounds -> 0;
+        b2 = packed[i + 2] else #outOfBounds -> 0;
+        b3 = packed[i + 3] else #outOfBounds -> 0;
+        if b0 == 80 && b1 == 75 && b2 == 1 && b3 == 2 {
+          pos' = i;
+        };
+        i' = i + 1;
+      }.pos;
+      if cd_off < 0 { false } else {
+        orig_flag_lo = packed[cd_off + 8] else #outOfBounds -> 0;
+        desynced = codec_set_i(packed, cd_off + 8, bitOr(orig_flag_lo, 8));
+        // Positive control: unmodified archive opens and extracts cleanly.
+        pos_ok = match zip_open(packed, archive_limits_default()) {
+          (#badZip | #encryptedArchive | #unsupportedMethod | #unsafeArchivePath | #limitExceeded) -> false,
+          zi -> match zip_extract_at(zi, 0, archive_limits_default()) {
+            (#badZip | #encryptedArchive | #corruptChecksum | #limitExceeded) -> false,
+            raw -> raw == [104, 105],
+          },
+        };
+        // Adversarial regression: CD bit 3 set while LFH bit 3 clear must fail with `#badZip`.
+        codec_rej = match zip_open(desynced, archive_limits_default()) {
+          (#badZip | #encryptedArchive | #unsupportedMethod | #unsafeArchivePath | #limitExceeded) -> false,
+          zi -> zip_extract_at(zi, 0, archive_limits_default()) is #badZip,
+        };
+        vfs_rej = vfs_mount_zip(vfs_slice_from_bytes(desynced), 64) is #badZip;
+        pos_ok && codec_rej && vfs_rej
+      }
+    },
+  }
+}
+
+/// Builds a minimal synthetic ZIP64 tail with a 56-byte ZIP64 EOCD at `z64_off`, 20-byte locator, and 22-byte
+/// EOCD.
+local build_zip64_tail(z64_off: int, cd_off: int, cd_sz: int, overlap_locator: bool) -> ([int], int[0..]) {
+  // Prefix padding up to `z64_off`, then 56-byte ZIP64 EOCD (`0x06064b50`).
+  z64 = codec_push_u32_le(codec_empty(), 101075792);
+  z64_1 = codec_push_u32_le(codec_push_u32_le(z64, 44), 0);
+  z64_2 = codec_append(z64_1, codec_zeros(20));
+  z64_3 = codec_push_u32_le(codec_push_u32_le(z64_2, 0), 0);
+  z64_4 = codec_push_u32_le(codec_push_u32_le(z64_3, cd_sz), 0);
+  z64_rec = codec_push_u32_le(codec_push_u32_le(z64_4, cd_off), 0);
+  // 20-byte ZIP64 EOCD Locator (`0x07064b50`) pointing at `z64_off` (or overlapping offset).
+  loc_target = if overlap_locator { z64_off + 20 } else { z64_off };
+  loc0 = codec_push_u32_le(codec_empty(), 117853008);
+  loc1 = codec_push_u32_le(loc0, 0);
+  loc2 = codec_push_u32_le(codec_push_u32_le(loc1, loc_target), 0);
+  loc = codec_push_u32_le(loc2, 1);
+  // 22-byte classic EOCD (`0x06054b50`) with saturated `0xFFFF`/`0xFFFFFFFF` sentinels.
+  e0 = codec_push_u32_le(codec_empty(), 101010256);
+  e1 = codec_push_u16_le(codec_push_u16_le(e0, 0), 0);
+  e2 = codec_push_u16_le(codec_push_u16_le(e1, 65535), 65535);
+  e3 = codec_push_u32_le(codec_push_u32_le(e2, 4294967295), 4294967295);
+  eocd = codec_push_u16_le(e3, 0);
+  body = codec_append(codec_append(codec_zeros(z64_off), z64_rec), loc);
+  eocd_pos = body.len;
+  (codec_append(body, eocd), eocd_pos)
+}
+
+/// Verifies ZIP64 EOCD records overlapping the 20-byte ZIP64 EOCD Locator fail closed with `#badZip`.
+test_audit_zip64_locator_overlap() -> bool {
+  (good_buf, good_eocd) = build_zip64_tail(16, 0, 0, false);
+  (bad_buf, bad_eocd) = build_zip64_tail(16, 0, 0, true);
+  good_codec = match zip_resolve_cd(good_buf, good_eocd) {
+    #badZip -> false,
+    r -> r[0] == 0 && r[1] == 0 && r[2] == 0,
+  };
+  good_vfs = match vz_resolve_cd(vfs_slice_from_bytes(good_buf), good_eocd) {
+    #badZip -> false,
+    r -> r[0] == 0 && r[1] == 0 && r[2] == 0,
+  };
+  bad_codec = zip_resolve_cd(bad_buf, bad_eocd) is #badZip;
+  bad_vfs = vz_resolve_cd(vfs_slice_from_bytes(bad_buf), bad_eocd) is #badZip;
+  good_codec && good_vfs && bad_codec && bad_vfs
+}
+
+/// Verifies TAR octal parsers cap values at `2^52 - 1` (`4503599627370495`) without signed 64-bit overflow.
+test_audit_tar_octal_overflow() -> bool {
+  // Max 52-bit octal: `1` followed by seventeen `7`s == `2^52 - 1`.
+  max_oct = [49, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55];
+  // Overflow octal: eighteen `7`s == `2^54 - 1` (> `2^52 - 1`).
+  over_oct = [55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55];
+  ok_codec = match tar_parse_octal(max_oct, 0, max_oct.len) { #badTar -> false, v -> v == 4503599627370495 };
+  ok_vfs = match vt_parse_num(max_oct, 0, max_oct.len) { #badTar -> false, v -> v == 4503599627370495 };
+  rej_codec = tar_parse_octal(over_oct, 0, over_oct.len) is #badTar;
+  rej_vfs = vt_parse_num(over_oct, 0, over_oct.len) is #badTar;
+  ok_codec && ok_vfs && rej_codec && rej_vfs
+}
+
+/// Verifies `xz_decode_block` classifies a forged `decl_uncomp < max_out` overrun as `#badXz`, not
+/// `#limitExceeded`.
+test_audit_xz_forged_decl_uncomp() -> bool {
+  // Construct 12-byte XZ block header: size_code=2 (12B), flags=0x80 (has uncomp size, 1 filter),
+  // decl_uncomp=2, filter_id=0x21 (LZMA2), props_len=1, dict_prop=0, 1 pad byte, CRC32.
+  hdr_body = [2, 128, 2, 33, 1, 0, 0, 0];
+  hdr = codec_push_u32_le(hdr_body, crc32_ieee(hdr_body));
+  // Uncompressed LZMA2 chunk emitting 4 bytes (`0x01, len_hi=0, len_lo=3, 'A','B','C','D', 0x00` EOF).
+  lzma2_payload = [1, 0, 3, 65, 66, 67, 68, 0];
+  blk = codec_append(hdr, lzma2_payload);
+  // With `max_out = 64 > decl_uncomp (2)`, LZMA2 overrun of `decl_uncomp` is corrupt XZ (`#badXz`).
+  forged_is_bad = xz_decode_block(blk, 0, 0, 64) is #badXz;
+  // With `max_out = 1 < decl_uncomp (2)`, declared size exceeds caller budget (`#limitExceeded`).
+  budget_is_limit = xz_decode_block(blk, 0, 0, 1) is #limitExceeded;
+  forged_is_bad && budget_is_limit
+}
+
+/// Verifies `posix_search_dirs` and `posix_resolve` drop `PATH` entries containing embedded NUL bytes.
+test_audit_posix_path_nul_filter() -> bool {
+  dirs = posix_search_dirs(["/usr/bin", "/usr/bin\0/evil", "rel/bin", "/bin"]);
+  req_only_nul = ProcRequest(
+    granted: true,
+    program: "ls",
+    args: [],
+    path_dirs: ["/usr/bin\0/evil"],
+    sandbox: false,
+  );
+  dirs == ["/usr/bin", "/bin"] && posix_resolve(req_only_nul) is #notFound
+}
+
+/// Verifies Windows `proc_spawn_plan` rejects CR/LF in non-batch `program` and NUL in `PATH` directories.
+test_audit_win_proc_crlf_and_path_nul() -> bool {
+  spec = target_x86_64_windows();
+  req_lf = ProcRequest(
+    granted: true,
+    program: "C:\\Windows\\tool\n.exe",
+    args: [],
+    path_dirs: [],
+    sandbox: false,
+  );
+  req_cr = ProcRequest(
+    granted: true,
+    program: "tool\r.exe",
+    args: [],
+    path_dirs: ["C:\\Tools"],
+    sandbox: false,
+  );
+  req_nul_path = ProcRequest(
+    granted: true,
+    program: "tool.exe",
+    args: [],
+    path_dirs: ["C:\\Windows\0\\evil"],
+    sandbox: false,
+  );
+  req_mixed_path = ProcRequest(
+    granted: true,
+    program: "tool.exe",
+    args: [],
+    path_dirs: ["C:\\Windows\0\\evil", "C:\\Tools"],
+    sandbox: false,
+  );
+  mixed_ok = match proc_spawn_plan(spec, req_mixed_path) {
+    (#denied | #notFound | #badName | #unsupported) -> false,
+    plan -> plan.search_dirs == ["C:\\Tools"],
+  };
+  proc_spawn_plan(spec, req_lf) is #badName
+    && proc_spawn_plan(spec, req_cr) is #badName
+    && proc_spawn_plan(spec, req_nul_path) is #notFound
+    && mixed_ok
+}
+
+/// Verifies `stage_write_checked` enforces `#readOnly` before digest/existence checks on read-only
+/// `VirtualFs`.
+test_audit_fs_write_checked_readonly_first() -> bool {
+  root = [47, 115, 114, 118];
+  pa = [47, 115, 114, 118, 47, 97];
+  rw_cap = fs_cap_new([root], false);
+  ro_cap = fs_cap_new([root], true);
+  wrong_dig = blake3_u8([1, 2, 3]);
+  // Case 1: missing file on read-only VFS must fail with `#readOnly`, not `#notFound`.
+  ro_empty = vfs_new(ro_cap);
+  st_missing = stage_write_checked(stage_new(), pa, [42], wrong_dig);
+  missing_is_ro = stage_commit(st_missing, ro_empty) is #readOnly;
+  // Case 2: existing file with mismatched digest on read-only VFS must fail with `#readOnly`, not
+  // `#digestMismatch`.
+  existing_is_ro = match vfs_write(vfs_new(rw_cap), pa, [10, 20]) {
+    (#pathTraversal | #permissionDenied | #notFound | #readOnly | #digestMismatch) -> false,
+    populated -> {
+      ro_pop = populated with { cap = ro_cap };
+      stage_commit(st_missing, ro_pop) is #readOnly
+    },
+  };
+  missing_is_ro && existing_is_ro
+}
+
+/// Standalone entrypoint verifying all 8 pre-v0.0.1 audit regression tests (returns `8`).
+main() -> int {
+  ok = test_audit_digest_eq_length_bounds()
+    && test_audit_zip_dd_flag_parity()
+    && test_audit_zip64_locator_overlap()
+    && test_audit_tar_octal_overflow()
+    && test_audit_xz_forged_decl_uncomp()
+    && test_audit_posix_path_nul_filter()
+    && test_audit_win_proc_crlf_and_path_nul()
+    && test_audit_fs_write_checked_readonly_first();
+  if ok { 8 } else { 0 }
+}
