@@ -1,0 +1,365 @@
+// Generic Explicit-State Bounded BFS Model Checker for `libzed.tla_model` (`PortCaps = []`). Provides
+// open-addressed hash-indexed visited state storage, deterministic BFS frontier exploration with state/depth
+// bounds, safety invariant & deadlock checking, and shortest-path counterexample witness trace
+// reconstruction.
+
+/// Sentinel key representing an empty slot in the open-addressed visited table.
+EMPTY_KEY = -1;
+
+/// Sentinel parent index for the root state in the BFS exploration tree.
+NO_PARENT = -1;
+
+/// Sentinel action ID for the initial state before any transition fires.
+INIT_ACTION = 0;
+
+/// Minimum power-of-two capacity for the visited hash table.
+MIN_TABLE_CAP = 16;
+
+/// Multiplicative mixing constant for integer state hashing.
+HASH_MUL = 2654435761;
+
+/// Right-shift mixing offset for integer state hashing.
+HASH_SHIFT = 16;
+
+/// Classification of a counterexample discovered during BFS model checking.
+type ViolationKind = #invariantViolation | #deadlock;
+
+/// Single outgoing transition `(action_id, next_state)` produced by a protocol model.
+struct Transition { action_id: int, next_state: int }
+
+/// Node in the flat BFS exploration tree storing parent pointer and incoming action.
+struct BfsNode { state: int, parent_idx: int, action_id: int, depth: int }
+
+/// Single step in a shortest-path counterexample trace.
+struct CounterexampleStep { action_id: int, state: int }
+
+/// Minimal counterexample witness trace reconstructed from the BFS parent chain.
+struct CounterexampleTrace {
+  violation_kind: ViolationKind,
+  violated_state: int,
+  depth: int,
+  steps: [CounterexampleStep],
+}
+
+/// Verification certificate returned when all reachable bounded states satisfy the property.
+struct CheckReport { states_explored: int, transitions_checked: int, max_depth_reached: int, bound_hit: bool }
+
+/// Open-addressed linear-probing hash table mapping packed `state` keys to BFS node indices.
+struct VisitedTable { keys: [int], node_ids: [int], mask: int, count: int }
+
+/// Internal result of attempting to insert a single successor transition into the BFS frontier.
+struct EnqueueStep { nodes: [BfsNode], vis_keys: [int], vis_ids: [int], fail_idx: int, bound_hit: bool }
+
+/// Compute the smallest power of two at least `min_cap` (clamped to `>= MIN_TABLE_CAP`).
+local next_pow2(min_cap: int) -> int = loop {
+  initial .cap = MIN_TABLE_CAP;
+  while cap < min_cap;
+  cap' = cap * 2;
+}.cap;
+
+/// Allocate a flat integer array of length `n` filled with `val`.
+local fill_ints(n: int, val: int) -> [int] = loop {
+  initial i = 0;
+  initial .acc: [int] = [];
+  while i < n;
+  acc' = acc.push(val);
+  i' = i + 1;
+}.acc;
+
+/// Compute the starting hash slot in `[0..mask]` for non-negative packed state key `key`.
+local hash_slot(key: int, mask: int) -> int {
+  k = if key < 0 { 0 - key } else { key };
+  mixed = bitXor(k * HASH_MUL, shr(k, HASH_SHIFT));
+  bitAnd(mixed, mask)
+}
+
+/// Probe `keys` for `key`, returning its slot index if found or `NO_PARENT` if absent.
+local probe_find_slot(keys: [int], mask: int, key: int) -> int {
+  start = hash_slot(key, mask);
+  limit = keys.len;
+  loop {
+    initial step = 0;
+    initial .found = NO_PARENT;
+    initial .done = false;
+    while step < limit && !done;
+    slot = bitAnd(start + step, mask);
+    cur = keys[slot] else #outOfBounds -> EMPTY_KEY;
+    if cur == key {
+      found' = slot;
+      done' = true;
+    } else if cur == EMPTY_KEY {
+      done' = true;
+    };
+    step' = step + 1;
+  }.found
+}
+
+/// Probe `keys` for an empty insertion slot for `key`; returns `NO_PARENT` if already present.
+local probe_insert_slot(keys: [int], mask: int, key: int) -> int {
+  start = hash_slot(key, mask);
+  limit = keys.len;
+  loop {
+    initial step = 0;
+    initial .target = NO_PARENT;
+    initial .done = false;
+    while step < limit && !done;
+    slot = bitAnd(start + step, mask);
+    cur = keys[slot] else #outOfBounds -> EMPTY_KEY;
+    if cur == key {
+      done' = true;
+    } else if cur == EMPTY_KEY {
+      target' = slot;
+      done' = true;
+    };
+    step' = step + 1;
+  }.target
+}
+
+/// Create an empty open-addressed `VisitedTable` sized for at least `expected_states` entries.
+visited_new(expected_states: int) -> VisitedTable {
+  cap = next_pow2(expected_states * 2 + MIN_TABLE_CAP);
+  VisitedTable(keys: fill_ints(cap, EMPTY_KEY), node_ids: fill_ints(cap, NO_PARENT), mask: cap - 1, count: 0)
+}
+
+/// Look up packed state `key` in `tab`; returns its BFS node index or `NO_PARENT` if absent.
+visited_lookup(tab: VisitedTable, key: int) -> int {
+  slot = probe_find_slot(tab.keys, tab.mask, key);
+  if slot == NO_PARENT { NO_PARENT } else { tab.node_ids[slot] else #outOfBounds -> NO_PARENT }
+}
+
+/// Insert `(key, node_id)` into `tab` if not already present, returning the updated table.
+visited_insert(tab: VisitedTable, key: int, node_id: int) -> VisitedTable {
+  slot = probe_insert_slot(tab.keys, tab.mask, key);
+  if slot == NO_PARENT { tab } else {
+    new_keys = tab.keys.set(slot, key) else #outOfBounds -> tab.keys;
+    new_ids = tab.node_ids.set(slot, node_id) else #outOfBounds -> tab.node_ids;
+    VisitedTable(keys: new_keys, node_ids: new_ids, mask: tab.mask, count: tab.count + 1)
+  }
+}
+
+/// Batch insert and verify `cnt` distinct keys using unique-owned flat hash arrays (`O(n)`).
+visited_batch_insert_lookup(cnt: int) -> int {
+  cap = next_pow2(cnt * 2 + MIN_TABLE_CAP);
+  mask = cap - 1;
+  built = loop {
+    initial i = 0;
+    initial .vk = fill_ints(cap, EMPTY_KEY);
+    initial .vi = fill_ints(cap, NO_PARENT);
+    while i < cnt;
+    key = i * 17 + 3;
+    slot = probe_insert_slot(vk, mask, key);
+    if slot != NO_PARENT {
+      vk' = vk.set(slot, key) else #outOfBounds -> vk;
+      vi' = vi.set(slot, i) else #outOfBounds -> vi;
+    };
+    i' = i + 1;
+  };
+  loop {
+    initial j = 0;
+    initial .hits = 0;
+    while j < cnt;
+    slot = probe_find_slot(built.vk, mask, j * 17 + 3);
+    if slot != NO_PARENT && (built.vi[slot] else #outOfBounds -> NO_PARENT) == j {
+      hits' = hits + 1;
+    };
+    j' = j + 1;
+  }.hits
+}
+
+/// Reconstruct the shortest-path `CounterexampleTrace` from root `0` to `fail_idx` in `O(depth)`.
+reconstruct_trace(nodes: [BfsNode], fail_idx: int, kind: ViolationKind) -> CounterexampleTrace {
+  rev = loop {
+    initial cur = fail_idx;
+    initial .acc: [CounterexampleStep] = [];
+    initial .guard = 0;
+    while cur != NO_PARENT && guard <= nodes.len;
+    nd = nodes[cur] else #outOfBounds -> BfsNode(state: 0, parent_idx: NO_PARENT, action_id: 0, depth: 0);
+    acc' = acc.push(CounterexampleStep(action_id: nd.action_id, state: nd.state));
+    cur' = nd.parent_idx;
+    guard' = guard + 1;
+  }.acc;
+  steps = loop {
+    initial k = rev.len - 1;
+    initial .out: [CounterexampleStep] = [];
+    while k >= 0;
+    st = rev[k] else #outOfBounds -> CounterexampleStep(action_id: 0, state: 0);
+    out' = out.push(st);
+    k' = k - 1;
+  }.out;
+  fail_nd = nodes[fail_idx]
+    else #outOfBounds -> BfsNode(state: 0, parent_idx: NO_PARENT, action_id: 0, depth: 0);
+  CounterexampleTrace(violation_kind: kind, violated_state: fail_nd.state, depth: fail_nd.depth, steps:)
+}
+
+/// Zero-allocation O(1) scalar invariant check helper for PMU benchmarking (`0 -> 0 B`).
+state_invariant_raw(done_a: int, done_b: int, pushed: int, top: int, bottom: int) -> bool = done_a >= 0
+  && done_b >= 0
+  && done_a + done_b <= pushed
+  && top >= 0
+  && top <= bottom;
+
+/// Process all outgoing transitions of BFS node `cur_idx` using unique-owned flat hash arrays.
+local expand_transitions(
+  cur_idx: int,
+  next_depth: int,
+  max_states: int,
+  mask: int,
+  trans: [Transition],
+  nodes: [BfsNode],
+  vis_keys: [int],
+  vis_ids: [int],
+  inv_fn: int -> bool,
+) -> EnqueueStep {
+  res = loop {
+    initial j = 0;
+    initial .ns = nodes;
+    initial .vk = vis_keys;
+    initial .vi = vis_ids;
+    initial .fail = NO_PARENT;
+    initial .hit = false;
+    while j < trans.len && fail == NO_PARENT;
+    tr = trans[j] else #outOfBounds -> Transition(action_id: 0, next_state: 0);
+    slot = probe_insert_slot(vk, mask, tr.next_state);
+    if slot != NO_PARENT {
+      if ns.len >= max_states {
+        hit' = true;
+      } else {
+        new_id = ns.len;
+        ns' = ns.push(
+          BfsNode(state: tr.next_state, parent_idx: cur_idx, action_id: tr.action_id, depth: next_depth),
+        );
+        vk' = vk.set(slot, tr.next_state) else #outOfBounds -> vk;
+        vi' = vi.set(slot, new_id) else #outOfBounds -> vi;
+        if !inv_fn(tr.next_state) {
+          fail' = new_id;
+        };
+      };
+    };
+    j' = j + 1;
+  };
+  EnqueueStep(nodes: res.ns, vis_keys: res.vk, vis_ids: res.vi, fail_idx: res.fail, bound_hit: res.hit)
+}
+
+/// Run deterministic bounded BFS from `init_state`, verifying `inv_fn(s)` on every reachable state. Returns
+/// `CheckReport` on full certification or shortest-path `#counterexample(trace)` on failure.
+check_invariant(
+  init_state: int,
+  max_states: int,
+  max_depth: int,
+  step_fn: int -> [Transition],
+  inv_fn: int -> bool,
+) -> CheckReport | #counterexample(CounterexampleTrace) {
+  root = BfsNode(state: init_state, parent_idx: NO_PARENT, action_id: INIT_ACTION, depth: 0);
+  nodes0: [BfsNode] = [root];
+  if !inv_fn(init_state) { #counterexample(reconstruct_trace(nodes0, 0, #invariantViolation)) } else {
+    cap = next_pow2(max_states * 2 + MIN_TABLE_CAP);
+    mask = cap - 1;
+    vk0 = fill_ints(cap, EMPTY_KEY);
+    vi0 = fill_ints(cap, NO_PARENT);
+    s0 = probe_insert_slot(vk0, mask, init_state);
+    vk1 = if s0 != NO_PARENT { vk0.set(s0, init_state) else #outOfBounds -> vk0 } else { vk0 };
+    vi1 = if s0 != NO_PARENT { vi0.set(s0, 0) else #outOfBounds -> vi0 } else { vi0 };
+    res = loop {
+      initial head = 0;
+      initial .ns = nodes0;
+      initial .vk = vk1;
+      initial .vi = vi1;
+      initial .edges = 0;
+      initial .max_d = 0;
+      initial .fail = NO_PARENT;
+      initial .hit = false;
+      while head < ns.len && fail == NO_PARENT;
+      cur = ns[head] else #outOfBounds -> root;
+      if cur.depth > max_d {
+        max_d' = cur.depth;
+      };
+      if cur.depth >= max_depth {
+        hit' = true;
+      } else {
+        trans = step_fn(cur.state);
+        edges' = edges + trans.len;
+        exp = expand_transitions(head, cur.depth + 1, max_states, mask, trans, ns, vk, vi, inv_fn);
+        ns' = exp.nodes;
+        vk' = exp.vis_keys;
+        vi' = exp.vis_ids;
+        fail' = exp.fail_idx;
+        if exp.bound_hit {
+          hit' = true;
+        };
+      };
+      head' = head + 1;
+    };
+    if res.fail != NO_PARENT {
+      #counterexample(reconstruct_trace(res.ns, res.fail, #invariantViolation))
+    } else {
+      CheckReport(
+        states_explored: res.ns.len,
+        transitions_checked: res.edges,
+        max_depth_reached: res.max_d,
+        bound_hit: res.hit,
+      )
+    }
+  }
+}
+
+/// Always-true predicate helper for deadlock-only BFS expansion.
+local always_true(_s: int) -> bool = true;
+
+/// Run deterministic bounded BFS from `init_state` verifying that every non-terminal state
+/// (`!is_terminal_fn(s)`) has at least one enabled outgoing transition (deadlock freedom).
+check_deadlock_free(
+  init_state: int,
+  max_states: int,
+  max_depth: int,
+  step_fn: int -> [Transition],
+  is_terminal_fn: int -> bool,
+) -> CheckReport | #counterexample(CounterexampleTrace) {
+  root = BfsNode(state: init_state, parent_idx: NO_PARENT, action_id: INIT_ACTION, depth: 0);
+  nodes0: [BfsNode] = [root];
+  cap = next_pow2(max_states * 2 + MIN_TABLE_CAP);
+  mask = cap - 1;
+  vk0 = fill_ints(cap, EMPTY_KEY);
+  vi0 = fill_ints(cap, NO_PARENT);
+  s0 = probe_insert_slot(vk0, mask, init_state);
+  vk1 = if s0 != NO_PARENT { vk0.set(s0, init_state) else #outOfBounds -> vk0 } else { vk0 };
+  vi1 = if s0 != NO_PARENT { vi0.set(s0, 0) else #outOfBounds -> vi0 } else { vi0 };
+  res = loop {
+    initial head = 0;
+    initial .ns = nodes0;
+    initial .vk = vk1;
+    initial .vi = vi1;
+    initial .edges = 0;
+    initial .max_d = 0;
+    initial .fail = NO_PARENT;
+    initial .hit = false;
+    while head < ns.len && fail == NO_PARENT;
+    cur = ns[head] else #outOfBounds -> root;
+    if cur.depth > max_d {
+      max_d' = cur.depth;
+    };
+    trans = step_fn(cur.state);
+    if trans.len == 0 && !is_terminal_fn(cur.state) {
+      fail' = head;
+    } else if cur.depth >= max_depth {
+      hit' = true;
+    } else {
+      edges' = edges + trans.len;
+      exp = expand_transitions(head, cur.depth + 1, max_states, mask, trans, ns, vk, vi, always_true);
+      ns' = exp.nodes;
+      vk' = exp.vis_keys;
+      vi' = exp.vis_ids;
+      if exp.bound_hit {
+        hit' = true;
+      };
+    };
+    head' = head + 1;
+  };
+  if res.fail != NO_PARENT { #counterexample(reconstruct_trace(res.ns, res.fail, #deadlock)) } else {
+    CheckReport(
+      states_explored: res.ns.len,
+      transitions_checked: res.edges,
+      max_depth_reached: res.max_d,
+      bound_hit: res.hit,
+    )
+  }
+}

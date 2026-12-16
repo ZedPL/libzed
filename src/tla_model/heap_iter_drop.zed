@@ -1,0 +1,359 @@
+// Runtime Protocol Model 2: `heap_atomic` (Perceus Atomic RC + wave-scoped QSBR epoch reclamation +
+// `INACTIVE` parked reader safety) and `iter_drop` (bounded-stack iterative retire queue) with negative
+// ablation bug controls (`PortCaps = []`).
+
+import src.tla_model.checker.{
+  CheckReport,
+  CounterexampleTrace,
+  Transition,
+  check_deadlock_free,
+  check_invariant,
+};
+
+/// Toggleable injected protocol bugs for negative ablation verification.
+type HeapBug = #none | #bugPrematureReclaim | #bugSkipInactiveFlag | #bugDoubleFreeDrop;
+
+/// Maximum atomic reference count modeled.
+MAX_RC = 2;
+
+/// Maximum QSBR global epoch modeled.
+MAX_EPOCH = 2;
+
+/// Maximum explicit stack depth allowed by `iter_drop` (`K = 2`).
+DROP_STACK_BOUND = 2;
+
+/// Default bounded BFS state limit for `heap_atomic` and `iter_drop`.
+HEAP_MAX_STATES = 2048;
+
+/// Default bounded BFS depth limit for `heap_atomic` and `iter_drop`.
+HEAP_MAX_DEPTH = 24;
+
+/// 2-bit field bitmask (`0b11`).
+MASK_2 = 3;
+
+/// 3-bit field bitmask (`0b111`) for 3-node `iter_drop` masks.
+MASK_3 = 7;
+
+/// 1-bit field bitmask (`0b1`).
+MASK_1 = 1;
+
+/// Action ID: atomic RC increment (`rc >= 1` resurrection-prevention guard).
+ACT_ATOMIC_INC = 21;
+
+/// Action ID: atomic RC decrement (retires object at `rc == 0`).
+ACT_ATOMIC_DEC = 22;
+
+/// Action ID: Perceus unique-reuse fast path (`rc == 1 && reader inactive`).
+ACT_UNIQUE_REUSE = 23;
+
+/// Action ID: reader thread enters QSBR critical section.
+ACT_READER_ENTER = 24;
+
+/// Action ID: active reader dereferences object pointer.
+ACT_READER_DEREF = 25;
+
+/// Action ID: active reader exits critical section and sets `INACTIVE`.
+ACT_READER_PARK = 26;
+
+/// Action ID: wave-scoped QSBR global epoch advances.
+ACT_EPOCH_ADVANCE = 27;
+
+/// Action ID: QSBR reclaimer frees retired object after grace period.
+ACT_QSBR_RECLAIM = 28;
+
+/// Action ID: `iter_drop` pushes root node `0` onto bounded retire stack.
+ACT_DROP_START = 31;
+
+/// Action ID: `iter_drop` pops top node, frees it, and pushes child node.
+ACT_DROP_STEP = 32;
+
+/// Unpacked state of the `heap_atomic` Perceus RC + QSBR protocol.
+struct HeapState {
+  rc: int,
+  global_epoch: int,
+  obj_state: int,
+  retire_epoch: int,
+  reader_state: int,
+  reader_epoch: int,
+  reused_once: int,
+}
+
+/// Unpacked state of the bounded-stack `iter_drop` protocol over a 3-node chain `0 -> 1 -> 2`.
+struct DropState { live_mask: int, stack_mask: int, stack_depth: int, freed_mask: int, double_free: int }
+
+/// Append a `Transition` onto `acc` when `cond` holds.
+local add_tr(acc: [Transition], cond: bool, action_id: int, next_state: int) -> [Transition] = if cond {
+  acc.push(Transition(action_id:, next_state:))
+} else { acc };
+
+/// Pack `HeapState` bijectively into a non-negative integer key.
+heap_pack(s: HeapState) -> int = bitOr(
+  bitOr(
+    bitOr(bitAnd(s.rc, MASK_2), shl(bitAnd(s.global_epoch, MASK_2), 2)),
+    bitOr(shl(bitAnd(s.obj_state, MASK_2), 4), shl(bitAnd(s.retire_epoch, MASK_2), 6)),
+  ),
+  bitOr(
+    bitOr(shl(bitAnd(s.reader_state, MASK_2), 8), shl(bitAnd(s.reader_epoch, MASK_2), 10)),
+    shl(bitAnd(s.reused_once, MASK_1), 12),
+  ),
+);
+
+/// Unpack `HeapState` from its integer key.
+heap_unpack(code: int) -> HeapState = HeapState(
+  rc: bitAnd(code, MASK_2),
+  global_epoch: bitAnd(shr(code, 2), MASK_2),
+  obj_state: bitAnd(shr(code, 4), MASK_2),
+  retire_epoch: bitAnd(shr(code, 6), MASK_2),
+  reader_state: bitAnd(shr(code, 8), MASK_2),
+  reader_epoch: bitAnd(shr(code, 10), MASK_2),
+  reused_once: bitAnd(shr(code, 12), MASK_1),
+);
+
+/// Initial state of `heap_atomic` (live object `rc=1`, epoch 0, parked `INACTIVE` reader).
+heap_init() -> int = heap_pack(
+  HeapState(
+    rc: 1,
+    global_epoch: 0,
+    obj_state: 0,
+    retire_epoch: 0,
+    reader_state: 0,
+    reader_epoch: 0,
+    reused_once: 0,
+  ),
+);
+
+/// Safety invariant for `heap_atomic`: zero UAF (`reader_state != 2`), zero premature free while `rc > 0`,
+/// and zero resurrection (`obj_state > 0 => rc == 0`).
+heap_invariant(code: int) -> bool {
+  s = heap_unpack(code);
+  no_uaf = s.reader_state != 2;
+  no_resurrect = s.obj_state == 0 || s.rc == 0;
+  no_live_free = s.obj_state != 2 || s.rc == 0;
+  no_uaf && no_resurrect && no_live_free
+}
+
+/// Terminal predicate for `heap_atomic` (object cleanly reclaimed, reader parked, epoch complete).
+heap_is_terminal(code: int) -> bool {
+  s = heap_unpack(code);
+  s.obj_state == 2 && s.rc == 0 && s.reader_state == 0 && s.global_epoch == MAX_EPOCH
+}
+
+/// Append RC and unique-reuse transitions from `HeapState`.
+local heap_rc_steps(s: HeapState) -> [Transition] {
+  t0: [Transition] = [];
+  inc_st = HeapState(
+    rc: s.rc + 1,
+    global_epoch: s.global_epoch,
+    obj_state: 0,
+    retire_epoch: s.retire_epoch,
+    reader_state: s.reader_state,
+    reader_epoch: s.reader_epoch,
+    reused_once: s.reused_once,
+  );
+  next_rc = if s.rc > 0 { s.rc - 1 } else { 0 };
+  dec_st = HeapState(
+    rc: next_rc,
+    global_epoch: s.global_epoch,
+    obj_state: if next_rc == 0 { 1 } else { 0 },
+    retire_epoch: if next_rc == 0 { s.global_epoch } else { s.retire_epoch },
+    reader_state: s.reader_state,
+    reader_epoch: s.reader_epoch,
+    reused_once: s.reused_once,
+  );
+  reuse_st = HeapState(
+    rc: 1,
+    global_epoch: s.global_epoch,
+    obj_state: 0,
+    retire_epoch: s.retire_epoch,
+    reader_state: 0,
+    reader_epoch: s.reader_epoch,
+    reused_once: 1,
+  );
+  t1 = add_tr(t0, s.obj_state == 0 && s.rc >= 1 && s.rc < MAX_RC, ACT_ATOMIC_INC, heap_pack(inc_st));
+  t2 = add_tr(t1, s.obj_state == 0 && s.rc >= 1, ACT_ATOMIC_DEC, heap_pack(dec_st));
+  add_tr(
+    t2,
+    s.obj_state == 0 && s.rc == 1 && s.reader_state == 0 && s.reused_once == 0,
+    ACT_UNIQUE_REUSE,
+    heap_pack(reuse_st),
+  )
+}
+
+/// Enumerate all enabled atomic interleaving transitions for `heap_atomic` under `bug`.
+heap_step(code: int, bug: HeapBug) -> [Transition] {
+  s = heap_unpack(code);
+  t1 = heap_rc_steps(s);
+  enter_st = HeapState(
+    rc: s.rc,
+    global_epoch: s.global_epoch,
+    obj_state: s.obj_state,
+    retire_epoch: s.retire_epoch,
+    reader_state: 1,
+    reader_epoch: s.global_epoch,
+    reused_once: s.reused_once,
+  );
+  deref_st = HeapState(
+    rc: s.rc,
+    global_epoch: s.global_epoch,
+    obj_state: s.obj_state,
+    retire_epoch: s.retire_epoch,
+    reader_state: 2,
+    reader_epoch: s.reader_epoch,
+    reused_once: s.reused_once,
+  );
+  park_st = HeapState(
+    rc: s.rc,
+    global_epoch: s.global_epoch,
+    obj_state: s.obj_state,
+    retire_epoch: s.retire_epoch,
+    reader_state: 0,
+    reader_epoch: s.reader_epoch,
+    reused_once: s.reused_once,
+  );
+  adv_st = HeapState(
+    rc: s.rc,
+    global_epoch: s.global_epoch + 1,
+    obj_state: s.obj_state,
+    retire_epoch: s.retire_epoch,
+    reader_state: s.reader_state,
+    reader_epoch: s.reader_epoch,
+    reused_once: s.reused_once,
+  );
+  recl_st = HeapState(
+    rc: s.rc,
+    global_epoch: s.global_epoch,
+    obj_state: 2,
+    retire_epoch: s.retire_epoch,
+    reader_state: s.reader_state,
+    reader_epoch: s.reader_epoch,
+    reused_once: s.reused_once,
+  );
+  can_reclaim = if s.obj_state != 1 { false } else if bug == #bugPrematureReclaim { true } else if bug
+    == #bugSkipInactiveFlag { s.global_epoch > s.retire_epoch } else {
+    s.reader_state == 0 || s.global_epoch > s.retire_epoch && s.reader_epoch > s.retire_epoch
+  };
+  t2 = add_tr(t1, s.reader_state == 0 && s.obj_state == 0, ACT_READER_ENTER, heap_pack(enter_st));
+  t3 = add_tr(t2, s.reader_state == 1 && s.obj_state == 2, ACT_READER_DEREF, heap_pack(deref_st));
+  t4 = add_tr(t3, s.reader_state == 1, ACT_READER_PARK, heap_pack(park_st));
+  t5 = add_tr(t4, s.global_epoch < MAX_EPOCH, ACT_EPOCH_ADVANCE, heap_pack(adv_st));
+  add_tr(t5, can_reclaim, ACT_QSBR_RECLAIM, heap_pack(recl_st))
+}
+
+/// Model-check `heap_atomic` under `bug` (returns `CheckReport` on `#none`, or shortest UAF trace).
+verify_heap_atomic(bug: HeapBug) -> CheckReport | #counterexample(CounterexampleTrace) = check_invariant(
+  heap_init(),
+  HEAP_MAX_STATES,
+  HEAP_MAX_DEPTH,
+  st -> heap_step(st, bug),
+  heap_invariant,
+);
+
+/// Verify deadlock freedom of intact `heap_atomic`.
+verify_heap_atomic_deadlock_free() -> CheckReport
+  | #counterexample(CounterexampleTrace) = check_deadlock_free(
+  heap_init(),
+  HEAP_MAX_STATES,
+  HEAP_MAX_DEPTH,
+  st -> heap_step(st, #none),
+  heap_is_terminal,
+);
+
+/// Pack `DropState` bijectively into a non-negative integer key.
+drop_pack(s: DropState) -> int = bitOr(
+  bitOr(
+    bitOr(bitAnd(s.live_mask, MASK_3), shl(bitAnd(s.stack_mask, MASK_3), 3)),
+    bitOr(shl(bitAnd(s.stack_depth, MASK_2), 6), shl(bitAnd(s.freed_mask, MASK_3), 8)),
+  ),
+  shl(bitAnd(s.double_free, MASK_1), 11),
+);
+
+/// Unpack `DropState` from its integer key.
+drop_unpack(code: int) -> DropState = DropState(
+  live_mask: bitAnd(code, MASK_3),
+  stack_mask: bitAnd(shr(code, 3), MASK_3),
+  stack_depth: bitAnd(shr(code, 6), MASK_2),
+  freed_mask: bitAnd(shr(code, 8), MASK_3),
+  double_free: bitAnd(shr(code, 11), MASK_1),
+);
+
+/// Initial state of `iter_drop` (3 live nodes `0b111`, empty retire stack, 0 freed).
+drop_init() -> int = drop_pack(
+  DropState(live_mask: MASK_3, stack_mask: 0, stack_depth: 0, freed_mask: 0, double_free: 0),
+);
+
+/// Safety invariant for `iter_drop`: zero double-free, bounded stack depth `<= 2`, disjoint live/freed sets,
+/// and `live_end == 0` upon completion.
+drop_invariant(code: int) -> bool {
+  s = drop_unpack(code);
+  disjoint = bitAnd(s.live_mask, s.freed_mask) == 0;
+  done_no_leak = s.stack_mask != 0 || s.freed_mask == 0 || s.live_mask == 0;
+  s.double_free == 0 && s.stack_depth <= DROP_STACK_BOUND && disjoint && done_no_leak
+}
+
+/// Terminal predicate for `iter_drop` (all 3 nodes freed, stack empty).
+drop_is_terminal(code: int) -> bool {
+  s = drop_unpack(code);
+  s.live_mask == 0 && s.stack_mask == 0 && s.freed_mask == MASK_3
+}
+
+/// Return lowest set node index (`0`, `1`, or `2`) in `mask`, or `-1` if `mask == 0`.
+local lowest_node(mask: int) -> int = if bitAnd(mask, 1) != 0 { 0 } else if bitAnd(mask, 2) != 0 {
+  1
+} else if bitAnd(mask, 4) != 0 { 2 } else { -1 };
+
+/// Enumerate all enabled transitions for `iter_drop` under `bug`.
+drop_step(code: int, bug: HeapBug) -> [Transition] {
+  s = drop_unpack(code);
+  t0: [Transition] = [];
+  if s.stack_mask == 0 && s.live_mask == MASK_3 && s.freed_mask == 0 {
+    ns = DropState(live_mask: MASK_3, stack_mask: 1, stack_depth: 1, freed_mask: 0, double_free: 0);
+    t0.push(Transition(action_id: ACT_DROP_START, next_state: drop_pack(ns)))
+  } else if s.stack_mask != 0 {
+    nd = lowest_node(s.stack_mask);
+    bit = if nd == 0 { 1 } else if nd == 1 { 2 } else { 4 };
+    if bitAnd(s.freed_mask, bit) != 0 {
+      ns = DropState(
+        live_mask: s.live_mask,
+        stack_mask: bitXor(s.stack_mask, bit),
+        stack_depth: if s.stack_depth > 0 { s.stack_depth - 1 } else { 0 },
+        freed_mask: s.freed_mask,
+        double_free: 1,
+      );
+      t0.push(Transition(action_id: ACT_DROP_STEP, next_state: drop_pack(ns)))
+    } else {
+      child_bit = if nd == 0 { 2 } else if nd == 1 { 4 } else { 0 };
+      popped_stack = if bug == #bugDoubleFreeDrop && nd == 0 { s.stack_mask } else {
+        bitXor(s.stack_mask, bit)
+      };
+      popped_depth = if bug == #bugDoubleFreeDrop && nd == 0 { s.stack_depth } else if s.stack_depth > 0 {
+        s.stack_depth - 1
+      } else { 0 };
+      ns = DropState(
+        live_mask: bitAnd(s.live_mask, bitXor(MASK_3, bit)),
+        stack_mask: bitOr(popped_stack, child_bit),
+        stack_depth: if child_bit != 0 { popped_depth + 1 } else { popped_depth },
+        freed_mask: bitOr(s.freed_mask, bit),
+        double_free: 0,
+      );
+      t0.push(Transition(action_id: ACT_DROP_STEP, next_state: drop_pack(ns)))
+    }
+  } else { t0 }
+}
+
+/// Model-check `iter_drop` under `bug` (returns `CheckReport` on `#none`, or shortest trace).
+verify_iter_drop(bug: HeapBug) -> CheckReport | #counterexample(CounterexampleTrace) = check_invariant(
+  drop_init(),
+  HEAP_MAX_STATES,
+  HEAP_MAX_DEPTH,
+  st -> drop_step(st, bug),
+  drop_invariant,
+);
+
+/// Verify deadlock freedom of intact `iter_drop`.
+verify_iter_drop_deadlock_free() -> CheckReport | #counterexample(CounterexampleTrace) = check_deadlock_free(
+  drop_init(),
+  HEAP_MAX_STATES,
+  HEAP_MAX_DEPTH,
+  st -> drop_step(st, #none),
+  drop_is_terminal,
+);
