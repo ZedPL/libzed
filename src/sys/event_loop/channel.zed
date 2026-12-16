@@ -255,6 +255,36 @@ local ch_push_raw(ch: Channel, item: ChannelItem) -> (Channel, SendOutcome) {
   (ch2, if bp then #backpressured else #ok)
 }
 
+/// Evicts oldest items from `ch0` until `item` fits within both `high_water` and `max_bytes`.
+local ch_drop_oldest_for(ch0: Channel, item: ChannelItem) -> (Channel, SendOutcome) {
+  q = ch0.policy.queue;
+  if item.bytes > q.max_bytes { (ch0, #rejected) } else if chan_len(ch0) == 0 || ch0.ring.len == 0 {
+    ch_push_raw(ch0, item)
+  } else {
+    cap = ch0.ring.len;
+    evicted = loop {
+      initial .hs = ch0.head_seq;
+      initial .qb = ch0.queued_bytes;
+      initial .dc = ch0.dropped_count;
+      while ch0.tail_seq > hs && (ch0.tail_seq - hs >= q.high_water || qb + item.bytes > q.max_bytes);
+      old_slot = hs mod cap else #divByZero -> 0;
+      old_it = ch0.ring[old_slot] else #outOfBounds -> ch_fallback_item();
+      hs' = hs + 1;
+      qb' = max(0, qb - old_it.bytes);
+      dc' = dc + 1;
+    };
+    next_hs = max(0, evicted.hs);
+    cursors2 = ch_clamp_cursors(ch0.sub_cursors, next_hs);
+    ch_trim = ch0 with {
+      head_seq = next_hs,
+      sub_cursors = cursors2,
+      queued_bytes = max(0, evicted.qb),
+      dropped_count = max(0, evicted.dc),
+    };
+    match ch_push_raw(ch_trim, item) { (ch_pushed, _) -> (ch_pushed, #droppedOldest) }
+  }
+}
+
 /// Sends `item` into `ch` enforcing 6-state FSM, startup policy, and overflow policy (`O(1)` amortized).
 chan_send(ch: Channel, item: ChannelItem, now_ms: int[0..]) -> (Channel, SendOutcome) {
   ch0 = chan_check_timeout(ch, now_ms);
@@ -276,34 +306,18 @@ chan_send(ch: Channel, item: ChannelItem, now_ms: int[0..]) -> (Channel, SendOut
             #block -> (ch0 with { backpressured = true }, #backpressured),
             #reject -> (ch0, #rejected),
             #dropNewest -> (ch0 with { dropped_count = ch0.dropped_count + 1 }, #droppedNewest),
-            #dropOldest -> if len == 0 || ch0.ring.len == 0 { ch_push_raw(ch0, item) } else {
-              cap = ch0.ring.len;
-              old_slot = ch0.head_seq mod cap else #divByZero -> 0;
-              old_it = ch0.ring[old_slot] else #outOfBounds -> ch_fallback_item();
-              new_head = ch0.head_seq + 1;
-              new_slot = ch0.tail_seq mod cap else #divByZero -> 0;
-              ring2 = ch_set_item(ch0.ring, new_slot, item);
-              cursors2 = ch_clamp_cursors(ch0.sub_cursors, new_head);
-              ch2 = ch0 with {
-                ring = ring2,
-                head_seq = new_head,
-                tail_seq = ch0.tail_seq + 1,
-                sub_cursors = cursors2,
-                queued_bytes = max(0, ch0.queued_bytes - old_it.bytes) + item.bytes,
-                dropped_count = ch0.dropped_count + 1,
-              };
-              (ch2, #droppedOldest)
-            },
-            #coalesce -> if len == 0 || ch0.ring.len == 0 { ch_push_raw(ch0, item) } else {
+            #dropOldest -> ch_drop_oldest_for(ch0, item),
+            #coalesce -> if item.bytes > q.max_bytes { (ch0, #rejected) } else if len == 0
+              || ch0.ring.len == 0 { ch_push_raw(ch0, item) } else {
               cap = ch0.ring.len;
               last_slot = (ch0.tail_seq - 1) mod cap else #divByZero -> 0;
               prev = ch0.ring[last_slot] else #outOfBounds -> ch_fallback_item();
-              ring2 = ch_set_item(ch0.ring, last_slot, item);
-              ch2 = ch0 with {
-                ring = ring2,
-                queued_bytes = max(0, ch0.queued_bytes - prev.bytes) + item.bytes,
-              };
-              (ch2, #coalesced)
+              rem_bytes = max(0, ch0.queued_bytes - prev.bytes) + item.bytes;
+              if rem_bytes > q.max_bytes { (ch0, #rejected) } else {
+                ring2 = ch_set_item(ch0.ring, last_slot, item);
+                ch2 = ch0 with { ring = ring2, queued_bytes = rem_bytes };
+                (ch2, #coalesced)
+              }
             },
           }
         }

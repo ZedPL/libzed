@@ -1,0 +1,359 @@
+//! Adversarial audit regression suite for `src/sys/{event_loop,fs,proc,eop,parallel,cache,signal_deadline}`
+//! (`PortCaps = []`). Covers every confirmed bug fixed during the pre-release audit.
+
+import src.core.hash.{prng_new};
+
+import src.sys.event_loop.backpressure.{sq_new, sq_push};
+
+import src.sys.event_loop.channel.{
+  ChannelItem,
+  ChannelPolicy,
+  chan_attach_reader,
+  chan_attach_writer,
+  chan_len,
+  chan_new,
+  chan_recv,
+  chan_send,
+};
+
+import src.sys.event_loop.heap.{EventRecord};
+
+import src.sys.event_loop.loop_group.{
+  ChannelEdge,
+  LoopNodeSpec,
+  lg_add_edge,
+  lg_add_loop,
+  lg_new,
+  lg_on_loop_crash,
+  lg_tick_restarts,
+  lg_verify_topology,
+};
+
+import src.sys.event_loop.reactor.{EventLoop, el_attach, el_ingest, el_new};
+
+import src.sys.event_loop.reactor_lifecycle.{el_apply_cmds, el_notify_close};
+
+import src.sys.event_loop.supervision.{
+  backoff_exp_base_o1,
+  compute_backoff_delay,
+  reopen_new,
+  reopen_on_close,
+};
+
+import src.sys.event_loop.types.{
+  ArrivalStamp,
+  LoopBounds,
+  LoopConfig,
+  QueueBounds,
+  ReopenFrequencyCap,
+  ReopenPolicy,
+  SourceId,
+  SourceSpec,
+  default_loop_config,
+  default_queue_bounds,
+};
+
+import src.sys.parallel.{budget_charge, budget_new};
+
+import src.sys.signal_deadline.deadline.{MAX_NS, sat_sub_ns, seconds_to_ns};
+
+import src.sys.signal_deadline.signal_port.{
+  signal_block,
+  signal_drain_unblocked,
+  signal_install_scoped,
+  signal_pending_count,
+  signal_port_new,
+  signal_raise,
+  signal_trace_len,
+};
+
+// --- Named Test Constants ---
+
+/// Large 62-bit saturation boundary for overflow-safety checks.
+LARGE_OVERFLOW_PROBE = 4_000_000_000_000_000_000;
+
+/// Small byte cap used to test multi-item `#dropOldest` and `#coalesce` eviction bounds.
+SMALL_BYTE_CAP = 100;
+
+/// Small low-water byte mark paired with `SMALL_BYTE_CAP`.
+SMALL_BYTE_LOW = 50;
+
+/// Deterministic PRNG seed for supervision tests.
+AUDIT_SEED = 77;
+
+/// Builds a synthetic `EventRecord` with the given `payload_id` and `payload_bytes`.
+local mk_ev(payload_id: int, payload_bytes: int[0..]) -> EventRecord = EventRecord(
+  stamp: ArrivalStamp(at_ms: 10, seq: max(0, payload_id), priority: 10, source: SourceId(raw: 0)),
+  payload_id:,
+  payload_bytes:,
+  key_id: 0,
+  is_liveness: false,
+  kind_tag: "audit",
+);
+
+/// Verifies `SourceQueue` enforces `max_bytes` under `#dropOldest` (multi-evict) and `#coalesce` (fail
+/// closed).
+test_backpressure_byte_cap_enforced() -> bool {
+  qb_drop = QueueBounds(
+    high_water: 10,
+    low_water: 5,
+    max_bytes: SMALL_BYTE_CAP,
+    low_water_bytes: SMALL_BYTE_LOW,
+    overflow: #dropOldest,
+  );
+  q0 = sq_new(qb_drop, false);
+  // Single oversized event (> max_bytes) must fail closed with `#rejected`.
+  (q_rej, out_big) = sq_push(q0, mk_ev(1, 150));
+  big_rej = match out_big { #rejected -> true, _ -> false } && q_rej.len == 0 && q_rej.queued_bytes == 0;
+  // Push three 30-byte events (90 bytes), then one 70-byte event: evicts 2 oldest -> 100 bytes.
+  q1 = match sq_push(q0, mk_ev(1, 30)) { (r, _) -> r };
+  q2 = match sq_push(q1, mk_ev(2, 30)) { (r, _) -> r };
+  q3 = match sq_push(q2, mk_ev(3, 30)) { (r, _) -> r };
+  (q4, out_drop) = sq_push(q3, mk_ev(4, 70));
+  drop_ok = match out_drop { #droppedOldest -> true, _ -> false }
+    && q4.queued_bytes == 100
+    && q4.len == 2
+    && q4.dropped_count == 2;
+  // `#coalesce` must reject when replacing the tail still exceeds `max_bytes`.
+  qb_coal = QueueBounds(
+    high_water: 10,
+    low_water: 5,
+    max_bytes: SMALL_BYTE_CAP,
+    low_water_bytes: SMALL_BYTE_LOW,
+    overflow: #coalesce,
+  );
+  c0 = sq_new(qb_coal, false);
+  c1 = match sq_push(c0, mk_ev(1, 60)) { (r, _) -> r };
+  c2 = match sq_push(c1, mk_ev(2, 30)) { (r, _) -> r };
+  (c3, out_coal_rej) = sq_push(c2, mk_ev(3, 50));
+  coal_ok = match out_coal_rej { #rejected -> true, _ -> false } && c3.queued_bytes == 90 && c3.len == 2;
+  big_rej && drop_ok && coal_ok
+}
+
+/// Verifies `Channel` enforces `max_bytes` under `#dropOldest` (multi-evict + cursor clamp) and `#coalesce`.
+test_channel_byte_cap_enforced() -> bool {
+  pol_drop = ChannelPolicy(
+    topology: #spsc,
+    queue: QueueBounds(
+      high_water: 10,
+      low_water: 5,
+      max_bytes: SMALL_BYTE_CAP,
+      low_water_bytes: SMALL_BYTE_LOW,
+      overflow: #dropOldest,
+    ),
+    start: #buffer(connect_timeout_ms: #none),
+    close_drain: #drainBuffered,
+    liveness: #none,
+  );
+  drop_ok = match chan_new(pol_drop, 0) {
+    #invalidQueueBounds -> false,
+    raw -> {
+      ch0 = chan_attach_reader(chan_attach_writer(raw));
+      (ch_rej, o_big) = chan_send(ch0, ChannelItem(value_id: 99, bytes: 150, sent_at_ms: 1), 1);
+      ch1 = match chan_send(ch0, ChannelItem(value_id: 1, bytes: 30, sent_at_ms: 1), 1) { (r, _) -> r };
+      ch2 = match chan_send(ch1, ChannelItem(value_id: 2, bytes: 30, sent_at_ms: 2), 2) { (r, _) -> r };
+      ch3 = match chan_send(ch2, ChannelItem(value_id: 3, bytes: 30, sent_at_ms: 3), 3) { (r, _) -> r };
+      (ch4, o_drop) = chan_send(ch3, ChannelItem(value_id: 4, bytes: 70, sent_at_ms: 4), 4);
+      (_, r1) = chan_recv(ch4, 0);
+      v1 = match r1 { #item(it, _) -> it.value_id, _ -> -1 };
+      match o_big { #rejected -> true, _ -> false }
+        && ch_rej.queued_bytes == 0
+        && match o_drop { #droppedOldest -> true, _ -> false }
+        && ch4.queued_bytes == 100
+        && chan_len(ch4) == 2
+        && ch4.dropped_count == 2
+        && v1 == 3
+    },
+  };
+  pol_coal = ChannelPolicy(
+    topology: #spsc,
+    queue: QueueBounds(
+      high_water: 10,
+      low_water: 5,
+      max_bytes: SMALL_BYTE_CAP,
+      low_water_bytes: SMALL_BYTE_LOW,
+      overflow: #coalesce,
+    ),
+    start: #buffer(connect_timeout_ms: #none),
+    close_drain: #drainBuffered,
+    liveness: #none,
+  );
+  coal_ok = match chan_new(pol_coal, 0) {
+    #invalidQueueBounds -> false,
+    raw -> {
+      ch0 = chan_attach_reader(chan_attach_writer(raw));
+      ch1 = match chan_send(ch0, ChannelItem(value_id: 1, bytes: 60, sent_at_ms: 1), 1) { (r, _) -> r };
+      ch2 = match chan_send(ch1, ChannelItem(value_id: 2, bytes: 30, sent_at_ms: 2), 2) { (r, _) -> r };
+      (ch3, o_rej) = chan_send(ch2, ChannelItem(value_id: 3, bytes: 50, sent_at_ms: 3), 3);
+      match o_rej { #rejected -> true, _ -> false } && ch3.queued_bytes == 90 && chan_len(ch3) == 2
+    },
+  };
+  drop_ok && coal_ok
+}
+
+/// Verifies rational `backoff_exp_base_o1` when `factor_num > max_ms`, overflow-safe `#decorrelated` jitter,
+/// and bounded sliding-window compaction in `reopen_on_close`.
+test_supervision_rational_decorrelated_and_window_compact() -> bool {
+  // 1.5x rational backoff (`3000 / 2000`) with `max_ms = 1000 < factor_num`: must NOT prematurely saturate!
+  d1 = backoff_exp_base_o1(100, 3_000, 2_000, 1_000, 1);
+  d2 = backoff_exp_base_o1(100, 3_000, 2_000, 1_000, 2);
+  d6 = backoff_exp_base_o1(100, 3_000, 2_000, 1_000, 6);
+  rat_ok = d1 == 150 && d2 == 225 && d6 == 1_000;
+  // `#decorrelated` with huge `last_delay_ms` near 62-bit limit must stay <= `max_ms` without overflow.
+  dec_pol = #exponential(
+    initial_ms: 100,
+    factor_num: 2,
+    factor_den: 1,
+    max_ms: LARGE_OVERFLOW_PROBE,
+    jitter: #decorrelated,
+  );
+  d_dec = match compute_backoff_delay(dec_pol, 1, LARGE_OVERFLOW_PROBE, prng_new(AUDIT_SEED)) { (r, _) -> r };
+  dec_ok = d_dec >= 100 && d_dec <= LARGE_OVERFLOW_PROBE;
+  // Sliding-window `window_stamps` must stay bounded (`<= 2 * max_reopens`) across 40 spaced reopens.
+  rp = ReopenPolicy(
+    max_attempts: #forever,
+    backoff: #fixed(delay_ms: 10),
+    frequency_cap: ReopenFrequencyCap(max_reopens: 3, window_ms: 100),
+    reset_after_ms: #none,
+    retry_on: #all,
+    on_exhausted: #emit,
+  );
+  rt_fin = loop i {
+    initial .rt = reopen_new(rp, AUDIT_SEED, 0);
+    while i < 40;
+    rt_nxt = match reopen_on_close(rt, #peerClosed, i * 200) { (r, _) -> r };
+    rt' = rt_nxt;
+  }.rt;
+  win_ok = rt_fin.window_stamps.len <= 6 && rt_fin.attempt == 40;
+  rat_ok && dec_ok && win_ok
+}
+
+/// Verifies `EventLoop` global pressure delta accounting on `#dropOldest`, idempotent `el_notify_close`, and
+/// `#reopenNow` `max_open_ports` enforcement.
+test_reactor_pressure_idempotent_close_and_reopen_cap() -> bool {
+  lb = LoopBounds(
+    max_total_events: 100,
+    low_total_events: 50,
+    max_total_bytes: 1_000,
+    low_total_bytes: 500,
+    max_open_ports: 1,
+    max_batch_per_tick: 64,
+  );
+  cfg = LoopConfig(dispatch: #serial, bounds: lb, on_empty: #wait, allow_threads: false);
+  lp_res = el_new(cfg, 0, AUDIT_SEED);
+  if lp_res is EventLoop {
+    lp0 = lp_res;
+    qb = QueueBounds(
+      high_water: 10,
+      low_water: 5,
+      max_bytes: SMALL_BYTE_CAP,
+      low_water_bytes: SMALL_BYTE_LOW,
+      overflow: #dropOldest,
+    );
+    spec = SourceSpec(
+      tag: "s0",
+      kind: #stream,
+      priority: 10,
+      wait: #registered(trigger: #level),
+      keep_alive: #none,
+      on_close: #removePort,
+      liveness: #none,
+      queue: qb,
+    );
+    match el_attach(lp0, spec) {
+      (lp1, sid) -> {
+        lp2 = match el_ingest(lp1, sid, 1, 40, 0) { (r, _) -> r, _ -> lp1 };
+        lp3 = match el_ingest(lp2, sid, 2, 40, 0) { (r, _) -> r, _ -> lp2 };
+        // 70-byte ingest evicts both 40-byte events -> total_events == 1, total_bytes == 70.
+        lp4 = match el_ingest(lp3, sid, 3, 70, 0) { (r, _) -> r, _ -> lp3 };
+        gp_ok = lp4.pressure.total_events == 1 && lp4.pressure.total_bytes == 70;
+        // Double `el_notify_close` must be idempotent (open_ports stays 0, never double-decremented).
+        lp5 = match el_notify_close(lp4, sid, #eof) { #sourceNotFound -> lp4, r -> r };
+        lp6 = match el_notify_close(lp5, sid, #eof) { #sourceNotFound -> lp5, r -> r };
+        close_ok = lp5.pressure.open_ports == 0 && lp6.pressure.open_ports == 0;
+        // `#reopenNow` restores `open_ports` to 1; a second port fails with `#maxOpenPortsExceeded`.
+        lp7_res = el_apply_cmds(lp6, [#reopenNow(source: sid)]);
+        reopen_ok = if lp7_res is EventLoop {
+          lp7_res.pressure.open_ports == 1
+            && match el_attach(lp7_res, spec) { #maxOpenPortsExceeded -> true, _ -> false }
+        } else { false };
+        gp_ok && close_ok && reopen_ok
+      },
+      _ -> false,
+    }
+  } else { false }
+}
+
+/// Verifies `LoopGroup` ignores out-of-bounds self-loop edges and `lg_tick_restarts` updates
+/// `reopen_on_opened` and `reopen_check_reset`.
+test_loop_group_oob_edge_and_restart_reset() -> bool {
+  rp = ReopenPolicy(
+    max_attempts: #count(n: 3),
+    backoff: #fixed(delay_ms: 50),
+    frequency_cap: #none,
+    reset_after_ms: 200,
+    retry_on: #all,
+    on_exhausted: #removePort,
+  );
+  g0 = lg_new(#waitAll, 1_000, 0);
+  spec = LoopNodeSpec(
+    name: "w",
+    restart: #onError(reopen: rp, handover: #keepChannels),
+    drain_grace_ms: 100,
+    owned_read_channels: [],
+    owned_write_channels: [],
+  );
+  (g1, l0) = lg_add_loop(g0, spec, AUDIT_SEED, 0);
+  // Out-of-bounds self-loop (`from == to == 99 >= 1`) must NOT falsely report `#channelDeadlockCycle`.
+  g_oob = lg_add_edge(g1, ChannelEdge(from_loop: 99, to_loop: 99, channel_id: 0, blocking_send: true));
+  oob_ok = match lg_verify_topology(g_oob) { #acyclic -> true, _ -> false };
+  // Crash at t=10 -> restart at t=60 -> tick at t=60 opens (reopen_count=1) -> t=300 resets attempt.
+  g2 = match lg_on_loop_crash(g1, l0, #peerClosed, 1, 10, []) { (r, _) -> r };
+  g3 = lg_tick_restarts(g2, 60);
+  g4 = lg_tick_restarts(g3, 300);
+  reopen_ok = match g3.nodes[l0] {
+    #outOfBounds -> false,
+    nd -> match nd.reopen_rt { #none -> false, rt -> rt.reopen_count == 1 && rt.attempt == 1 },
+  };
+  reset_ok = match g4.nodes[l0] {
+    #outOfBounds -> false,
+    nd -> match nd.reopen_rt { #none -> false, rt -> rt.reopen_count == 1 && rt.attempt == 0 },
+  };
+  oob_ok && reopen_ok && reset_ok
+}
+
+/// Verifies overflow-safe `budget_charge`, saturating `sat_sub_ns`, `NaN` handling in `seconds_to_ns`, and
+/// single-pass `O(P)` `signal_drain_unblocked`.
+test_parallel_deadline_and_signal_drain() -> bool {
+  b0 = budget_new(1_000, 2_000);
+  b1 = match budget_charge(b0, 400, 500) { #workLimitExceeded -> b0, #memoryLimitExceeded -> b0, ok -> ok };
+  bud_ok = match budget_charge(b1, LARGE_OVERFLOW_PROBE, 0) { #workLimitExceeded -> true, _ -> false }
+    && match budget_charge(b1, 0, LARGE_OVERFLOW_PROBE) { #memoryLimitExceeded -> true, _ -> false };
+  // `sat_sub_ns` with negative `b` clamps safely without overflow; `NaN` seconds converts to `0`.
+  dl_ok = sat_sub_ns(MAX_NS, -LARGE_OVERFLOW_PROBE) == MAX_NS
+    && seconds_to_ns(0.0 / 0.0 with units("s")) == 0;
+  // Single-pass `O(P)` `signal_drain_unblocked` preserves exact FIFO order and leaves blocked signals queued.
+  p0 = signal_port_new();
+  p1 = match signal_install_scoped(p0, #sigUsr1, #ignore) { (r, _) -> r };
+  p2 = signal_block(p1, #sigTerm);
+  p3 = signal_raise(signal_raise(signal_raise(signal_raise(p2, #sigTerm), #sigInt), #sigUsr1), #sigHup);
+  (p4, drained) = signal_drain_unblocked(p3);
+  sig_ok = drained.len == 3
+    && signal_pending_count(p4) == 1
+    && signal_trace_len(p4) == signal_trace_len(p3) + 3
+    && match drained[0] { #sigInt -> true, _ -> false }
+    && match drained[1] { #sigUsr1 -> true, _ -> false }
+    && match drained[2] { #sigHup -> true, _ -> false };
+  bud_ok && dl_ok && sig_ok
+}
+
+/// Deterministic 4-way differential parity entrypoint (`1` on full pass, `0` on failure).
+main() -> int {
+  ok = test_backpressure_byte_cap_enforced()
+    && test_channel_byte_cap_enforced()
+    && test_supervision_rational_decorrelated_and_window_compact()
+    && test_reactor_pressure_idempotent_close_and_reopen_cap()
+    && test_loop_group_oob_edge_and_restart_reset()
+    && test_parallel_deadline_and_signal_drain();
+  if ok then 1 else 0
+}
