@@ -51,7 +51,19 @@ route_key(key: int, workers: int, scheme: PartitionScheme) -> int | #invalidWork
   }
 }
 
-/// Partitions `deltas` across `workers` virtual shards in `O(n)` time.
+/// Takes shard `wid`'s delta buffer out of `shards` while replacing the slot with an empty buffer so the
+/// extracted `[ZDelta]` drops to Perceus `rc == 1` for in-place `O(1)` amortized `push`.
+local push_shard_delta(shards: [WorkerShard], wid: int, d: ZDelta) -> [WorkerShard] {
+  empty_ds: [ZDelta] = [];
+  empty_sh = WorkerShard(worker_id: wid, deltas: empty_ds);
+  sh = shards[wid] else #outOfBounds -> empty_sh;
+  ds = sh.deltas;
+  cleared: [WorkerShard] = shards.set(wid, empty_sh) else #outOfBounds -> shards;
+  cleared.set(wid, WorkerShard(worker_id: wid, deltas: ds.push(d))) else #outOfBounds -> cleared
+}
+
+/// Partitions `deltas` across `workers` virtual shards in strict `O(n)` time using Perceus `rc == 1`
+/// take-and-replace on shard buffers.
 partition_deltas(deltas: [ZDelta], workers: int, scheme: PartitionScheme) -> [WorkerShard] | #invalidWorkers {
   if workers < 1 { #invalidWorkers } else {
     init_shards = loop {
@@ -68,10 +80,7 @@ partition_deltas(deltas: [ZDelta], workers: int, scheme: PartitionScheme) -> [Wo
       d = deltas[i]
         else #outOfBounds -> ZDelta(key: 0, weight: 0, time: ProgressTime(epoch: 0, loop_iter: 0));
       wid = route_key(d.key, workers, scheme) else #invalidWorkers -> 0;
-      empty_ds: [ZDelta] = [];
-      sh = shards[wid] else #outOfBounds -> WorkerShard(worker_id: wid, deltas: empty_ds);
-      ds = sh.deltas;
-      shards' = shards.set(wid, WorkerShard(worker_id: wid, deltas: ds.push(d))) else #outOfBounds -> shards;
+      shards' = push_shard_delta(shards, wid, d);
       i' = i + 1;
     }.shards
   }
@@ -104,7 +113,42 @@ local merge_sorted_kw(a: [KeyWeight], b: [KeyWeight]) -> [KeyWeight] = loop {
   };
 }.out;
 
-/// Bottom-up iterative merge sort of `[KeyWeight]` by ascending `key` in `O(n log n)`.
+/// Appends the sorted merge of `cur[start..mid]` and `cur[mid..end]` directly onto `dst` without allocating
+/// temporary left/right slice copies.
+local merge_run_into(
+  cur: [KeyWeight],
+  start: int,
+  mid: int,
+  end: int,
+  dst: [KeyWeight],
+) -> [KeyWeight] = loop {
+  initial p = start;
+  initial q = mid;
+  initial .out = dst;
+  while p < mid || q < end;
+  if p < mid && q < end {
+    ka = cur[p] else #outOfBounds -> KeyWeight(key: 0, weight: 0);
+    kb = cur[q] else #outOfBounds -> KeyWeight(key: 0, weight: 0);
+    if ka.key <= kb.key {
+      out' = out.push(ka);
+      p' = p + 1;
+    } else {
+      out' = out.push(kb);
+      q' = q + 1;
+    };
+  } else if p < mid {
+    ka = cur[p] else #outOfBounds -> KeyWeight(key: 0, weight: 0);
+    out' = out.push(ka);
+    p' = p + 1;
+  } else {
+    kb = cur[q] else #outOfBounds -> KeyWeight(key: 0, weight: 0);
+    out' = out.push(kb);
+    q' = q + 1;
+  };
+}.out;
+
+/// Bottom-up iterative merge sort of `[KeyWeight]` by ascending `key` in `O(n log n)` with single-buffer pass
+/// streaming.
 local sort_kw_by_key(items: [KeyWeight]) -> [KeyWeight] {
   n = items.len;
   if n <= 1 { items } else {
@@ -118,28 +162,7 @@ local sort_kw_by_key(items: [KeyWeight]) -> [KeyWeight] {
         while start < n;
         mid = if start + width < n { start + width } else { n };
         end = if start + width * 2 < n { start + width * 2 } else { n };
-        left = loop {
-          initial p = start;
-          initial .l: [KeyWeight] = [];
-          while p < mid;
-          l' = l.push(cur[p] else #outOfBounds -> KeyWeight(key: 0, weight: 0));
-          p' = p + 1;
-        }.l;
-        right = loop {
-          initial q = mid;
-          initial .r: [KeyWeight] = [];
-          while q < end;
-          r' = r.push(cur[q] else #outOfBounds -> KeyWeight(key: 0, weight: 0));
-          q' = q + 1;
-        }.r;
-        merged = merge_sorted_kw(left, right);
-        next_arr' = loop {
-          initial m = 0;
-          initial .dst = next_arr;
-          while m < merged.len;
-          dst' = dst.push(merged[m] else #outOfBounds -> KeyWeight(key: 0, weight: 0));
-          m' = m + 1;
-        }.dst;
+        next_arr' = merge_run_into(cur, start, mid, end, next_arr);
         start' = start + width * 2;
       }.next_arr;
       width' = width * 2;
@@ -173,33 +196,75 @@ consolidate_kw(sorted: [KeyWeight]) -> [KeyWeight] {
   }
 }
 
-/// Reduces a single shard's Z-set deltas into canonical sorted non-zero `(key, weight)` entries.
-reduce_shard(deltas: [ZDelta]) -> [KeyWeight] {
-  raw = loop {
+/// Accumulates `deltas` into a `Map(int, int)` weight table and distinct-key list in `O(n)` time.
+local accumulate_deltas_map(deltas: [ZDelta], init_keys: [int], init_weights: Map(int, int)) -> (
+  [int],
+  Map(int, int),
+) {
+  st = loop {
     initial i = 0;
-    initial .acc: [KeyWeight] = [];
+    initial .keys = init_keys;
+    initial .weights = init_weights;
     while i < deltas.len;
     d = deltas[i] else #outOfBounds -> ZDelta(key: 0, weight: 0, time: ProgressTime(epoch: 0, loop_iter: 0));
-    acc' = acc.push(KeyWeight(key: d.key, weight: d.weight));
+    match weights.get(d.key) {
+      #notFound -> {
+        keys' = keys.push(d.key);
+        weights' = weights.set(d.key, d.weight);
+      },
+      cur -> {
+        weights' = weights.set(d.key, cur + d.weight);
+      },
+    };
+    i' = i + 1;
+  };
+  (st.keys, st.weights)
+}
+
+/// Materializes non-zero entries from `(keys, weights)` into canonical key-sorted `[KeyWeight]` in
+/// `O(K log K)` time.
+local map_to_sorted_kw(keys: [int], weights: Map(int, int)) -> [KeyWeight] {
+  nz = loop {
+    initial i = 0;
+    initial .acc: [KeyWeight] = [];
+    while i < keys.len;
+    k = keys[i] else #outOfBounds -> 0;
+    w = weights.get(k) else #notFound -> 0;
+    if w != 0 {
+      acc' = acc.push(KeyWeight(key: k, weight: w));
+    };
     i' = i + 1;
   }.acc;
-  consolidate_kw(sort_kw_by_key(raw))
+  sort_kw_by_key(nz)
+}
+
+/// Reduces a single shard's Z-set deltas into canonical sorted non-zero `(key, weight)` entries in
+/// `O(n + K log K)` time via map-indexed accumulation.
+reduce_shard(deltas: [ZDelta]) -> [KeyWeight] {
+  (keys, weights) = accumulate_deltas_map(deltas, [], Map());
+  map_to_sorted_kw(keys, weights)
 }
 
 /// Merges two canonical `[KeyWeight]` Z-sets via sorted addition, cancelling zero weights.
 merge_zsets(a: [KeyWeight], b: [KeyWeight]) -> [KeyWeight] = consolidate_kw(merge_sorted_kw(a, b));
 
-/// Partitions `deltas` across `workers`, reduces each shard, and merges into one canonical Z-set guaranteed
-/// bit-identical for any `workers >= 1`.
+/// Partitions `deltas` across `workers`, reduces every shard via `O(n)` map-indexed accumulation, and emits
+/// one canonical sorted Z-set guaranteed bit-identical for any `workers >= 1`.
 cluster_reduce_deltas(deltas: [ZDelta], workers: int, scheme: PartitionScheme) -> [KeyWeight]
   | #invalidWorkers = match partition_deltas(deltas, workers, scheme) {
   #invalidWorkers -> #invalidWorkers,
-  shards -> loop {
-    initial w = 0;
-    initial .acc: [KeyWeight] = [];
-    while w < shards.len;
-    sh = shards[w] else #outOfBounds -> WorkerShard(worker_id: w, deltas: []);
-    acc' = merge_zsets(acc, reduce_shard(sh.deltas));
-    w' = w + 1;
-  }.acc,
+  shards -> {
+    agg = loop {
+      initial w = 0;
+      initial .keys: [int] = [];
+      initial .weights: Map(int, int) = Map();
+      while w < shards.len;
+      sh = shards[w] else #outOfBounds -> WorkerShard(worker_id: w, deltas: []);
+      (next_k, next_w) = accumulate_deltas_map(sh.deltas, keys, weights);
+      keys' = next_k;
+      weights' = next_w;
+      w' = w + 1;
+    };
+    map_to_sorted_kw(agg.keys, agg.weights)
+  },
 };
