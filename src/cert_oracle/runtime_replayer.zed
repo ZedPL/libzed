@@ -1,0 +1,186 @@
+//! Deterministic `O(|C|)` termination-measure, Perceus RC ownership, and affine wavefront schedule
+//! certificate replayer (`PortCaps = []`, zero search, fail-closed).
+//!
+//! Mirrors the runtime-safety proof obligations in `verify/lean/ZedVerify.lean`:
+//! 1. Lexicographic ranking-function decrease over well-founded `N^k` for recursive/loop SCCs.
+//! 2. Linear Perceus RC token conservation (`alloc`, `dup`, `use`, `drop`, `reuse`, `live_end == 0`).
+//! 3. 2D unimodular affine hyperplane wavefront legality (`d . h >= 1`, `|det(U)| == 1`) plus a
+//!    zero-allocation `O(1)` scalar wavefront/interval check (`0 -> 0 B`).
+
+/// Closed set of Perceus linear reference-counting operations.
+type RcOpKind = #alloc | #dup | #drop | #reuse | #use;
+
+/// Closed verification status atoms for runtime-safety certificate replayers.
+type RuntimeStatus = #ok
+  | #lengthMismatch
+  | #unboundedBelow
+  | #nonDecreasingMeasure
+  | #invalidSlot
+  | #rcLeak
+  | #doubleDrop
+  | #useAfterDrop
+  | #illegalWavefront
+  | #nonUnimodular;
+
+/// A single recursive call or loop back-edge with lexicographic measure tuples `src_vec -> dst_vec`.
+struct MeasureEdge { src_vec: [int] = [], dst_vec: [int] = [] }
+
+/// A single Perceus RC trace instruction acting on heap slot `slot`.
+struct RcOp { kind: RcOpKind = #use, slot: int = 0 }
+
+/// A 2D loop dependence distance vector `(di, dj)`.
+struct DepVec2D { di: int = 0, dj: int = 0 }
+
+/// A 2D affine wavefront hyperplane `h = (hi, hj)` paired with unimodular transform matrix `U`.
+struct Hyperplane2D { hi: int = 0, hj: int = 0, u00: int = 0, u01: int = 0, u10: int = 0, u11: int = 0 }
+
+/// Closed verification verdict returned by runtime-safety certificate replayers.
+struct RuntimeVerdict { status: RuntimeStatus = #ok, failing_step: int = -1, live_tokens: int = 0 }
+
+/// Auto-total map of runtime replayer sentinel and status-code constants.
+local RT_C = {
+  #noStep -> -1,
+  #codeOk -> 0,
+  #codeLen -> 1,
+  #codeNeg -> 2,
+  #codeNonDec -> 3,
+  #codeBadSlot -> 4,
+  #codeLeak -> 5,
+  #codeDoubleDrop -> 6,
+  #codeUseAfterDrop -> 7,
+};
+
+/// Checks a single lexicographic measure edge over `N^arity`: `0` ok, `1` length, `2` neg, `3` non-dec.
+local check_lex_edge(edge: MeasureEdge, arity: int[1..]) -> int {
+  if len(edge.src_vec) != arity || len(edge.dst_vec) != arity { RT_C[#codeLen] } else {
+    st = loop k {
+      initial .neg_found = false;
+      initial .decided = false;
+      initial .decreased = false;
+      while k < arity && !neg_found;
+      sv = edge.src_vec[k] else #outOfBounds -> -1;
+      dv = edge.dst_vec[k] else #outOfBounds -> -1;
+      is_neg = sv < 0 || dv < 0;
+      first_diff = !decided && sv != dv;
+      neg_found' = is_neg;
+      decided' = decided || first_diff;
+      decreased' = if first_diff then dv < sv else decreased;
+    };
+    if st.neg_found { RT_C[#codeNeg] } else {
+      if st.decided && st.decreased { RT_C[#codeOk] } else { RT_C[#codeNonDec] }
+    }
+  }
+}
+
+/// Verifies strict lexicographic decrease over `N^arity` for every edge in [edges] in `O(|edges| * arity)`.
+replay_lex_termination(edges: [MeasureEdge], arity: int[1..]) -> RuntimeVerdict {
+  n = len(edges);
+  if n == 0 { RuntimeVerdict(status: #lengthMismatch, failing_step: 0, live_tokens: 0) } else {
+    st = loop i {
+      initial .err = RT_C[#codeOk];
+      initial .bad_i = RT_C[#noStep];
+      while i < n && err == RT_C[#codeOk];
+      e = edges[i] else #outOfBounds -> MeasureEdge(src_vec: [], dst_vec: []);
+      rc = check_lex_edge(e, arity);
+      err' = rc;
+      bad_i' = if rc != RT_C[#codeOk] then i else bad_i;
+    };
+    if st.err == RT_C[#codeOk] {
+      RuntimeVerdict(status: #ok, failing_step: RT_C[#noStep], live_tokens: 0)
+    } else {
+      if st.err == RT_C[#codeLen] {
+        RuntimeVerdict(status: #lengthMismatch, failing_step: st.bad_i, live_tokens: 0)
+      } else {
+        if st.err == RT_C[#codeNeg] {
+          RuntimeVerdict(status: #unboundedBelow, failing_step: st.bad_i, live_tokens: 0)
+        } else { RuntimeVerdict(status: #nonDecreasingMeasure, failing_step: st.bad_i, live_tokens: 0) }
+      }
+    }
+  }
+}
+
+/// Evaluates one Perceus RC transition on slot count [cur_rc], returning `(new_rc, delta_live, err_code)`.
+local step_rc_op(kind: RcOpKind, cur_rc: int) -> (int, int, int) {
+  match kind {
+    #alloc -> if cur_rc == 0 { (1, 1, RT_C[#codeOk]) } else { (cur_rc, 0, RT_C[#codeLeak]) },
+    #dup -> if cur_rc > 0 { (cur_rc + 1, 1, RT_C[#codeOk]) } else { (cur_rc, 0, RT_C[#codeUseAfterDrop]) },
+    #use -> if cur_rc > 0 { (cur_rc, 0, RT_C[#codeOk]) } else { (cur_rc, 0, RT_C[#codeUseAfterDrop]) },
+    #drop -> if cur_rc > 0 { (cur_rc - 1, -1, RT_C[#codeOk]) } else { (cur_rc, 0, RT_C[#codeDoubleDrop]) },
+    #reuse -> if cur_rc == 1 { (1, 0, RT_C[#codeOk]) } else {
+      if cur_rc <= 0 { (cur_rc, 0, RT_C[#codeUseAfterDrop]) } else { (cur_rc, 0, RT_C[#codeLeak]) }
+    },
+  }
+}
+
+/// Maps an internal RC error code into a closed `RuntimeVerdict`.
+local rc_code_to_verdict(code: int, step: int, live: int) -> RuntimeVerdict {
+  if code == RT_C[#codeBadSlot] {
+    RuntimeVerdict(status: #invalidSlot, failing_step: step, live_tokens: live)
+  } else {
+    if code == RT_C[#codeLeak] {
+      RuntimeVerdict(status: #rcLeak, failing_step: step, live_tokens: live)
+    } else {
+      if code == RT_C[#codeDoubleDrop] {
+        RuntimeVerdict(status: #doubleDrop, failing_step: step, live_tokens: live)
+      } else { RuntimeVerdict(status: #useAfterDrop, failing_step: step, live_tokens: live) }
+    }
+  }
+}
+
+/// Deterministic `O(|ops|)` Perceus linear RC token-conservation replayer (`live_end == 0`).
+replay_perceus_rc_trace(num_slots: int[1..], ops: [RcOp]) -> RuntimeVerdict {
+  n = len(ops);
+  init_rc = for _ in 0..<num_slots { 0 };
+  st = loop i {
+    initial .rcs = init_rc;
+    initial .live = 0;
+    initial .err = RT_C[#codeOk];
+    initial .bad_i = RT_C[#noStep];
+    while i < n && err == RT_C[#codeOk];
+    op = ops[i] else #outOfBounds -> RcOp(kind: #use, slot: -1);
+    in_bounds = op.slot >= 0 && op.slot < num_slots;
+    cur_rc = if in_bounds { rcs[op.slot] else #outOfBounds -> 0 } else { 0 };
+    (next_rc, delta, code) = if in_bounds { step_rc_op(op.kind, cur_rc) } else { (0, 0, RT_C[#codeBadSlot]) };
+    rcs' = if code == RT_C[#codeOk] { rcs.set(op.slot, next_rc) else #outOfBounds -> rcs } else { rcs };
+    live' = if code == RT_C[#codeOk] then live + delta else live;
+    err' = code;
+    bad_i' = if code != RT_C[#codeOk] then i else bad_i;
+  };
+  if st.err != RT_C[#codeOk] { rc_code_to_verdict(st.err, st.bad_i, st.live) } else {
+    if st.live == 0 { RuntimeVerdict(status: #ok, failing_step: RT_C[#noStep], live_tokens: 0) } else {
+      RuntimeVerdict(status: #rcLeak, failing_step: n, live_tokens: st.live)
+    }
+  }
+}
+
+/// Deterministic `O(|deps|)` 2D affine hyperplane wavefront legality and unimodularity replayer.
+replay_wavefront_2d(plane: Hyperplane2D, deps: [DepVec2D]) -> RuntimeVerdict {
+  det = plane.u00 * plane.u11 - plane.u01 * plane.u10;
+  if det != 1 && det != -1 {
+    RuntimeVerdict(status: #nonUnimodular, failing_step: 0, live_tokens: det)
+  } else {
+    if plane.u00 != plane.hi || plane.u01 != plane.hj {
+      RuntimeVerdict(status: #illegalWavefront, failing_step: 0, live_tokens: 0)
+    } else {
+      n = len(deps);
+      st = loop i {
+        initial .bad_i = RT_C[#noStep];
+        initial .bad_dot = 0;
+        while i < n && bad_i < 0;
+        d = deps[i] else #outOfBounds -> DepVec2D(di: 0, dj: 0);
+        dot = d.di * plane.hi + d.dj * plane.hj;
+        bad_i' = if dot < 1 then i else bad_i;
+        bad_dot' = if dot < 1 then dot else bad_dot;
+      };
+      if st.bad_i >= 0 {
+        RuntimeVerdict(status: #illegalWavefront, failing_step: st.bad_i, live_tokens: st.bad_dot)
+      } else { RuntimeVerdict(status: #ok, failing_step: RT_C[#noStep], live_tokens: n) }
+    }
+  }
+}
+
+/// Zero-allocation `O(1)` scalar wavefront dot-product and closed-interval legality check (`0 -> 0 B`).
+wavefront_dot_interval_o1(di: int, dj: int, hi: int, hj: int, lo: int, hi_bound: int) -> int {
+  dot = di * hi + dj * hj;
+  if dot >= 1 && lo <= hi_bound && dot >= lo && dot <= hi_bound { dot } else { RT_C[#noStep] }
+}

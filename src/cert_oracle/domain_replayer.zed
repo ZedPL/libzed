@@ -1,0 +1,312 @@
+//! Deterministic `O(|C|)` interval, congruence, and Presburger/Farkas certificate replayer (`PortCaps = []`,
+//! zero search, fail-closed on every malformed witness).
+//!
+//! Mirrors the computable arithmetic-domain proof checkers in `verify/lean/ZedVerify.lean` and `zed-verify`:
+//! affine interval bounds, modular congruences, Euclidean division/shift safety obligations, and
+//! cutting-plane Farkas multipliers (`lambda_i >= 0`, `sum lambda_i * A_i == target`,
+//! `sum lambda_i * b_i <= rhs`).
+
+/// Closed verification status atoms for arithmetic-domain certificate replayers.
+type DomainStatus = #ok
+  | #emptyInterval
+  | #intervalViolation
+  | #invalidModulus
+  | #congruenceViolation
+  | #divByZeroRisk
+  | #divOverflowRisk
+  | #shiftOutOfRange
+  | #invalidMultiplier
+  | #lengthMismatch
+  | #witnessMismatch
+  | #overflow;
+
+/// Closed integer interval `[lo, hi]`.
+struct IntInterval { lo: int = 0, hi: int = 0 }
+
+/// Modular congruence `x == rem (mod modulus)` (`modulus == 0` represents exact constant `x == rem`).
+struct Congruence { rem: int = 0, modulus: int = 0 }
+
+/// Linear inequality `sum_j coeffs[j] * x_j <= rhs`.
+struct LinearConstraint { coeffs: [int] = [], rhs: int = 0 }
+
+/// Presburger/Farkas cutting-plane witness certifying `target_coeffs . x <= target_rhs`.
+struct FarkasWitness {
+  constraints: [LinearConstraint] = [],
+  lambdas: [int] = [],
+  target_coeffs: [int] = [],
+  target_rhs: int = 0,
+}
+
+/// Closed verification verdict returned by arithmetic-domain certificate replayers.
+struct DomainVerdict { status: DomainStatus = #ok, detail_index: int = -1, computed_rhs: int = 0 }
+
+/// Auto-total map of safe arithmetic bounds for overflow-checked replay.
+local DOM_C = { #maxSafeInt -> 4611686018427387903, #minSafeInt -> -4611686018427387903, #noIndex -> -1 };
+
+/// Returns the non-negative absolute value of [x], failing closed on out-of-range magnitudes.
+local safe_abs(x: int) -> int | #overflow {
+  if x < DOM_C[#minSafeInt] || x > DOM_C[#maxSafeInt] { #overflow } else { if x < 0 then -x else x }
+}
+
+/// Computes `a + b` with fail-closed `#overflow` detection within safe signed bounds.
+safe_add_checked(a: int, b: int) -> int | #overflow {
+  if a < DOM_C[#minSafeInt] || a > DOM_C[#maxSafeInt] || b < DOM_C[#minSafeInt] || b > DOM_C[#maxSafeInt] {
+    #overflow
+  } else {
+    s = a + b;
+    if s < DOM_C[#minSafeInt] || s > DOM_C[#maxSafeInt] { #overflow } else { s }
+  }
+}
+
+/// Computes `a * b` with fail-closed `#overflow` detection within safe signed bounds.
+safe_mul_checked(a: int, b: int) -> int | #overflow {
+  if a == 0 || b == 0 { 0 } else {
+    abs_a = match safe_abs(a) { #overflow -> -1, v -> v };
+    abs_b = match safe_abs(b) { #overflow -> -1, v -> v };
+    if abs_a <= 0 || abs_b <= 0 { #overflow } else {
+      limit = DOM_C[#maxSafeInt] div abs_b;
+      if abs_a > limit { #overflow } else { a * b }
+    }
+  }
+}
+
+/// Normalizes [x] into the canonical residue `[0, m - 1]` for positive modulus [m].
+local canonical_rem(x: int, m: int[1..]) -> int {
+  r = x mod m;
+  if r < 0 then r + m else r
+}
+
+/// Verifies that closed interval [sub] is non-empty and contained within non-empty [sup].
+replay_interval_subset(sub: IntInterval, sup: IntInterval) -> DomainVerdict {
+  if sub.lo > sub.hi || sup.lo > sup.hi {
+    DomainVerdict(status: #emptyInterval, detail_index: 0, computed_rhs: 0)
+  } else {
+    if sub.lo >= sup.lo && sub.hi <= sup.hi {
+      DomainVerdict(status: #ok, detail_index: DOM_C[#noIndex], computed_rhs: sub.hi)
+    } else { DomainVerdict(status: #intervalViolation, detail_index: 0, computed_rhs: sub.hi) }
+  }
+}
+
+/// Verifies that `a + b` is sound and contained inside [claimed], checking overflow fail-closed.
+replay_interval_add(a: IntInterval, b: IntInterval, claimed: IntInterval) -> DomainVerdict {
+  if a.lo > a.hi || b.lo > b.hi || claimed.lo > claimed.hi {
+    DomainVerdict(status: #emptyInterval, detail_index: 0, computed_rhs: 0)
+  } else {
+    lo_sum = safe_add_checked(a.lo, b.lo);
+    hi_sum = safe_add_checked(a.hi, b.hi);
+    match lo_sum {
+      #overflow -> DomainVerdict(status: #overflow, detail_index: 0, computed_rhs: 0),
+      lo_val -> match hi_sum {
+        #overflow -> DomainVerdict(status: #overflow, detail_index: 1, computed_rhs: 0),
+        hi_val -> replay_interval_subset(IntInterval(lo: lo_val, hi: hi_val), claimed),
+      },
+    }
+  }
+}
+
+/// Verifies that integer [val] satisfies modular congruence [cong].
+replay_congruence_value(val: int, cong: Congruence) -> DomainVerdict {
+  if cong.modulus < 0 {
+    DomainVerdict(status: #invalidModulus, detail_index: 0, computed_rhs: cong.modulus)
+  } else {
+    if cong.modulus == 0 {
+      if val == cong.rem {
+        DomainVerdict(status: #ok, detail_index: DOM_C[#noIndex], computed_rhs: val)
+      } else { DomainVerdict(status: #congruenceViolation, detail_index: 0, computed_rhs: val) }
+    } else {
+      cm = cong.modulus;
+      m = if cm >= 1 then cm else 1;
+      if canonical_rem(val, m) == canonical_rem(cong.rem, m) {
+        DomainVerdict(status: #ok, detail_index: DOM_C[#noIndex], computed_rhs: canonical_rem(val, m))
+      } else {
+        DomainVerdict(status: #congruenceViolation, detail_index: 0, computed_rhs: canonical_rem(val, m))
+      }
+    }
+  }
+}
+
+/// Verifies that congruence [strong] implies weakened congruence [weak].
+replay_congruence_entails(strong: Congruence, weak: Congruence) -> DomainVerdict {
+  if strong.modulus < 0 || weak.modulus < 0 {
+    DomainVerdict(status: #invalidModulus, detail_index: 0, computed_rhs: 0)
+  } else {
+    if weak.modulus == 0 {
+      if strong.modulus == 0 && strong.rem == weak.rem {
+        DomainVerdict(status: #ok, detail_index: DOM_C[#noIndex], computed_rhs: strong.rem)
+      } else { DomainVerdict(status: #congruenceViolation, detail_index: 0, computed_rhs: strong.rem) }
+    } else {
+      wmod = weak.modulus;
+      wm = if wmod >= 1 then wmod else 1;
+      divides = strong.modulus == 0 || strong.modulus mod wm == 0;
+      rem_ok = canonical_rem(strong.rem, wm) == canonical_rem(weak.rem, wm);
+      if divides && rem_ok {
+        DomainVerdict(status: #ok, detail_index: DOM_C[#noIndex], computed_rhs: canonical_rem(strong.rem, wm))
+      } else {
+        DomainVerdict(
+          status: #congruenceViolation,
+          detail_index: 0,
+          computed_rhs: canonical_rem(strong.rem, wm),
+        )
+      }
+    }
+  }
+}
+
+/// Verifies Euclidean division safety: divisor excludes `0` and signed `min_signed / -1` is ruled out.
+replay_div_safe(num: IntInterval, den: IntInterval, min_signed: int) -> DomainVerdict {
+  if num.lo > num.hi || den.lo > den.hi {
+    DomainVerdict(status: #emptyInterval, detail_index: 0, computed_rhs: 0)
+  } else {
+    if den.lo <= 0 && den.hi >= 0 {
+      DomainVerdict(status: #divByZeroRisk, detail_index: 0, computed_rhs: 0)
+    } else {
+      has_neg_one = den.lo <= -1 && den.hi >= -1;
+      if has_neg_one && num.lo <= min_signed {
+        DomainVerdict(status: #divOverflowRisk, detail_index: 0, computed_rhs: num.lo)
+      } else { DomainVerdict(status: #ok, detail_index: DOM_C[#noIndex], computed_rhs: den.lo) }
+    }
+  }
+}
+
+/// Verifies shift safety: `shift_amt` is non-empty and strictly within `[0, bit_width - 1]`.
+replay_shift_safe(shift_amt: IntInterval, bit_width: int[1..]) -> DomainVerdict {
+  if shift_amt.lo > shift_amt.hi {
+    DomainVerdict(status: #emptyInterval, detail_index: 0, computed_rhs: 0)
+  } else {
+    if shift_amt.lo >= 0 && shift_amt.hi < bit_width {
+      DomainVerdict(status: #ok, detail_index: DOM_C[#noIndex], computed_rhs: shift_amt.hi)
+    } else { DomainVerdict(status: #shiftOutOfRange, detail_index: 0, computed_rhs: shift_amt.hi) }
+  }
+}
+
+/// Adds `lam * row[j]` into `acc[j]` across `0..<dim`, failing closed on overflow.
+local accumulate_farkas_row(acc: [int], row: [int], lam: int, dim: int) -> ([int], bool) {
+  res = loop j {
+    initial .cur = acc;
+    initial .overflowed = false;
+    while j < dim && !overflowed;
+    c_val = row[j] else #outOfBounds -> 0;
+    a_val = cur[j] else #outOfBounds -> 0;
+    prod = safe_mul_checked(lam, c_val);
+    step_ok = match prod {
+      #overflow -> false,
+      pv -> match safe_add_checked(a_val, pv) { #overflow -> false, _ -> true },
+    };
+    next_val = match prod {
+      #overflow -> a_val,
+      pv -> match safe_add_checked(a_val, pv) { #overflow -> a_val, sv -> sv },
+    };
+    cur' = if step_ok { cur.set(j, next_val) else #outOfBounds -> cur } else { cur };
+    overflowed' = !step_ok;
+  };
+  (res.cur, res.overflowed)
+}
+
+/// Compares accumulated coefficient vector [acc] against [target], returning first mismatch index or `-1`.
+local first_coeff_mismatch(acc: [int], target: [int], dim: int) -> int {
+  loop j {
+    initial .bad = DOM_C[#noIndex];
+    while j < dim && bad < 0;
+    av = acc[j] else #outOfBounds -> 0;
+    tv = target[j] else #outOfBounds -> 0;
+    bad' = if av != tv then j else bad;
+  }.bad
+}
+
+/// Deterministic `O(|C|)` Presburger/Farkas cutting-plane witness replayer.
+replay_farkas_witness(w: FarkasWitness) -> DomainVerdict {
+  n_cons = len(w.constraints);
+  n_lams = len(w.lambdas);
+  dim = len(w.target_coeffs);
+  if n_cons == 0 || n_cons != n_lams || dim == 0 {
+    DomainVerdict(status: #lengthMismatch, detail_index: 0, computed_rhs: 0)
+  } else {
+    init_acc = for _ in 0..<dim { 0 };
+    st = loop i {
+      initial .acc = init_acc;
+      initial .rhs_acc = 0;
+      initial .err_code = 0;
+      initial .err_idx = DOM_C[#noIndex];
+      while i < n_cons && err_code == 0;
+      lam = w.lambdas[i] else #outOfBounds -> -1;
+      con = w.constraints[i] else #outOfBounds -> LinearConstraint(coeffs: [], rhs: 0);
+      bad_lam = lam < 0;
+      bad_len = len(con.coeffs) != dim;
+      (next_acc, row_ovf) = if !bad_lam && !bad_len {
+        accumulate_farkas_row(acc, con.coeffs, lam, dim)
+      } else { (acc, false) };
+      rhs_prod = if !bad_lam && !bad_len && !row_ovf { safe_mul_checked(lam, con.rhs) } else { 0 };
+      rhs_next = match rhs_prod { #overflow -> #overflow, pv -> safe_add_checked(rhs_acc, pv) };
+      rhs_ovf = match rhs_next { #overflow -> true, _ -> false };
+      rhs_val = match rhs_next { #overflow -> rhs_acc, v -> v };
+      acc' = next_acc;
+      rhs_acc' = rhs_val;
+      err_code' = if bad_lam { 1 } else { if bad_len { 2 } else { if row_ovf || rhs_ovf { 3 } else { 0 } } };
+      err_idx' = if bad_lam || bad_len || row_ovf || rhs_ovf then i else err_idx;
+    };
+    if st.err_code == 1 {
+      DomainVerdict(status: #invalidMultiplier, detail_index: st.err_idx, computed_rhs: st.rhs_acc)
+    } else {
+      if st.err_code == 2 {
+        DomainVerdict(status: #lengthMismatch, detail_index: st.err_idx, computed_rhs: st.rhs_acc)
+      } else {
+        if st.err_code == 3 {
+          DomainVerdict(status: #overflow, detail_index: st.err_idx, computed_rhs: st.rhs_acc)
+        } else {
+          bad_j = first_coeff_mismatch(st.acc, w.target_coeffs, dim);
+          if bad_j >= 0 {
+            DomainVerdict(status: #witnessMismatch, detail_index: bad_j, computed_rhs: st.rhs_acc)
+          } else {
+            if st.rhs_acc <= w.target_rhs {
+              DomainVerdict(status: #ok, detail_index: DOM_C[#noIndex], computed_rhs: st.rhs_acc)
+            } else {
+              DomainVerdict(status: #witnessMismatch, detail_index: DOM_C[#noIndex], computed_rhs: st.rhs_acc)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Flat 1D `O(n)` Presburger/Farkas witness replayer with zero inner list allocations.
+replay_farkas_1d(lambdas: [int], a_col: [int], b_vec: [int], target_a: int, target_b: int) -> DomainVerdict {
+  n = len(lambdas);
+  if n == 0 || len(a_col) != n || len(b_vec) != n {
+    DomainVerdict(status: #lengthMismatch, detail_index: 0, computed_rhs: 0)
+  } else {
+    st = loop i {
+      initial .sum_a = 0;
+      initial .sum_b = 0;
+      initial .err = 0;
+      initial .err_idx = DOM_C[#noIndex];
+      while i < n && err == 0;
+      lam = lambdas[i] else #outOfBounds -> -1;
+      ai = a_col[i] else #outOfBounds -> 0;
+      bi = b_vec[i] else #outOfBounds -> 0;
+      bad_lam = lam < 0;
+      pa = if bad_lam { 0 } else { safe_mul_checked(lam, ai) };
+      pb = if bad_lam { 0 } else { safe_mul_checked(lam, bi) };
+      na = match pa { #overflow -> #overflow, v -> safe_add_checked(sum_a, v) };
+      nb = match pb { #overflow -> #overflow, v -> safe_add_checked(sum_b, v) };
+      ovf = match na { #overflow -> true, _ -> match nb { #overflow -> true, _ -> false } };
+      sum_a' = match na { #overflow -> sum_a, v -> v };
+      sum_b' = match nb { #overflow -> sum_b, v -> v };
+      err' = if bad_lam { 1 } else { if ovf { 2 } else { 0 } };
+      err_idx' = if bad_lam || ovf then i else err_idx;
+    };
+    if st.err == 1 {
+      DomainVerdict(status: #invalidMultiplier, detail_index: st.err_idx, computed_rhs: st.sum_b)
+    } else {
+      if st.err == 2 {
+        DomainVerdict(status: #overflow, detail_index: st.err_idx, computed_rhs: st.sum_b)
+      } else {
+        if st.sum_a == target_a && st.sum_b <= target_b {
+          DomainVerdict(status: #ok, detail_index: DOM_C[#noIndex], computed_rhs: st.sum_b)
+        } else {
+          DomainVerdict(status: #witnessMismatch, detail_index: DOM_C[#noIndex], computed_rhs: st.sum_b)
+        }
+      }
+    }
+  }
+}
