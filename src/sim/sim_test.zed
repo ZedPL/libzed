@@ -1,0 +1,365 @@
+// Pure-Zed tests, 4-way parity entrypoint, and Hardware-PMU scaling benchmarks (`libzed::sim::sim_test`,
+// `PortCaps = []`).
+//
+// Proves: (1) identical seeds produce bit-identical traces, (2) monotonic clock never moves backward under
+// `#clockSkew`, (3) torn-write WAL crash catches an un-fsynced buggy storage mock (negative control) while a
+// properly fsynced WAL passes `#transactional` and `#idempotent` recovery with `open_resources == 0`, (4)
+// bounded network fabric handles partitions/reorder/corrupt deterministically, (5) ddmin shrinks a 64-event
+// failing trace to a verified 1-minimal reproducer, and (6) O(N log N) scheduler & O(N) VFS WAL scaling under
+// Hardware-PMU `zedc bench --require-pmu`.
+
+import src.sim.engine.{
+  sim_clock_advance,
+  sim_clock_inject_skew,
+  sim_clock_mono,
+  sim_clock_new,
+  sim_clock_wall,
+  sim_engine_gen_schedule,
+  sim_run_multi_seed,
+  sim_trace_digest,
+};
+
+import src.sim.faults.{
+  FaultEvent,
+  fault_mask_all,
+  fault_mask_empty,
+  fault_mask_from,
+  fault_mask_with,
+  sim_config_chaotic,
+  sim_config_default,
+  sim_rng_new,
+};
+
+import src.sim.net_double.{
+  net_double_deliver_due,
+  net_double_heal,
+  net_double_is_partitioned,
+  net_double_new,
+  net_double_partition,
+  net_double_pending_len,
+  net_double_send,
+  net_double_trace_digest,
+};
+
+import src.sim.shrink.{ddmin_shrink};
+
+import src.sim.vfs_double.{
+  WalRecord,
+  vfs_double_close,
+  vfs_double_crash_power_loss,
+  vfs_double_fsync,
+  vfs_double_new,
+  vfs_double_open,
+  vfs_double_open_resources,
+  vfs_double_read_durable,
+  vfs_double_recover_wal,
+  vfs_double_verify_checksum,
+  vfs_double_wal_append,
+  vfs_double_write_buffered,
+  vfs_page_checksum,
+};
+
+/// Auto-total map of deterministic test seeds, sizes, and fixture constants.
+local TEST_C = {
+  #seedA -> 424242,
+  #seedB -> 999999,
+  #multiCount -> 6,
+  #schedEvents -> 48,
+  #shrinkEvents -> 64,
+  #shrinkTriggerA -> 11,
+  #shrinkTriggerB -> 47,
+  #targetNode -> 5,
+  #sectorBytes -> 8,
+  #diskCap -> 65536,
+  #netCap -> 4,
+  #clockStart -> 1000,
+  #clockStep -> 250,
+  #skewNeg -> -800,
+  #skewPos -> 1200,
+  #pageLen -> 16,
+  #byteBase -> 17,
+  #byteStep -> 3,
+  #byteMask -> 255,
+  #tx1 -> 1,
+  #tx2 -> 2,
+  #idemKey1 -> 101,
+  #pageId0 -> 0,
+  #pageId1 -> 1,
+  #nodeA -> 1,
+  #nodeB -> 2,
+  #deliverHorizon -> 10000,
+  #fullPpm -> 1000000,
+  #benchDiskCap -> 8388608,
+  #benchNetCap -> 16384,
+};
+
+/// Builds a deterministic test page of [len] bytes seeded by [salt].
+local make_page(len: int[0..], salt: int) -> [int] = for i in 0..<len {
+  bitAnd(TEST_C[#byteBase] + i * TEST_C[#byteStep] + salt, TEST_C[#byteMask])
+};
+
+/// Predicate for the ddmin test: fails iff `#partition` precedes `#tornWrite` on `#targetNode`.
+local trigger_partition_then_torn(trace: [FaultEvent]) -> bool = loop i {
+  initial seen_part = false;
+  initial .failed = false;
+  while i < trace.len && !failed;
+  ev = trace[i] else #outOfBounds -> FaultEvent();
+  if ev.kind == #partition && ev.target_id == TEST_C[#targetNode] {
+    seen_part' = true;
+  } else if seen_part && ev.kind == #tornWrite && ev.target_id == TEST_C[#targetNode] {
+    failed' = true;
+  };
+}.failed;
+
+/// Verifies bit-identical trace determinism for identical seeds and divergence across distinct seeds.
+test_seed_determinism_bit_identical() -> bool {
+  cfg_a = sim_config_default(TEST_C[#seedA]);
+  cfg_b = sim_config_default(TEST_C[#seedB]);
+  t1 = sim_engine_gen_schedule(cfg_a, TEST_C[#schedEvents]);
+  t2 = sim_engine_gen_schedule(cfg_a, TEST_C[#schedEvents]);
+  t3 = sim_engine_gen_schedule(cfg_b, TEST_C[#schedEvents]);
+  d1 = sim_trace_digest(t1);
+  d2 = sim_trace_digest(t2);
+  d3 = sim_trace_digest(t3);
+  m1 = sim_run_multi_seed(TEST_C[#seedA], TEST_C[#multiCount], TEST_C[#schedEvents], cfg_a);
+  m2 = sim_run_multi_seed(TEST_C[#seedA], TEST_C[#multiCount], TEST_C[#schedEvents], cfg_a);
+  multi_eq = loop i {
+    initial .ok = m1.len == m2.len;
+    while i < m1.len && ok;
+    a = m1[i] else #outOfBounds -> 0;
+    b = m2[i] else #outOfBounds -> 1;
+    ok' = a == b;
+  }.ok;
+  t1.len == TEST_C[#schedEvents] && d1 == d2 && d1 != d3 && multi_eq
+}
+
+/// Verifies virtual monotonic clock never moves backward even under large negative `#clockSkew`.
+test_clock_monotonicity_under_skew() -> bool {
+  c0 = sim_clock_new(TEST_C[#clockStart], 0);
+  c1 = sim_clock_advance(c0, TEST_C[#clockStep]);
+  c2 = sim_clock_inject_skew(c1, TEST_C[#skewNeg]);
+  c3 = sim_clock_inject_skew(c2, TEST_C[#skewPos]);
+  sim_clock_mono(c0) == TEST_C[#clockStart]
+    && sim_clock_mono(c1) == TEST_C[#clockStart] + TEST_C[#clockStep]
+    && sim_clock_mono(c2) == sim_clock_mono(c1)
+    && sim_clock_wall(c2) < sim_clock_wall(c1)
+    && sim_clock_wall(c3) > sim_clock_wall(c2)
+    && sim_clock_mono(c3) >= sim_clock_mono(c0)
+}
+
+/// Negative control: proves torn-write power-loss crash catches an un-fsynced buggy storage mock.
+test_vfs_buggy_non_fsynced_caught_by_crash() -> bool {
+  v0 = vfs_double_new(TEST_C[#diskCap], TEST_C[#sectorBytes]);
+  old_page = make_page(TEST_C[#pageLen], 0);
+  new_page = make_page(TEST_C[#pageLen], 77);
+  expected_ck = vfs_page_checksum(new_page);
+  v1 = match vfs_double_write_buffered(v0, TEST_C[#pageId0], old_page, false, false) {
+    (#diskFull | #eintr) -> v0,
+    next -> vfs_double_fsync(next),
+  };
+  v2 = match vfs_double_write_buffered(v1, TEST_C[#pageId0], new_page, false, false) {
+    (#diskFull | #eintr) -> v1,
+    next -> next,
+  };
+  (crashed, _) = vfs_double_crash_power_loss(v2, sim_rng_new(TEST_C[#seedA]), true);
+  detected = match vfs_double_read_durable(crashed, TEST_C[#pageId0]) {
+    #notFound -> true,
+    bytes -> !vfs_double_verify_checksum(bytes, expected_ck),
+  };
+  detected && crashed.torn_writes_injected == 1 && vfs_double_open_resources(crashed) == 0
+}
+
+/// Verifies fsynced WAL survives power-loss torn-write crash under `#transactional` & `#idempotent` recovery
+/// with zero open file-descriptor leaks (`open_resources == 0`).
+test_vfs_fsynced_wal_transactional_and_idempotent_pass() -> bool {
+  v0 = vfs_double_new(TEST_C[#diskCap], TEST_C[#sectorBytes]);
+  (fd, v1) = vfs_double_open(v0, TEST_C[#pageId0]);
+  good_page = make_page(TEST_C[#pageLen], 19);
+  good_ck = vfs_page_checksum(good_page);
+  rec1 = WalRecord(
+    tx_id: TEST_C[#tx1],
+    idempotency_key: TEST_C[#idemKey1],
+    page_id: TEST_C[#pageId0],
+    payload: good_page,
+    checksum: good_ck,
+  );
+  rec_dup = rec1 with { tx_id = TEST_C[#tx2] };
+  v2 = match vfs_double_wal_append(v1, rec1, true) { #diskFull -> v1, next -> next };
+  v3 = match vfs_double_wal_append(v2, rec_dup, true) { #diskFull -> v2, next -> next };
+  v4 = match vfs_double_close(v3, fd) { #badFd -> v3, next -> next };
+  dirty = make_page(TEST_C[#pageLen], 91);
+  v5 = match vfs_double_write_buffered(v4, TEST_C[#pageId0], dirty, false, false) {
+    (#diskFull | #eintr) -> v4,
+    next -> next,
+  };
+  (crashed, _) = vfs_double_crash_power_loss(v5, sim_rng_new(TEST_C[#seedB]), true);
+  (rec_tx, n_tx) = vfs_double_recover_wal(crashed, #transactional);
+  (rec_id, n_id) = vfs_double_recover_wal(crashed, #idempotent);
+  tx_ok = match vfs_double_read_durable(rec_tx, TEST_C[#pageId0]) {
+    #notFound -> false,
+    bytes -> vfs_double_verify_checksum(bytes, good_ck),
+  };
+  id_ok = match vfs_double_read_durable(rec_id, TEST_C[#pageId0]) {
+    #notFound -> false,
+    bytes -> vfs_double_verify_checksum(bytes, good_ck),
+  };
+  vfs_double_open_resources(v4) == 0
+    && vfs_double_open_resources(rec_id) == 0
+    && n_tx == 2
+    && n_id == 1
+    && tx_ok
+    && id_ok
+}
+
+/// Verifies network double partition isolation/healing, bounded queue, fault injection, and replay parity.
+test_net_double_partition_reorder_corrupt_bounded() -> bool {
+  cfg = sim_config_chaotic(TEST_C[#seedA]) with {
+    fault_mask = fault_mask_from([#partition, #delay, #reorder, #corrupt]),
+    fault_rate_ppm = TEST_C[#fullPpm],
+  };
+  payload = make_page(TEST_C[#sectorBytes], 5);
+  n0 = net_double_partition(net_double_new(TEST_C[#netCap]), TEST_C[#nodeA], TEST_C[#nodeB]);
+  is_part = net_double_is_partitioned(n0, TEST_C[#nodeB], TEST_C[#nodeA]);
+  (n1, r1) = match net_double_send(
+    n0,
+    0,
+    TEST_C[#nodeA],
+    TEST_C[#nodeB],
+    payload,
+    cfg,
+    sim_rng_new(TEST_C[#seedA]),
+  ) {
+    #queueFull -> (n0, sim_rng_new(TEST_C[#seedA])),
+    pair -> pair,
+  };
+  n2 = net_double_heal(n1, TEST_C[#nodeA], TEST_C[#nodeB]);
+  (n3, r2) = match net_double_send(n2, 10, TEST_C[#nodeA], TEST_C[#nodeB], payload, cfg, r1) {
+    #queueFull -> (n2, r1),
+    pair -> pair,
+  };
+  (n4, r3) = match net_double_send(n3, 12, TEST_C[#nodeB], TEST_C[#nodeA], payload, cfg, r2) {
+    #queueFull -> (n3, r2),
+    pair -> pair,
+  };
+  full_hit = match net_double_send(n4, 15, TEST_C[#nodeA], TEST_C[#nodeB], payload, cfg, r3) {
+    #queueFull -> true,
+    _ -> false,
+  };
+  (batch_a, n5) = net_double_deliver_due(n4, TEST_C[#deliverHorizon]);
+  d_a = net_double_trace_digest(batch_a);
+  (_, r1b) = match net_double_send(
+    n0,
+    0,
+    TEST_C[#nodeA],
+    TEST_C[#nodeB],
+    payload,
+    cfg,
+    sim_rng_new(TEST_C[#seedA]),
+  ) {
+    #queueFull -> (n0, sim_rng_new(TEST_C[#seedA])),
+    pair -> pair,
+  };
+  (n3b, r2b) = match net_double_send(n2, 10, TEST_C[#nodeA], TEST_C[#nodeB], payload, cfg, r1b) {
+    #queueFull -> (n2, r1b),
+    pair -> pair,
+  };
+  (n4b, _) = match net_double_send(n3b, 12, TEST_C[#nodeB], TEST_C[#nodeA], payload, cfg, r2b) {
+    #queueFull -> (n3b, r2b),
+    pair -> pair,
+  };
+  (batch_b, _) = net_double_deliver_due(n4b, TEST_C[#deliverHorizon]);
+  d_b = net_double_trace_digest(batch_b);
+  is_part
+    && n1.partition_blocked_count == 1
+    && full_hit
+    && n4.corrupted_count == 2
+    && n4.duplicated_count == 2
+    && net_double_pending_len(n5) == 0
+    && batch_a.len == TEST_C[#netCap]
+    && d_a == d_b
+}
+
+/// Verifies ddmin deterministically shrinks a 64-event failing trace to a verified 2-event 1-minimal trace.
+test_ddmin_shrinks_64_event_trace_to_1_minimal() -> bool {
+  noise_mask = fault_mask_with(fault_mask_empty(), #delay);
+  base_trace = sim_engine_gen_schedule(
+    sim_config_default(TEST_C[#seedA]) with { fault_mask = noise_mask },
+    TEST_C[#shrinkEvents],
+  );
+  ev_a = FaultEvent(
+    seq: TEST_C[#shrinkTriggerA],
+    at_ms: TEST_C[#shrinkTriggerA],
+    node_id: TEST_C[#nodeA],
+    kind: #partition,
+    target_id: TEST_C[#targetNode],
+    arg: 1,
+  );
+  ev_b = FaultEvent(
+    seq: TEST_C[#shrinkTriggerB],
+    at_ms: TEST_C[#shrinkTriggerB],
+    node_id: TEST_C[#nodeB],
+    kind: #tornWrite,
+    target_id: TEST_C[#targetNode],
+    arg: 2,
+  );
+  t1: [FaultEvent] = base_trace.set(TEST_C[#shrinkTriggerA], ev_a) else #outOfBounds -> base_trace;
+  failing_trace = t1.set(TEST_C[#shrinkTriggerB], ev_b) else #outOfBounds -> t1;
+  res = ddmin_shrink(failing_trace, trigger_partition_then_torn);
+  res.original_len == TEST_C[#shrinkEvents] && res.shrunk_len == 2 && res.reproduces && res.is_one_minimal
+}
+
+/// Hardware-PMU benchmark: O(N log N) deterministic fault schedule generation + min-heap dispatch.
+bench_sim_scheduler(n: int) -> int {
+  cnt: int[0..] = if n > 0 then n else 1;
+  cfg = sim_config_default(TEST_C[#seedA]) with { fault_mask = fault_mask_all() };
+  tr = sim_engine_gen_schedule(cfg, cnt);
+  sim_trace_digest(tr)
+}
+
+/// Hardware-PMU benchmark: O(N) WAL append, fsync, power-loss crash, and `#idempotent` WAL recovery.
+bench_sim_vfs_wal(n: int) -> int {
+  cnt: int[0..] = if n > 0 then n else 1;
+  payload = make_page(TEST_C[#sectorBytes], 3);
+  ck = vfs_page_checksum(payload);
+  v_final = loop i {
+    initial .v = vfs_double_new(TEST_C[#benchDiskCap], TEST_C[#sectorBytes]);
+    while i < cnt;
+    rec = WalRecord(tx_id: i, idempotency_key: i, page_id: i, payload:, checksum: ck);
+    v' = match vfs_double_wal_append(v, rec, false) { #diskFull -> v, next -> next };
+  }.v;
+  synced = vfs_double_fsync(v_final);
+  (crashed, _) = vfs_double_crash_power_loss(synced, sim_rng_new(TEST_C[#seedA]), false);
+  (_, applied) = vfs_double_recover_wal(crashed, #idempotent);
+  applied
+}
+
+/// Hardware-PMU benchmark: O(N log N) simulated network send + chronological min-heap delivery.
+bench_sim_net_fabric(n: int) -> int {
+  cnt: int[0..] = if n > 0 then n else 1;
+  cfg = sim_config_default(TEST_C[#seedA]) with { fault_mask = fault_mask_from([#delay, #corrupt]) };
+  payload = make_page(TEST_C[#sectorBytes], 9);
+  lp = loop i {
+    initial .net = net_double_new(TEST_C[#benchNetCap]);
+    initial .rng = sim_rng_new(TEST_C[#seedA]);
+    while i < cnt;
+    (next_net, next_rng) = match net_double_send(net, i, TEST_C[#nodeA], TEST_C[#nodeB], payload, cfg, rng) {
+      #queueFull -> (net, rng),
+      pair -> pair,
+    };
+    net' = next_net;
+    rng' = next_rng;
+  };
+  (delivered, _) = net_double_deliver_due(lp.net, TEST_C[#deliverHorizon] + cnt);
+  net_double_trace_digest(delivered)
+}
+
+/// Runs all 6 VOPR fault-injection simulator test suites, returning `0` iff all pass.
+main() -> int {
+  ok = test_seed_determinism_bit_identical()
+    && test_clock_monotonicity_under_skew()
+    && test_vfs_buggy_non_fsynced_caught_by_crash()
+    && test_vfs_fsynced_wal_transactional_and_idempotent_pass()
+    && test_net_double_partition_reorder_corrupt_bounded()
+    && test_ddmin_shrinks_64_event_trace_to_1_minimal();
+  if ok then 0 else 1
+}

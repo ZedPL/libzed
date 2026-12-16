@@ -1,0 +1,188 @@
+// Pure-Zed torn-write WAL VFS double (`libzed::sim::vfs_double`, `PortCaps = []`).
+//
+// Models a durable-vs-pending page cache distinguishing buffered `write()` from `fsync()`, power-loss crash
+// recovery, sector-aligned torn-write injection, `#transactional` vs `#idempotent` WAL replay invariants, and
+// zero-leak open file-descriptor accounting.
+
+import src.sim.faults.{SimRng, sim_rng_range};
+
+/// Durability recovery invariant mode verified across simulated power-loss crashes.
+type DurabilityMode = #transactional | #idempotent;
+
+/// Auto-total map of page checksum, torn-byte sentinel, and byte-mask constants.
+local VFS_C = {
+  #fnvOffset -> 0xCBF29CE484222325,
+  #fnvPrime -> 0x100000001B3,
+  #mask64 -> 0xFFFFFFFFFFFFFFFF,
+  #byteMask -> 0xFF,
+  #tornByte -> 0xA5,
+  #firstFd -> 1,
+};
+
+/// Single write-ahead log record persisted before or after `fsync()`.
+struct WalRecord {
+  tx_id: int[0..] = 0,
+  idempotency_key: int[0..] = 0,
+  page_id: int[0..] = 0,
+  payload: [int] = [],
+  checksum: int = 0,
+}
+
+/// Deterministic VFS double separating buffered pending writes from durable on-disk pages.
+struct VfsDouble {
+  durable: Map(int, [int]) = Map(),
+  pending: Map(int, [int]) = Map(),
+  pending_ids: [int] = [],
+  wal_durable: [WalRecord] = [],
+  wal_pending: [WalRecord] = [],
+  applied_keys: Map(int, int) = Map(),
+  open_fds: Map(int, int) = Map(),
+  next_fd: int[1..] = 1,
+  used_bytes: int[0..] = 0,
+  max_bytes: int[0..] = 1048576,
+  sector_size: int[1..] = 512,
+  crash_count: int[0..] = 0,
+  torn_writes_injected: int[0..] = 0,
+}
+
+/// Computes a deterministic 64-bit FNV-1a checksum over [data] bytes.
+vfs_page_checksum(data: [int]) -> int = loop i {
+  initial .h = VFS_C[#fnvOffset];
+  while i < data.len;
+  b = bitAnd(data[i] else #outOfBounds -> 0, VFS_C[#byteMask]);
+  h' = bitAnd(bitXor(h, b) * VFS_C[#fnvPrime], VFS_C[#mask64]);
+}.h;
+
+/// Returns `true` iff [data] matches [expected_checksum].
+vfs_double_verify_checksum(data: [int], expected_checksum: int) -> bool = vfs_page_checksum(data)
+  == expected_checksum;
+
+/// Creates an empty `VfsDouble` bounded by [max_bytes] with [sector_size]-byte sectors.
+vfs_double_new(max_bytes: int[0..], sector_size: int[1..]) -> VfsDouble = VfsDouble(
+  max_bytes:,
+  sector_size:,
+  next_fd: VFS_C[#firstFd],
+);
+
+/// Opens a tracked handle for [page_id], returning `(fd, next_vfs)`.
+vfs_double_open(v: VfsDouble, page_id: int[0..]) -> (int[1..], VfsDouble) {
+  fd = v.next_fd;
+  fds2 = v.open_fds.set(fd, page_id);
+  (fd, v with { open_fds = fds2, next_fd = fd + 1 })
+}
+
+/// Closes open handle [fd], returning `#badFd` if [fd] is not currently open.
+vfs_double_close(v: VfsDouble, fd: int[1..]) -> VfsDouble | #badFd {
+  if !v.open_fds.contains(fd) { #badFd } else { v with { open_fds = v.open_fds.remove(fd) } }
+}
+
+/// Returns the number of currently open file descriptors (must be `0` for zero-leak checks).
+vfs_double_open_resources(v: VfsDouble) -> int[0..] = v.open_fds.len;
+
+/// Buffers [data] for [page_id] in volatile page cache (`pending`) without making it durable.
+vfs_double_write_buffered(
+  v: VfsDouble,
+  page_id: int[0..],
+  data: [int],
+  inject_disk_full: bool,
+  inject_eintr: bool,
+) -> VfsDouble | #diskFull | #eintr {
+  if inject_eintr { #eintr } else if inject_disk_full || v.used_bytes + data.len > v.max_bytes {
+    #diskFull
+  } else {
+    already = v.pending.contains(page_id);
+    pids = if already then v.pending_ids else v.pending_ids.push(page_id);
+    v with {
+      pending = v.pending.set(page_id, data),
+      pending_ids = pids,
+      used_bytes = v.used_bytes + data.len,
+    }
+  }
+}
+
+/// Atomically flushes all `pending` pages and `wal_pending` records into durable storage.
+vfs_double_fsync(v: VfsDouble) -> VfsDouble {
+  dur2 = loop i {
+    initial .d = v.durable;
+    while i < v.pending_ids.len;
+    pid = v.pending_ids[i] else #outOfBounds -> 0;
+    d' = match v.pending.get(pid) { #notFound -> d, bytes -> d.set(pid, bytes) };
+  }.d;
+  wal2 = loop i {
+    initial .w = v.wal_durable;
+    while i < v.wal_pending.len;
+    rec = v.wal_pending[i] else #outOfBounds -> WalRecord();
+    w' = w.push(rec);
+  }.w;
+  v with { durable = dur2, pending = Map(), pending_ids = [], wal_durable = wal2, wal_pending = [] }
+}
+
+/// Appends [rec] to the WAL, immediately fsyncing to `wal_durable` when [sync_immediately] is `true`.
+vfs_double_wal_append(v: VfsDouble, rec: WalRecord, sync_immediately: bool) -> VfsDouble | #diskFull {
+  if v.used_bytes + rec.payload.len > v.max_bytes { #diskFull } else {
+    v1 = v with { wal_pending = v.wal_pending.push(rec), used_bytes = v.used_bytes + rec.payload.len };
+    if sync_immediately then vfs_double_fsync(v1) else v1
+  }
+}
+
+/// Synthesizes a sector-aligned torn write combining [pending_data] prefix with [old_data]/torn tail.
+local make_torn_page(
+  pending_data: [int],
+  old_data: [int],
+  cut: int,
+) -> [int] = for i in 0..<pending_data.len {
+  if i < cut { pending_data[i] else #outOfBounds -> 0 } else if i < old_data.len {
+    old_data[i] else #outOfBounds -> VFS_C[#tornByte]
+  } else { VFS_C[#tornByte] }
+};
+
+/// Simulates sudden power loss: drops all un-fsynced `pending` writes and optionally injects a sector-aligned
+/// torn write into `durable` from one dirty page before rebooting (`open_fds = Map()`).
+vfs_double_crash_power_loss(v: VfsDouble, rng: SimRng, inject_torn_write: bool) -> (VfsDouble, SimRng) {
+  n_pending = v.pending_ids.len;
+  (dur2, torn_inc, r2) = if inject_torn_write && n_pending is int[1..] {
+    (pick, r1) = sim_rng_range(rng, n_pending);
+    pid = v.pending_ids[pick] else #outOfBounds -> 0;
+    pdata = v.pending.get(pid) else #notFound -> [];
+    old = v.durable.get(pid) else #notFound -> [];
+    if pdata.len > 1 {
+      sectors = pdata.len div v.sector_size;
+      cut = if sectors > 1 then sectors div 2 * v.sector_size else pdata.len div 2;
+      torn = make_torn_page(pdata, old, cut);
+      (v.durable.set(pid, torn), 1, r1)
+    } else { (v.durable, 0, r1) }
+  } else { (v.durable, 0, rng) };
+  crashed = v with {
+    durable = dur2,
+    pending = Map(),
+    pending_ids = [],
+    wal_pending = [],
+    open_fds = Map(),
+    crash_count = v.crash_count + 1,
+    torn_writes_injected = v.torn_writes_injected + torn_inc,
+  };
+  (crashed, r2)
+}
+
+/// Replays `wal_durable` after a crash under `#transactional` or `#idempotent` semantics. Returns
+/// `(recovered_vfs, replayed_count)`.
+vfs_double_recover_wal(v: VfsDouble, mode: DurabilityMode) -> (VfsDouble, int[0..]) {
+  lp = loop i {
+    initial .dur = v.durable;
+    initial .keys = v.applied_keys;
+    initial .applied: int[0..] = 0;
+    while i < v.wal_durable.len;
+    rec = v.wal_durable[i] else #outOfBounds -> WalRecord();
+    valid = vfs_double_verify_checksum(rec.payload, rec.checksum);
+    dup = mode == #idempotent && keys.contains(rec.idempotency_key);
+    if valid && !dup {
+      dur' = dur.set(rec.page_id, rec.payload);
+      keys' = if mode == #idempotent then keys.set(rec.idempotency_key, rec.tx_id) else keys;
+      applied' = applied + 1;
+    };
+  };
+  (v with { durable = lp.dur, applied_keys = lp.keys }, lp.applied)
+}
+
+/// Reads committed durable bytes for [page_id], or returns `#notFound`.
+vfs_double_read_durable(v: VfsDouble, page_id: int[0..]) -> [int] | #notFound = v.durable.get(page_id);

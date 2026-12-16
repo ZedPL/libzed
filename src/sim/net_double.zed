@@ -1,0 +1,280 @@
+// Pure-Zed deterministic simulated network fabric (`libzed::sim::net_double`, `PortCaps = []`).
+//
+// Models bidirectional network partitions, bounded in-flight queues, probabilistic packet drop,
+// delay/reordering, duplication, and payload byte corruption driven strictly by `SimConfig` and `SimRng`,
+// with O(log N) min-heap chronological delivery and canonical 64-bit trace digests.
+
+import src.sim.faults.{SimConfig, SimRng, fault_mask_has, sim_rng_chance_ppm, sim_rng_range};
+
+/// Auto-total map of network fabric encoding, corruption, and digest constants.
+local NET_C = {
+  #pairStride -> 65536,
+  #corruptXor -> 0x5A,
+  #byteMask -> 0xFF,
+  #fnvOffset -> 0xCBF29CE484222325,
+  #fnvPrime -> 0x100000001B3,
+  #mask64 -> 0xFFFFFFFFFFFFFFFF,
+  #dupDelayExtra -> 3,
+  #reorderSpanMin -> 2,
+};
+
+/// Single in-flight or delivered simulated network packet.
+struct NetPacket {
+  seq: int[0..] = 0,
+  deliver_ms: int[0..] = 0,
+  src_node: int[0..] = 0,
+  dst_node: int[0..] = 0,
+  payload: [int] = [],
+  corrupted: bool = false,
+  duplicated: bool = false,
+}
+
+/// Deterministic simulated network double with bounded min-heap queue and partition table.
+struct NetDouble {
+  queue: [NetPacket] = [],
+  partitions: Map(int, bool) = Map(),
+  delivered: [NetPacket] = [],
+  max_queue: int[1..] = 1024,
+  next_seq: int[0..] = 0,
+  dropped_count: int[0..] = 0,
+  corrupted_count: int[0..] = 0,
+  duplicated_count: int[0..] = 0,
+  reordered_count: int[0..] = 0,
+  partition_blocked_count: int[0..] = 0,
+}
+
+/// Computes the canonical symmetric key for unordered node pair ([a], [b]).
+local pair_key(a: int[0..], b: int[0..]) -> int {
+  lo = if a <= b then a else b;
+  hi = if a <= b then b else a;
+  lo * NET_C[#pairStride] + hi
+}
+
+/// Returns `true` iff packet [a] sorts strictly earlier than [b] by `(deliver_ms, seq)`.
+local pkt_before(a: NetPacket, b: NetPacket) -> bool = a.deliver_ms < b.deliver_ms
+  || a.deliver_ms == b.deliver_ms && a.seq < b.seq;
+
+/// Swaps elements at indices [i] and [j] in [heap].
+local net_heap_swap(heap: [NetPacket], i: int, j: int) -> [NetPacket] {
+  ai = heap[i] else #outOfBounds -> NetPacket();
+  aj = heap[j] else #outOfBounds -> NetPacket();
+  h1: [NetPacket] = heap.set(i, aj) else #outOfBounds -> [];
+  h1.set(j, ai) else #outOfBounds -> []
+}
+
+/// Restores min-heap invariant upward from [start_idx] in O(log N) time.
+local net_heap_sift_up(heap: [NetPacket], start_idx: int) -> [NetPacket] = loop {
+  initial .h = heap;
+  initial idx = start_idx;
+  initial done = false;
+  while idx > 0 && !done;
+  parent = (idx - 1) div 2;
+  cur = h[idx] else #outOfBounds -> NetPacket();
+  par = h[parent] else #outOfBounds -> NetPacket();
+  if pkt_before(cur, par) {
+    h' = net_heap_swap(h, idx, parent);
+    idx' = parent;
+  } else {
+    done' = true;
+  };
+}.h;
+
+/// Restores min-heap invariant downward from index `0` in O(log N) time.
+local net_heap_sift_down(heap: [NetPacket]) -> [NetPacket] {
+  n = heap.len;
+  loop {
+    initial .h = heap;
+    initial idx = 0;
+    initial done = false;
+    while !done;
+    left = idx * 2 + 1;
+    right = left + 1;
+    if left >= n {
+      done' = true;
+    } else {
+      cur = h[idx] else #outOfBounds -> NetPacket();
+      lv = h[left] else #outOfBounds -> NetPacket();
+      best_i = if right < n {
+        rv = h[right] else #outOfBounds -> NetPacket();
+        if pkt_before(rv, lv) then right else left
+      } else { left };
+      bv = h[best_i] else #outOfBounds -> NetPacket();
+      if pkt_before(bv, cur) {
+        h' = net_heap_swap(h, idx, best_i);
+        idx' = best_i;
+      } else {
+        done' = true;
+      };
+    };
+  }.h
+}
+
+/// Pushes [pkt] into min-heap [heap] in O(log N) time.
+local net_heap_push(heap: [NetPacket], pkt: NetPacket) -> [NetPacket] {
+  pushed = heap.push(pkt);
+  net_heap_sift_up(pushed, pushed.len - 1)
+}
+
+/// Pops the earliest `(deliver_ms, seq)` packet from [heap] in O(log N) time.
+local net_heap_pop(heap: [NetPacket]) -> (NetPacket, [NetPacket]) | #empty {
+  n = heap.len;
+  if n == 0 { #empty } else {
+    top = heap[0] else #outOfBounds -> NetPacket();
+    if n == 1 { (top, []) } else {
+      last = heap[n - 1] else #outOfBounds -> NetPacket();
+      trimmed: [NetPacket] = match heap.pop() { #empty -> [], pair -> pair[0] };
+      placed: [NetPacket] = trimmed.set(0, last) else #outOfBounds -> [];
+      (top, net_heap_sift_down(placed))
+    }
+  }
+}
+
+/// Deterministically flips one byte in [payload] using [rng] to simulate wire corruption.
+local corrupt_payload(payload: [int], rng: SimRng) -> ([int], SimRng) {
+  plen = payload.len;
+  if plen is int[1..] {
+    (idx, r1) = sim_rng_range(rng, plen);
+    orig = bitAnd(payload[idx] else #outOfBounds -> 0, NET_C[#byteMask]);
+    flipped = bitXor(orig, NET_C[#corruptXor]);
+    mutated: [int] = payload.set(idx, flipped) else #outOfBounds -> payload;
+    (mutated, r1)
+  } else { (payload, rng) }
+}
+
+/// Creates an empty `NetDouble` with bounded in-flight capacity [max_queue].
+net_double_new(max_queue: int[1..]) -> NetDouble = NetDouble(max_queue:);
+
+/// Isolates nodes [a] and [b] with a bidirectional network partition.
+net_double_partition(net: NetDouble, a: int[0..], b: int[0..]) -> NetDouble = net with {
+  partitions = net.partitions.set(pair_key(a, b), true),
+};
+
+/// Heals the bidirectional network partition between nodes [a] and [b].
+net_double_heal(net: NetDouble, a: int[0..], b: int[0..]) -> NetDouble = net with {
+  partitions = net.partitions.remove(pair_key(a, b)),
+};
+
+/// Returns `true` iff nodes [a] and [b] are currently partitioned from one another.
+net_double_is_partitioned(net: NetDouble, a: int[0..], b: int[0..]) -> bool = net.partitions.contains(
+  pair_key(a, b),
+);
+
+/// Returns the number of packets currently queued in flight.
+net_double_pending_len(net: NetDouble) -> int[0..] = net.queue.len;
+
+/// Enqueues a packet from [src] to [dst] at [now_ms], applying enabled faults from [cfg] via [rng]. Returns
+/// `#queueFull` when the bounded in-flight queue is at capacity.
+net_double_send(
+  net: NetDouble,
+  now_ms: int[0..],
+  src: int[0..],
+  dst: int[0..],
+  payload: [int],
+  cfg: SimConfig,
+  rng: SimRng,
+) -> (NetDouble, SimRng) | #queueFull {
+  if fault_mask_has(cfg.fault_mask, #partition) && net_double_is_partitioned(net, src, dst) {
+    (net with { partition_blocked_count = net.partition_blocked_count + 1 }, rng)
+  } else {
+    (do_drop, r1) = if fault_mask_has(cfg.fault_mask, #drop) {
+      sim_rng_chance_ppm(rng, cfg.fault_rate_ppm)
+    } else { (false, rng) };
+    if do_drop { (net with { dropped_count = net.dropped_count + 1 }, r1) } else if net.queue.len
+      >= net.max_queue { #queueFull } else {
+      (do_delay, r2) = if fault_mask_has(cfg.fault_mask, #delay) {
+        sim_rng_chance_ppm(r1, cfg.fault_rate_ppm)
+      } else { (false, r1) };
+      (delay_ms, r3) = if do_delay { sim_rng_range(r2, cfg.max_delay_ms + 1) } else { (0, r2) };
+      (do_reorder, r4) = if fault_mask_has(cfg.fault_mask, #reorder) {
+        sim_rng_chance_ppm(r3, cfg.fault_rate_ppm)
+      } else { (false, r3) };
+      (jitter_ms, r5) = if do_reorder {
+        raw_span = if cfg.max_delay_ms
+          >= NET_C[#reorderSpanMin] then cfg.max_delay_ms else NET_C[#reorderSpanMin];
+        span: int[1..] = if raw_span is int[1..] then raw_span else NET_C[#reorderSpanMin];
+        sim_rng_range(r4, span)
+      } else { (0, r4) };
+      (do_corrupt, r6) = if fault_mask_has(cfg.fault_mask, #corrupt) {
+        sim_rng_chance_ppm(r5, cfg.fault_rate_ppm)
+      } else { (false, r5) };
+      (body, r7) = if do_corrupt then corrupt_payload(payload, r6) else (payload, r6);
+      pkt = NetPacket(
+        seq: net.next_seq,
+        deliver_ms: now_ms + delay_ms + jitter_ms,
+        src_node: src,
+        dst_node: dst,
+        payload: body,
+        corrupted: do_corrupt,
+        duplicated: false,
+      );
+      q1 = net_heap_push(net.queue, pkt);
+      can_dup = do_reorder && q1.len < net.max_queue;
+      (q2, seq2, dup_inc) = if can_dup {
+        dup_pkt = pkt with {
+          seq = net.next_seq + 1,
+          deliver_ms = pkt.deliver_ms + NET_C[#dupDelayExtra],
+          duplicated = true,
+        };
+        (net_heap_push(q1, dup_pkt), net.next_seq + 2, 1)
+      } else { (q1, net.next_seq + 1, 0) };
+      next_net = net with {
+        queue = q2,
+        next_seq = seq2,
+        corrupted_count = net.corrupted_count + (if do_corrupt then 1 else 0),
+        duplicated_count = net.duplicated_count + dup_inc,
+        reordered_count = net.reordered_count + (if do_reorder then 1 else 0),
+      };
+      (next_net, r7)
+    }
+  }
+}
+
+/// Delivers all queued packets with `deliver_ms <= up_to_ms` in chronological `(deliver_ms, seq)` order.
+net_double_deliver_due(net: NetDouble, up_to_ms: int[0..]) -> ([NetPacket], NetDouble) {
+  lp = loop {
+    initial .q = net.queue;
+    initial .batch: [NetPacket] = [];
+    initial .deliv = net.delivered;
+    initial done = false;
+    while !done;
+    if q.len == 0 {
+      done' = true;
+    } else {
+      peek = q[0] else #outOfBounds -> NetPacket();
+      if peek.deliver_ms > up_to_ms {
+        done' = true;
+      } else {
+        (next_q, next_b, next_d, is_done) = match net_heap_pop(q) {
+          #empty -> (q, batch, deliv, true),
+          (pkt, q2) -> (q2, batch.push(pkt), deliv.push(pkt), false),
+        };
+        q' = next_q;
+        batch' = next_b;
+        deliv' = next_d;
+        done' = is_done;
+      };
+    };
+  };
+  (lp.batch, net with { queue = lp.q, delivered = lp.deliv })
+}
+
+/// Mixes one integer [v] into 64-bit FNV-1a hash state [h].
+local net_fnv_mix(h: int, v: int) -> int = bitAnd(
+  bitXor(h, bitAnd(v, NET_C[#mask64])) * NET_C[#fnvPrime],
+  NET_C[#mask64],
+);
+
+/// Computes a canonical 64-bit deterministic digest over delivered packets [pkts].
+net_double_trace_digest(pkts: [NetPacket]) -> int = loop i {
+  initial .h = NET_C[#fnvOffset];
+  while i < pkts.len;
+  p = pkts[i] else #outOfBounds -> NetPacket();
+  h1 = net_fnv_mix(net_fnv_mix(net_fnv_mix(net_fnv_mix(h, p.seq), p.deliver_ms), p.src_node), p.dst_node);
+  h2 = net_fnv_mix(net_fnv_mix(h1, if p.corrupted then 1 else 0), if p.duplicated then 1 else 0);
+  h' = loop j {
+    initial .hb = h2;
+    while j < p.payload.len;
+    b = bitAnd(p.payload[j] else #outOfBounds -> 0, NET_C[#byteMask]);
+    hb' = net_fnv_mix(hb, b);
+  }.hb;
+}.h;
