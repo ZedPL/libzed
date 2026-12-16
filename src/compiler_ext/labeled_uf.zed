@@ -1,0 +1,132 @@
+//! PLDI-2025 labeled union-find (`x - y == c`) `O(alpha(n))` difference-constraint fast path
+//! (`libzed::compiler_ext::labeled_uf`, `PortCaps = []`).
+//!
+//! Stores weighted path-compressed union-by-rank trees with integer offset potentials `pot[u]` maintaining
+//! the invariant `val(u) - val(parent[u]) = pot[u]`. Supports overflow-safe `uf_relate` with fail-closed
+//! `#contradiction` detection, `uf_diff`, symbolic bounds-check elimination (`uf_check_bounds_implied`), and
+//! a zero-alloc `O(1)` compressed query kernel.
+
+/// Auto-total map of overflow-safety bounds for checked integer offset arithmetic.
+local UF_C = { #offsetBound -> 0x3FFFFFFFFFFFFFFF, #negOffsetBound -> -0x3FFFFFFFFFFFFFFF };
+
+/// Weighted path-compressed union-by-rank forest encoding linear difference constraints `x - y == c`.
+struct LabeledUf { size: int[1..] = 16, parent: [int] = [], rank: [int] = [], pot: [int] = [] }
+
+/// Clamps [v] to `int[0..]`.
+local clamp_nn(v: int) -> int[0..] = if v >= 0 then v else 0;
+
+/// Reads integer at [idx] from [xs] with fallback [def].
+local get_i(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Writes [val] at [idx] in [xs].
+local set_i(xs: [int], idx: int, val: int) -> [int] = xs.set(idx, val) else #outOfBounds -> xs;
+
+/// Checks that [v] stays within the signed 62-bit safe offset range.
+local check_offset(v: int) -> int | #offsetOverflow = if v > UF_C[#offsetBound] || v < UF_C[#negOffsetBound] {
+  #offsetOverflow
+} else { v };
+
+/// Creates a fresh `LabeledUf` over [size] symbolic variables `0..<size`.
+uf_new(size: int[1..]) -> LabeledUf {
+  parent = for i in 0..<size { i };
+  rank = for _ in 0..<size { 0 };
+  pot = for _ in 0..<size { 0 };
+  LabeledUf(size:, parent:, rank:, pot:)
+}
+
+/// Finds the canonical root of [x] and its exact offset `val(x) - val(root)` with iterative two-pass path
+/// compression in amortized `O(alpha(n))`.
+uf_find(uf: LabeledUf, x: int[0..]) -> (LabeledUf, int[0..], int) {
+  p0 = get_i(uf.parent, x, x);
+  if p0 == x { (uf, x, 0) } else {
+    p1 = get_i(uf.parent, p0, p0);
+    if p1 == p0 { (uf, clamp_nn(p0), get_i(uf.pot, x, 0)) } else {
+      walk = loop {
+        initial .cur = x;
+        initial .path: [int] = [];
+        initial .pots: [int] = [];
+        initial .total = 0;
+        while get_i(uf.parent, cur, cur) != cur;
+        w = get_i(uf.pot, cur, 0);
+        path' = path.push(cur);
+        pots' = pots.push(w);
+        total' = total + w;
+        cur' = get_i(uf.parent, cur, cur);
+      };
+      root = clamp_nn(walk.cur);
+      comp = loop i {
+        initial .par = uf.parent;
+        initial .pt = uf.pot;
+        initial .rem = walk.total;
+        while i < walk.path.len;
+        nd = get_i(walk.path, i, 0);
+        w = get_i(walk.pots, i, 0);
+        par' = set_i(par, nd, root);
+        pt' = set_i(pt, nd, rem);
+        rem' = rem - w;
+      };
+      (uf with { parent = comp.par, pot = comp.pt }, root, walk.total)
+    }
+  }
+}
+
+/// Asserts difference constraint `val(x) - val(y) == c` in amortized `O(alpha(n))`. Fails closed with
+/// `#contradiction` if already connected with a conflicting offset, `#outOfRange` if
+/// `x >= size || y >= size`, or `#offsetOverflow` on out-of-range offsets.
+uf_relate(uf: LabeledUf, x: int[0..], y: int[0..], c: int) -> LabeledUf
+  | #outOfRange
+  | #contradiction
+  | #offsetOverflow {
+  if x >= uf.size || y >= uf.size { #outOfRange } else {
+    match check_offset(c) {
+      #offsetOverflow -> #offsetOverflow,
+      c_ok -> {
+        (uf1, rx, px) = uf_find(uf, x);
+        (uf2, ry, py) = uf_find(uf1, y);
+        if rx == ry { if px - py == c_ok { uf2 } else { #contradiction } } else {
+          // Want val(rx) - val(ry) == c_ok - px + py.
+          delta_rx_ry = c_ok - px + py;
+          match check_offset(delta_rx_ry) {
+            #offsetOverflow -> #offsetOverflow,
+            d_ok -> {
+              rk_x = get_i(uf2.rank, rx, 0);
+              rk_y = get_i(uf2.rank, ry, 0);
+              if rk_x < rk_y {
+                uf2 with { parent = set_i(uf2.parent, rx, ry), pot = set_i(uf2.pot, rx, d_ok) }
+              } else {
+                new_rank = if rk_x == rk_y then set_i(uf2.rank, rx, rk_x + 1) else uf2.rank;
+                uf2 with {
+                  parent = set_i(uf2.parent, ry, rx),
+                  pot = set_i(uf2.pot, ry, -d_ok),
+                  rank = new_rank,
+                }
+              }
+            },
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Queries the exact symbolic difference `val(x) - val(y)` if connected, or `#unrelated`.
+uf_diff(uf: LabeledUf, x: int[0..], y: int[0..]) -> (LabeledUf, int | #unrelated | #outOfRange) {
+  if x >= uf.size || y >= uf.size { (uf, #outOfRange) } else {
+    (uf1, rx, px) = uf_find(uf, x);
+    (uf2, ry, py) = uf_find(uf1, y);
+    if rx == ry { (uf2, px - py) } else { (uf2, #unrelated) }
+  }
+}
+
+/// Returns `true` iff `lo <= val(x) - val(y) <= hi` is implied by the constraint forest (enabling zero-cost
+/// symbolic bounds-check elimination).
+uf_check_bounds_implied(uf: LabeledUf, x: int[0..], y: int[0..], lo: int, hi: int) -> (LabeledUf, bool) {
+  (uf1, res) = uf_diff(uf, x, y);
+  implied = match res { (#unrelated | #outOfRange) -> false, d -> d >= lo && d <= hi };
+  (uf1, implied)
+}
+
+/// Zero-allocation `O(1)` scalar query on already-compressed `(root, potential)` pairs (`0 -> 0 B`).
+uf_diff_compressed_o1(rx: int, px: int, ry: int, py: int) -> int | #unrelated = if rx == ry { px - py } else {
+  #unrelated
+};

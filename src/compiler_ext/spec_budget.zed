@@ -1,0 +1,214 @@
+//! Hard polyvariant specialization budget controller & workspace lint rules
+//! (`libzed::compiler_ext::spec_budget`, `PortCaps = []`).
+//!
+//! Enforces deterministic per-function clone limits, module IR growth cap (`<= 1.35x` in exact basis points),
+//! recursive specialization depth bounds with graceful `#monomorphicFallback`, and `O(1)` digest-keyed
+//! deduplication. Also provides pure-Zed JSON nesting depth-cap and compound test-assertion lint scanners
+//! (`check_json_depth`, `check_split_assertions`).
+
+/// Closed set of polyvariant specialization admission decisions.
+type SpecDecision = #admitted | #deduplicated | #monomorphicFallback;
+
+/// Auto-total map of specialization budget defaults, hash-table sizing, and ASCII scanner codes.
+local SPEC_C = {
+  #bpsScale -> 10000,
+  #defaultGrowthBps -> 13500,
+  #nil -> -1,
+  #loadFactor -> 2,
+  #byteMask -> 0xFF,
+  #chQuote -> 34,
+  #chBackslash -> 92,
+  #chLBrace -> 123,
+  #chRBrace -> 125,
+  #chLBrack -> 91,
+  #chRBrack -> 93,
+  #chAmp -> 38,
+  #chPipe -> 124,
+  #chSlash -> 47,
+  #chNewline -> 10,
+};
+
+/// Hard specialization budget limits (`max_growth_bps = 13500` enforces `<= 1.35x` IR growth).
+struct SpecBudgetConfig {
+  max_clones_per_fn: int[1..] = 4,
+  max_growth_bps: int[10000..] = 13500,
+  max_depth: int[1..] = 4,
+}
+
+/// Specialization admission request for function [fn_id] with canonical digest [sig_digest].
+struct SpecRequest { fn_id: int[0..] = 0, sig_digest: int = 0, depth: int[0..] = 0, ir_nodes: int[1..] = 10 }
+
+/// Bounded specialization budget controller with `O(1)` chained digest deduplication table.
+struct SpecBudgetState {
+  cfg: SpecBudgetConfig = SpecBudgetConfig(),
+  max_fns: int[1..] = 16,
+  base_ir_nodes: int[1..] = 100,
+  current_ir_nodes: int[1..] = 100,
+  fn_clones: [int] = [],
+  bucket_mask: int[0..] = 31,
+  buckets: [int] = [],
+  entry_digests: [int] = [],
+  entry_next: [int] = [],
+  admitted: int[0..] = 0,
+  deduped: int[0..] = 0,
+  fallbacks: int[0..] = 0,
+}
+
+/// Clamps [v] to `int[0..]`.
+local clamp_nn(v: int) -> int[0..] = if v >= 0 then v else 0;
+
+/// Computes smallest power of two `>= max(4, n * loadFactor)`.
+local next_pow2(n: int[1..]) -> int[1..] {
+  target = n * SPEC_C[#loadFactor];
+  loop {
+    initial .p: int[1..] = 4;
+    while p < target;
+    p' = p * 2;
+  }.p
+}
+
+/// Creates a deterministic `SpecBudgetState` for up to [max_fns] functions and [base_ir_nodes] IR.
+spec_budget_new(
+  cfg: SpecBudgetConfig,
+  max_fns: int[1..],
+  base_ir_nodes: int[1..],
+  expected_entries: int[1..],
+) -> SpecBudgetState {
+  nb = next_pow2(expected_entries);
+  fn_clones = for _ in 0..<max_fns { 0 };
+  buckets = for _ in 0..<nb { SPEC_C[#nil] };
+  SpecBudgetState(
+    cfg:,
+    max_fns:,
+    base_ir_nodes:,
+    current_ir_nodes: base_ir_nodes,
+    fn_clones:,
+    bucket_mask: clamp_nn(nb - 1),
+    buckets:,
+    entry_digests: [],
+    entry_next: [],
+    admitted: 0,
+    deduped: 0,
+    fallbacks: 0,
+  )
+}
+
+/// Checks whether [sig_digest] is already registered in [st] in `O(1)` expected time.
+local has_digest(st: SpecBudgetState, sig_digest: int) -> bool {
+  b = clamp_nn(bitAnd(sig_digest, st.bucket_mask));
+  loop {
+    initial .cur = st.buckets[b] else #outOfBounds -> SPEC_C[#nil];
+    initial .found = false;
+    while cur != SPEC_C[#nil] && !found;
+    d = st.entry_digests[cur] else #outOfBounds -> 0;
+    if d == sig_digest {
+      found' = true;
+    } else {
+      cur' = st.entry_next[cur] else #outOfBounds -> SPEC_C[#nil];
+    };
+  }.found
+}
+
+/// Evaluates [req] against per-function clone, depth, and `<= 1.35x` IR growth budgets in `O(1)`.
+spec_budget_request(st: SpecBudgetState, req: SpecRequest) -> (SpecBudgetState, SpecDecision) {
+  if has_digest(st, req.sig_digest) { (st with { deduped = st.deduped + 1 }, #deduplicated) } else {
+    clones = if req.fn_id < st.max_fns then (st.fn_clones[req.fn_id]
+      else #outOfBounds -> 0) else st.cfg.max_clones_per_fn;
+    next_ir = st.current_ir_nodes + req.ir_nodes;
+    ir_limit_ok = next_ir * SPEC_C[#bpsScale] <= st.base_ir_nodes * st.cfg.max_growth_bps;
+    if req.fn_id >= st.max_fns
+      || req.depth > st.cfg.max_depth
+      || clones >= st.cfg.max_clones_per_fn
+      || !ir_limit_ok { (st with { fallbacks = st.fallbacks + 1 }, #monomorphicFallback) } else {
+      b = clamp_nn(bitAnd(req.sig_digest, st.bucket_mask));
+      old_head = st.buckets[b] else #outOfBounds -> SPEC_C[#nil];
+      new_idx = st.entry_digests.len;
+      fn_clones2: [int] = st.fn_clones.set(req.fn_id, clones + 1) else #outOfBounds -> st.fn_clones;
+      buckets2: [int] = st.buckets.set(b, new_idx) else #outOfBounds -> st.buckets;
+      st2 = st with {
+        current_ir_nodes = next_ir,
+        fn_clones = fn_clones2,
+        buckets = buckets2,
+        entry_digests = st.entry_digests.push(req.sig_digest),
+        entry_next = st.entry_next.push(old_head),
+        admitted = st.admitted + 1,
+      };
+      (st2, #admitted)
+    }
+  }
+}
+
+/// Scans JSON byte buffer [bs] and enforces strict nesting depth `<= max_depth`. Returns peak nesting depth
+/// or fails closed with `#maxDepthExceeded` / `#unbalancedJson`.
+check_json_depth(bs: [int], max_depth: int[1..]) -> int[0..] | #maxDepthExceeded | #unbalancedJson {
+  st = loop i {
+    initial .depth: int[0..] = 0;
+    initial .peak: int[0..] = 0;
+    initial .in_str = false;
+    initial .esc = false;
+    initial .exceeded = false;
+    initial .unbal = false;
+    while i < bs.len && !exceeded && !unbal;
+    ch = bitAnd(bs[i] else #outOfBounds -> 0, SPEC_C[#byteMask]);
+    if in_str {
+      if esc {
+        esc' = false;
+      } else if ch == SPEC_C[#chBackslash] {
+        esc' = true;
+      } else if ch == SPEC_C[#chQuote] {
+        in_str' = false;
+      };
+    } else if ch == SPEC_C[#chQuote] {
+      in_str' = true;
+    } else if ch == SPEC_C[#chLBrace] || ch == SPEC_C[#chLBrack] {
+      nd = depth + 1;
+      depth' = nd;
+      if nd > peak {
+        peak' = nd;
+      };
+      if nd > max_depth {
+        exceeded' = true;
+      };
+    } else if ch == SPEC_C[#chRBrace] || ch == SPEC_C[#chRBrack] {
+      if depth == 0 {
+        unbal' = true;
+      } else {
+        depth' = clamp_nn(depth - 1);
+      };
+    };
+  };
+  if st.exceeded { #maxDepthExceeded } else if st.unbal || st.in_str || st.depth != 0 {
+    #unbalancedJson
+  } else { st.peak }
+}
+
+/// Counts compound multi-condition boolean operators (`&&` / `||`) in assertion source bytes [bs] (ignoring
+/// string literals and `//` line comments) to flag assertions that should be split.
+check_split_assertions(bs: [int]) -> int[0..] = loop i {
+  initial .count: int[0..] = 0;
+  initial .in_str = false;
+  initial .esc = false;
+  initial .in_comment = false;
+  while i < bs.len;
+  ch = bitAnd(bs[i] else #outOfBounds -> 0, SPEC_C[#byteMask]);
+  nxt = if i + 1 < bs.len then bitAnd(bs[i + 1] else #outOfBounds -> 0, SPEC_C[#byteMask]) else 0;
+  if in_comment {
+    if ch == SPEC_C[#chNewline] {
+      in_comment' = false;
+    };
+  } else if in_str {
+    if esc {
+      esc' = false;
+    } else if ch == SPEC_C[#chBackslash] {
+      esc' = true;
+    } else if ch == SPEC_C[#chQuote] {
+      in_str' = false;
+    };
+  } else if ch == SPEC_C[#chQuote] {
+    in_str' = true;
+  } else if ch == SPEC_C[#chSlash] && nxt == SPEC_C[#chSlash] {
+    in_comment' = true;
+  } else if ch == SPEC_C[#chAmp] && nxt == SPEC_C[#chAmp] || ch == SPEC_C[#chPipe] && nxt == SPEC_C[#chPipe] {
+    count' = count + 1;
+  };
+}.count;

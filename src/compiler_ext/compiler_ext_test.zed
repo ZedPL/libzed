@@ -1,0 +1,238 @@
+//! Unit, property, and negative-control test suite for `libzed.compiler_ext` (`PortCaps = []`).
+
+import src.compiler_ext.ctor_ban.{AuditPolicy, audit_binary_ctors, audit_binary_strict};
+
+import src.compiler_ext.labeled_uf.{
+  uf_check_bounds_implied,
+  uf_diff,
+  uf_diff_compressed_o1,
+  uf_new,
+  uf_relate,
+};
+
+import src.compiler_ext.spec_budget.{
+  SpecBudgetConfig,
+  SpecRequest,
+  check_json_depth,
+  check_split_assertions,
+  spec_budget_new,
+  spec_budget_request,
+};
+
+/// Auto-total map of synthetic binary builder and test fixture constants.
+local T_C = {
+  #byteMask -> 0xFF,
+  #shift8 -> 8,
+  #shift16 -> 16,
+  #shift24 -> 24,
+  #elfHdr -> 64,
+  #shtProgbits -> 1,
+  #shtDynamic -> 6,
+  #shtInitArray -> 14,
+  #dtInit -> 12,
+  #machoHdr -> 32,
+  #lcSeg64 -> 0x19,
+  #lcSeg64Hdr -> 72,
+  #machoSect64 -> 80,
+  #sModInitFunc -> 0x09,
+  #overflowVal -> 0x4000000000000000,
+  #baseIr -> 100,
+  #maxDepth -> 3,
+};
+
+/// Appends [n] zero bytes onto [buf].
+local push_zeros(buf: [int], n: int[0..]) -> [int] = loop i {
+  initial .out = buf;
+  while i < n;
+  out' = out.push(0);
+}.out;
+
+/// Sets little-endian `u16` at [off] in [buf].
+local set_u16(buf: [int], off: int, v: int) -> [int] {
+  b1: [int] = buf.set(off, bitAnd(v, T_C[#byteMask])) else #outOfBounds -> buf;
+  b1.set(off + 1, bitAnd(shr(v, T_C[#shift8]), T_C[#byteMask])) else #outOfBounds -> b1
+}
+
+/// Sets little-endian `u32` at [off] in [buf].
+local set_u32(buf: [int], off: int, v: int) -> [int] {
+  b1 = set_u16(buf, off, v);
+  set_u16(b1, off + 2, shr(v, T_C[#shift16]))
+}
+
+/// Sets little-endian `u64` at [off] in [buf].
+local set_u64(buf: [int], off: int, v: int) -> [int] {
+  b1 = set_u32(buf, off, v);
+  set_u32(b1, off + 4, shr(v, 32))
+}
+
+/// Builds a minimal valid ELF64 little-endian buffer with optional `.init_array` or `DT_INIT`.
+local synth_elf64(with_init_array: bool, with_dt_init: bool) -> [int] {
+  dyn_off = T_C[#elfHdr];
+  dyn_sz = 32;
+  shoff = dyn_off + dyn_sz;
+  shnum = 3;
+  raw = push_zeros([], shoff + shnum * T_C[#elfHdr]);
+  // ELF64 magic + class64 + little-endian
+  e0: [int] = raw.set(0, 0x7F) else #outOfBounds -> raw;
+  e1: [int] = e0.set(1, 0x45) else #outOfBounds -> e0;
+  e2: [int] = e1.set(2, 0x4C) else #outOfBounds -> e1;
+  e3: [int] = e2.set(3, 0x46) else #outOfBounds -> e2;
+  e4: [int] = e3.set(4, 2) else #outOfBounds -> e3;
+  e5: [int] = e4.set(5, 1) else #outOfBounds -> e4;
+  e6 = set_u64(e5, 40, shoff);
+  e7 = set_u16(e6, 58, T_C[#elfHdr]);
+  e8 = set_u16(e7, 60, shnum);
+  e9 = set_u16(e8, 62, 0);
+  // Section 1: normal PROGBITS or SHT_INIT_ARRAY
+  sec1_type = if with_init_array then T_C[#shtInitArray] else T_C[#shtProgbits];
+  e10 = set_u32(e9, shoff + T_C[#elfHdr] + 4, sec1_type);
+  // Section 2: SHT_DYNAMIC pointing at dyn_off
+  s2 = shoff + 2 * T_C[#elfHdr];
+  e11 = set_u32(e10, s2 + 4, T_C[#shtDynamic]);
+  e12 = set_u64(e11, s2 + 24, dyn_off);
+  e13 = set_u64(e12, s2 + 32, dyn_sz);
+  if with_dt_init then set_u64(e13, dyn_off, T_C[#dtInit]) else e13
+}
+
+/// Builds a minimal valid Mach-O 64 little-endian buffer with optional `__mod_init_func`.
+local synth_macho64(with_mod_init: bool) -> [int] {
+  cmdsize = T_C[#lcSeg64Hdr] + T_C[#machoSect64];
+  raw = push_zeros([], T_C[#machoHdr] + cmdsize);
+  m0: [int] = raw.set(0, 0xCF) else #outOfBounds -> raw;
+  m1: [int] = m0.set(1, 0xFA) else #outOfBounds -> m0;
+  m2: [int] = m1.set(2, 0xED) else #outOfBounds -> m1;
+  m3: [int] = m2.set(3, 0xFE) else #outOfBounds -> m2;
+  m4 = set_u32(m3, 16, 1);
+  m5 = set_u32(m4, 20, cmdsize);
+  // LC_SEGMENT_64 command at offset 32
+  m6 = set_u32(m5, 32, T_C[#lcSeg64]);
+  m7 = set_u32(m6, 36, cmdsize);
+  m8 = set_u32(m7, 32 + 64, 1);
+  sec_off = 32 + T_C[#lcSeg64Hdr];
+  if with_mod_init then set_u32(m8, sec_off + 64, T_C[#sModInitFunc]) else m8
+}
+
+/// Verifies `LabeledUf` chain/cycle consistency, symbolic bounds implication, `#contradiction`, `#unrelated`,
+/// `#outOfRange`, and `#offsetOverflow` negative controls.
+@test
+test_labeled_uf_constraints_and_contradictions() -> bool {
+  u0 = uf_new(6);
+  // Assert x0 - x1 == 5, x1 - x2 == 3, x2 - x3 == -2 => x0 - x3 == 6.
+  u1 = match uf_relate(u0, 0, 1, 5) { (#outOfRange | #contradiction | #offsetOverflow) -> u0, x -> x };
+  u2 = match uf_relate(u1, 1, 2, 3) { (#outOfRange | #contradiction | #offsetOverflow) -> u1, x -> x };
+  u3 = match uf_relate(u2, 2, 3, -2) { (#outOfRange | #contradiction | #offsetOverflow) -> u2, x -> x };
+  // Consistent closing edge x0 - x3 == 6 succeeds.
+  u4 = match uf_relate(u3, 0, 3, 6) { (#outOfRange | #contradiction | #offsetOverflow) -> u3, x -> x };
+  // Conflicting edge x0 - x3 == 7 fails closed with `#contradiction`.
+  contra_ok = match uf_relate(u4, 0, 3, 7) { #contradiction -> true, _ -> false };
+  (u5, d03) = uf_diff(u4, 0, 3);
+  diff_ok = match d03 { (#unrelated | #outOfRange) -> false, v -> v == 6 };
+  (u6, un_res) = uf_diff(u5, 0, 5);
+  unrel_ok = match un_res { #unrelated -> true, _ -> false };
+  (u7, b_in) = uf_check_bounds_implied(u6, 0, 3, 0, 10);
+  (_, b_out) = uf_check_bounds_implied(u7, 0, 3, 7, 10);
+  ovf_ok = match uf_relate(u7, 4, 5, T_C[#overflowVal]) { #offsetOverflow -> true, _ -> false };
+  o1_ok = match uf_diff_compressed_o1(0, 10, 0, 4) { #unrelated -> false, v -> v == 6 };
+  contra_ok && diff_ok && unrel_ok && b_in && !b_out && ovf_ok && o1_ok
+}
+
+/// Verifies ELF64 & Mach-O 64 static constructor detection, waivers, and malformed/truncated controls.
+@test
+test_ctor_ban_elf64_macho64_waivers_and_errors() -> bool {
+  strict = AuditPolicy(isolate: false, waived_kinds: []);
+  clean_elf = match audit_binary_ctors(synth_elf64(false, false), strict) {
+    (#badHeader | #truncated) -> false,
+    rep -> rep.status == #ok && rep.format == #elf64 && rep.sections_scanned == 3 && rep.waived_hits == 0,
+  };
+  elf_init_fail = match audit_binary_ctors(synth_elf64(true, false), strict) {
+    (#badHeader | #truncated) -> false,
+    rep -> rep.status == #forbiddenCtor
+      && rep.violation_kind == #initArray
+      && rep.violation_section == ".init_array",
+  };
+  elf_strict_fail = match audit_binary_strict(synth_elf64(true, false), strict) {
+    #forbiddenCtor -> true,
+    _ -> false,
+  };
+  elf_dt_fail = match audit_binary_ctors(synth_elf64(false, true), strict) {
+    (#badHeader | #truncated) -> false,
+    rep -> rep.status == #forbiddenCtor && rep.violation_kind == #dtInit,
+  };
+  elf_waived = match audit_binary_ctors(
+    synth_elf64(true, false),
+    AuditPolicy(isolate: false, waived_kinds: [#initArray]),
+  ) {
+    (#badHeader | #truncated) -> false,
+    rep -> rep.status == #ok && rep.waived_hits == 1,
+  };
+  clean_macho = match audit_binary_ctors(synth_macho64(false), strict) {
+    (#badHeader | #truncated) -> false,
+    rep -> rep.status == #ok && rep.format == #macho64 && rep.sections_scanned == 1,
+  };
+  macho_fail = match audit_binary_ctors(synth_macho64(true), strict) {
+    (#badHeader | #truncated) -> false,
+    rep -> rep.status == #forbiddenCtor
+      && rep.violation_kind == #modInitFunc
+      && rep.violation_section == "__mod_init_func",
+  };
+  macho_iso = match audit_binary_ctors(synth_macho64(true), AuditPolicy(isolate: true, waived_kinds: [])) {
+    (#badHeader | #truncated) -> false,
+    rep -> rep.status == #ok && rep.waived_hits == 1,
+  };
+  bad_hdr = match audit_binary_ctors([1, 2, 3, 4, 5, 6, 7, 8], strict) { #badHeader -> true, _ -> false };
+  trunc_ok = match audit_binary_ctors([0x7F, 0x45, 0x4C, 0x46, 2, 1], strict) {
+    #truncated -> true,
+    _ -> false,
+  };
+  clean_elf
+    && elf_init_fail
+    && elf_strict_fail
+    && elf_dt_fail
+    && elf_waived
+    && clean_macho
+    && macho_fail
+    && macho_iso
+    && bad_hdr
+    && trunc_ok
+}
+
+/// Verifies specialization budget caps (`<= 1.35x`, clone limit, depth limit, deduplication) and JSON
+/// depth-cap / split-assertion workspace lint scanners.
+@test
+test_spec_budget_dedup_and_workspace_linters() -> bool {
+  cfg = SpecBudgetConfig(max_clones_per_fn: 2, max_growth_bps: 13500, max_depth: 2);
+  s0 = spec_budget_new(cfg, 4, T_C[#baseIr], 16);
+  // Admit 1st specialization (100 -> 120 <= 135)
+  (s1, d1) = spec_budget_request(s0, SpecRequest(fn_id: 0, sig_digest: 1001, depth: 1, ir_nodes: 20));
+  // Duplicate digest -> `#deduplicated` (zero IR growth)
+  (s2, d2) = spec_budget_request(s1, SpecRequest(fn_id: 0, sig_digest: 1001, depth: 1, ir_nodes: 20));
+  // 2nd distinct specialization (120 -> 130 <= 135) -> `#admitted`
+  (s3, d3) = spec_budget_request(s2, SpecRequest(fn_id: 0, sig_digest: 1002, depth: 1, ir_nodes: 10));
+  // 3rd clone of fn 0 hits max_clones_per_fn -> `#monomorphicFallback`
+  (s4, d4) = spec_budget_request(s3, SpecRequest(fn_id: 0, sig_digest: 1003, depth: 1, ir_nodes: 2));
+  // Exceeds 1.35x IR cap (130 + 10 = 140 > 135) -> `#monomorphicFallback`
+  (s5, d5) = spec_budget_request(s4, SpecRequest(fn_id: 1, sig_digest: 2001, depth: 1, ir_nodes: 10));
+  // Exceeds recursion depth 2 -> `#monomorphicFallback`
+  (s6, d6) = spec_budget_request(s5, SpecRequest(fn_id: 1, sig_digest: 2002, depth: 3, ir_nodes: 2));
+  budget_ok = d1 == #admitted
+    && d2 == #deduplicated
+    && d3 == #admitted
+    && d4 == #monomorphicFallback
+    && d5 == #monomorphicFallback
+    && d6 == #monomorphicFallback
+    && s6.admitted == 2
+    && s6.deduped == 1
+    && s6.fallbacks == 3;
+  // JSON depth: `{"a":[{"b":"{{{"}]}` has nesting depth 3 (`<= 3` ok; string `"{{{"` ignored!)
+  ok_json: [int] = [123, 34, 97, 34, 58, 91, 123, 34, 98, 34, 58, 34, 123, 123, 123, 34, 125, 93, 125];
+  deep_json: [int] = [123, 91, 123, 91, 93, 125, 93, 125];
+  j_ok = match check_json_depth(ok_json, T_C[#maxDepth]) {
+    (#maxDepthExceeded | #unbalancedJson) -> false,
+    peak -> peak == 3,
+  };
+  j_deep = match check_json_depth(deep_json, T_C[#maxDepth]) { #maxDepthExceeded -> true, _ -> false };
+  // Compound assertion `a && b || c // && ignored` has 2 compound operators
+  assert_src: [int] = [97, 32, 38, 38, 32, 98, 32, 124, 124, 32, 99, 32, 47, 47, 32, 38, 38];
+  split_ok = check_split_assertions(assert_src) == 2;
+  budget_ok && j_ok && j_deep && split_ok
+}
