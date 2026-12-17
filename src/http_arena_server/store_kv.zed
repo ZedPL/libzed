@@ -17,35 +17,19 @@ import src.sys.event_loop.channel.{ChannelItem};
 
 // --- 1. Named Store Constants ---
 
-/// Default number of seeded KV rows in the HttpArena store.
-KV_DEFAULT_ROWS = 64;
+/// Default KV table rows, query bounds, seed multiplier, and wire frame sizes.
+KV_CFG = {
+  #defaultRows -> 64,
+  #minQueries -> 1,
+  #maxQueries -> 500,
+  #seedValMult -> 17,
+  #updateStep -> 1,
+  #wireReqBytes -> 32,
+  #wireRespBytes -> 64,
+};
 
-/// Minimum clamped query count for `/queries` and `/update`.
-KV_MIN_QUERIES = 1;
-
-/// Maximum clamped query count for `/queries` and `/update` (HttpArena spec).
-KV_MAX_QUERIES = 500;
-
-/// Multiplier used to seed deterministic initial row values.
-KV_SEED_VAL_MULT = 17;
-
-/// Deterministic value increment applied per `/update` transaction.
-KV_UPDATE_STEP = 1;
-
-/// Encoded request byte footprint transferred across `BiChannel` for a store op.
-KV_WIRE_REQ_BYTES = 32;
-
-/// Encoded response byte footprint transferred across `BiChannel` for a store reply.
-KV_WIRE_RESP_BYTES = 64;
-
-/// Opcode tag for single-row `GET /db` lookup over `BiChannel`.
-KV_OP_DB = 1;
-
-/// Opcode tag for multi-row `GET /queries?queries=N` over `BiChannel`.
-KV_OP_QUERIES = 2;
-
-/// Opcode tag for transactional `POST /update` over `BiChannel`.
-KV_OP_UPDATE = 3;
+/// KV operation kind codes.
+KV_OP = { #db -> 1, #queries -> 2, #update -> 3 };
 
 /// Divisor separating opcode and count in compact `ChannelItem.value_id` encoding.
 KV_OP_SHIFT = 1_024;
@@ -67,20 +51,22 @@ local kv_set_row(rows: [ArenaKvRow], idx: int, row: ArenaKvRow) -> [ArenaKvRow] 
 }
 
 /// Creates a deterministically seeded `KvStore` with [num_rows] rows (`1..=num_rows`).
-kv_new(num_rows: int = KV_DEFAULT_ROWS) -> KvStore {
-  n = max(KV_MIN_QUERIES, num_rows);
+kv_new(num_rows: int = KV_CFG[#defaultRows]) -> KvStore {
+  n = max(KV_CFG[#minQueries], num_rows);
   rows = loop i {
     initial .rs: [ArenaKvRow] = [];
     while i < n;
     rid = i + 1;
-    rs' = rs.push(ArenaKvRow(id: rid, val: rid * KV_SEED_VAL_MULT));
+    rs' = rs.push(ArenaKvRow(id: rid, val: rid * KV_CFG[#seedValMult]));
   }.rs;
   KvStore(rows:, tx_version: 0)
 }
 
-/// Clamps an untrusted query count into `[KV_MIN_QUERIES..=KV_MAX_QUERIES]`.
+/// Clamps an untrusted query count into `[KV_CFG[#minQueries]..=KV_CFG[#maxQueries]]`.
 kv_clamp_queries(raw: int) -> int[1..] {
-  if raw < KV_MIN_QUERIES { KV_MIN_QUERIES } else if raw > KV_MAX_QUERIES { KV_MAX_QUERIES } else { raw }
+  if raw < 1 || raw < KV_CFG[#minQueries] { KV_CFG[#minQueries] } else if raw > KV_CFG[#maxQueries] {
+    KV_CFG[#maxQueries]
+  } else { raw }
 }
 
 /// Reads a single row by modulo index (`GET /db`).
@@ -103,7 +89,7 @@ kv_row_to_json(r: ArenaKvRow) -> Utf8String = "{\"id\":"
 kv_query_json(st: KvStore, count: int[1..], start_idx: int[0..]) -> Utf8String {
   n = st.rows.len;
   if n == 0 { "[]" } else {
-    cnt = min(count, KV_MAX_QUERIES);
+    cnt = min(count, KV_CFG[#maxQueries]);
     body = loop i {
       initial .acc = "[";
       while i < cnt;
@@ -123,14 +109,14 @@ kv_update_rows(st: KvStore, count: int[1..], start_idx: int[0..]) -> (KvStore, U
   n = rows_in.len;
   ver = st.tx_version;
   if n == 0 { (KvStore(rows: rows_in, tx_version: ver), "[]") } else {
-    cnt = min(count, min(n, KV_MAX_QUERIES));
+    cnt = min(count, min(n, KV_CFG[#maxQueries]));
     res = loop i {
       initial .rs = rows_in;
       initial .acc = "[";
       while i < cnt;
       pos = (start_idx + i) mod n;
       r = rs[pos] else #outOfBounds -> kv_fallback_row();
-      nr = ArenaKvRow(id: r.id, val: r.val + KV_UPDATE_STEP);
+      nr = ArenaKvRow(id: r.id, val: r.val + KV_CFG[#updateStep]);
       rs' = kv_set_row(rs, pos, nr);
       sep = if i > 0 { "," } else { "" };
       acc' = acc ++ sep ++ kv_row_to_json(nr);
@@ -143,9 +129,9 @@ kv_update_rows(st: KvStore, count: int[1..], start_idx: int[0..]) -> (KvStore, U
 
 /// Encodes a `StoreOp` into a compact integer payload ID for `ChannelItem` transport.
 kv_encode_op(op: StoreOp) -> int = match op {
-  #getDb(row_idx) -> KV_OP_DB * KV_OP_SHIFT + row_idx mod KV_OP_SHIFT,
-  #getQueries(count) -> KV_OP_QUERIES * KV_OP_SHIFT + min(count, KV_MAX_QUERIES),
-  #postUpdate(count) -> KV_OP_UPDATE * KV_OP_SHIFT + min(count, KV_MAX_QUERIES),
+  #getDb(row_idx) -> KV_OP[#db] * KV_OP_SHIFT + row_idx mod KV_OP_SHIFT,
+  #getQueries(count) -> KV_OP[#queries] * KV_OP_SHIFT + min(count, KV_CFG[#maxQueries]),
+  #postUpdate(count) -> KV_OP[#update] * KV_OP_SHIFT + min(count, KV_CFG[#maxQueries]),
 };
 
 /// Executes a `StoreOp` across a duplex shard `BiChannel` (`worker -> store -> worker`), proving
@@ -156,7 +142,7 @@ kv_bichan_roundtrip(bc: BiChannel, st: KvStore, op: StoreOp, start_idx: int[0..]
   Utf8String,
   bool,
 ) {
-  req_item = ChannelItem(value_id: kv_encode_op(op), bytes: KV_WIRE_REQ_BYTES, sent_at_ms: now_ms);
+  req_item = ChannelItem(value_id: kv_encode_op(op), bytes: KV_CFG[#wireReqBytes], sent_at_ms: now_ms);
   (bc1, so) = bichan_send_a_to_b(bc, req_item, now_ms);
   sent_ok = match so { #ok -> true, _ -> false };
   if !sent_ok { (bc1, st, "{\"error\":\"store_backpressured\"}", false) } else {
@@ -170,7 +156,7 @@ kv_bichan_roundtrip(bc: BiChannel, st: KvStore, op: StoreOp, start_idx: int[0..]
       };
       reply_item = ChannelItem(
         value_id: st2.tx_version,
-        bytes: max(KV_WIRE_RESP_BYTES, payload.byte_len),
+        bytes: max(KV_CFG[#wireRespBytes], payload.byte_len),
         sent_at_ms: now_ms,
       );
       (bc3, rso) = bichan_send_b_to_a(bc2, reply_item, now_ms);
