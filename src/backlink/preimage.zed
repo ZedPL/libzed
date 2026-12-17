@@ -8,7 +8,7 @@
 //! - `#backlinked`: demand-driven materialized reverse-edge backlink index updated in O(1) per delta
 //!   (insert/delete/rekey), allocating **0 bytes** when no reverse consumer is attached.
 
-import src.backlink.slot_index.{NO_SLOT, slot_get_bool, slot_get_int, slot_set_bool, slot_set_int};
+import src.backlink.slot_index.{SLOT_SENTINEL, slot_get_bool, slot_get_int, slot_set_bool, slot_set_int};
 
 /// The 4-tier `EdgeInvertibility` lattice tags.
 type InvertibilityTier = #bijective | #injective | #finitelyInvertible | #backlinked;
@@ -16,11 +16,8 @@ type InvertibilityTier = #bijective | #injective | #finitelyInvertible | #backli
 /// Canonical tier precedence ranks (`Bijective > Injective > FinitelyInvertible > Backlinked`).
 TIER_RANK = { #bijective -> 1, #injective -> 2, #finitelyInvertible -> 3, #backlinked -> 4 };
 
-/// Default minimum bucket count for a materialized `#backlinked` reverse index.
-BACKLINK_MIN_BUCKETS = 16;
-
-/// Knuth-style multiplicative hash constant for `#backlinked` bucket indexing.
-BACKLINK_HASH_MUL = 2654435761;
+/// Hash-table sizing and mixing constants for backlink preimage index.
+BACKLINK_CFG = { #minBuckets -> 16, #hashMul -> 2654435761 };
 
 /// Returns the canonical precedence rank (`1..=4`) of an `InvertibilityTier`.
 preimage_tier_rank(tier: InvertibilityTier) -> int = match tier {
@@ -65,14 +62,14 @@ struct InjectiveEdge { lo: int, hi: int, a: int, b: int, c: int }
 injective_forward(edge: InjectiveEdge, k: int) -> int = edge.a * k * k + edge.b * k + edge.c;
 
 /// Zero-allocation scalar O(log n) monotone binary search for `a*k^2 + b*k + c == k_out` on `[lo..=hi]`,
-/// returning the matching key or `NO_SLOT`.
+/// returning the matching key or `SLOT_SENTINEL[#none]`.
 injective_bisect_key(lo: int, hi: int, a: int, b: int, c: int, k_out: int) -> int {
-  if lo > hi { NO_SLOT } else {
+  if lo > hi { SLOT_SENTINEL[#none] } else {
     loop {
       initial .l = lo;
       initial .r = hi;
-      initial .found = NO_SLOT;
-      while l <= r && found == NO_SLOT;
+      initial .found = SLOT_SENTINEL[#none];
+      while l <= r && found == SLOT_SENTINEL[#none];
       mid = l + (r - l) div 2;
       val = a * mid * mid + b * mid + c;
       if val == k_out {
@@ -90,7 +87,7 @@ injective_bisect_key(lo: int, hi: int, a: int, b: int, c: int, k_out: int) -> in
 /// over `[edge.lo..=edge.hi]`, returning `#notFound` if `k_out` is outside the image. Allocates 0 heap bytes.
 injective_preimage_point(edge: InjectiveEdge, k_out: int) -> int | #notFound {
   hit = injective_bisect_key(edge.lo, edge.hi, edge.a, edge.b, edge.c, k_out);
-  if hit == NO_SLOT { #notFound } else { hit }
+  if hit == SLOT_SENTINEL[#none] { #notFound } else { hit }
 }
 
 /// Returns the 0- or 1-element preimage fiber for a Tier-2 injective edge.
@@ -161,15 +158,18 @@ local false_flags(n: int) -> [bool] = loop i {
   out' = out.push(false);
 }.out;
 
-/// Computes power-of-two bucket count `>= max(BACKLINK_MIN_BUCKETS, requested)`.
+/// Computes power-of-two bucket count `>= max(BACKLINK_CFG[#minBuckets], requested)`.
 local next_pow2_buckets(requested: int) -> int = loop {
-  initial .b = BACKLINK_MIN_BUCKETS;
+  initial .b = BACKLINK_CFG[#minBuckets];
   while b < requested;
   b' = b * 2;
 }.b;
 
 /// Maps an output key [k_out] to a bucket index in `[0..num_buckets)`.
-local bucket_of(k_out: int, num_buckets: int) -> int = bitAnd(k_out * BACKLINK_HASH_MUL, num_buckets - 1);
+local bucket_of(k_out: int, num_buckets: int) -> int = bitAnd(
+  k_out * BACKLINK_CFG[#hashMul],
+  num_buckets - 1,
+);
 
 /// Constructs a Tier-4 `#backlinked` index.
 ///
@@ -193,11 +193,11 @@ backlink_index_new(has_consumer: bool, key_cap: int, bucket_hint: int) -> Backli
       has_consumer: true,
       key_cap:,
       num_buckets: nb,
-      bucket_head: fill_ints(nb, NO_SLOT),
+      bucket_head: fill_ints(nb, SLOT_SENTINEL[#none]),
       src_val: fill_ints(key_cap, 0),
       src_live: false_flags(key_cap),
-      src_prev: fill_ints(key_cap, NO_SLOT),
-      src_next: fill_ints(key_cap, NO_SLOT),
+      src_prev: fill_ints(key_cap, SLOT_SENTINEL[#none]),
+      src_next: fill_ints(key_cap, SLOT_SENTINEL[#none]),
       live_count: 0,
     )
   }
@@ -210,16 +210,22 @@ backlink_index_is_materialized(idx: BacklinkedIndex) -> bool = idx.has_consumer 
 local unlink_key(idx: BacklinkedIndex, k: int) -> BacklinkedIndex {
   old_v = slot_get_int(idx.src_val, k, 0);
   b = bucket_of(old_v, idx.num_buckets);
-  prev_k = slot_get_int(idx.src_prev, k, NO_SLOT);
-  next_k = slot_get_int(idx.src_next, k, NO_SLOT);
-  bh1 = if prev_k == NO_SLOT { slot_set_int(idx.bucket_head, b, next_k) } else { idx.bucket_head };
-  sn1 = if prev_k != NO_SLOT { slot_set_int(idx.src_next, prev_k, next_k) } else { idx.src_next };
-  sp1 = if next_k != NO_SLOT { slot_set_int(idx.src_prev, next_k, prev_k) } else { idx.src_prev };
+  prev_k = slot_get_int(idx.src_prev, k, SLOT_SENTINEL[#none]);
+  next_k = slot_get_int(idx.src_next, k, SLOT_SENTINEL[#none]);
+  bh1 = if prev_k == SLOT_SENTINEL[#none] { slot_set_int(idx.bucket_head, b, next_k) } else {
+    idx.bucket_head
+  };
+  sn1 = if prev_k != SLOT_SENTINEL[#none] { slot_set_int(idx.src_next, prev_k, next_k) } else {
+    idx.src_next
+  };
+  sp1 = if next_k != SLOT_SENTINEL[#none] { slot_set_int(idx.src_prev, next_k, prev_k) } else {
+    idx.src_prev
+  };
   idx with {
     bucket_head = bh1,
     src_live = slot_set_bool(idx.src_live, k, false),
-    src_prev = slot_set_int(sp1, k, NO_SLOT),
-    src_next = slot_set_int(sn1, k, NO_SLOT),
+    src_prev = slot_set_int(sp1, k, SLOT_SENTINEL[#none]),
+    src_next = slot_set_int(sn1, k, SLOT_SENTINEL[#none]),
     live_count = idx.live_count - 1,
   }
 }
@@ -227,13 +233,13 @@ local unlink_key(idx: BacklinkedIndex, k: int) -> BacklinkedIndex {
 /// Links source key [k] with output key [k_out] at the head of its bucket in strict O(1).
 local link_key(idx: BacklinkedIndex, k: int, k_out: int) -> BacklinkedIndex {
   b = bucket_of(k_out, idx.num_buckets);
-  old_head = slot_get_int(idx.bucket_head, b, NO_SLOT);
-  sp1 = if old_head != NO_SLOT { slot_set_int(idx.src_prev, old_head, k) } else { idx.src_prev };
+  old_head = slot_get_int(idx.bucket_head, b, SLOT_SENTINEL[#none]);
+  sp1 = if old_head != SLOT_SENTINEL[#none] { slot_set_int(idx.src_prev, old_head, k) } else { idx.src_prev };
   idx with {
     bucket_head = slot_set_int(idx.bucket_head, b, k),
     src_val = slot_set_int(idx.src_val, k, k_out),
     src_live = slot_set_bool(idx.src_live, k, true),
-    src_prev = slot_set_int(sp1, k, NO_SLOT),
+    src_prev = slot_set_int(sp1, k, SLOT_SENTINEL[#none]),
     src_next = slot_set_int(idx.src_next, k, old_head),
     live_count = idx.live_count + 1,
   }
@@ -263,15 +269,15 @@ backlink_index_delete(idx: BacklinkedIndex, k: int) -> BacklinkedIndex {
 backlink_index_preimage(idx: BacklinkedIndex, k_out: int) -> [int] | #unmaterialized {
   if !idx.has_consumer { #unmaterialized } else {
     b = bucket_of(k_out, idx.num_buckets);
-    head = slot_get_int(idx.bucket_head, b, NO_SLOT);
+    head = slot_get_int(idx.bucket_head, b, SLOT_SENTINEL[#none]);
     loop step {
       initial .cur = head;
       initial .out: [int] = [];
-      while step <= idx.key_cap && cur != NO_SLOT;
+      while step <= idx.key_cap && cur != SLOT_SENTINEL[#none];
       if slot_get_int(idx.src_val, cur, 0) == k_out {
         out' = out.push(cur);
       };
-      cur' = slot_get_int(idx.src_next, cur, NO_SLOT);
+      cur' = slot_get_int(idx.src_next, cur, SLOT_SENTINEL[#none]);
     }.out
   }
 }

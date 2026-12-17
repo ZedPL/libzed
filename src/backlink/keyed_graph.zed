@@ -7,18 +7,12 @@
 //! O(1) in-place unlinking via Perceus `rc == 1` `swap_remove` + back-patch, zero `#notFound` on backlink
 //! dereference, zero dangling pointers, and zero heap cycles.
 
-import src.backlink.dag_check.{
-  DAG_EDGE_NONE,
-  dag_fill_bools,
-  dag_group_edges,
-  dag_kahn_order,
-  dag_validate_batch,
-};
+import src.backlink.dag_check.{DAG_CFG, dag_fill_bools, dag_group_edges, dag_kahn_order, dag_validate_batch};
 
 import src.backlink.slot_index.{
   BacklinkEntry,
   EdgeKind,
-  NO_SLOT,
+  SLOT_SENTINEL,
   OutEdge,
   slot_alloc,
   slot_free,
@@ -33,11 +27,8 @@ import src.backlink.slot_index.{
   swap_remove_out,
 };
 
-/// Sentinel label stored in tombstoned (freed) node slots.
-DEAD_LABEL = 0;
-
-/// Maximum ancestor hops before bounding classification walk on deep graphs.
-MAX_ANCESTOR_HOPS = 65536;
+/// Graph sentinel and safety-bound constants.
+GRAPH_CFG = { #deadLabel -> 0, #maxAncestorHops -> 65536 };
 
 /// Immutable value-typed node stored inside a `KeyedGraph` dense slot.
 struct GraphNode {
@@ -65,12 +56,13 @@ local empty_node(key: int, label: int) -> GraphNode = GraphNode(
   label:,
   out_edges: [],
   backlinks: [],
-  parent: NO_SLOT,
+  parent: SLOT_SENTINEL[#none],
   depth: 0,
 );
 
 /// Total node lookup by dense slot index (internal; callers validate liveness).
-local raw_node(g: KeyedGraph, k: int) -> GraphNode = g.nodes[k] else #outOfBounds -> empty_node(NO_SLOT, 0);
+local raw_node(g: KeyedGraph, k: int) -> GraphNode = g.nodes[k]
+  else #outOfBounds -> empty_node(SLOT_SENTINEL[#none], 0);
 
 /// In-place (Perceus `rc == 1`) replacement of slot [k] in `g.nodes`.
 local set_node(g: KeyedGraph, k: int, node: GraphNode) -> KeyedGraph = g with {
@@ -80,7 +72,7 @@ local set_node(g: KeyedGraph, k: int, node: GraphNode) -> KeyedGraph = g with {
 /// Takes slot [k] out of `g.nodes` so adjacency buffers drop to Perceus `rc == 1`.
 local take_node(g: KeyedGraph, k: int) -> (KeyedGraph, GraphNode) {
   node = raw_node(g, k);
-  (set_node(g, k, empty_node(k, DEAD_LABEL)), node)
+  (set_node(g, k, empty_node(k, GRAPH_CFG[#deadLabel])), node)
 }
 
 /// Constructs an empty `KeyedGraph`.
@@ -149,7 +141,10 @@ local is_tree_ancestor(g: KeyedGraph, anc: int, descendant: int) -> bool {
     loop step {
       initial .cur = descendant;
       initial .found = false;
-      while step < MAX_ANCESTOR_HOPS && cur != NO_SLOT && !found && raw_node(g, cur).depth >= anc_depth;
+      while step < GRAPH_CFG[#maxAncestorHops]
+        && cur != SLOT_SENTINEL[#none]
+        && !found
+        && raw_node(g, cur).depth >= anc_depth;
       if cur == anc {
         found' = true;
       } else {
@@ -159,12 +154,12 @@ local is_tree_ancestor(g: KeyedGraph, anc: int, descendant: int) -> bool {
   }
 }
 
-/// Returns the index of outgoing edge `u -> c` in `G[u].out_edges`, or `NO_SLOT` if absent.
+/// Returns the index of outgoing edge `u -> c` in `G[u].out_edges`, or `SLOT_SENTINEL[#none]` if absent.
 local find_out_edge(node: GraphNode, target: int) -> int {
   n = node.out_edges.len;
   loop i {
-    initial .found = NO_SLOT;
-    while i < n && found == NO_SLOT;
+    initial .found = SLOT_SENTINEL[#none];
+    while i < n && found == SLOT_SENTINEL[#none];
     if slot_get_out(node.out_edges, i).target == target {
       found' = i;
     };
@@ -175,9 +170,11 @@ local find_out_edge(node: GraphNode, target: int) -> int {
 local classify_edge(g: KeyedGraph, u: int, c: int) -> EdgeKind {
   if u == c { #back } else {
     cn = raw_node(g, c);
-    if cn.parent == NO_SLOT && !is_tree_ancestor(g, c, u) { #tree } else if is_tree_ancestor(g, c, u) {
-      #back
-    } else if is_tree_ancestor(g, u, c) { #forward } else { #cross }
+    if cn.parent == SLOT_SENTINEL[#none] && !is_tree_ancestor(g, c, u) { #tree } else if is_tree_ancestor(
+      g,
+      c,
+      u,
+    ) { #back } else if is_tree_ancestor(g, u, c) { #forward } else { #cross }
   }
 }
 
@@ -202,8 +199,8 @@ graph_add_edge_fast(g: KeyedGraph, u: int, c: int, kind: EdgeKind) -> KeyedGraph
     un2 = un with { out_edges = un.out_edges.push(OutEdge(target: c, backlink_slot: bl_slot, kind:)) };
     g1 = set_node(g0, u, un2);
     (g2, cn) = take_node(g1, c);
-    new_parent = if kind is #tree && cn.parent == NO_SLOT { u } else { cn.parent };
-    new_depth = if kind is #tree && cn.parent == NO_SLOT { u_depth + 1 } else { cn.depth };
+    new_parent = if kind is #tree && cn.parent == SLOT_SENTINEL[#none] { u } else { cn.parent };
+    new_depth = if kind is #tree && cn.parent == SLOT_SENTINEL[#none] { u_depth + 1 } else { cn.depth };
     cn2 = cn with {
       backlinks = cn.backlinks.push(BacklinkEntry(owner: u, out_slot:, kind:)),
       parent = new_parent,
@@ -218,7 +215,7 @@ graph_add_edge_fast(g: KeyedGraph, u: int, c: int, kind: EdgeKind) -> KeyedGraph
 /// rejecting duplicate `u -> c` edges.
 graph_add_edge(g: KeyedGraph, u: int, c: int) -> KeyedGraph | #notFound | #duplicateEdge {
   if !graph_is_live(g, u) || !graph_is_live(g, c) { #notFound } else if find_out_edge(raw_node(g, u), c)
-    != NO_SLOT { #duplicateEdge } else {
+    != SLOT_SENTINEL[#none] { #duplicateEdge } else {
     kind = classify_edge(g, u, c);
     graph_add_edge_fast(g, u, c, kind)
   }
@@ -272,15 +269,15 @@ graph_add_edges_checked(g: KeyedGraph, edges: [(int, int)]) -> KeyedGraph
           initial .cur = g;
           while ti < topo.len;
           u = topo[ti] else #outOfBounds -> 0;
-          e0 = grp.first[u] else #outOfBounds -> DAG_EDGE_NONE;
+          e0 = grp.first[u] else #outOfBounds -> DAG_CFG[#noEdge];
           cur' = loop {
             initial e = e0;
             initial .cg = cur;
-            while e != DAG_EDGE_NONE;
+            while e != DAG_CFG[#noEdge];
             c = grp.to[e] else #outOfBounds -> 0;
-            kind: EdgeKind = if raw_node(cg, c).parent == NO_SLOT { #tree } else { #cross };
+            kind: EdgeKind = if raw_node(cg, c).parent == SLOT_SENTINEL[#none] { #tree } else { #cross };
             cg' = graph_add_edge_fast(cg, u, c, kind) else #notFound -> cg;
-            e' = grp.nxt[e] else #outOfBounds -> DAG_EDGE_NONE;
+            e' = grp.nxt[e] else #outOfBounds -> DAG_CFG[#noEdge];
           }.cg;
         }.cur
       },
@@ -334,7 +331,7 @@ graph_remove_edge_at(g: KeyedGraph, u: int, out_idx: int) -> KeyedGraph | #notFo
         match swap_remove_bl(cn.backlinks, bl_slot) {
           #outOfBounds -> set_node(g2b, c, cn),
           bs -> {
-            new_parent = if cn.parent == u { NO_SLOT } else { cn.parent };
+            new_parent = if cn.parent == u { SLOT_SENTINEL[#none] } else { cn.parent };
             new_depth = if cn.parent == u { 0 } else { cn.depth };
             g3 = set_node(g2b, c, cn with { backlinks = bs.entries, parent = new_parent, depth = new_depth });
             g4 = if bs.had_moved {
@@ -352,7 +349,9 @@ graph_remove_edge_at(g: KeyedGraph, u: int, out_idx: int) -> KeyedGraph | #notFo
 graph_remove_edge(g: KeyedGraph, u: int, c: int) -> KeyedGraph | #notFound {
   if !graph_is_live(g, u) || !graph_is_live(g, c) { #notFound } else {
     idx = find_out_edge(raw_node(g, u), c);
-    if idx == NO_SLOT { #notFound } else { graph_remove_edge_at(g, u, idx) else #outOfBounds -> #notFound }
+    if idx == SLOT_SENTINEL[#none] { #notFound } else {
+      graph_remove_edge_at(g, u, idx) else #outOfBounds -> #notFound
+    }
   }
 }
 
@@ -374,7 +373,7 @@ graph_remove_node(g: KeyedGraph, u: int) -> KeyedGraph | #notFound {
         else #notFound -> cur, #outOfBounds -> cur;
     }.cur;
     (new_live, new_free) = slot_free(g_in.live, g_in.free_list, u);
-    g_dead = set_node(g_in, u, empty_node(u, DEAD_LABEL));
+    g_dead = set_node(g_in, u, empty_node(u, GRAPH_CFG[#deadLabel]));
     g_dead with {
       live = new_live,
       free_list = new_free,
@@ -400,7 +399,7 @@ local enqueue_orphans(g: KeyedGraph, kids: [int], q0: [int], qd0: [bool]) -> ([i
     initial .qq = q0;
     initial .qd = qd0;
     while i < kids.len;
-    t = slot_get_int(kids, i, NO_SLOT);
+    t = slot_get_int(kids, i, SLOT_SENTINEL[#none]);
     if graph_is_live(g, t) && raw_node(g, t).backlinks.len == 0 && !slot_get_bool(qd, t) {
       qd' = slot_set_bool(qd, t, true);
       qq' = qq.push(t);
@@ -427,7 +426,7 @@ graph_remove_subgraph_postorder(g: KeyedGraph, root: int) -> (KeyedGraph, [int])
       initial .queued = qd0;
       initial .deleted: [int] = [];
       while head < q.len;
-      k = slot_get_int(q, head, NO_SLOT);
+      k = slot_get_int(q, head, SLOT_SENTINEL[#none]);
       if graph_is_live(cur, k) && raw_node(cur, k).backlinks.len == 0 {
         kids = snapshot_out_targets(cur, k);
         cg = graph_remove_node(cur, k) else #notFound -> cur;
