@@ -1,0 +1,159 @@
+//! Deterministic 4-way differential parity driver exercising `compiler_ext`, `sim`, `graph`, and `vfs`
+//! (`--interp == --opt off == --opt release == stripped AOT ELF < 1 MB`, `PortCaps = []`).
+
+import src.compiler_ext.labeled_uf.{uf_diff, uf_new, uf_relate};
+
+import src.compiler_ext.spec_budget.{
+  SpecBudgetConfig,
+  SpecRequest,
+  check_json_depth,
+  spec_budget_new,
+  spec_budget_request,
+};
+
+import src.graph.connectivity.{bridges_and_articulation_points};
+
+import src.graph.csr.{CsrGraph, csr_build};
+
+import src.graph.flow_match.{dinic_max_flow};
+
+import src.graph.shortest_path.{dijkstra};
+
+import src.sim.engine.{sim_engine_gen_schedule, sim_trace_digest};
+
+import src.sim.faults.{fault_mask_all, sim_config_default, sim_rng_derive};
+
+import src.sim.vfs_double.{
+  vfs_double_crash_power_loss,
+  vfs_double_fsync,
+  vfs_double_new,
+  vfs_double_write_buffered,
+};
+
+import src.vfs.resource.{
+  BACKOFF_EXP,
+  res_acquire,
+  res_acquire_with_deps,
+  res_backoff_delay_ns,
+  res_begin_borrow,
+  res_end_borrow,
+  res_pool_new,
+  res_release,
+  res_spec_default,
+};
+
+import src.vfs.slice.{vfs_normalize_vfs_path};
+
+/// Sample JSON bytes `{"a":[1,2]}` for parity verification.
+local JSON_SAMPLE: [int] = [123, 34, 97, 34, 58, 91, 49, 44, 50, 93, 125];
+
+/// Sample VFS path bytes `dir/./sub/file.txt` for parity verification.
+local VFS_PATH_SAMPLE: [int] = [
+  100,
+  105,
+  114,
+  47,
+  46,
+  47,
+  115,
+  117,
+  98,
+  47,
+  102,
+  105,
+  108,
+  101,
+  46,
+  116,
+  120,
+  116,
+];
+
+/// Helper to build a CSR graph for parity fixtures.
+local build_g(n: int, srcs: [int], dsts: [int], ws: [int], directed: bool) -> CsrGraph = match csr_build(
+  n,
+  srcs,
+  dsts,
+  ws,
+  directed,
+) {
+  #invalidNode -> CsrGraph(node_count: 0, directed:, offsets: [0], targets: [], weights: []),
+  g -> g,
+};
+
+/// Deterministic checksum over `compiler_ext` operations.
+local parity_compiler_ext() -> int {
+  uf0 = uf_new(16);
+  uf_fin = loop i {
+    initial .u = uf0;
+    while i < 15;
+    u' = match uf_relate(u, i, i + 1, 7) { (#outOfRange | #contradiction | #offsetOverflow) -> u, x -> x };
+  }.u;
+  (_, d) = uf_diff(uf_fin, 0, 15);
+  d_val = match d { (#unrelated | #outOfRange) -> -1, v -> v };
+  cfg = SpecBudgetConfig(max_clones_per_fn: 8, max_growth_bps: 13500, max_depth: 3);
+  sb0 = spec_budget_new(cfg, 8, 2000, 16);
+  (sb1, d1) = spec_budget_request(sb0, SpecRequest(fn_id: 1, sig_digest: 99, depth: 1, ir_nodes: 25));
+  (sb2, d2) = spec_budget_request(sb1, SpecRequest(fn_id: 1, sig_digest: 99, depth: 1, ir_nodes: 25));
+  d_ok = (if d1 is #admitted then 1 else 0) + (if d2 is #deduplicated then 1 else 0);
+  j_depth = match check_json_depth(JSON_SAMPLE, 4) { (#maxDepthExceeded | #unbalancedJson) -> 0, v -> v };
+  d_val + sb2.admitted * 10 + sb2.deduped * 100 + j_depth + d_ok
+}
+
+/// Deterministic checksum over `sim` operations.
+local parity_sim() -> int {
+  cfg = sim_config_default(42) with { fault_mask = fault_mask_all() };
+  sched = sim_engine_gen_schedule(cfg, 12);
+  dig = bitAnd(sim_trace_digest(sched), 0xFFFF);
+  v0 = vfs_double_new(8192, 512);
+  v1 = match vfs_double_write_buffered(v0, 1, [1, 2, 3, 4, 5], false, false) {
+    (#diskFull | #eintr) -> v0,
+    x -> x,
+  };
+  v2 = vfs_double_fsync(v1);
+  v3 = match vfs_double_write_buffered(v2, 2, [9, 8, 7], false, false) { (#diskFull | #eintr) -> v2, x -> x };
+  (v4, _) = vfs_double_crash_power_loss(v3, sim_rng_derive(42, 3), true);
+  dig + v4.used_bytes * 17
+}
+
+/// Deterministic checksum over `graph` operations.
+local parity_graph() -> int {
+  srcs = [0, 1, 0, 2, 1];
+  dsts = [1, 2, 2, 3, 3];
+  ws = [4, 5, 12, 3, 9];
+  g_dir = build_g(4, srcs, dsts, ws, true);
+  d_sum = match dijkstra(g_dir, 0) {
+    (#invalidNode | #negativeCycle | #emptyGraph) -> 0,
+    r -> r.dist[3] else #outOfBounds -> 0,
+  };
+  f_sum = match dinic_max_flow(g_dir, 0, 3) { (#invalidNode | #emptyGraph) -> 0, r -> r.max_flow };
+  g_und = build_g(4, srcs, dsts, ws, false);
+  b_cnt = match bridges_and_articulation_points(g_und) { #emptyGraph -> 0, c -> c.bridges.len };
+  d_sum * 100 + f_sum * 10 + b_cnt
+}
+
+/// Deterministic checksum over `vfs` operations.
+local parity_vfs() -> int {
+  p0 = res_pool_new(true);
+  (p1, r0) = res_acquire(p0, res_spec_default(1));
+  (p2, r1) = match res_acquire_with_deps(p1, res_spec_default(2), [r0]) {
+    #invalidResource -> (p1, 0),
+    x -> x,
+  };
+  p3 = res_release(p2, r0);
+  p4 = match res_begin_borrow(p3, r1) { #resourceClosed -> p3, x -> x };
+  p5 = res_release(p4, r1);
+  p6 = res_end_borrow(p5, r1);
+  bo = res_backoff_delay_ns(BACKOFF_EXP(), 100, 50, 1000, 3);
+  norm_len = match vfs_normalize_vfs_path(VFS_PATH_SAMPLE) { #unsafeArchivePath -> 0, bs -> bs.len };
+  p6.physical_close_count * 1000 + bo + norm_len
+}
+
+/// Entrypoint returning deterministic cross-package checksum modulo 251 (valid exit status).
+main() -> int {
+  a = parity_compiler_ext();
+  b = parity_sim();
+  c = parity_graph();
+  d = parity_vfs();
+  (a + b + c + d) mod 251
+}

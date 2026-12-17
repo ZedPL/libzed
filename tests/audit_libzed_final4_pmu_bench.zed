@@ -1,0 +1,211 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmarks and fail-closed negative controls for the final 4 audited
+//! `libzed` packages (`compiler_ext`, `sim`, `graph`, `vfs`; `PortCaps = []`).
+//!
+//! Run pinned to Core 0: `ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 zedc bench --dot-assign --require-pmu` on this
+//! file.
+
+import src.compiler_ext.spec_budget.{SpecBudgetConfig, SpecRequest, spec_budget_new, spec_budget_request};
+
+import src.graph.connectivity.{bridges_and_articulation_points};
+
+import src.graph.csr.{CsrGraph, csr_build};
+
+import src.graph.shortest_path.{dijkstra};
+
+import src.sim.engine.{sim_engine_gen_schedule, sim_trace_digest};
+
+import src.sim.faults.{fault_kind_code, fault_kind_from_index, fault_mask_all, sim_config_default};
+
+import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
+
+import src.vfs.resource.{
+  BACKOFF_EXP,
+  BACKOFF_LINEAR,
+  res_acquire,
+  res_backoff_delay_ns,
+  res_pool_new,
+  res_release,
+  res_spec_default,
+};
+
+import src.vfs.slice.{vfs_normalize_vfs_path};
+
+/// Minimum `O(n)` benchmark size.
+local BENCH_MIN_N: int[1..] = 16;
+
+/// Named constants for hardware-PMU scaling benchmarks.
+local BENCH_C = {
+  #o1Iters -> 256,
+  #baseIr -> 100000,
+  #growthBps -> 13500,
+  #maxClones -> 64,
+  #maxDepth -> 4,
+  #digestMul -> 0x9E3779B9,
+  #seed -> 77,
+};
+
+/// Sample VFS path bytes `archive/nested/dir/seg.bin`.
+local BENCH_VFS_PATH: [int] = [
+  97,
+  114,
+  99,
+  104,
+  105,
+  118,
+  101,
+  47,
+  110,
+  101,
+  115,
+  116,
+  101,
+  100,
+  47,
+  100,
+  105,
+  114,
+  47,
+  115,
+  101,
+  103,
+  46,
+  98,
+  105,
+  110,
+];
+
+/// Clamps [n] to `int[1..]` with minimum `BENCH_MIN_N`.
+local clamp_n(n: int) -> int[1..] = if n >= BENCH_MIN_N then n else BENCH_MIN_N;
+
+/// `O(n)` `MustAllocate` (`compiler_ext`): `SpecBudget` admission + dynamic rehashing + deduplication.
+bench_alloc_spec_budget_rehash(n: int) -> int {
+  cnt = clamp_n(n);
+  cfg = SpecBudgetConfig(
+    max_clones_per_fn: BENCH_C[#maxClones],
+    max_growth_bps: BENCH_C[#growthBps],
+    max_depth: BENCH_C[#maxDepth],
+  );
+  st_fin = loop i {
+    initial .st = spec_budget_new(cfg, 64, BENCH_C[#baseIr], 16);
+    while i < cnt;
+    req = SpecRequest(fn_id: i mod 64, sig_digest: i * BENCH_C[#digestMul], depth: 1, ir_nodes: 2);
+    (st1, _) = spec_budget_request(st, req);
+    st' = st1;
+  }.st;
+  st_fin.admitted + st_fin.deduped
+}
+
+/// `O(n)` `MustAllocate` (`sim`): deterministic `SimEngine` fault schedule generation + digest.
+bench_alloc_sim_schedule(n: int) -> int {
+  cnt = clamp_n(n);
+  cfg = sim_config_default(BENCH_C[#seed]) with { fault_mask = fault_mask_all() };
+  sched = sim_engine_gen_schedule(cfg, cnt);
+  bitAnd(sim_trace_digest(sched), 0xFFFF) + sched.len
+}
+
+/// `O(n log n)` `MustAllocate` (`graph`): `dijkstra` + `bridges_and_articulation_points` on a sparse chain.
+bench_alloc_graph_sparse_paths(n: int) -> int {
+  cnt = clamp_n(n);
+  arrs = loop i {
+    initial .srcs: [int] = [];
+    initial .dsts: [int] = [];
+    initial .ws: [int] = [];
+    while i < cnt;
+    srcs' = srcs.push(i);
+    dsts' = dsts.push(i + 1);
+    ws' = ws.push(i mod 7 + 1);
+  };
+  g = match csr_build(cnt + 1, arrs.srcs, arrs.dsts, arrs.ws, false) {
+    #invalidNode -> CsrGraph(node_count: 0, directed: false, offsets: [0], targets: [], weights: []),
+    x -> x,
+  };
+  d_last = match dijkstra(g, 0) {
+    (#invalidNode | #negativeCycle | #emptyGraph) -> 0,
+    r -> r.dist[cnt] else #outOfBounds -> 0,
+  };
+  b_cnt = match bridges_and_articulation_points(g) { #emptyGraph -> 0, c -> c.bridges.len };
+  d_last + b_cnt
+}
+
+/// `O(n)` `MustAllocate` (`vfs`): Perceus `ResPool` acquire + release conservation + UTF-8 path check.
+bench_alloc_vfs_pool_and_utf8(n: int) -> int {
+  cnt = clamp_n(n);
+  spec = res_spec_default(1);
+  res = loop i {
+    initial .p = res_pool_new(false);
+    initial .acc = 0;
+    while i < cnt;
+    (p1, rid) = res_acquire(p, spec);
+    p2 = res_release(p1, rid);
+    plen = match vfs_normalize_vfs_path(BENCH_VFS_PATH) { #unsafeArchivePath -> 0, bs -> bs.len };
+    p' = p2;
+    acc' = acc + plen;
+  };
+  res.acc + res.p.physical_close_count
+}
+
+/// `O(1)` `ExpectZero` (`vfs`): zero-allocation overflow-safe exponential + linear backoff kernel.
+bench_o1_final4_hot_path(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < BENCH_C[#o1Iters];
+  idx = (n + i) mod 16;
+  bo_exp = res_backoff_delay_ns(BACKOFF_EXP(), 100, 25, 10000, idx);
+  bo_lin = res_backoff_delay_ns(BACKOFF_LINEAR(), 100, 25, 10000, idx);
+  acc' = acc + bo_exp + bo_lin;
+}.acc;
+
+/// `O(1)` `ExpectZero` (`sim`): zero-allocation fault-kind index/code roundtrip kernel.
+bench_o1_mask_and_policy(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < BENCH_C[#o1Iters];
+  idx = (n + i) mod 10;
+  k = fault_kind_from_index(idx);
+  acc' = acc + fault_kind_code(k);
+}.acc;
+
+/// Fail-closed negative control verifying `bench_eval_scaling` rejects quadratic `64x` work, `O(1)` drift,
+/// unexpected `ExpectZero` heap allocations, and live heap leaks.
+test_final4_pmu_negative_controls() -> bool {
+  ok_lin = bench_eval_scaling(
+    ScalingInput(small_work: 10000, large_work: 81000, small_bytes: 1024, large_bytes: 8192, live_after: 0),
+    #linear,
+    #mustAllocate,
+  );
+  bad_quad = bench_eval_scaling(
+    ScalingInput(small_work: 10000, large_work: 640000, small_bytes: 1024, large_bytes: 8192, live_after: 0),
+    #linear,
+    #mustAllocate,
+  );
+  bad_o1_work = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 2500, small_bytes: 0, large_bytes: 0, live_after: 0),
+    #o1,
+    #expectZero,
+  );
+  bad_o1_alloc = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 64, large_bytes: 64, live_after: 0),
+    #o1,
+    #expectZero,
+  );
+  bad_leak = bench_eval_scaling(
+    ScalingInput(small_work: 10000, large_work: 80000, small_bytes: 1024, large_bytes: 8192, live_after: 1),
+    #linear,
+    #mustAllocate,
+  );
+  bench_verdict_passed(ok_lin)
+    && bad_quad is #failWorkRegression
+    && bad_o1_work is #failWorkRegression
+    && bad_o1_alloc is #failUnexpectedAlloc
+    && bad_leak is #failHeapLeak
+}
+
+/// Deterministic driver exercising all benchmarks and negative controls.
+main() -> int {
+  a = bench_alloc_spec_budget_rehash(64);
+  b = bench_alloc_sim_schedule(64);
+  c = bench_alloc_graph_sparse_paths(64);
+  d = bench_alloc_vfs_pool_and_utf8(64);
+  e = bench_o1_final4_hot_path(17);
+  f = bench_o1_mask_and_policy(17);
+  neg = if test_final4_pmu_negative_controls() then 1 else 0;
+  a + b + c + d + e + f + neg
+}

@@ -47,7 +47,8 @@ struct NetDouble {
 local pair_key(a: int[0..], b: int[0..]) -> int {
   lo = if a <= b then a else b;
   hi = if a <= b then b else a;
-  lo * NET_C[#pairStride] + hi
+  sum = lo + hi;
+  sum * (sum + 1) div 2 + hi
 }
 
 /// Returns `true` iff packet [a] sorts strictly earlier than [b] by `(deliver_ms, seq)`.
@@ -136,7 +137,7 @@ local corrupt_payload(payload: [int], rng: SimRng) -> ([int], SimRng) {
     (idx, r1) = sim_rng_range(rng, plen);
     orig = bitAnd(payload[idx] else #outOfBounds -> 0, NET_C[#byteMask]);
     flipped = bitXor(orig, NET_C[#corruptXor]);
-    mutated: [int] = payload.set(idx, flipped) else #outOfBounds -> payload;
+    mutated: [int] = payload.set(idx, flipped) else #outOfBounds -> [];
     (mutated, r1)
   } else { (payload, rng) }
 }
@@ -192,38 +193,55 @@ net_double_send(
         raw_span = if cfg.max_delay_ms
           >= NET_C[#reorderSpanMin] then cfg.max_delay_ms else NET_C[#reorderSpanMin];
         span: int[1..] = if raw_span is int[1..] then raw_span else NET_C[#reorderSpanMin];
-        sim_rng_range(r4, span)
+        (j0, rj) = sim_rng_range(r4, span);
+        (j0 + 1, rj)
       } else { (0, r4) };
       (do_corrupt, r6) = if fault_mask_has(cfg.fault_mask, #corrupt) {
         sim_rng_chance_ppm(r5, cfg.fault_rate_ppm)
       } else { (false, r5) };
-      (body, r7) = if do_corrupt then corrupt_payload(payload, r6) else (payload, r6);
+      did_corrupt = do_corrupt && payload.len > 0;
+      (body, r7) = if did_corrupt then corrupt_payload(payload, r6) else (payload, r6);
+      max_q = net.max_queue;
+      q0 = net.queue;
+      parts = net.partitions;
+      deliv0 = net.delivered;
+      nseq0 = net.next_seq;
+      drop_c = net.dropped_count;
+      part_c = net.partition_blocked_count;
+      corr_c = net.corrupted_count;
+      dup_c = net.duplicated_count;
+      reord_c = net.reordered_count;
       pkt = NetPacket(
-        seq: net.next_seq,
+        seq: nseq0,
         deliver_ms: now_ms + delay_ms + jitter_ms,
         src_node: src,
         dst_node: dst,
         payload: body,
-        corrupted: do_corrupt,
+        corrupted: did_corrupt,
         duplicated: false,
       );
-      q1 = net_heap_push(net.queue, pkt);
-      can_dup = do_reorder && q1.len < net.max_queue;
+      q1 = net_heap_push(q0, pkt);
+      can_dup = do_reorder && q1.len < max_q;
       (q2, seq2, dup_inc) = if can_dup {
         dup_pkt = pkt with {
-          seq = net.next_seq + 1,
+          seq = nseq0 + 1,
           deliver_ms = pkt.deliver_ms + NET_C[#dupDelayExtra],
           duplicated = true,
         };
-        (net_heap_push(q1, dup_pkt), net.next_seq + 2, 1)
-      } else { (q1, net.next_seq + 1, 0) };
-      next_net = net with {
-        queue = q2,
-        next_seq = seq2,
-        corrupted_count = net.corrupted_count + (if do_corrupt then 1 else 0),
-        duplicated_count = net.duplicated_count + dup_inc,
-        reordered_count = net.reordered_count + (if do_reorder then 1 else 0),
-      };
+        (net_heap_push(q1, dup_pkt), nseq0 + 2, 1)
+      } else { (q1, nseq0 + 1, 0) };
+      next_net = NetDouble(
+        max_queue: max_q,
+        queue: q2,
+        partitions: parts,
+        delivered: deliv0,
+        next_seq: seq2,
+        dropped_count: drop_c,
+        partition_blocked_count: part_c,
+        corrupted_count: corr_c + (if did_corrupt then 1 else 0),
+        duplicated_count: dup_c + dup_inc,
+        reordered_count: reord_c + (if do_reorder then 1 else 0),
+      );
       (next_net, r7)
     }
   }
@@ -231,10 +249,21 @@ net_double_send(
 
 /// Delivers all queued packets with `deliver_ms <= up_to_ms` in chronological `(deliver_ms, seq)` order.
 net_double_deliver_due(net: NetDouble, up_to_ms: int[0..]) -> ([NetPacket], NetDouble) {
+  max_q = net.max_queue;
+  q0 = net.queue;
+  parts = net.partitions;
+  deliv0 = net.delivered;
+  nseq = net.next_seq;
+  drop_c = net.dropped_count;
+  part_c = net.partition_blocked_count;
+  corr_c = net.corrupted_count;
+  dup_c = net.duplicated_count;
+  reord_c = net.reordered_count;
   lp = loop {
-    initial .q = net.queue;
+    initial .q = q0;
     initial .batch: [NetPacket] = [];
-    initial .deliv = net.delivered;
+    initial .deliv = deliv0;
+    initial .blocked: int[0..] = 0;
     initial done = false;
     while !done;
     if q.len == 0 {
@@ -244,18 +273,33 @@ net_double_deliver_due(net: NetDouble, up_to_ms: int[0..]) -> ([NetPacket], NetD
       if peek.deliver_ms > up_to_ms {
         done' = true;
       } else {
-        (next_q, next_b, next_d, is_done) = match net_heap_pop(q) {
-          #empty -> (q, batch, deliv, true),
-          (pkt, q2) -> (q2, batch.push(pkt), deliv.push(pkt), false),
+        (next_q, next_b, next_d, add_blk, is_done) = match net_heap_pop(q) {
+          #empty -> (q, batch, deliv, 0, true),
+          (pkt, q2) -> if parts.contains(pair_key(pkt.src_node, pkt.dst_node)) {
+            (q2, batch, deliv, 1, false)
+          } else { (q2, batch.push(pkt), deliv.push(pkt), 0, false) },
         };
         q' = next_q;
         batch' = next_b;
         deliv' = next_d;
+        blocked' = blocked + add_blk;
         done' = is_done;
       };
     };
   };
-  (lp.batch, net with { queue = lp.q, delivered = lp.deliv })
+  next_net = NetDouble(
+    max_queue: max_q,
+    queue: lp.q,
+    partitions: parts,
+    delivered: lp.deliv,
+    next_seq: nseq,
+    dropped_count: drop_c,
+    partition_blocked_count: part_c + lp.blocked,
+    corrupted_count: corr_c,
+    duplicated_count: dup_c,
+    reordered_count: reord_c,
+  );
+  (lp.batch, next_net)
 }
 
 /// Mixes one integer [v] into 64-bit FNV-1a hash state [h].

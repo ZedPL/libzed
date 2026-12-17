@@ -15,8 +15,14 @@ local SPEC_C = {
   #defaultGrowthBps -> 13500,
   #nil -> -1,
   #loadFactor -> 2,
+  #maxBuckets -> 1048576,
+  #i64Max -> 9223372036854775807,
+  #hashMix -> 0x9E3779B97F4A7C15,
+  #hashShift -> 16,
   #byteMask -> 0xFF,
   #chQuote -> 34,
+  #chSQuote -> 39,
+  #chStar -> 42,
   #chBackslash -> 92,
   #chLBrace -> 123,
   #chRBrace -> 125,
@@ -57,14 +63,36 @@ struct SpecBudgetState {
 /// Clamps [v] to `int[0..]`.
 local clamp_nn(v: int) -> int[0..] = if v >= 0 then v else 0;
 
-/// Computes smallest power of two `>= max(4, n * loadFactor)`.
+/// Mixes [sig_digest] into a well-distributed bucket index in `0..=mask`.
+local bucket_for(sig_digest: int, mask: int[0..]) -> int[0..] {
+  h = bitXor(sig_digest, shr(sig_digest, SPEC_C[#hashShift]));
+  m = bitXor(h * SPEC_C[#hashMix], shr(h, SPEC_C[#hashShift]));
+  clamp_nn(bitAnd(m, mask))
+}
+
+/// Computes smallest power of two `>= max(4, min(maxBuckets, n * loadFactor))` without `i64` overflow.
 local next_pow2(n: int[1..]) -> int[1..] {
-  target = n * SPEC_C[#loadFactor];
+  half_max = SPEC_C[#maxBuckets] div SPEC_C[#loadFactor];
+  target = if n >= half_max then SPEC_C[#maxBuckets] else n * SPEC_C[#loadFactor];
   loop {
     initial .p: int[1..] = 4;
-    while p < target;
+    while p < target && p <= half_max;
     p' = p * 2;
   }.p
+}
+
+/// Overflow-safe check that `next_ir * 10000 <= base_ir * max_growth_bps`.
+local ir_within_budget(base_ir: int[1..], current_ir: int[1..], add_ir: int[1..], bps: int[10000..]) -> bool {
+  if add_ir > SPEC_C[#i64Max] - current_ir { false } else {
+    next_ir = current_ir + add_ir;
+    q = base_ir div SPEC_C[#bpsScale];
+    r = base_ir mod SPEC_C[#bpsScale];
+    if q > SPEC_C[#i64Max] div bps { true } else {
+      t1 = q * bps;
+      t2 = r * bps div SPEC_C[#bpsScale];
+      if t2 > SPEC_C[#i64Max] - t1 then true else next_ir <= t1 + t2
+    }
+  }
 }
 
 /// Creates a deterministic `SpecBudgetState` for up to [max_fns] functions and [base_ir_nodes] IR.
@@ -95,54 +123,105 @@ spec_budget_new(
 
 /// Checks whether [sig_digest] is already registered in [st] in `O(1)` expected time.
 local has_digest(st: SpecBudgetState, sig_digest: int) -> bool {
-  b = clamp_nn(bitAnd(sig_digest, st.bucket_mask));
-  loop {
-    initial .cur = st.buckets[b] else #outOfBounds -> SPEC_C[#nil];
-    initial .found = false;
-    while cur != SPEC_C[#nil] && !found;
-    d = st.entry_digests[cur] else #outOfBounds -> 0;
-    if d == sig_digest {
-      found' = true;
-    } else {
-      cur' = st.entry_next[cur] else #outOfBounds -> SPEC_C[#nil];
-    };
-  }.found
+  if st.buckets.len == 0 { false } else {
+    b = bucket_for(sig_digest, st.bucket_mask);
+    loop {
+      initial .cur = st.buckets[b] else #outOfBounds -> SPEC_C[#nil];
+      initial .found = false;
+      while cur != SPEC_C[#nil] && !found;
+      d = st.entry_digests[cur] else #outOfBounds -> 0;
+      if d == sig_digest {
+        found' = true;
+      } else {
+        cur' = st.entry_next[cur] else #outOfBounds -> SPEC_C[#nil];
+      };
+    }.found
+  }
+}
+
+/// Rehashes digest chains into a fresh table of size [new_nb] when load exceeds threshold.
+local rehash_digests(digests: [int], new_nb: int[1..]) -> ([int], [int], int[0..]) {
+  new_mask = clamp_nn(new_nb - 1);
+  res = loop i {
+    initial .bks = for _ in 0..<new_nb { SPEC_C[#nil] };
+    initial .nxt = for _ in 0..<digests.len { SPEC_C[#nil] };
+    while i < digests.len;
+    d = digests[i] else #outOfBounds -> 0;
+    b = bucket_for(d, new_mask);
+    old_h = bks[b] else #outOfBounds -> SPEC_C[#nil];
+    nxt' = nxt.set(i, old_h) else #outOfBounds -> [];
+    bks' = bks.set(b, i) else #outOfBounds -> [];
+  };
+  (res.bks, res.nxt, new_mask)
+}
+
+/// Admits [req] by unpacking [st] for Perceus `RC=1` in-place mutations and optional bucket rehash.
+local admit_request(st: SpecBudgetState, req: SpecRequest, clones: int) -> SpecBudgetState {
+  cfg = st.cfg;
+  max_fns = st.max_fns;
+  base_ir = st.base_ir_nodes;
+  next_ir = st.current_ir_nodes + req.ir_nodes;
+  fn_c0 = st.fn_clones;
+  b_mask0 = st.bucket_mask;
+  bks0 = st.buckets;
+  digs0 = st.entry_digests;
+  nxt0 = st.entry_next;
+  adm = st.admitted + 1;
+  ded = st.deduped;
+  fb = st.fallbacks;
+  fn_c1: [int] = fn_c0.set(req.fn_id, clones + 1) else #outOfBounds -> [];
+  new_idx = digs0.len;
+  digs1 = digs0.push(req.sig_digest);
+  need_rehash = digs1.len * SPEC_C[#loadFactor] > bks0.len && bks0.len * 2 <= SPEC_C[#maxBuckets];
+  (bks1, nxt1, b_mask1) = if need_rehash {
+    doubled = bks0.len * 2;
+    new_nb: int[1..] = if doubled >= 4 then doubled else 4;
+    rehash_digests(digs1, new_nb)
+  } else {
+    b = bucket_for(req.sig_digest, b_mask0);
+    old_head = bks0[b] else #outOfBounds -> SPEC_C[#nil];
+    bks_u: [int] = bks0.set(b, new_idx) else #outOfBounds -> [];
+    (bks_u, nxt0.push(old_head), b_mask0)
+  };
+  SpecBudgetState(
+    cfg:,
+    max_fns:,
+    base_ir_nodes: base_ir,
+    current_ir_nodes: next_ir,
+    fn_clones: fn_c1,
+    bucket_mask: b_mask1,
+    buckets: bks1,
+    entry_digests: digs1,
+    entry_next: nxt1,
+    admitted: adm,
+    deduped: ded,
+    fallbacks: fb,
+  )
 }
 
 /// Evaluates [req] against per-function clone, depth, and `<= 1.35x` IR growth budgets in `O(1)`.
 spec_budget_request(st: SpecBudgetState, req: SpecRequest) -> (SpecBudgetState, SpecDecision) {
-  if has_digest(st, req.sig_digest) { (st with { deduped = st.deduped + 1 }, #deduplicated) } else {
-    clones = if req.fn_id < st.max_fns then (st.fn_clones[req.fn_id]
-      else #outOfBounds -> 0) else st.cfg.max_clones_per_fn;
-    next_ir = st.current_ir_nodes + req.ir_nodes;
-    ir_limit_ok = next_ir * SPEC_C[#bpsScale] <= st.base_ir_nodes * st.cfg.max_growth_bps;
-    if req.fn_id >= st.max_fns
-      || req.depth > st.cfg.max_depth
-      || clones >= st.cfg.max_clones_per_fn
-      || !ir_limit_ok { (st with { fallbacks = st.fallbacks + 1 }, #monomorphicFallback) } else {
-      b = clamp_nn(bitAnd(req.sig_digest, st.bucket_mask));
-      old_head = st.buckets[b] else #outOfBounds -> SPEC_C[#nil];
-      new_idx = st.entry_digests.len;
-      fn_clones2: [int] = st.fn_clones.set(req.fn_id, clones + 1) else #outOfBounds -> st.fn_clones;
-      buckets2: [int] = st.buckets.set(b, new_idx) else #outOfBounds -> st.buckets;
-      st2 = st with {
-        current_ir_nodes = next_ir,
-        fn_clones = fn_clones2,
-        buckets = buckets2,
-        entry_digests = st.entry_digests.push(req.sig_digest),
-        entry_next = st.entry_next.push(old_head),
-        admitted = st.admitted + 1,
-      };
-      (st2, #admitted)
-    }
+  if req.fn_id >= st.max_fns || req.fn_id >= st.fn_clones.len || st.buckets.len == 0 {
+    (st with { fallbacks = st.fallbacks + 1 }, #monomorphicFallback)
+  } else if has_digest(st, req.sig_digest) { (st with { deduped = st.deduped + 1 }, #deduplicated) } else {
+    clones = st.fn_clones[req.fn_id] else #outOfBounds -> st.cfg.max_clones_per_fn;
+    ir_limit_ok = ir_within_budget(
+      st.base_ir_nodes,
+      st.current_ir_nodes,
+      req.ir_nodes,
+      st.cfg.max_growth_bps,
+    );
+    if req.depth > st.cfg.max_depth || clones >= st.cfg.max_clones_per_fn || !ir_limit_ok {
+      (st with { fallbacks = st.fallbacks + 1 }, #monomorphicFallback)
+    } else { (admit_request(st, req, clones), #admitted) }
   }
 }
 
-/// Scans JSON byte buffer [bs] and enforces strict nesting depth `<= max_depth`. Returns peak nesting depth
-/// or fails closed with `#maxDepthExceeded` / `#unbalancedJson`.
+/// Scans JSON byte buffer [bs] and enforces strict nesting depth `<= max_depth` with matched `{}`/`[]`
+/// delimiters. Returns peak nesting depth or fails closed with `#maxDepthExceeded` / `#unbalancedJson`.
 check_json_depth(bs: [int], max_depth: int[1..]) -> int[0..] | #maxDepthExceeded | #unbalancedJson {
   st = loop i {
-    initial .depth: int[0..] = 0;
+    initial .stack: [int] = [];
     initial .peak: int[0..] = 0;
     initial .in_str = false;
     initial .esc = false;
@@ -161,8 +240,9 @@ check_json_depth(bs: [int], max_depth: int[1..]) -> int[0..] | #maxDepthExceeded
     } else if ch == SPEC_C[#chQuote] {
       in_str' = true;
     } else if ch == SPEC_C[#chLBrace] || ch == SPEC_C[#chLBrack] {
-      nd = depth + 1;
-      depth' = nd;
+      expected = if ch == SPEC_C[#chLBrace] then SPEC_C[#chRBrace] else SPEC_C[#chRBrack];
+      nd = stack.len + 1;
+      stack' = stack.push(expected);
       if nd > peak {
         peak' = nd;
       };
@@ -170,31 +250,45 @@ check_json_depth(bs: [int], max_depth: int[1..]) -> int[0..] | #maxDepthExceeded
         exceeded' = true;
       };
     } else if ch == SPEC_C[#chRBrace] || ch == SPEC_C[#chRBrack] {
-      if depth == 0 {
+      if stack.len == 0 {
         unbal' = true;
       } else {
-        depth' = clamp_nn(depth - 1);
+        (ns, top) = stack.pop() else #empty -> ([], 0);
+        stack' = ns;
+        if top != ch {
+          unbal' = true;
+        };
       };
     };
   };
-  if st.exceeded { #maxDepthExceeded } else if st.unbal || st.in_str || st.depth != 0 {
+  if st.exceeded { #maxDepthExceeded } else if st.unbal || st.in_str || st.stack.len != 0 {
     #unbalancedJson
   } else { st.peak }
 }
 
 /// Counts compound multi-condition boolean operators (`&&` / `||`) in assertion source bytes [bs] (ignoring
-/// string literals and `//` line comments) to flag assertions that should be split.
+/// string/char literals, `//` line comments, and `/* */` block comments) to flag assertions to split.
 check_split_assertions(bs: [int]) -> int[0..] = loop i {
   initial .count: int[0..] = 0;
   initial .in_str = false;
+  initial .in_char = false;
   initial .esc = false;
-  initial .in_comment = false;
+  initial .in_line_comment = false;
+  initial .in_block_comment = false;
+  initial .skip_next = false;
   while i < bs.len;
   ch = bitAnd(bs[i] else #outOfBounds -> 0, SPEC_C[#byteMask]);
   nxt = if i + 1 < bs.len then bitAnd(bs[i + 1] else #outOfBounds -> 0, SPEC_C[#byteMask]) else 0;
-  if in_comment {
+  if skip_next {
+    skip_next' = false;
+  } else if in_line_comment {
     if ch == SPEC_C[#chNewline] {
-      in_comment' = false;
+      in_line_comment' = false;
+    };
+  } else if in_block_comment {
+    if ch == SPEC_C[#chStar] && nxt == SPEC_C[#chSlash] {
+      in_block_comment' = false;
+      skip_next' = true;
     };
   } else if in_str {
     if esc {
@@ -204,11 +298,26 @@ check_split_assertions(bs: [int]) -> int[0..] = loop i {
     } else if ch == SPEC_C[#chQuote] {
       in_str' = false;
     };
+  } else if in_char {
+    if esc {
+      esc' = false;
+    } else if ch == SPEC_C[#chBackslash] {
+      esc' = true;
+    } else if ch == SPEC_C[#chSQuote] {
+      in_char' = false;
+    };
   } else if ch == SPEC_C[#chQuote] {
     in_str' = true;
+  } else if ch == SPEC_C[#chSQuote] {
+    in_char' = true;
   } else if ch == SPEC_C[#chSlash] && nxt == SPEC_C[#chSlash] {
-    in_comment' = true;
+    in_line_comment' = true;
+    skip_next' = true;
+  } else if ch == SPEC_C[#chSlash] && nxt == SPEC_C[#chStar] {
+    in_block_comment' = true;
+    skip_next' = true;
   } else if ch == SPEC_C[#chAmp] && nxt == SPEC_C[#chAmp] || ch == SPEC_C[#chPipe] && nxt == SPEC_C[#chPipe] {
     count' = count + 1;
+    skip_next' = true;
   };
 }.count;

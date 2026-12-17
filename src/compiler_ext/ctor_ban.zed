@@ -3,10 +3,10 @@
 //!
 //! Pure-Zed ELF64 section-header / `SHT_DYNAMIC` parser and Mach-O 64 `LC_SEGMENT_64` section parser
 //! detecting forbidden load-time static constructors/destructors (`.init_array`, `.preinit_array`, `.ctors`,
-//! `.fini_array`, `.dtors`, `DT_INIT`, `DT_INIT_ARRAY`, `DT_PREINIT_ARRAY`, `__mod_init_func`,
-//! `__mod_term_func`). Fails closed with `CtorViolation` (`#forbiddenCtor`) unless explicitly waived
-//! (`isolate: true` or matching `waived_kinds`), and rejects malformed or truncated binaries (`#badHeader`,
-//! `#truncated`).
+//! `.fini_array`, `.dtors`, `DT_INIT`, `DT_INIT_ARRAY`, `DT_PREINIT_ARRAY`, `DT_FINI`, `DT_FINI_ARRAY`,
+//! `__mod_init_func`, `__mod_term_func`). Fails closed with `CtorViolation` (`#forbiddenCtor`) unless
+//! explicitly waived (`isolate: true` or matching `waived_kinds`), and rejects malformed or truncated
+//! binaries (`#badHeader`, `#truncated`).
 
 /// Closed set of forbidden ELF64 / Mach-O 64 static constructor/destructor mechanisms.
 type CtorSectionKind = #initArray
@@ -45,6 +45,13 @@ local BIN_C = {
   #shift24 -> 24,
   #u64Bytes -> 8,
   #magicLen -> 4,
+  #hdrOff0 -> 0,
+  #hdrOff1 -> 1,
+  #hdrOff2 -> 2,
+  #hdrOff3 -> 3,
+  #hdrOff4 -> 4,
+  #hdrOff5 -> 5,
+  #chDot -> 46,
   #elfMagic0 -> 0x7F,
   #elfMagic1 -> 0x45,
   #elfMagic2 -> 0x4C,
@@ -52,6 +59,7 @@ local BIN_C = {
   #elfClass64 -> 2,
   #elfDataLsb -> 1,
   #elfHdrBytes -> 64,
+  #elfShdrBytes -> 64,
   #elfShoffOff -> 40,
   #elfShentsizeOff -> 58,
   #elfShnumOff -> 60,
@@ -66,7 +74,9 @@ local BIN_C = {
   #dynEntryBytes -> 16,
   #dtNull -> 0,
   #dtInit -> 12,
+  #dtFini -> 13,
   #dtInitArray -> 25,
+  #dtFiniArray -> 26,
   #dtPreinitArray -> 32,
   #machoMagic0 -> 0xCF,
   #machoMagic1 -> 0xFA,
@@ -84,6 +94,27 @@ local BIN_C = {
   #sModInitFunc -> 0x09,
   #sModTermFunc -> 0x0A,
 };
+
+/// Hoisted ASCII byte pattern for `.init_array`.
+local PAT_INIT_ARRAY = [46, 105, 110, 105, 116, 95, 97, 114, 114, 97, 121];
+
+/// Hoisted ASCII byte pattern for `.preinit_array`.
+local PAT_PREINIT_ARRAY = [46, 112, 114, 101, 105, 110, 105, 116, 95, 97, 114, 114, 97, 121];
+
+/// Hoisted ASCII byte pattern for `.ctors`.
+local PAT_CTORS = [46, 99, 116, 111, 114, 115];
+
+/// Hoisted ASCII byte pattern for `.fini_array`.
+local PAT_FINI_ARRAY = [46, 102, 105, 110, 105, 95, 97, 114, 114, 97, 121];
+
+/// Hoisted ASCII byte pattern for `.dtors`.
+local PAT_DTORS = [46, 100, 116, 111, 114, 115];
+
+/// Hoisted ASCII byte pattern for `__mod_init_func`.
+local PAT_MOD_INIT_FUNC = [95, 95, 109, 111, 100, 95, 105, 110, 105, 116, 95, 102, 117, 110, 99];
+
+/// Hoisted ASCII byte pattern for `__mod_term_func`.
+local PAT_MOD_TERM_FUNC = [95, 95, 109, 111, 100, 95, 116, 101, 114, 109, 95, 102, 117, 110, 99];
 
 /// Waiver policy governing binary FFI static constructor auditing.
 struct AuditPolicy { isolate: bool = false, waived_kinds: [CtorSectionKind] = [] }
@@ -149,37 +180,41 @@ local is_waived(policy: AuditPolicy, kind: CtorSectionKind) -> bool = if policy.
   }.ok
 };
 
-/// Returns `true` iff the NUL-terminated ASCII name at `bs[off..]` matches [pat].
-local name_matches(bs: [int], off: int, pat: [int], max_len: int) -> bool {
-  if off < 0 || off + pat.len > bs.len || pat.len > max_len { false } else {
+/// Returns `true` iff the ASCII name at `bs[off..]` matches [pat] followed by NUL or (when [allow_dot]) `.`.
+local name_matches(bs: [int], off: int, pat: [int], max_len: int, allow_dot: bool) -> bool {
+  if off < 0 || pat.len > max_len || off > bs.len || pat.len > bs.len - off { false } else {
     body_ok = loop i {
       initial .ok = true;
       while i < pat.len && ok;
       ok' = b_at(bs, off + i) == (pat[i] else #outOfBounds -> -1);
     }.ok;
-    term_ok = pat.len == max_len || b_at(bs, off + pat.len) == 0;
+    nxt = if pat.len < max_len then b_at(bs, off + pat.len) else 0;
+    term_ok = pat.len == max_len || nxt == 0 || allow_dot && nxt == BIN_C[#chDot];
     body_ok && term_ok
   }
 }
 
-/// Classifies an ELF64 section name in `.shstrtab` at [off] against forbidden ctor/dtor names.
+/// Classifies an ELF64 section name in `.shstrtab` at [off] against forbidden ctor/dtor names (including
+/// prioritized variants such as `.ctors.65535` or `.init_array.101`).
 local classify_elf_name(bs: [int], off: int, limit: int) -> CtorSectionKind | #none {
   max_l = if limit > off then limit - off else 0;
-  if name_matches(bs, off, [46, 105, 110, 105, 116, 95, 97, 114, 114, 97, 121], max_l) {
-    #initArray
-  } else if name_matches(bs, off, [46, 112, 114, 101, 105, 110, 105, 116, 95, 97, 114, 114, 97, 121], max_l) {
-    #preinitArray
-  } else if name_matches(bs, off, [46, 99, 116, 111, 114, 115], max_l) { #ctors } else if name_matches(
+  if name_matches(bs, off, PAT_INIT_ARRAY, max_l, true) { #initArray } else if name_matches(
     bs,
     off,
-    [46, 102, 105, 110, 105, 95, 97, 114, 114, 97, 121],
+    PAT_PREINIT_ARRAY,
     max_l,
-  ) { #finiArray } else if name_matches(bs, off, [46, 100, 116, 111, 114, 115], max_l) { #dtors } else {
-    #none
-  }
+    true,
+  ) { #preinitArray } else if name_matches(bs, off, PAT_CTORS, max_l, true) { #ctors } else if name_matches(
+    bs,
+    off,
+    PAT_FINI_ARRAY,
+    max_l,
+    true,
+  ) { #finiArray } else if name_matches(bs, off, PAT_DTORS, max_l, true) { #dtors } else { #none }
 }
 
-/// Scans an ELF64 `SHT_DYNAMIC` section for forbidden `DT_INIT`/`DT_INIT_ARRAY`/`DT_PREINIT_ARRAY`.
+/// Scans an ELF64 `SHT_DYNAMIC` section for forbidden `DT_INIT`/`DT_INIT_ARRAY`/`DT_PREINIT_ARRAY`/
+/// `DT_FINI`/`DT_FINI_ARRAY` entries with overflow-safe range checks.
 local scan_elf_dynamic(
   bs: [int],
   dyn_off: int,
@@ -187,7 +222,9 @@ local scan_elf_dynamic(
   sec_idx: int[0..],
   policy: AuditPolicy,
 ) -> SectionStep {
-  if dyn_off < 0 || dyn_sz < 0 || dyn_off + dyn_sz > bs.len { SectionStep(truncated: true) } else {
+  if dyn_off < 0 || dyn_sz < 0 || dyn_off > bs.len || dyn_sz > bs.len - dyn_off {
+    SectionStep(truncated: true)
+  } else {
     entries = dyn_sz div BIN_C[#dynEntryBytes];
     st = loop k {
       initial .waived: int[0..] = 0;
@@ -197,7 +234,8 @@ local scan_elf_dynamic(
       tag = r_u64(bs, dyn_off + k * BIN_C[#dynEntryBytes]);
       hit: CtorSectionKind | #none = if tag == BIN_C[#dtInit] { #dtInit } else if tag == BIN_C[#dtInitArray] {
         #dtInitArray
-      } else if tag == BIN_C[#dtPreinitArray] { #dtPreinitArray } else { #none };
+      } else if tag == BIN_C[#dtPreinitArray] { #dtPreinitArray } else if tag == BIN_C[#dtFini]
+        || tag == BIN_C[#dtFiniArray] { #finiArray } else { #none };
       is_end = tag == BIN_C[#dtNull];
       (dw, dv, dd) = if is_end { (0, #none, true) } else {
         match hit {
@@ -266,39 +304,48 @@ local finish_report(
 
 /// Audits an ELF64 little-endian binary buffer [bs] for forbidden static constructors/destructors.
 audit_elf64(bs: [int], policy: AuditPolicy) -> BinaryAuditReport | #badHeader | #truncated {
-  if bs.len < BIN_C[#elfHdrBytes] { #truncated } else if b_at(bs, 0) != BIN_C[#elfMagic0]
-    || b_at(bs, 1) != BIN_C[#elfMagic1]
-    || b_at(bs, 2) != BIN_C[#elfMagic2]
-    || b_at(bs, 3) != BIN_C[#elfMagic3]
-    || b_at(bs, 4) != BIN_C[#elfClass64]
-    || b_at(bs, 5) != BIN_C[#elfDataLsb] { #badHeader } else {
+  if bs.len < BIN_C[#elfHdrBytes] { #truncated } else if b_at(bs, BIN_C[#hdrOff0]) != BIN_C[#elfMagic0]
+    || b_at(bs, BIN_C[#hdrOff1]) != BIN_C[#elfMagic1]
+    || b_at(bs, BIN_C[#hdrOff2]) != BIN_C[#elfMagic2]
+    || b_at(bs, BIN_C[#hdrOff3]) != BIN_C[#elfMagic3]
+    || b_at(bs, BIN_C[#hdrOff4]) != BIN_C[#elfClass64]
+    || b_at(bs, BIN_C[#hdrOff5]) != BIN_C[#elfDataLsb] { #badHeader } else {
     shoff = r_u64(bs, BIN_C[#elfShoffOff]);
     shentsize = r_u16(bs, BIN_C[#elfShentsizeOff]);
     shnum = r_u16(bs, BIN_C[#elfShnumOff]);
     shstrndx = r_u16(bs, BIN_C[#elfShstrndxOff]);
-    if shnum == 0 {
+    table_sz = shnum * shentsize;
+    if shnum == 0 && shoff == 0 {
       BinaryAuditReport(status: #ok, format: #elf64, sections_scanned: 0, waived_hits: 0)
-    } else if shentsize < BIN_C[#elfHdrBytes] || shoff + shnum * shentsize > bs.len { #truncated } else {
-      (str_off, str_end) = if shstrndx < shnum {
+    } else if shnum == 0
+      || shentsize < BIN_C[#elfShdrBytes]
+      || shoff < BIN_C[#elfHdrBytes]
+      || shoff > bs.len
+      || table_sz > bs.len - shoff { #truncated } else {
+      (str_ok, str_off, str_end) = if shstrndx == 0 { (true, 0, 0) } else if shstrndx >= shnum {
+        (false, 0, 0)
+      } else {
         so = shoff + shstrndx * shentsize;
         o = r_u64(bs, so + BIN_C[#shOffsetOff]);
         sz = r_u64(bs, so + BIN_C[#shSizeOff]);
-        if o >= 0 && sz >= 0 && o + sz <= bs.len then (o, o + sz) else (0, 0)
-      } else { (0, 0) };
-      scan = loop i {
-        initial .waived: int[0..] = 0;
-        initial .vk: CtorSectionKind | #none = #none;
-        initial .vi: int[0..] = 0;
-        initial .trunc = false;
-        while i < shnum && !trunc && vk == #none;
-        step = check_elf_section(bs, shoff + i * shentsize, i, str_off, str_end, policy);
-        waived' = waived + step.waived;
-        vk' = step.viol_kind;
-        vi' = step.viol_idx;
-        trunc' = step.truncated;
+        if o >= 0 && sz >= 0 && o <= bs.len && sz <= bs.len - o then (true, o, o + sz) else (false, 0, 0)
       };
-      if scan.trunc { #truncated } else {
-        finish_report(#elf64, if shnum >= 0 then shnum else 0, scan.waived, scan.vk, scan.vi)
+      if !str_ok { #truncated } else {
+        scan = loop i {
+          initial .waived: int[0..] = 0;
+          initial .vk: CtorSectionKind | #none = #none;
+          initial .vi: int[0..] = 0;
+          initial .trunc = false;
+          while i < shnum && !trunc && vk == #none;
+          step = check_elf_section(bs, shoff + i * shentsize, i, str_off, str_end, policy);
+          waived' = waived + step.waived;
+          vk' = step.viol_kind;
+          vi' = step.viol_idx;
+          trunc' = step.truncated;
+        };
+        if scan.trunc { #truncated } else {
+          finish_report(#elf64, if shnum >= 0 then shnum else 0, scan.waived, scan.vk, scan.vi)
+        }
       }
     }
   }
@@ -308,18 +355,12 @@ audit_elf64(bs: [int], policy: AuditPolicy) -> BinaryAuditReport | #badHeader | 
 local classify_macho_section(bs: [int], sec_off: int) -> CtorSectionKind | #none {
   flags = bitAnd(r_u32(bs, sec_off + BIN_C[#machoSectFlagsOff]), BIN_C[#byteMask]);
   if flags == BIN_C[#sModInitFunc]
-    || name_matches(
-      bs,
-      sec_off,
-      [95, 95, 109, 111, 100, 95, 105, 110, 105, 116, 95, 102, 117, 110, 99],
-      BIN_C[#machoSectNameBytes],
-    ) { #modInitFunc } else if flags == BIN_C[#sModTermFunc]
-    || name_matches(
-      bs,
-      sec_off,
-      [95, 95, 109, 111, 100, 95, 116, 101, 114, 109, 95, 102, 117, 110, 99],
-      BIN_C[#machoSectNameBytes],
-    ) { #modTermFunc } else { #none }
+    || name_matches(bs, sec_off, PAT_MOD_INIT_FUNC, BIN_C[#machoSectNameBytes], false) {
+    #modInitFunc
+  } else if flags == BIN_C[#sModTermFunc]
+    || name_matches(bs, sec_off, PAT_MOD_TERM_FUNC, BIN_C[#machoSectNameBytes], false) { #modTermFunc } else {
+    #none
+  }
 }
 
 /// Scans all `section_64` records inside a single Mach-O 64 `LC_SEGMENT_64` load command.
@@ -332,7 +373,7 @@ local scan_macho_segment(
 ) -> SectionStep {
   if cmdsize < BIN_C[#lcSeg64HdrBytes] { SectionStep(truncated: true) } else {
     nsects = r_u32(bs, cmd_off + BIN_C[#lcSeg64NsectsOff]);
-    if BIN_C[#lcSeg64HdrBytes] + nsects * BIN_C[#machoSect64Bytes] > cmdsize {
+    if nsects < 0 || nsects * BIN_C[#machoSect64Bytes] > cmdsize - BIN_C[#lcSeg64HdrBytes] {
       SectionStep(truncated: true)
     } else {
       res = loop s {
@@ -362,13 +403,14 @@ local scan_macho_segment(
 
 /// Audits a Mach-O 64 little-endian binary buffer [bs] for `__mod_init_func` / `__mod_term_func`.
 audit_macho64(bs: [int], policy: AuditPolicy) -> BinaryAuditReport | #badHeader | #truncated {
-  if bs.len < BIN_C[#machoHdrBytes] { #truncated } else if b_at(bs, 0) != BIN_C[#machoMagic0]
-    || b_at(bs, 1) != BIN_C[#machoMagic1]
-    || b_at(bs, 2) != BIN_C[#machoMagic2]
-    || b_at(bs, 3) != BIN_C[#machoMagic3] { #badHeader } else {
+  if bs.len < BIN_C[#machoHdrBytes] { #truncated } else if b_at(bs, BIN_C[#hdrOff0]) != BIN_C[#machoMagic0]
+    || b_at(bs, BIN_C[#hdrOff1]) != BIN_C[#machoMagic1]
+    || b_at(bs, BIN_C[#hdrOff2]) != BIN_C[#machoMagic2]
+    || b_at(bs, BIN_C[#hdrOff3]) != BIN_C[#machoMagic3] { #badHeader } else {
     ncmds = r_u32(bs, BIN_C[#machoNcmdsOff]);
     sizeofcmds = r_u32(bs, BIN_C[#machoSizeofcmdsOff]);
-    if BIN_C[#machoHdrBytes] + sizeofcmds > bs.len { #truncated } else {
+    if sizeofcmds < 0 || sizeofcmds > bs.len - BIN_C[#machoHdrBytes] { #truncated } else {
+      cmd_end = BIN_C[#machoHdrBytes] + sizeofcmds;
       st = loop i {
         initial .off = BIN_C[#machoHdrBytes];
         initial .scanned: int[0..] = 0;
@@ -377,9 +419,10 @@ audit_macho64(bs: [int], policy: AuditPolicy) -> BinaryAuditReport | #badHeader 
         initial .vi: int[0..] = 0;
         initial .trunc = false;
         while i < ncmds && !trunc && vk == #none;
-        cmdsize = if off + BIN_C[#u64Bytes] <= bs.len then r_u32(bs, off + BIN_C[#magicLen]) else 0;
-        cmd = if off + BIN_C[#u64Bytes] <= bs.len then r_u32(bs, off) else 0;
-        step = if off + BIN_C[#u64Bytes] > bs.len || cmdsize < BIN_C[#u64Bytes] || off + cmdsize > bs.len {
+        hdr_ok = off <= cmd_end && BIN_C[#u64Bytes] <= cmd_end - off;
+        cmdsize = if hdr_ok then r_u32(bs, off + BIN_C[#magicLen]) else 0;
+        cmd = if hdr_ok then r_u32(bs, off) else 0;
+        step = if !hdr_ok || cmdsize < BIN_C[#u64Bytes] || cmdsize > cmd_end - off {
           SectionStep(truncated: true)
         } else if cmd == BIN_C[#lcSegment64] { scan_macho_segment(bs, off, cmdsize, scanned, policy) } else {
           SectionStep()
@@ -398,13 +441,17 @@ audit_macho64(bs: [int], policy: AuditPolicy) -> BinaryAuditReport | #badHeader 
 
 /// Unified entry point dispatching ELF64 or Mach-O 64 static constructor auditing by magic header.
 audit_binary_ctors(bs: [int], policy: AuditPolicy) -> BinaryAuditReport | #badHeader | #truncated {
-  if bs.len < BIN_C[#magicLen] { #truncated } else if b_at(bs, 0) == BIN_C[#elfMagic0]
-    && b_at(bs, 1) == BIN_C[#elfMagic1]
-    && b_at(bs, 2) == BIN_C[#elfMagic2]
-    && b_at(bs, 3) == BIN_C[#elfMagic3] { audit_elf64(bs, policy) } else if b_at(bs, 0) == BIN_C[#machoMagic0]
-    && b_at(bs, 1) == BIN_C[#machoMagic1]
-    && b_at(bs, 2) == BIN_C[#machoMagic2]
-    && b_at(bs, 3) == BIN_C[#machoMagic3] { audit_macho64(bs, policy) } else { #badHeader }
+  if bs.len < BIN_C[#magicLen] { #truncated } else if b_at(bs, BIN_C[#hdrOff0]) == BIN_C[#elfMagic0]
+    && b_at(bs, BIN_C[#hdrOff1]) == BIN_C[#elfMagic1]
+    && b_at(bs, BIN_C[#hdrOff2]) == BIN_C[#elfMagic2]
+    && b_at(bs, BIN_C[#hdrOff3]) == BIN_C[#elfMagic3] { audit_elf64(bs, policy) } else if b_at(
+    bs,
+    BIN_C[#hdrOff0],
+  )
+    == BIN_C[#machoMagic0]
+    && b_at(bs, BIN_C[#hdrOff1]) == BIN_C[#machoMagic1]
+    && b_at(bs, BIN_C[#hdrOff2]) == BIN_C[#machoMagic2]
+    && b_at(bs, BIN_C[#hdrOff3]) == BIN_C[#machoMagic3] { audit_macho64(bs, policy) } else { #badHeader }
 }
 
 /// Fail-closed wrapper returning `BinaryAuditOk` or `#forbiddenCtor` / `#badHeader` / `#truncated`.

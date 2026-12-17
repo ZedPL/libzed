@@ -1,0 +1,327 @@
+//! Comprehensive adversarial regression tests for the final 4 audited `libzed` packages: `compiler_ext`,
+//! `sim`, `graph`, and `vfs` (`PortCaps = []`).
+
+import src.compiler_ext.ctor_ban.{AuditPolicy, audit_binary_ctors};
+
+import src.compiler_ext.labeled_uf.{LabeledUf, uf_new, uf_relate};
+
+import src.compiler_ext.spec_budget.{
+  SpecBudgetConfig,
+  SpecRequest,
+  check_json_depth,
+  check_split_assertions,
+  spec_budget_new,
+  spec_budget_request,
+};
+
+import src.graph.apsp.{floyd_warshall};
+
+import src.graph.centrality.{k_core};
+
+import src.graph.community.{modularity_score};
+
+import src.graph.connectivity.{biconnected_components, bridges_and_articulation_points};
+
+import src.graph.csr.{CsrGraph, csr_build};
+
+import src.graph.flow_match.{dinic_max_flow};
+
+import src.graph.mst.{prim_mst};
+
+import src.graph.shortest_path.{astar, dijkstra, reconstruct_path};
+
+import src.sim.engine.{sim_engine_gen_schedule};
+
+import src.sim.faults.{
+  fault_mask_empty,
+  fault_mask_from,
+  sim_config_default,
+  sim_rng_derive,
+  sim_rng_next_u64,
+};
+
+import src.sim.net_double.{
+  net_double_deliver_due,
+  net_double_is_partitioned,
+  net_double_new,
+  net_double_partition,
+  net_double_send,
+};
+
+import src.sim.vfs_double.{
+  WalRecord,
+  vfs_double_crash_power_loss,
+  vfs_double_fsync,
+  vfs_double_new,
+  vfs_double_read_durable,
+  vfs_double_wal_append,
+  vfs_double_write_buffered,
+  vfs_page_checksum,
+};
+
+import src.vfs.core.{vfs_state_new, vfs_walk_recursive};
+
+import src.vfs.policy.{vfs_budget_default, vfs_cache_policy_default};
+
+import src.vfs.resource.{
+  BACKOFF_EXP,
+  BACKOFF_LINEAR,
+  res_acquire,
+  res_acquire_with_deps,
+  res_backoff_delay_ns,
+  res_begin_borrow,
+  res_end_borrow,
+  res_is_conserved,
+  res_pool_new,
+  res_release,
+  res_spec_default,
+};
+
+import src.vfs.slice.{vfs_normalize_vfs_path, vfs_slice_from_bytes};
+
+/// Named constants for adversarial regression fixtures.
+local TEST_C = {
+  #elfHdr -> 64,
+  #elfMagic0 -> 0x7F,
+  #elfMagic1 -> 0x45,
+  #elfMagic2 -> 0x4C,
+  #elfMagic3 -> 0x46,
+  #elfClass64 -> 2,
+  #elfDataLsb -> 1,
+  #offShoff -> 40,
+  #offShentsize -> 58,
+  #offShnum -> 60,
+  #offShstrndx -> 62,
+  #shtStrtab -> 3,
+  #i64Max -> 9223372036854775807,
+  #hugeWeight -> 1100000000000000000,
+  #hugeCap -> 1100000000000000000,
+  #bigNodeId -> 70000,
+  #sectorSize -> 512,
+  #walQuota -> 65536,
+};
+
+/// ASCII bytes for `.ctors.65535`.
+local CTORS_PRIO_NAME: [int] = [46, 99, 116, 111, 114, 115, 46, 54, 53, 53, 51, 53];
+
+/// ASCII bytes for mismatched JSON `{]`.
+local BAD_JSON_BYTES: [int] = [123, 93];
+
+/// ASCII bytes for `/* a && b */ x`.
+local CMT_BYTES: [int] = [47, 42, 32, 97, 32, 38, 38, 32, 98, 32, 42, 47, 32, 120];
+
+/// Updates byte [off] in [bs] to [val], returning [bs] unchanged if out of bounds.
+local set_b(bs: [int], off: int, val: int) -> [int] = bs.set(off, val) else #outOfBounds -> bs;
+
+/// Writes a little-endian 16-bit value into byte slice [bs] at [off].
+local set_u16(bs: [int], off: int, val: int) -> [int] {
+  b0 = set_b(bs, off, bitAnd(val, 0xFF));
+  set_b(b0, off + 1, bitAnd(val div 256, 0xFF))
+}
+
+/// Writes a little-endian 32-bit value into byte slice [bs] at [off].
+local set_u32(bs: [int], off: int, val: int) -> [int] {
+  b0 = set_u16(bs, off, val);
+  set_u16(b0, off + 2, val div 65536)
+}
+
+/// Builds a minimal ELF64 buffer with a custom section name in `.shstrtab`.
+local make_elf64_with_sec(name: [int]) -> [int] {
+  hdr = TEST_C[#elfHdr];
+  str_off = hdr * 4;
+  str_sz = 1 + name.len + 1;
+  raw = for _ in 0..<str_off + str_sz { 0 };
+  b0 = set_b(raw, 0, TEST_C[#elfMagic0]);
+  b1 = set_b(b0, 1, TEST_C[#elfMagic1]);
+  b2 = set_b(b1, 2, TEST_C[#elfMagic2]);
+  b3 = set_b(b2, 3, TEST_C[#elfMagic3]);
+  b4 = set_b(b3, 4, TEST_C[#elfClass64]);
+  b5 = set_b(b4, 5, TEST_C[#elfDataLsb]);
+  b6 = set_u32(b5, TEST_C[#offShoff], hdr);
+  b7 = set_u16(b6, TEST_C[#offShentsize], hdr);
+  b8 = set_u16(b7, TEST_C[#offShnum], 3);
+  b9 = set_u16(b8, TEST_C[#offShstrndx], 2);
+  s1 = set_u32(b9, hdr * 2, 1);
+  s2 = set_u32(s1, hdr * 3 + 4, TEST_C[#shtStrtab]);
+  s3 = set_u32(s2, hdr * 3 + 24, str_off);
+  s4 = set_u32(s3, hdr * 3 + 32, str_sz);
+  loop i {
+    initial .out = s4;
+    while i < name.len;
+    ch = name[i] else #outOfBounds -> 0;
+    out' = set_b(out, str_off + 1 + i, ch);
+  }.out
+}
+
+/// Helper to build a CSR graph for test fixtures, defaulting to an empty graph on invalid input.
+local build_g(n: int, srcs: [int], dsts: [int], ws: [int], directed: bool) -> CsrGraph = match csr_build(
+  n,
+  srcs,
+  dsts,
+  ws,
+  directed,
+) {
+  #invalidNode -> CsrGraph(node_count: 0, directed:, offsets: [0], targets: [], weights: []),
+  g -> g,
+};
+
+/// Tests `compiler_ext::ctor_ban`: prioritized `.ctors.65535`, truncated `.shstrtab`, and `shoff < 64`.
+test_compiler_ext_ctor_ban() -> bool {
+  elf_ctors = make_elf64_with_sec(CTORS_PRIO_NAME);
+  pol = AuditPolicy();
+  r_ctors = audit_binary_ctors(elf_ctors, pol);
+  ok_ctors = match r_ctors {
+    (#truncated | #badHeader) -> false,
+    rep -> rep.status is #forbiddenCtor && rep.violation_kind is #ctors,
+  };
+  bad_shstr = set_u32(elf_ctors, TEST_C[#elfHdr] * 3 + 24, 999999);
+  ok_shstr = audit_binary_ctors(bad_shstr, pol) is #truncated;
+  bad_shoff = set_u32(elf_ctors, TEST_C[#offShoff], 16);
+  ok_shoff = audit_binary_ctors(bad_shoff, pol) is #truncated;
+  ok_ctors && ok_shstr && ok_shoff
+}
+
+/// Tests `compiler_ext::labeled_uf`: checked `i64` overflow and default-struct guard.
+test_compiler_ext_labeled_uf() -> bool {
+  uf0 = uf_new(3);
+  big_off = 0x3FFFFFFFFFFFFFFF;
+  uf1 = match uf_relate(uf0, 0, 1, big_off) {
+    (#outOfRange | #contradiction | #offsetOverflow) -> uf0,
+    x -> x,
+  };
+  ok_uf_ovf = uf_relate(uf1, 1, 2, big_off) is #offsetOverflow;
+  ok_uf_def = uf_relate(LabeledUf(), 0, 0, 0) is #outOfRange;
+  ok_uf_ovf && ok_uf_def
+}
+
+/// Tests `compiler_ext::spec_budget`: IR overflow guard, JSON `{]` mismatch, and `/* */` comment skip.
+test_compiler_ext_spec_budget() -> bool {
+  cfg = SpecBudgetConfig(max_clones_per_fn: 4, max_growth_bps: 13500, max_depth: 2);
+  sb0 = spec_budget_new(cfg, 4, 1000, 16);
+  (_, dec_ovf) = spec_budget_request(
+    sb0,
+    SpecRequest(fn_id: 0, sig_digest: 42, depth: 0, ir_nodes: TEST_C[#i64Max]),
+  );
+  ok_sb = dec_ovf is #monomorphicFallback;
+  ok_json = check_json_depth(BAD_JSON_BYTES, 4) is #unbalancedJson;
+  ok_cmt = check_split_assertions(CMT_BYTES) == 0;
+  ok_sb && ok_json && ok_cmt
+}
+
+/// Tests `sim`: `sim_rng_derive` avalanche independence, empty fault mask schedule, `net_double` Cantor
+/// `pair_key` >= 65536 + empty-payload `#corrupt` + delivery-time partition, and `vfs_double` byte-quota
+/// conservation + WAL-only sync isolation.
+test_sim_adversarial() -> bool {
+  (a0, _) = sim_rng_next_u64(sim_rng_derive(12345, 0));
+  (a1, _) = sim_rng_next_u64(sim_rng_derive(12345, 1));
+  cfg_empty = sim_config_default(7) with { fault_mask = fault_mask_empty() };
+  ok_sched = sim_engine_gen_schedule(cfg_empty, 16).len == 0;
+  net0 = net_double_partition(net_double_new(16), 0, TEST_C[#bigNodeId]);
+  ok_cantor = net_double_is_partitioned(net0, 0, TEST_C[#bigNodeId])
+    && !net_double_is_partitioned(net0, 1, 0);
+  net_clean = net_double_new(16);
+  cfg_corrupt = sim_config_default(9) with {
+    fault_mask = fault_mask_from([#corrupt]),
+    fault_rate_ppm = 1000000,
+  };
+  (net1, _) = match net_double_send(net_clean, 0, 1, 2, [], cfg_corrupt, sim_rng_derive(9, 1)) {
+    #queueFull -> (net_clean, sim_rng_derive(9, 1)),
+    x -> x,
+  };
+  net2 = net_double_partition(net1, 1, 2);
+  (deliv, net3) = net_double_deliver_due(net2, 100);
+  ok_net = deliv.len == 0 && net3.partition_blocked_count == 1 && net3.corrupted_count == 0;
+  v0 = vfs_double_new(TEST_C[#walQuota], TEST_C[#sectorSize]);
+  v1 = match vfs_double_write_buffered(v0, 1, [1, 2, 3, 4], false, false) {
+    (#diskFull | #eintr) -> v0,
+    x -> x,
+  };
+  v2 = match vfs_double_write_buffered(v1, 1, [9, 8], false, false) { (#diskFull | #eintr) -> v1, x -> x };
+  ok_ow = v2.used_bytes == 2;
+  rec = WalRecord(
+    tx_id: 1,
+    idempotency_key: 1,
+    page_id: 2,
+    payload: [7, 7, 7],
+    checksum: vfs_page_checksum([7, 7, 7]),
+  );
+  v3 = match vfs_double_wal_append(v2, rec, true) { #diskFull -> v2, x -> x };
+  (v4, _) = vfs_double_crash_power_loss(v3, sim_rng_derive(3, 1), false);
+  ok_wal_iso = vfs_double_read_durable(v4, 1) is #notFound && v4.wal_durable.len == 1 && v4.used_bytes == 3;
+  v5 = match vfs_double_write_buffered(v4, 3, [1, 2, 3], false, false) { (#diskFull | #eintr) -> v4, x -> x };
+  v6 = vfs_double_fsync(v5);
+  ok_fsync = v6.used_bytes == 6;
+  a0 != a1 && ok_sched && ok_cantor && ok_net && ok_ow && ok_wal_iso && ok_fsync
+}
+
+/// Tests `graph`: `dijkstra`/`astar`/`prim_mst` with weights >= `INF_DIST`, `reconstruct_path` wrong origin,
+/// `dinic_max_flow` capacity > `INF_FLOW`, `floyd_warshall` early negative-cycle detection, parallel
+/// undirected edges in bridges/BCC, `k_core` self-loop exclusion, and `modularity_score` out-of-range label
+/// rejection.
+test_graph_adversarial() -> bool {
+  huge_w = TEST_C[#hugeWeight];
+  g_huge = build_g(2, [0], [1], [huge_w], true);
+  ok_dijk = match dijkstra(g_huge, 0) {
+    (#invalidNode | #negativeCycle | #emptyGraph) -> false,
+    r -> (r.reachable[1] else #outOfBounds -> false) && (r.dist[1] else #outOfBounds -> 0) == huge_w,
+  };
+  ok_astar = match astar(g_huge, 0, 1, [0, 0]) {
+    (#invalidNode | #negativeCycle | #emptyGraph | #disconnected) -> false,
+    p -> p[0] == huge_w,
+  };
+  g_mst = build_g(2, [0], [1], [huge_w], false);
+  ok_mst = match prim_mst(g_mst, 0) {
+    (#invalidNode | #disconnected | #emptyGraph) -> false,
+    r -> r.total_weight == huge_w,
+  };
+  ok_rec = reconstruct_path([-1, -1], [true, true], 0, 1) is #disconnected;
+  g_flow = build_g(2, [0], [1], [TEST_C[#hugeCap]], true);
+  ok_flow = match dinic_max_flow(g_flow, 0, 1) {
+    (#invalidNode | #emptyGraph) -> false,
+    r -> r.max_flow == TEST_C[#hugeCap],
+  };
+  g_neg = build_g(2, [0, 1], [1, 0], [-1000, -1000], true);
+  ok_neg = floyd_warshall(g_neg) is #negativeCycle;
+  g_par = build_g(2, [0, 0], [1, 1], [1, 1], false);
+  ok_br = match bridges_and_articulation_points(g_par) { #emptyGraph -> false, c -> c.bridges.len == 0 };
+  ok_bcc = match biconnected_components(g_par) { #emptyGraph -> false, b -> b.comp_count == 1 };
+  g_self = build_g(2, [0], [0], [1], false);
+  ok_kc = match k_core(g_self) { #emptyGraph -> false, k -> (k[0] else #outOfBounds -> -1) == 0 };
+  ok_mod = modularity_score(g_par, [0, 99]) is #invalidNode;
+  ok_dijk && ok_astar && ok_mst && ok_rec && ok_flow && ok_neg && ok_br && ok_bcc && ok_kc && ok_mod
+}
+
+/// Tests `vfs::core` depth guard and `vfs::slice` strict RFC 3629 UTF-8 rejection.
+test_vfs_walk_and_utf8() -> bool {
+  st0 = vfs_state_new(vfs_cache_policy_default(), vfs_budget_default());
+  root = vfs_slice_from_bytes([1, 2, 3, 4]);
+  st_over = st0 with { allowance = st0.allowance with { depth = st0.allowance.cfg.max_nesting_depth + 1 } };
+  ok_walk = vfs_walk_recursive(root, 4, st_over) is #limitExceeded;
+  ok_utf8 = vfs_normalize_vfs_path([0x61, 0xC0, 0xAF, 0x62]) is #unsafeArchivePath;
+  ok_walk && ok_utf8
+}
+
+/// Tests `vfs::resource` deferred parent drop under active borrow.
+test_vfs_resource_borrow_defer() -> bool {
+  p0 = res_pool_new(true);
+  (p1, parent_id) = res_acquire(p0, res_spec_default(1));
+  (p2, child_id) = match res_acquire_with_deps(p1, res_spec_default(2), [parent_id]) {
+    #invalidResource -> (p1, -1),
+    x -> x,
+  };
+  p3 = res_release(p2, parent_id);
+  p4 = match res_begin_borrow(p3, child_id) { #resourceClosed -> p3, x -> x };
+  p5 = res_release(p4, child_id);
+  ok_defer = p5.physical_close_count == 0;
+  p6 = res_end_borrow(p5, child_id);
+  c0 = p6.close_order[0] else #outOfBounds -> -1;
+  c1 = p6.close_order[1] else #outOfBounds -> -1;
+  ok_ord = res_is_conserved(p6) && p6.close_order.len == 2 && c0 == child_id && c1 == parent_id;
+  ok_defer && ok_ord
+}
+
+/// Tests `vfs::resource::policy` backoff overflow saturation.
+test_vfs_backoff_overflow() -> bool {
+  res_backoff_delay_ns(BACKOFF_LINEAR(), 100, TEST_C[#i64Max], 5000, 10) == 5000
+    && res_backoff_delay_ns(BACKOFF_EXP(), TEST_C[#i64Max] - 1, 0, 5000, 3) == 5000
+}
