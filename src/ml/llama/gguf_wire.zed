@@ -1,0 +1,204 @@
+// Internal GGUF v3 wire-format constants, types, and low-level record codecs.
+
+import src.codec.base.{
+  BinReader,
+  BinWriter,
+  bin_read_exact,
+  bin_read_u32,
+  bin_read_u64,
+  bin_read_u8,
+  bin_reader_remaining,
+  bin_write_raw_u8,
+  bin_write_u32,
+  bin_write_u64,
+  bin_write_u8,
+};
+
+/// GGUF v3 typed metadata value (tags: 4=u32, 5=i32, 6=f32bits, 7=bool, 8=str, 10=u64).
+type GgufValue = #u32(int) | #i32(int) | #f32Bits(int) | #bool(bool) | #str([int]) | #u64(int);
+
+/// Fail-closed GGUF v3 codec error atom.
+type GgufError = #badMagic
+  | #unsupportedVersion
+  | #truncated
+  | #overflow
+  | #badValueType
+  | #badDims
+  | #invalidAlignment;
+
+/// Single GGUF metadata key-value entry (`key` is raw UTF-8 byte array).
+struct GgufKv { local _tag: #ggufKv = #ggufKv, key: [int], val: GgufValue }
+
+/// Single GGUF tensor descriptor (`ggml_type`: 0=F32, 1=F16, 2=Q4_0, 8=Q8_0).
+struct GgufTensorInfo {
+  local _tag: #ggufTensorInfo = #ggufTensorInfo,
+  name: [int],
+  dims: [int],
+  ggml_type: int,
+  offset: int,
+}
+
+/// GGUF v3 wire-format header, alignment, and safety-bound constants.
+GGUF_HDR = {
+  #version -> 3,
+  #magicLen -> 4,
+  #defaultAlign -> 32,
+  #maxDims -> 4,
+  #maxCount -> 1000000,
+  #maxGgmlType -> 63,
+  #maxVocab -> 1048576,
+  #maxLayers -> 1024,
+};
+
+/// GGUF v3 metadata value type tags.
+GGUF_VAL_TYPE = { #u32 -> 4, #i32 -> 5, #f32 -> 6, #bool -> 7, #str -> 8, #u64 -> 10 };
+
+/// Supported GGML tensor quantization type tags.
+GGML_TYPE = { #f32 -> 0, #f16 -> 1, #q4_0 -> 2, #q8_0 -> 8 };
+
+/// GGML element/block byte footprints and quantization block size.
+GGML_BYTES = { #f32 -> 4, #f16 -> 2, #q4Block -> 18, #q8Block -> 34, #blockElems -> 32 };
+
+/// Validates `1 <= dims.len <= 4`, every `d > 0`, and non-overflowing product.
+checked_dims_prod(dims: [int]) -> (int, #ok | #badDims | #overflow) = if dims.len < 1
+  || dims.len > GGUF_HDR[#maxDims] { (0, #badDims) } else {
+  st = loop {
+    initial i = 0;
+    initial .prod = 1;
+    initial .err: #ok | #badDims | #overflow = #ok;
+    while i < dims.len && err is #ok;
+    d = dims[i] else #outOfBounds -> 0;
+    if d <= 0 {
+      err' = #badDims;
+    } else if d > (9223372036854775807 div prod else #divByZero -> 0) {
+      err' = #overflow;
+    } else {
+      prod' = prod * d;
+    };
+    i' = i + 1;
+  };
+  (st.prod, st.err)
+};
+
+write_gguf_str(w: BinWriter, s: [int]) -> BinWriter = bin_write_raw_u8(bin_write_u64(w, s.len, #little), s);
+
+write_gguf_kv(w: BinWriter, kv: GgufKv) -> BinWriter {
+  w1 = write_gguf_str(w, kv.key);
+  match kv.val {
+    #u32(v) -> bin_write_u32(bin_write_u32(w1, GGUF_VAL_TYPE[#u32], #little), v, #little),
+    #i32(v) -> bin_write_u32(bin_write_u32(w1, GGUF_VAL_TYPE[#i32], #little), bitAnd(v, 4294967295), #little),
+    #f32Bits(v) -> bin_write_u32(bin_write_u32(w1, GGUF_VAL_TYPE[#f32], #little), v, #little),
+    #bool(b) -> bin_write_u8(bin_write_u32(w1, GGUF_VAL_TYPE[#bool], #little), if b { 1 } else { 0 }),
+    #str(bs) -> write_gguf_str(bin_write_u32(w1, GGUF_VAL_TYPE[#str], #little), bs),
+    #u64(v) -> bin_write_u64(bin_write_u32(w1, GGUF_VAL_TYPE[#u64], #little), v, #little),
+  }
+}
+
+write_gguf_tensor(w: BinWriter, t: GgufTensorInfo) -> (
+  BinWriter,
+  #ok | #badDims | #overflow | #badValueType,
+) {
+  dp = checked_dims_prod(t.dims);
+  if !(dp[1] is #ok) { (w, dp[1]) } else if t.ggml_type < 0 || t.ggml_type > GGUF_HDR[#maxGgmlType] {
+    (w, #badValueType)
+  } else if t.offset < 0 || t.offset > 9223372036854775807 { (w, #overflow) } else {
+    wt0 = bin_write_u32(write_gguf_str(w, t.name), t.dims.len, #little);
+    wd = loop {
+      initial j = 0;
+      initial .cur = wt0;
+      while j < t.dims.len;
+      cur' = bin_write_u64(cur, t.dims[j] else #outOfBounds -> 0, #little);
+      j' = j + 1;
+    }.cur;
+    (bin_write_u64(bin_write_u32(wd, t.ggml_type, #little), t.offset, #little), #ok)
+  }
+}
+
+read_gguf_str(r: BinReader) -> (BinReader, [int]) | #truncated = match bin_read_u64(r, #little) {
+  #badEncoding(_, _, _) -> #truncated,
+  p -> if p[1] < 0 || p[1] > bin_reader_remaining(p[0]) { #truncated } else {
+    match bin_read_exact(p[0], p[1]) { #badEncoding(_, _, _) -> #truncated, s -> s }
+  },
+};
+
+read_gguf_kv(r: BinReader) -> (BinReader, GgufKv) | #truncated | #badValueType = match read_gguf_str(r) {
+  #truncated -> #truncated,
+  kp -> match bin_read_u32(kp[0], #little) {
+    #badEncoding(_, _, _) -> #truncated,
+    tp -> if tp[1] is int[4..=6] {
+      match bin_read_u32(tp[0], #little) {
+        #badEncoding(_, _, _) -> #truncated,
+        vp -> {
+          v = if tp[1] == GGUF_VAL_TYPE[#u32] { #u32(vp[1]) } else if tp[1] == GGUF_VAL_TYPE[#f32] {
+            #f32Bits(vp[1])
+          } else { #i32(if vp[1] >= 2147483648 { vp[1] - 4294967296 } else { vp[1] }) };
+          (vp[0], GgufKv(key: kp[1], val: v))
+        },
+      }
+    } else if tp[1] == GGUF_VAL_TYPE[#bool] {
+      match bin_read_u8(tp[0]) {
+        #badEncoding(_, _, _) -> #truncated,
+        vp -> if vp[1] > 1 { #badValueType } else { (vp[0], GgufKv(key: kp[1], val: #bool(vp[1] == 1))) },
+      }
+    } else if tp[1] == GGUF_VAL_TYPE[#str] {
+      match read_gguf_str(tp[0]) {
+        #truncated -> #truncated,
+        vp -> (vp[0], GgufKv(key: kp[1], val: #str(vp[1]))),
+      }
+    } else if tp[1] == GGUF_VAL_TYPE[#u64] {
+      match bin_read_u64(tp[0], #little) {
+        #badEncoding(_, _, _) -> #truncated,
+        vp -> (vp[0], GgufKv(key: kp[1], val: #u64(vp[1]))),
+      }
+    } else { #badValueType },
+  },
+};
+
+read_gguf_tensor(r: BinReader) -> (
+  BinReader,
+  GgufTensorInfo,
+  #ok | #truncated | #badDims | #overflow | #badValueType,
+) {
+  dummy = GgufTensorInfo(name: [], dims: [], ggml_type: 0, offset: 0);
+  match read_gguf_str(r) {
+    #truncated -> (r, dummy, #truncated),
+    np -> match bin_read_u32(np[0], #little) {
+      #badEncoding(_, _, _) -> (r, dummy, #truncated),
+      nd -> if nd[1] < 1 || nd[1] > GGUF_HDR[#maxDims] { (r, dummy, #badDims) } else {
+        ds = loop {
+          initial i = 0;
+          initial .rd = nd[0];
+          initial .dims: [int] = [];
+          initial .prod = 1;
+          initial .err: #ok | #truncated | #badDims | #overflow = #ok;
+          while i < nd[1] && err is #ok;
+          step = match bin_read_u64(rd, #little) {
+            #badEncoding(_, _, _) -> (rd, dims, prod, #truncated),
+            dp -> if dp[1] == 0 { (dp[0], dims, prod, #badDims) } else if dp[1] < 0
+              || dp[1] > (9223372036854775807 div prod else #divByZero -> 0) {
+              (dp[0], dims, prod, #overflow)
+            } else { (dp[0], dims.push(dp[1]), prod * dp[1], #ok) },
+          };
+          rd' = step[0];
+          dims' = step[1];
+          prod' = step[2];
+          err' = step[3];
+          i' = i + 1;
+        };
+        if !(ds.err is #ok) { (r, dummy, ds.err) } else {
+          match bin_read_u32(ds.rd, #little) {
+            #badEncoding(_, _, _) -> (r, dummy, #truncated),
+            gt -> if gt[1] < 0 || gt[1] > GGUF_HDR[#maxGgmlType] { (r, dummy, #badValueType) } else {
+              match bin_read_u64(gt[0], #little) {
+                #badEncoding(_, _, _) -> (r, dummy, #truncated),
+                of -> if of[1] < 0 || of[1] > 9223372036854775807 { (r, dummy, #overflow) } else {
+                  (of[0], GgufTensorInfo(name: np[1], dims: ds.dims, ggml_type: gt[1], offset: of[1]), #ok)
+                },
+              }
+            },
+          }
+        }
+      },
+    },
+  }
+}
