@@ -1,0 +1,290 @@
+//! Audited generation-tagged thin C-ABI handle-table template (`PortCaps = []`, TODO §10.2).
+//!
+//! Prevents ABA, use-after-free, double-free, null-handle, and cross-type handle confusion across thin C-ABI
+//! boundaries using packed 64-bit handles (`(gen << 32) | slot_idx`), an `O(1)` intrusive freelist, and
+//! Perceus `RC == 1` in-place slot updates (`else #outOfBounds -> []`).
+
+/// Handle packing constants: low 32 bits = slot index, high 30 bits = non-zero generation (`1..=maxGen`).
+HT_CFG = {
+  #nullHandle -> 0,
+  #nilIdx -> -1,
+  #genShift -> 32,
+  #slotMask -> 4294967295,
+  #maxGen -> 1073741823,
+  #minGen -> 1,
+  #defaultMaxCap -> 65536,
+};
+
+/// Fail-closed status atoms for handle lookup and deallocation.
+type HandleErr = #ok | #nullHandle | #outOfRange | #staleGeneration | #doubleFree | #notAlive;
+
+/// Single slot in the generation-tagged handle table (`next_free` forms an `O(1)` intrusive freelist).
+struct HandleSlot { gen: int, alive: bool, payload: int, tag: int, next_free: int }
+
+/// Generation-tagged C-ABI handle table with `O(1)` alloc/lookup/free and ABA protection.
+struct HandleTable {
+  local _tag: #handleTable = #handleTable,
+  slots: [HandleSlot],
+  free_head: int,
+  cap: int,
+  live_count: int,
+  max_cap: int,
+  alloc_total: int,
+  free_total: int,
+  stale_rejects: int,
+}
+
+/// Allocation outcome returning the updated table and opaque 64-bit packed C-ABI handle.
+struct AllocResult { table: HandleTable, handle: int }
+
+/// Deallocation outcome returning the updated table and fail-closed error status.
+struct FreeResult { table: HandleTable, ok: bool, err: HandleErr }
+
+/// Lookup outcome returning payload, type tag, and fail-closed error status.
+struct LookupResult { payload: int, tag: int, ok: bool, err: HandleErr }
+
+/// Sentinel empty slot used for fail-closed out-of-bounds fallback reads.
+local empty_slot() -> HandleSlot = HandleSlot(
+  gen: 0,
+  alive: false,
+  payload: 0,
+  tag: 0,
+  next_free: HT_CFG[#nilIdx],
+);
+
+/// Safe slot read with fail-closed sentinel fallback.
+local get_slot(slots: [HandleSlot], idx: int) -> HandleSlot = slots[idx] else #outOfBounds -> empty_slot();
+
+/// Perceus `RC == 1` in-place slot write with fail-closed `#outOfBounds` handler.
+local set_slot(slots: [HandleSlot], idx: int, val: HandleSlot) -> [HandleSlot] = if idx >= 0
+  && idx < slots.len { slots.set(idx, val) else #outOfBounds -> [] } else { slots };
+
+/// Advances generation counter in `[1..=maxGen]`, wrapping past `0` so `gen == 0` stays reserved for null.
+ht_next_gen(gen: int) -> int = if gen < HT_CFG[#minGen] || gen >= HT_CFG[#maxGen] { HT_CFG[#minGen] } else {
+  gen + 1
+};
+
+/// Packs `(slot, gen)` into an opaque non-zero 64-bit C-ABI handle (`(gen << 32) | slot`).
+ht_pack(slot: int, gen: int) -> int = if slot < 0 || gen < HT_CFG[#minGen] { HT_CFG[#nullHandle] } else {
+  bitOr(shl(gen, HT_CFG[#genShift]), bitAnd(slot, HT_CFG[#slotMask]))
+};
+
+/// Extracts the 32-bit slot index from a packed handle.
+ht_slot(handle: int) -> int = bitAnd(handle, HT_CFG[#slotMask]);
+
+/// Extracts the non-zero generation counter from a packed handle.
+ht_gen(handle: int) -> int = shr(handle, HT_CFG[#genShift]);
+
+/// Creates an empty `HandleTable` bounded by [max_cap] (clamped to `>= 1`).
+ht_new(max_cap: int) -> HandleTable {
+  bound = if max_cap < 1 then HT_CFG[#defaultMaxCap] else max_cap;
+  HandleTable(
+    slots: [],
+    free_head: HT_CFG[#nilIdx],
+    cap: 0,
+    live_count: 0,
+    max_cap: bound,
+    alloc_total: 0,
+    free_total: 0,
+    stale_rejects: 0,
+  )
+}
+
+/// Returns the number of currently live handles in [t].
+ht_live_count(t: HandleTable) -> int = t.live_count;
+
+/// Returns the number of allocated backing slots in [t].
+ht_capacity(t: HandleTable) -> int = t.cap;
+
+/// Returns the cumulative number of stale/invalid handle rejections recorded on free attempts.
+ht_stale_rejects(t: HandleTable) -> int = t.stale_rejects;
+
+/// Allocates a new generation-tagged handle for `(payload, tag)` in `O(1)` time, or `#tableFull`.
+ht_alloc(t: HandleTable, payload: int, tag: int) -> AllocResult | #tableFull {
+  nil = HT_CFG[#nilIdx];
+  if t.free_head != nil {
+    idx = t.free_head;
+    old = get_slot(t.slots, idx);
+    live_slot = HandleSlot(gen: old.gen, alive: true, payload:, tag:, next_free: nil);
+    slots2 = set_slot(t.slots, idx, live_slot);
+    t2 = HandleTable(
+      slots: slots2,
+      free_head: old.next_free,
+      cap: t.cap,
+      live_count: t.live_count + 1,
+      max_cap: t.max_cap,
+      alloc_total: t.alloc_total + 1,
+      free_total: t.free_total,
+      stale_rejects: t.stale_rejects,
+    );
+    AllocResult(table: t2, handle: ht_pack(idx, old.gen))
+  } else if t.cap < t.max_cap {
+    idx = t.cap;
+    g0 = HT_CFG[#minGen];
+    fresh = HandleSlot(gen: g0, alive: true, payload:, tag:, next_free: nil);
+    t2 = HandleTable(
+      slots: t.slots.push(fresh),
+      free_head: nil,
+      cap: t.cap + 1,
+      live_count: t.live_count + 1,
+      max_cap: t.max_cap,
+      alloc_total: t.alloc_total + 1,
+      free_total: t.free_total,
+      stale_rejects: t.stale_rejects,
+    );
+    AllocResult(table: t2, handle: ht_pack(idx, g0))
+  } else { #tableFull }
+}
+
+/// Validates [handle] and returns its payload and tag, failing closed on null/OOB/stale/freed handles.
+ht_lookup(t: HandleTable, handle: int) -> LookupResult {
+  if handle <= HT_CFG[#nullHandle] { LookupResult(payload: 0, tag: 0, ok: false, err: #nullHandle) } else {
+    idx = ht_slot(handle);
+    gen = ht_gen(handle);
+    if gen < HT_CFG[#minGen] { LookupResult(payload: 0, tag: 0, ok: false, err: #nullHandle) } else if idx < 0
+      || idx >= t.cap { LookupResult(payload: 0, tag: 0, ok: false, err: #outOfRange) } else {
+      s = get_slot(t.slots, idx);
+      if s.gen != gen {
+        LookupResult(payload: 0, tag: 0, ok: false, err: #staleGeneration)
+      } else if !s.alive { LookupResult(payload: 0, tag: 0, ok: false, err: #notAlive) } else {
+        LookupResult(payload: s.payload, tag: s.tag, ok: true, err: #ok)
+      }
+    }
+  }
+}
+
+/// Typed C-ABI lookup verifying both handle validity and exact [expected_tag].
+ht_lookup_typed(t: HandleTable, handle: int, expected_tag: int) -> int | #invalidHandle | #wrongTag {
+  r = ht_lookup(t, handle);
+  if !r.ok { #invalidHandle } else if r.tag != expected_tag { #wrongTag } else { r.payload }
+}
+
+/// Updates the payload of a live [handle] in-place (`RC == 1`), failing closed with `#invalidHandle`.
+ht_update(t: HandleTable, handle: int, new_payload: int) -> HandleTable | #invalidHandle {
+  r = ht_lookup(t, handle);
+  if !r.ok { #invalidHandle } else {
+    idx = ht_slot(handle);
+    s = get_slot(t.slots, idx);
+    updated = HandleSlot(gen: s.gen, alive: true, payload: new_payload, tag: s.tag, next_free: s.next_free);
+    HandleTable(
+      slots: set_slot(t.slots, idx, updated),
+      free_head: t.free_head,
+      cap: t.cap,
+      live_count: t.live_count,
+      max_cap: t.max_cap,
+      alloc_total: t.alloc_total,
+      free_total: t.free_total,
+      stale_rejects: t.stale_rejects,
+    )
+  }
+}
+
+/// Frees [handle], immediately bumping the slot generation to defeat ABA and double-free attacks.
+ht_free(t: HandleTable, handle: int) -> FreeResult {
+  if handle <= HT_CFG[#nullHandle] {
+    t_rej = HandleTable(
+      slots: t.slots,
+      free_head: t.free_head,
+      cap: t.cap,
+      live_count: t.live_count,
+      max_cap: t.max_cap,
+      alloc_total: t.alloc_total,
+      free_total: t.free_total,
+      stale_rejects: t.stale_rejects + 1,
+    );
+    FreeResult(table: t_rej, ok: false, err: #nullHandle)
+  } else {
+    idx = ht_slot(handle);
+    gen = ht_gen(handle);
+    if idx < 0 || idx >= t.cap {
+      t_rej = HandleTable(
+        slots: t.slots,
+        free_head: t.free_head,
+        cap: t.cap,
+        live_count: t.live_count,
+        max_cap: t.max_cap,
+        alloc_total: t.alloc_total,
+        free_total: t.free_total,
+        stale_rejects: t.stale_rejects + 1,
+      );
+      FreeResult(table: t_rej, ok: false, err: #outOfRange)
+    } else {
+      s = get_slot(t.slots, idx);
+      if s.gen != gen {
+        t_rej = HandleTable(
+          slots: t.slots,
+          free_head: t.free_head,
+          cap: t.cap,
+          live_count: t.live_count,
+          max_cap: t.max_cap,
+          alloc_total: t.alloc_total,
+          free_total: t.free_total,
+          stale_rejects: t.stale_rejects + 1,
+        );
+        FreeResult(table: t_rej, ok: false, err: #staleGeneration)
+      } else if !s.alive {
+        t_rej = HandleTable(
+          slots: t.slots,
+          free_head: t.free_head,
+          cap: t.cap,
+          live_count: t.live_count,
+          max_cap: t.max_cap,
+          alloc_total: t.alloc_total,
+          free_total: t.free_total,
+          stale_rejects: t.stale_rejects + 1,
+        );
+        FreeResult(table: t_rej, ok: false, err: #doubleFree)
+      } else {
+        bumped = HandleSlot(
+          gen: ht_next_gen(s.gen),
+          alive: false,
+          payload: 0,
+          tag: 0,
+          next_free: t.free_head,
+        );
+        t2 = HandleTable(
+          slots: set_slot(t.slots, idx, bumped),
+          free_head: idx,
+          cap: t.cap,
+          live_count: t.live_count - 1,
+          max_cap: t.max_cap,
+          alloc_total: t.alloc_total,
+          free_total: t.free_total + 1,
+          stale_rejects: t.stale_rejects,
+        );
+        FreeResult(table: t2, ok: true, err: #ok)
+      }
+    }
+  }
+}
+
+/// Audits all handle-table invariants: positive non-zero generations, exact live count, acyclic freelist.
+ht_verify_invariants(t: HandleTable) -> bool {
+  nil = HT_CFG[#nilIdx];
+  base_ok = t.cap == t.slots.len
+    && t.cap <= t.max_cap
+    && t.live_count >= 0
+    && t.live_count <= t.cap
+    && t.alloc_total - t.free_total == t.live_count;
+  scan = loop i {
+    initial .live = 0;
+    initial .ok = base_ok;
+    while i < t.cap && ok;
+    s = get_slot(t.slots, i);
+    gen_ok = s.gen >= HT_CFG[#minGen] && s.gen <= HT_CFG[#maxGen];
+    live' = if s.alive then live + 1 else live;
+    ok' = ok && gen_ok;
+  };
+  free_walk = loop {
+    initial .cur = t.free_head;
+    initial .steps = 0;
+    initial .ok = scan.ok && scan.live == t.live_count;
+    while cur != nil && ok && steps <= t.cap;
+    in_bounds = cur >= 0 && cur < t.cap;
+    s = get_slot(t.slots, cur);
+    ok' = in_bounds && !s.alive;
+    cur' = if in_bounds then s.next_free else nil;
+    steps' = steps + 1;
+  };
+  free_walk.ok && free_walk.cur == nil && free_walk.steps == t.cap - t.live_count
+}

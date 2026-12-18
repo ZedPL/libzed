@@ -1,0 +1,297 @@
+//! Perceus `RC == 1` transient Robin Hood open-addressing hash map (`PortCaps = []`, TODO §10.2).
+//!
+//! - Dense parallel-array layout (`keys`, `vals`, `psl`) with `EMPTY_PSL = -1` and `0` tombstones.
+//! - Exploits Perceus `RC == 1` in-place array mutation (`arr.set(i, v) else #outOfBounds -> []`).
+//! - Balances probe sequence length (PSL) on insert and performs tombstone-free backward-shift deletion.
+
+/// Configuration constants for `robin_hood_rc1`.
+RH1_CFG = {
+  #emptyPsl -> -1,
+  #minCap -> 8,
+  #maxCap -> 1073741824,
+  #loadNum -> 3,
+  #loadDen -> 4,
+  #low30Mask -> 1073741823,
+  #top4Mask -> 15,
+  #goldenPrime -> 2654435761,
+  #hiPrime -> 2246822519,
+  #topPrime -> 3266489917,
+  #shiftHi -> 30,
+  #shiftTop -> 60,
+  #shiftLo -> 16,
+};
+
+/// Pure value-typed Robin Hood transient integer hash map (`0` tombstones, `RC == 1` in-place updates).
+struct RhRc1Map {
+  local _tag: #rhRc1Map = #rhRc1Map,
+  keys: [int],
+  vals: [int],
+  psl: [int],
+  cap: int,
+  len: int,
+  mask: int,
+  shifts: int,
+}
+
+/// Overflow-free 64-bit integer hash mixer folding low, mid, and top bits with independent odd primes.
+rh1_hash(key: int) -> int {
+  lo = bitAnd(key, RH1_CFG[#low30Mask]);
+  hi = bitAnd(shr(key, RH1_CFG[#shiftHi]), RH1_CFG[#low30Mask]);
+  top = bitAnd(shr(key, RH1_CFG[#shiftTop]), RH1_CFG[#top4Mask]);
+  hi_mix = bitAnd(hi * RH1_CFG[#hiPrime], RH1_CFG[#low30Mask]);
+  top_mix = bitAnd(top * RH1_CFG[#topPrime], RH1_CFG[#low30Mask]);
+  folded = bitXor(bitXor(lo, hi_mix), top_mix);
+  mixed = folded * RH1_CFG[#goldenPrime];
+  bitXor(mixed, shr(mixed, RH1_CFG[#shiftLo]))
+}
+
+/// Safe dense slot read with fallback [default_val].
+local get_i(arr: [int], idx: int, default_val: int) -> int = arr[idx] else #outOfBounds -> default_val;
+
+/// Rounds [requested] up to the smallest power of two in `[minCap..=maxCap]`.
+local next_pow2(requested: int) -> int = loop {
+  initial .c = RH1_CFG[#minCap];
+  while c < requested && c < RH1_CFG[#maxCap];
+  c' = c * 2;
+}.c;
+
+/// Computes ideal bucket index for [key] under power-of-2 bitmask [mask].
+local ideal_slot(key: int, mask: int) -> int = bitAnd(rh1_hash(key), mask);
+
+/// Constructs an empty `RhRc1Map` with power-of-2 capacity `>= max(minCap, min_cap)`.
+rh1_with_capacity(min_cap: int) -> RhRc1Map {
+  cap = next_pow2(min_cap);
+  empty = RH1_CFG[#emptyPsl];
+  init = loop i {
+    initial .ks: [int] = [];
+    initial .vs: [int] = [];
+    initial .ps: [int] = [];
+    while i < cap;
+    ks' = ks.push(0);
+    vs' = vs.push(0);
+    ps' = ps.push(empty);
+  };
+  RhRc1Map(keys: init.ks, vals: init.vs, psl: init.ps, cap:, len: 0, mask: cap - 1, shifts: 0)
+}
+
+/// Constructs an empty `RhRc1Map` with default initial capacity (`8`).
+rh1_new() -> RhRc1Map = rh1_with_capacity(RH1_CFG[#minCap]);
+
+/// Returns the number of live entries in [m].
+rh1_len(m: RhRc1Map) -> int = m.len;
+
+/// Returns the power-of-2 slot capacity of [m].
+rh1_capacity(m: RhRc1Map) -> int = m.cap;
+
+/// Returns `true` when [m] has zero entries.
+rh1_is_empty(m: RhRc1Map) -> bool = m.len == 0;
+
+/// Returns the cumulative number of backward-shift steps performed by deletions on [m].
+rh1_shift_count(m: RhRc1Map) -> int = m.shifts;
+
+/// Looks up [key] in [m] with Robin Hood early termination (`dist > slot_psl`).
+rh1_get(m: RhRc1Map, key: int) -> int | #notFound {
+  empty = RH1_CFG[#emptyPsl];
+  hit = loop {
+    initial .idx = ideal_slot(key, m.mask);
+    initial .dist = 0;
+    initial .found = empty;
+    initial .done = false;
+    while !done && dist < m.cap;
+    sp = get_i(m.psl, idx, empty);
+    if sp == empty || dist > sp {
+      done' = true;
+    } else if get_i(m.keys, idx, 0) == key {
+      found' = idx;
+      done' = true;
+    } else {
+      idx' = bitAnd(idx + 1, m.mask);
+      dist' = dist + 1;
+    };
+  }.found;
+  if hit == empty { #notFound } else { get_i(m.vals, hit, 0) }
+}
+
+/// Returns `true` iff [key] is present in [m].
+rh1_contains(m: RhRc1Map, key: int) -> bool = match rh1_get(m, key) { #notFound -> false, _ -> true };
+
+/// Internal Robin Hood insert without resizing; exploits Perceus `RC == 1` in-place array updates.
+local rh1_insert_no_grow(m: RhRc1Map, key: int, val: int) -> RhRc1Map {
+  empty = RH1_CFG[#emptyPsl];
+  res = loop {
+    initial .ks = m.keys;
+    initial .vs = m.vals;
+    initial .ps = m.psl;
+    initial .idx = ideal_slot(key, m.mask);
+    initial .ck = key;
+    initial .cv = val;
+    initial .cd = 0;
+    initial .added = 0;
+    initial .done = false;
+    while !done;
+    sp = get_i(ps, idx, empty);
+    if sp == empty {
+      ks' = ks.set(idx, ck) else #outOfBounds -> [];
+      vs' = vs.set(idx, cv) else #outOfBounds -> [];
+      ps' = ps.set(idx, cd) else #outOfBounds -> [];
+      added' = 1;
+      done' = true;
+    } else {
+      sk = get_i(ks, idx, 0);
+      if sk == ck {
+        vs' = vs.set(idx, cv) else #outOfBounds -> [];
+        done' = true;
+      } else if cd > sp {
+        sv = get_i(vs, idx, 0);
+        ks' = ks.set(idx, ck) else #outOfBounds -> [];
+        vs' = vs.set(idx, cv) else #outOfBounds -> [];
+        ps' = ps.set(idx, cd) else #outOfBounds -> [];
+        ck' = sk;
+        cv' = sv;
+        cd' = sp + 1;
+        idx' = bitAnd(idx + 1, m.mask);
+      } else {
+        idx' = bitAnd(idx + 1, m.mask);
+        cd' = cd + 1;
+      };
+    };
+  };
+  RhRc1Map(
+    keys: res.ks,
+    vals: res.vs,
+    psl: res.ps,
+    cap: m.cap,
+    len: m.len + res.added,
+    mask: m.mask,
+    shifts: m.shifts,
+  )
+}
+
+/// Rehashes all live entries of [m] into a fresh table of capacity [new_cap].
+local rh1_rehash(m: RhRc1Map, new_cap: int) -> RhRc1Map {
+  empty = RH1_CFG[#emptyPsl];
+  rebuilt = loop i {
+    initial .dst = rh1_with_capacity(new_cap);
+    while i < m.cap;
+    sp = get_i(m.psl, i, empty);
+    dst' = if sp >= 0 { rh1_insert_no_grow(dst, get_i(m.keys, i, 0), get_i(m.vals, i, 0)) } else { dst };
+  }.dst;
+  RhRc1Map(
+    keys: rebuilt.keys,
+    vals: rebuilt.vals,
+    psl: rebuilt.psl,
+    cap: rebuilt.cap,
+    len: rebuilt.len,
+    mask: rebuilt.mask,
+    shifts: m.shifts,
+  )
+}
+
+/// Inserts or updates `[key] -> [val]`, doubling capacity at `0.75` load only on new keys.
+rh1_insert(m: RhRc1Map, key: int, val: int) -> RhRc1Map {
+  at_limit = (m.len + 1) * RH1_CFG[#loadDen] > m.cap * RH1_CFG[#loadNum];
+  grown = if at_limit && !rh1_contains(m, key) { rh1_rehash(m, m.cap * 2) } else { m };
+  rh1_insert_no_grow(grown, key, val)
+}
+
+/// Removes [key] using tombstone-free backward-shift deletion (`0` tombstones, `RC == 1` in-place).
+rh1_remove(m: RhRc1Map, key: int) -> RhRc1Map {
+  empty = RH1_CFG[#emptyPsl];
+  hit = loop {
+    initial .idx = ideal_slot(key, m.mask);
+    initial .dist = 0;
+    initial .found = empty;
+    initial .done = false;
+    while !done && dist < m.cap;
+    sp = get_i(m.psl, idx, empty);
+    if sp == empty || dist > sp {
+      done' = true;
+    } else if get_i(m.keys, idx, 0) == key {
+      found' = idx;
+      done' = true;
+    } else {
+      idx' = bitAnd(idx + 1, m.mask);
+      dist' = dist + 1;
+    };
+  }.found;
+  if hit == empty { m } else {
+    shifted = loop {
+      initial .ks = m.keys;
+      initial .vs = m.vals;
+      initial .ps = m.psl;
+      initial .cur = hit;
+      initial .sc = 0;
+      initial .done = false;
+      while !done;
+      nxt = bitAnd(cur + 1, m.mask);
+      nxt_psl = get_i(ps, nxt, empty);
+      if nxt_psl > 0 {
+        nk = get_i(ks, nxt, 0);
+        nv = get_i(vs, nxt, 0);
+        ks' = ks.set(cur, nk) else #outOfBounds -> [];
+        vs' = vs.set(cur, nv) else #outOfBounds -> [];
+        ps' = ps.set(cur, nxt_psl - 1) else #outOfBounds -> [];
+        cur' = nxt;
+        sc' = sc + 1;
+      } else {
+        ks' = ks.set(cur, 0) else #outOfBounds -> [];
+        vs' = vs.set(cur, 0) else #outOfBounds -> [];
+        ps' = ps.set(cur, empty) else #outOfBounds -> [];
+        done' = true;
+      };
+    };
+    RhRc1Map(
+      keys: shifted.ks,
+      vals: shifted.vs,
+      psl: shifted.ps,
+      cap: m.cap,
+      len: m.len - 1,
+      mask: m.mask,
+      shifts: m.shifts + shifted.sc,
+    )
+  }
+}
+
+/// Counts any invalid tombstone sentinels (`psl < -1`); always `0` for valid backward-shift tables.
+rh1_tombstone_count(m: RhRc1Map) -> int = loop i {
+  initial .bad = 0;
+  while i < m.cap;
+  p = get_i(m.psl, i, RH1_CFG[#emptyPsl]);
+  bad' = if p < RH1_CFG[#emptyPsl] then bad + 1 else bad;
+}.bad;
+
+/// Returns the maximum probe sequence length across all occupied slots in [m].
+rh1_max_psl(m: RhRc1Map) -> int = loop i {
+  initial .mx = 0;
+  while i < m.cap;
+  p = get_i(m.psl, i, RH1_CFG[#emptyPsl]);
+  mx' = if p > mx then p else mx;
+}.mx;
+
+/// Audits all Robin Hood invariants: power-of-2 capacity, exact `len`, `0` tombstones, exact PSLs.
+rh1_verify_invariants(m: RhRc1Map) -> bool {
+  empty = RH1_CFG[#emptyPsl];
+  cap_ok = m.cap >= RH1_CFG[#minCap]
+    && bitAnd(m.cap, m.cap - 1) == 0
+    && m.mask == m.cap - 1
+    && m.keys.len == m.cap
+    && m.vals.len == m.cap
+    && m.psl.len == m.cap;
+  scan = loop i {
+    initial .occ = 0;
+    initial .ok = cap_ok;
+    while i < m.cap && ok;
+    p = get_i(m.psl, i, empty);
+    k = get_i(m.keys, i, 0);
+    if p != empty {
+      if p < 0 {
+        ok' = false;
+      } else {
+        expected_psl = bitAnd(i - ideal_slot(k, m.mask), m.mask);
+        occ' = occ + 1;
+        ok' = p == expected_psl;
+      };
+    };
+  };
+  scan.ok && scan.occ == m.len && rh1_tombstone_count(m) == 0
+}
