@@ -163,6 +163,37 @@ net_double_is_partitioned(net: NetDouble, a: int[0..], b: int[0..]) -> bool = ne
 /// Returns the number of packets currently queued in flight.
 net_double_pending_len(net: NetDouble) -> int[0..] = net.queue.len;
 
+/// Samples delay, reorder jitter, and payload corruption faults for a non-dropped packet.
+local sample_delivery_faults(payload: [int], cfg: SimConfig, r1: SimRng) -> (
+  int[0..],
+  int[0..],
+  bool,
+  bool,
+  [int],
+  SimRng,
+) {
+  (do_delay, r2) = if fault_mask_has(cfg.fault_mask, #delay) {
+    sim_rng_chance_ppm(r1, cfg.fault_rate_ppm)
+  } else { (false, r1) };
+  (delay_ms, r3) = if do_delay { sim_rng_range(r2, cfg.max_delay_ms + 1) } else { (0, r2) };
+  (do_reorder, r4) = if fault_mask_has(cfg.fault_mask, #reorder) {
+    sim_rng_chance_ppm(r3, cfg.fault_rate_ppm)
+  } else { (false, r3) };
+  (jitter_ms, r5) = if do_reorder {
+    raw_span = if cfg.max_delay_ms
+      >= NET_C[#reorderSpanMin] then cfg.max_delay_ms else NET_C[#reorderSpanMin];
+    span: int[1..] = if raw_span is int[1..] then raw_span else NET_C[#reorderSpanMin];
+    (j0, rj) = sim_rng_range(r4, span);
+    (j0 + 1, rj)
+  } else { (0, r4) };
+  (do_corrupt, r6) = if fault_mask_has(cfg.fault_mask, #corrupt) {
+    sim_rng_chance_ppm(r5, cfg.fault_rate_ppm)
+  } else { (false, r5) };
+  did_corrupt = do_corrupt && payload.len > 0;
+  (body, r7) = if did_corrupt then corrupt_payload(payload, r6) else (payload, r6);
+  (delay_ms, jitter_ms, do_reorder, did_corrupt, body, r7)
+}
+
 /// Enqueues a packet from [src] to [dst] at [now_ms], applying enabled faults from [cfg] via [rng]. Returns
 /// `#queueFull` when the bounded in-flight queue is at capacity.
 net_double_send(
@@ -182,35 +213,8 @@ net_double_send(
     } else { (false, rng) };
     if do_drop { (net with { dropped_count = net.dropped_count + 1 }, r1) } else if net.queue.len
       >= net.max_queue { #queueFull } else {
-      (do_delay, r2) = if fault_mask_has(cfg.fault_mask, #delay) {
-        sim_rng_chance_ppm(r1, cfg.fault_rate_ppm)
-      } else { (false, r1) };
-      (delay_ms, r3) = if do_delay { sim_rng_range(r2, cfg.max_delay_ms + 1) } else { (0, r2) };
-      (do_reorder, r4) = if fault_mask_has(cfg.fault_mask, #reorder) {
-        sim_rng_chance_ppm(r3, cfg.fault_rate_ppm)
-      } else { (false, r3) };
-      (jitter_ms, r5) = if do_reorder {
-        raw_span = if cfg.max_delay_ms
-          >= NET_C[#reorderSpanMin] then cfg.max_delay_ms else NET_C[#reorderSpanMin];
-        span: int[1..] = if raw_span is int[1..] then raw_span else NET_C[#reorderSpanMin];
-        (j0, rj) = sim_rng_range(r4, span);
-        (j0 + 1, rj)
-      } else { (0, r4) };
-      (do_corrupt, r6) = if fault_mask_has(cfg.fault_mask, #corrupt) {
-        sim_rng_chance_ppm(r5, cfg.fault_rate_ppm)
-      } else { (false, r5) };
-      did_corrupt = do_corrupt && payload.len > 0;
-      (body, r7) = if did_corrupt then corrupt_payload(payload, r6) else (payload, r6);
-      max_q = net.max_queue;
-      q0 = net.queue;
-      parts = net.partitions;
-      deliv0 = net.delivered;
+      (delay_ms, jitter_ms, do_reorder, did_corrupt, body, r7) = sample_delivery_faults(payload, cfg, r1);
       nseq0 = net.next_seq;
-      drop_c = net.dropped_count;
-      part_c = net.partition_blocked_count;
-      corr_c = net.corrupted_count;
-      dup_c = net.duplicated_count;
-      reord_c = net.reordered_count;
       pkt = NetPacket(
         seq: nseq0,
         deliver_ms: now_ms + delay_ms + jitter_ms,
@@ -220,9 +224,8 @@ net_double_send(
         corrupted: did_corrupt,
         duplicated: false,
       );
-      q1 = net_heap_push(q0, pkt);
-      can_dup = do_reorder && q1.len < max_q;
-      (q2, seq2, dup_inc) = if can_dup {
+      q1 = net_heap_push(net.queue, pkt);
+      (q2, seq2, dup_inc) = if do_reorder && q1.len < net.max_queue {
         dup_pkt = pkt with {
           seq = nseq0 + 1,
           deliver_ms = pkt.deliver_ms + NET_C[#dupDelayExtra],
@@ -230,18 +233,13 @@ net_double_send(
         };
         (net_heap_push(q1, dup_pkt), nseq0 + 2, 1)
       } else { (q1, nseq0 + 1, 0) };
-      next_net = NetDouble(
-        max_queue: max_q,
-        queue: q2,
-        partitions: parts,
-        delivered: deliv0,
-        next_seq: seq2,
-        dropped_count: drop_c,
-        partition_blocked_count: part_c,
-        corrupted_count: corr_c + (if did_corrupt then 1 else 0),
-        duplicated_count: dup_c + dup_inc,
-        reordered_count: reord_c + (if do_reorder then 1 else 0),
-      );
+      next_net = net with {
+        queue = q2,
+        next_seq = seq2,
+        corrupted_count = net.corrupted_count + (if did_corrupt then 1 else 0),
+        duplicated_count = net.duplicated_count + dup_inc,
+        reordered_count = net.reordered_count + (if do_reorder then 1 else 0),
+      };
       (next_net, r7)
     }
   }
