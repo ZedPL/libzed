@@ -1,0 +1,404 @@
+//! Quantile-binned histogram kernel, Newton L1/L2/`gamma` split gain, `#missing` default-direction
+//! evaluation, histogram subtraction, and bit-identical `1-core == N-core` tile-tree reduction for
+//! `libzed.ml.xgboost_hist` (`PortCaps = []`).
+
+import src.ml_unified.common.{get_f, get_i, sort_f64, zeros_f};
+import src.sys.parallel.{ChunkSpan, partition_chunks};
+
+/// Total singleton-key integer configuration map for `xgboost_hist`.
+HIST_CFG = { #noChild -> -1, #defaultBins -> 32, #missingBin -> -1, #detTileSize -> 64 };
+
+/// Total singleton-key floating-point configuration map for `xgboost_hist`.
+HIST_F64 = { #eps -> 1.0e-12, #hessFloor -> 1.0e-6, #sigmoidClamp -> 500.0, #poissonClamp -> 20.0 };
+
+/// Feature cell supporting native Zed `#missing` (zero `NaN` sentinel hacks).
+type OptF64 = f64 | #missing;
+
+/// Per-feature monotonic constraint (`#none`, `#increasing`, or `#decreasing`).
+type MonoConstraint = #none | #increasing | #decreasing;
+
+/// Split-finding regularization and parallelism parameters shared by kernel and booster.
+struct SplitParams {
+  l1_alpha: f64,
+  l2_lambda: f64,
+  gamma: f64,
+  min_child_weight: f64,
+  workers: int,
+  mono_constraints: [MonoConstraint],
+}
+
+/// Per-feature gradient/Hessian histogram with separate `#missing` accumulators.
+struct FeatureHist { g_bins: [f64], h_bins: [f64], g_miss: f64, h_miss: f64 }
+
+/// Best second-order Newton split candidate with optimal `#missing` default direction.
+struct HistSplit { found: bool, feature: int, threshold: f64, gain: f64, missing_goes_left: bool }
+
+/// Pre-binned column-major quantized feature matrix (`bins[feat][row]`, `-1` for `#missing`).
+struct QuantizedMatrix { n_rows: int, n_cols: int, edges: [[f64]], bins: [[int]] }
+
+/// Safe read of an `OptF64` matrix cell defaulting out-of-bounds to `#missing`.
+get_opt(x: [[OptF64]], r: int, c: int) -> OptF64 {
+  row: [OptF64] = x[r] else #outOfBounds -> [];
+  row[c] else #outOfBounds -> #missing
+}
+
+/// Soft-thresholded L1/L2 second-order Newton optimal leaf weight `w*`.
+xgb_leaf_weight(g_sum: f64, h_sum: f64, l1_alpha: f64, l2_lambda: f64) -> f64 {
+  denom = h_sum + l2_lambda;
+  if denom <= HIST_F64[#eps] { 0.0 } else if g_sum > l1_alpha { -(g_sum - l1_alpha) / denom } else if g_sum
+    < -l1_alpha { -(g_sum + l1_alpha) / denom } else { 0.0 }
+}
+
+/// Second-order regularized leaf quality score `T(G, H)` with L1 `alpha` and L2 `lambda`.
+xgb_leaf_score(g_sum: f64, h_sum: f64, l1_alpha: f64, l2_lambda: f64) -> f64 {
+  denom = h_sum + l2_lambda;
+  if denom <= HIST_F64[#eps] { 0.0 } else {
+    g_adj = if g_sum > l1_alpha { g_sum - l1_alpha } else if g_sum < -l1_alpha { g_sum + l1_alpha } else {
+      0.0
+    };
+    g_adj * g_adj / denom
+  }
+}
+
+/// Maps `v` to bin index `0..=edges.len` via `O(log B)` binary search.
+find_bin(edges: [f64], v: f64) -> int = loop {
+  initial .lo = 0;
+  initial hi = edges.len;
+  while lo < hi;
+  mid = lo + (hi - lo) div 2;
+  if v <= get_f(edges, mid) {
+    hi' = mid;
+  } else {
+    lo' = mid + 1;
+  };
+}.lo;
+
+/// Builds sorted quantile bin edges (`<= max_bins - 1` thresholds) per feature column.
+build_quantile_bins(x: [[OptF64]], n_features: int, max_bins: int) -> [[f64]] {
+  n = x.len;
+  bins_cap = max(2, max_bins);
+  eps = HIST_F64[#eps];
+  loop f {
+    initial .all_edges: [[f64]] = [];
+    while f < n_features;
+    vals = loop i {
+      initial .vs: [f64] = [];
+      while i < n;
+      vs' = match get_opt(x, i, f) { #missing -> vs, v -> vs.push(v) };
+    }.vs;
+    sv = sort_f64(vals);
+    m = sv.len;
+    edges = if m <= 1 { [] } else {
+      n_cuts = min(bins_cap - 1, m - 1);
+      loop b {
+        initial .es: [f64] = [];
+        while b < n_cuts;
+        pos = (b + 1) * m div (n_cuts + 1);
+        idx = min(max(0, pos), m - 1);
+        v = get_f(sv, idx);
+        if es.len == 0 || v > get_f(es, es.len - 1) + eps {
+          es' = es.push(v);
+        };
+      }.es
+    };
+    all_edges' = all_edges.push(edges);
+  }.all_edges
+}
+
+/// Pre-bins `x` into a column-major `QuantizedMatrix` (`O(n * d * log B)` once per fit).
+quantize_matrix(x: [[OptF64]], n_features: int, max_bins: int) -> QuantizedMatrix {
+  edges = build_quantile_bins(x, n_features, max_bins);
+  miss = HIST_CFG[#missingBin];
+  bins = loop f {
+    initial .cols: [[int]] = [];
+    while f < n_features;
+    ef = edges[f] else #outOfBounds -> [];
+    col = loop r {
+      initial .c: [int] = [];
+      while r < x.len;
+      b = match get_opt(x, r, f) { #missing -> miss, v -> find_bin(ef, v) };
+      c' = c.push(b);
+    }.c;
+    cols' = cols.push(col);
+  }.cols;
+  QuantizedMatrix(n_rows: x.len, n_cols: n_features, edges:, bins:)
+}
+
+/// Accumulates a 1-feature histogram over `idxs[start..end]` in strict `O(end - start)` time (`RC=1`).
+build_hist_range(
+  col_bins: [int],
+  gs: [f64],
+  hs: [f64],
+  idxs: [int],
+  start: int,
+  end: int,
+  n_bins: int,
+) -> FeatureHist {
+  st = loop k {
+    initial .gb = zeros_f(n_bins);
+    initial .hb = zeros_f(n_bins);
+    initial .gm = 0.0;
+    initial .hm = 0.0;
+    while start + k < end;
+    i = idxs[start + k] else #outOfBounds -> 0;
+    gi = gs[i] else #outOfBounds -> 0.0;
+    hi = hs[i] else #outOfBounds -> 0.0;
+    b = col_bins[i] else #outOfBounds -> HIST_CFG[#missingBin];
+    if b < 0 || b >= n_bins {
+      gm' = gm + gi;
+      hm' = hm + hi;
+    } else {
+      gp = gb[b] else #outOfBounds -> 0.0;
+      hp = hb[b] else #outOfBounds -> 0.0;
+      gb' = gb.set(b, gp + gi) else #outOfBounds -> [];
+      hb' = hb.set(b, hp + hi) else #outOfBounds -> [];
+    };
+  };
+  FeatureHist(g_bins: st.gb, h_bins: st.hb, g_miss: st.gm, h_miss: st.hm)
+}
+
+/// Elementwise sum of two equal-length `FeatureHist` accumulators in `O(B)` time.
+hist_add(a: FeatureHist, b: FeatureHist) -> FeatureHist {
+  nb = a.g_bins.len;
+  st = loop i {
+    initial .gb: [f64] = [];
+    initial .hb: [f64] = [];
+    while i < nb;
+    gb' = gb.push(get_f(a.g_bins, i) + get_f(b.g_bins, i));
+    hb' = hb.push(get_f(a.h_bins, i) + get_f(b.h_bins, i));
+  };
+  FeatureHist(g_bins: st.gb, h_bins: st.hb, g_miss: a.g_miss + b.g_miss, h_miss: a.h_miss + b.h_miss)
+}
+
+/// Histogram subtraction `parent - child` in `O(B)` time for sibling node acceleration.
+hist_subtract(parent: FeatureHist, child: FeatureHist) -> FeatureHist {
+  nb = parent.g_bins.len;
+  st = loop i {
+    initial .gb: [f64] = [];
+    initial .hb: [f64] = [];
+    while i < nb;
+    gb' = gb.push(get_f(parent.g_bins, i) - get_f(child.g_bins, i));
+    hb' = hb.push(get_f(parent.h_bins, i) - get_f(child.h_bins, i));
+  };
+  FeatureHist(
+    g_bins: st.gb,
+    h_bins: st.hb,
+    g_miss: parent.g_miss - child.g_miss,
+    h_miss: parent.h_miss - child.h_miss,
+  )
+}
+
+/// Constructs an empty `FeatureHist` with `n_bins` zeroed bins.
+local zero_hist(n_bins: int) -> FeatureHist = FeatureHist(
+  g_bins: zeros_f(n_bins),
+  h_bins: zeros_f(n_bins),
+  g_miss: 0.0,
+  h_miss: 0.0,
+);
+
+/// Canonical pairwise binary-tree reduction over tile histograms (bit-identical `1-core == N-core`).
+reduce_hist_tree(hists: [FeatureHist], n_bins: int) -> FeatureHist = if hists.len == 0 {
+  zero_hist(n_bins)
+} else {
+  fin = loop {
+    initial .cur = hists;
+    while cur.len > 1;
+    cur' = loop {
+      initial i = 0;
+      initial .nxt: [FeatureHist] = [];
+      while i < cur.len;
+      a = cur[i] else #outOfBounds -> zero_hist(n_bins);
+      comb = if i + 1 < cur.len {
+        b = cur[i + 1] else #outOfBounds -> a;
+        hist_add(a, b)
+      } else { a };
+      nxt' = nxt.push(comb);
+      i' = i + 2;
+    }.nxt;
+  }.cur;
+  fin[0] else #outOfBounds -> zero_hist(n_bins)
+};
+
+/// Builds a 1-feature histogram via fixed-tile partitioning (`partition_chunks` across `workers`) and
+/// canonical pairwise tree reduction, guaranteeing bit-exact `1-core == N-core` parity in `O(|idxs|)` time.
+build_feature_hist_deterministic(
+  qmat: QuantizedMatrix,
+  gs: [f64],
+  hs: [f64],
+  idxs: [int],
+  feat: int,
+  workers: int,
+) -> FeatureHist {
+  ef = qmat.edges[feat] else #outOfBounds -> [];
+  nb = ef.len + 1;
+  col_bins = qmat.bins[feat] else #outOfBounds -> [];
+  n = idxs.len;
+  tile = HIST_CFG[#detTileSize];
+  if n == 0 { zero_hist(nb) } else {
+    n_tiles = (n + tile - 1) div tile;
+    spans = partition_chunks(n_tiles, max(1, workers));
+    tiles = loop s {
+      initial .all: [FeatureHist] = [];
+      while s < spans.len;
+      sp = spans[s] else #outOfBounds -> ChunkSpan(worker: 0, start: 0, end: 0);
+      all' = loop t {
+        initial .acc = all;
+        while sp.start + t < sp.end;
+        tid = sp.start + t;
+        lo = tid * tile;
+        hi = min(lo + tile, n);
+        acc' = acc.push(build_hist_range(col_bins, gs, hs, idxs, lo, hi, nb));
+      }.acc;
+    }.all;
+    reduce_hist_tree(tiles, nb)
+  }
+}
+
+/// Checks whether candidate child weights `(wl, wr)` satisfy `mono`.
+local mono_ok(mono: MonoConstraint, wl: f64, wr: f64) -> bool = match mono {
+  #none -> true,
+  #increasing -> wl <= wr + HIST_F64[#eps],
+  #decreasing -> wl >= wr - HIST_F64[#eps],
+};
+
+/// Zero-allocation scalar split gain evaluator trying both `#missing` default directions.
+eval_split_gain_scalar(
+  gl: f64,
+  hl: f64,
+  gr: f64,
+  hr: f64,
+  gm: f64,
+  hm: f64,
+  parent_score: f64,
+  l1_alpha: f64,
+  l2_lambda: f64,
+  gamma: f64,
+  min_child_weight: f64,
+  mono: MonoConstraint,
+) -> (bool, f64, bool) {
+  eps = HIST_F64[#eps];
+  mcw = if min_child_weight > eps then min_child_weight else eps;
+  gl1 = gl + gm;
+  hl1 = hl + hm;
+  wl1 = xgb_leaf_weight(gl1, hl1, l1_alpha, l2_lambda);
+  wr1 = xgb_leaf_weight(gr, hr, l1_alpha, l2_lambda);
+  ok1 = hl1 >= mcw && hr >= mcw && mono_ok(mono, wl1, wr1);
+  g1 = 0.5
+    * (xgb_leaf_score(gl1, hl1, l1_alpha, l2_lambda)
+      + xgb_leaf_score(gr, hr, l1_alpha, l2_lambda)
+      - parent_score)
+    - gamma;
+  gr2 = gr + gm;
+  hr2 = hr + hm;
+  wl2 = xgb_leaf_weight(gl, hl, l1_alpha, l2_lambda);
+  wr2 = xgb_leaf_weight(gr2, hr2, l1_alpha, l2_lambda);
+  ok2 = hl >= mcw && hr2 >= mcw && mono_ok(mono, wl2, wr2);
+  g2 = 0.5
+    * (xgb_leaf_score(gl, hl, l1_alpha, l2_lambda)
+      + xgb_leaf_score(gr2, hr2, l1_alpha, l2_lambda)
+      - parent_score)
+    - gamma;
+  if ok1 && ok2 { if g1 >= g2 { (g1 > eps, g1, true) } else { (g2 > eps, g2, false) } } else if ok1 {
+    (g1 > eps, g1, true)
+  } else if ok2 { (g2 > eps, g2, false) } else { (false, 0.0, true) }
+}
+
+/// Evaluates split gain trying both `#missing` default directions with `min_child_weight` and monotonicity.
+eval_split_both_dirs(
+  gl: f64,
+  hl: f64,
+  gr: f64,
+  hr: f64,
+  gm: f64,
+  hm: f64,
+  parent_score: f64,
+  sp: SplitParams,
+  mono: MonoConstraint,
+) -> (bool, f64, bool) = eval_split_gain_scalar(
+  gl,
+  hl,
+  gr,
+  hr,
+  gm,
+  hm,
+  parent_score,
+  sp.l1_alpha,
+  sp.l2_lambda,
+  sp.gamma,
+  sp.min_child_weight,
+  mono,
+);
+
+/// Scans a precomputed `FeatureHist` for the best split in `O(B)` time.
+find_best_split_from_hist(
+  fh: FeatureHist,
+  feat: int,
+  edges: [f64],
+  g_tot: f64,
+  h_tot: f64,
+  parent_score: f64,
+  sp: SplitParams,
+  mono: MonoConstraint,
+) -> HistSplit {
+  empty = HistSplit(found: false, feature: feat, threshold: 0.0, gain: 0.0, missing_goes_left: true);
+  if edges.len == 0 { empty } else {
+    g_valid = g_tot - fh.g_miss;
+    h_valid = h_tot - fh.h_miss;
+    loop b {
+      initial .best = empty;
+      initial gl = 0.0;
+      initial hl = 0.0;
+      while b < edges.len;
+      gl_n = gl + get_f(fh.g_bins, b);
+      hl_n = hl + get_f(fh.h_bins, b);
+      gl' = gl_n;
+      hl' = hl_n;
+      (ok, gain, m_left) = eval_split_both_dirs(
+        gl_n,
+        hl_n,
+        g_valid - gl_n,
+        h_valid - hl_n,
+        fh.g_miss,
+        fh.h_miss,
+        parent_score,
+        sp,
+        mono,
+      );
+      if ok && gain > best.gain + HIST_F64[#eps] {
+        best' = HistSplit(
+          found: true,
+          feature: feat,
+          threshold: get_f(edges, b),
+          gain:,
+          missing_goes_left: m_left,
+        );
+      };
+    }.best
+  }
+}
+
+/// Finds the globally best histogram split across `feats` with deterministic `1-core == N-core` histograms.
+find_best_hist_split(
+  sp: SplitParams,
+  qmat: QuantizedMatrix,
+  gs: [f64],
+  hs: [f64],
+  idxs: [int],
+  feats: [int],
+  g_tot: f64,
+  h_tot: f64,
+) -> HistSplit {
+  p_score = xgb_leaf_score(g_tot, h_tot, sp.l1_alpha, sp.l2_lambda);
+  loop fi {
+    initial .best = HistSplit(found: false, feature: 0, threshold: 0.0, gain: 0.0, missing_goes_left: true);
+    while fi < feats.len;
+    f = get_i(feats, fi);
+    mono = sp.mono_constraints[f] else #outOfBounds -> #none;
+    ef = qmat.edges[f] else #outOfBounds -> [];
+    fh = build_feature_hist_deterministic(qmat, gs, hs, idxs, f, sp.workers);
+    cand = find_best_split_from_hist(fh, f, ef, g_tot, h_tot, p_score, sp, mono);
+    if cand.found && cand.gain > best.gain + HIST_F64[#eps] {
+      best' = cand;
+    };
+  }.best
+}

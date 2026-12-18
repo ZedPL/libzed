@@ -1,0 +1,128 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks and fail-closed negative controls for
+//! `libzed.tensor.decomp_ad` (`PortCaps = []`).
+//!
+//! Proves under live Linux `PERF_COUNT_HW_INSTRUCTIONS`
+//! (`ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 zedc bench --dot-assign --require-pmu` on this file):
+//! 1. `bench_alloc_decomp_lu_chol_batch`: `O(n)` batched 3x3 in-place LU + Cholesky (`<= 9.0x`).
+//! 2. `bench_alloc_decomp_qr_svd_vjp_batch`: `O(n)` batched 2x2 compiler-AD QR + SVD VJP (`<= 9.0x`).
+//! 3. `bench_o1_decomp_scalar_2x2`: `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`) 4-way 2x2 decompositions.
+//! 4. `test_decomp_pmu_negative_controls`: verifies `bench_eval_scaling` fails closed on violations.
+
+import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
+import src.tensor.core.{get_f64};
+import src.tensor.decomp_ad.{
+  ad_qr_logabsdet_vjp,
+  ad_svd_nuclear_vjp,
+  chol2_logdet,
+  cholesky_logdet_inplace,
+  lu2_logabsdet,
+  lu_logabsdet_inplace,
+  qr2_logabsdet,
+  svd2_nuclear,
+};
+
+/// Batch sizing and live-input mask constants for PMU scaling benchmarks.
+DECOMP_PMU_CFG = { #batchDiv -> 16, #adBatchDiv -> 32, #mask15 -> 15, #sweeps -> 4 };
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): runs `k = max(4, n div 16)` independent 3x3 in-place `RC == 1` LU
+/// (partial pivoting) and Cholesky log-determinant decompositions.
+bench_alloc_decomp_lu_chol_batch(n: int) -> int {
+  k = max(4, n div DECOMP_PMU_CFG[#batchDiv]);
+  acc = loop i {
+    initial .s = 0.0;
+    while i < k;
+    d = if bitAnd(i, 1) == 0 then 0.25 else 0.5;
+    lu_v = lu_logabsdet_inplace([4.0 + d, 1.0, 0.5, 1.0, 5.0, 1.0, 0.5, 1.0, 6.0], 3);
+    ch_v = cholesky_logdet_inplace([5.0 + d, 1.0, 0.5, 1.0, 4.0, 1.0, 0.5, 1.0, 6.0], 3);
+    s' = s + lu_v + ch_v;
+  }.s;
+  if acc > 0.0 then k else 0
+}
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): runs `k = max(2, n div 32)` independent 2x2 built-in compiler AD
+/// Householder QR and Jacobi SVD reverse-mode VJP passes.
+bench_alloc_decomp_qr_svd_vjp_batch(n: int) -> int {
+  k = max(2, n div DECOMP_PMU_CFG[#adBatchDiv]);
+  sw = DECOMP_PMU_CFG[#sweeps];
+  acc = loop i {
+    initial .s = 0.0;
+    while i < k;
+    d = if bitAnd(i, 1) == 0 then 0.25 else 0.5;
+    r_qr = ad_qr_logabsdet_vjp([4.0 + d, 1.0, 2.0, 3.0], 2, 2, 1.0);
+    r_sv = ad_svd_nuclear_vjp([4.0 + d, 1.0, 1.0, 3.0], 2, 2, sw, 1.0);
+    s' = s + r_qr.value + get_f64(r_qr.grad, 0) + r_sv.value + get_f64(r_sv.grad, 0);
+  }.s;
+  if acc > 0.0 then k else 0
+}
+
+/// `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`): constant-time zero-allocation 4-way 2x2 LU, QR, Cholesky, and
+/// Jacobi SVD scalar kernels evaluated on live `n`-dependent inputs.
+bench_o1_decomp_scalar_2x2(n: int) -> int {
+  m = bitAnd(max(1, n), DECOMP_PMU_CFG[#mask15]);
+  eps = if m > 7 then 0.35 else 0.15;
+  v_lu = lu2_logabsdet(4.0 + eps, 1.0, 2.0, 3.0);
+  v_qr = qr2_logabsdet(3.0 + eps, 1.5, -2.0, 4.0);
+  v_ch = chol2_logdet(5.0 + eps, 1.2, 4.0);
+  v_sv = svd2_nuclear(3.0 + eps, 1.2, -0.8, 2.5);
+  if v_lu + v_qr + v_ch + v_sv > 0.0 then m + 1 else 0
+}
+
+/// Fail-closed negative controls proving `bench_eval_scaling` rejects quadratic drift, over-budget `O(1)`
+/// instruction growth, unexpected `ExpectZero` heap allocations, and residual live-object leaks.
+test_decomp_pmu_negative_controls() -> bool {
+  quad_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(
+        small_work: 10000,
+        large_work: 640000,
+        small_bytes: 1024,
+        large_bytes: 8192,
+        live_after: 0,
+      ),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  o1_slow_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 3200, small_bytes: 0, large_bytes: 0, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  o1_alloc_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 64, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  leak_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 8000, small_bytes: 256, large_bytes: 2048, live_after: 1),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  lin_ok = bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(
+        small_work: 10000,
+        large_work: 80000,
+        small_bytes: 2048,
+        large_bytes: 16384,
+        live_after: 0,
+      ),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  o1_ok = bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 0, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  quad_fail && o1_slow_fail && o1_alloc_fail && leak_fail && lin_ok && o1_ok
+}
