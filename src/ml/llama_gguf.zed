@@ -18,8 +18,6 @@ import src.codec.base.{
 };
 import src.ml.llama.{LLAMA_LIMITS, kv_cache_dims_ok};
 import src.ml.llama.gguf_wire.{
-  GGML_BYTES,
-  GGML_TYPE,
   GGUF_HDR,
   GgufError,
   GgufKv,
@@ -61,10 +59,13 @@ LLAMA_GGUF_CFG = { #ggufMaxAlignment -> 1048576 };
 /// Public constant-map alias for `GGUF_MAX_ALIGNMENT`.
 GGUF_MAX_ALIGNMENT = LLAMA_GGUF_CFG[#ggufMaxAlignment];
 
+/// Raw UTF-8 byte key for `"general.alignment"`.
+local GGUF_KEY_ALIGN = [103, 101, 110, 101, 114, 97, 108, 46, 97, 108, 105, 103, 110, 109, 101, 110, 116];
+
 /// Rounds non-negative `offset` up to the next multiple of power-of-two `alignment`, rejecting `i64` overflow
 /// or out-of-range alignment.
 gguf_align_up(offset: int, alignment: int) -> int | GgufError = if alignment <= 0
-  || alignment > LLAMA_GGUF_CFG[#ggufMaxAlignment]
+  || alignment > 1048576
   || bitAnd(alignment, alignment - 1) != 0 { #invalidAlignment } else if offset < 0 { #overflow } else {
   rem = offset mod alignment;
   if rem == 0 { offset } else {
@@ -75,15 +76,17 @@ gguf_align_up(offset: int, alignment: int) -> int | GgufError = if alignment <= 
 
 /// Encodes a complete GGUF v3 header (magic, version, counts, KVs, tensors, zero alignment pad).
 gguf_encode_header(kvs: [GgufKv], tensors: [GgufTensorInfo], alignment: int) -> [int] | GgufError {
-  if alignment <= 0
-    || alignment > LLAMA_GGUF_CFG[#ggufMaxAlignment]
-    || bitAnd(alignment, alignment - 1) != 0 { #invalidAlignment } else {
-    hdr0 = bin_write_u32(bin_write_raw_u8(bin_writer_new(), [71, 71, 85, 70]), GGUF_HDR[#version], #little);
-    w0 = bin_write_u64(bin_write_u64(hdr0, tensors.len, #little), kvs.len, #little);
+  if alignment <= 0 || alignment > 1048576 || bitAnd(alignment, alignment - 1) != 0 {
+    #invalidAlignment
+  } else {
+    nk = kvs.len;
+    nt = tensors.len;
+    hdr0 = bin_write_u32(bin_write_raw_u8(bin_writer_new(), [71, 71, 85, 70]), 3, #little);
+    w0 = bin_write_u64(bin_write_u64(hdr0, nt, #little), nk, #little);
     w_kv = loop {
       initial i = 0;
       initial .w = w0;
-      while i < kvs.len;
+      while i < nk;
       w' = match kvs[i] { #outOfBounds -> w, kv -> write_gguf_kv(w, kv) };
       i' = i + 1;
     }.w;
@@ -91,7 +94,7 @@ gguf_encode_header(kvs: [GgufKv], tensors: [GgufTensorInfo], alignment: int) -> 
       initial i = 0;
       initial .w = w_kv;
       initial .err: #ok | #badDims | #overflow | #badValueType = #ok;
-      while i < tensors.len && err is #ok;
+      while i < nt && err is #ok;
       step = match tensors[i] { #outOfBounds -> (w, #badDims), t -> write_gguf_tensor(w, t) };
       w' = step[0];
       err' = step[1];
@@ -152,13 +155,15 @@ local parse_gguf_tables(r: BinReader, tensor_count: int, kv_count: int, total_le
       };
       match ten_loop.err {
         #ok -> {
+          parsed_kvs = kv_loop.kvs;
+          nk = parsed_kvs.len;
           align = loop {
             initial i = 0;
-            initial .a = GGUF_HDR[#defaultAlign];
-            while i < kv_loop.kvs.len && a > 0;
-            a' = match kv_loop.kvs[i] {
+            initial .a = 32;
+            while i < nk && a > 0;
+            a' = match parsed_kvs[i] {
               #outOfBounds -> a,
-              kv -> if ascii_u8_to_str(kv.key) == "general.alignment" {
+              kv -> if kv.key.len == 17 && u8_eq(kv.key, GGUF_KEY_ALIGN) {
                 match kv.val { #u32(v) -> v, _ -> -1 }
               } else { a },
             };
@@ -174,9 +179,9 @@ local parse_gguf_tables(r: BinReader, tensor_count: int, kv_count: int, total_le
             | #badDims) -> #overflow,
             doff -> if doff > total_len { #truncated } else {
               GgufHeader(
-                version: GGUF_HDR[#version],
+                version: 3,
                 alignment: align,
-                kvs: kv_loop.kvs,
+                kvs: parsed_kvs,
                 tensors: ten_loop.tensors,
                 data_offset: doff,
               )
@@ -193,19 +198,19 @@ local parse_gguf_tables(r: BinReader, tensor_count: int, kv_count: int, total_le
 /// Parses and validates a GGUF v3 binary header from `bytes`, failing closed on any corruption.
 gguf_parse_header(bytes: [int]) -> GgufHeader | GgufError {
   r0 = bin_reader_new(bytes, 0);
-  match bin_read_exact(r0, GGUF_HDR[#magicLen]) {
+  match bin_read_exact(r0, 4) {
     #badEncoding(_, _, _) -> #truncated,
     mp -> if !u8_eq(mp[1], [71, 71, 85, 70]) { #badMagic } else {
       match bin_read_u32(mp[0], #little) {
         #badEncoding(_, _, _) -> #truncated,
-        vp -> if vp[1] != GGUF_HDR[#version] { #unsupportedVersion } else {
+        vp -> if vp[1] != 3 { #unsupportedVersion } else {
           match bin_read_u64(vp[0], #little) {
             #badEncoding(_, _, _) -> #truncated,
             tc -> match bin_read_u64(tc[0], #little) {
               #badEncoding(_, _, _) -> #truncated,
-              kc -> if tc[1] < 0 || kc[1] < 0 || tc[1] > GGUF_HDR[#maxCount] || kc[1] > GGUF_HDR[#maxCount] {
-                #overflow
-              } else { parse_gguf_tables(kc[0], tc[1], kc[1], bytes.len) },
+              kc -> if tc[1] < 0 || kc[1] < 0 || tc[1] > 1000000 || kc[1] > 1000000 { #overflow } else {
+                parse_gguf_tables(kc[0], tc[1], kc[1], bytes.len)
+              },
             },
           }
         },
@@ -215,51 +220,63 @@ gguf_parse_header(bytes: [int]) -> GgufHeader | GgufError {
 }
 
 /// Looks up a metadata entry by raw UTF-8 byte `key` inside `hdr`.
-gguf_find_kv(hdr: GgufHeader, key: [int]) -> GgufValue | #notFound = loop {
-  initial i = 0;
-  initial .res: GgufValue | #notFound = #notFound;
-  while i < hdr.kvs.len && res is #notFound;
-  kv = hdr.kvs[i] else #outOfBounds -> GgufKv(key: [], val: #bool(false));
-  if u8_eq(kv.key, key) {
-    res' = kv.val;
-  };
-  i' = i + 1;
-}.res;
+gguf_find_kv(hdr: GgufHeader, key: [int]) -> GgufValue | #notFound {
+  kvs = hdr.kvs;
+  nk = kvs.len;
+  klen = key.len;
+  loop {
+    initial i = 0;
+    initial .res: GgufValue | #notFound = #notFound;
+    while i < nk && res is #notFound;
+    kv = kvs[i] else #outOfBounds -> GgufKv(key: [], val: #bool(false));
+    if kv.key.len == klen && u8_eq(kv.key, key) {
+      res' = kv.val;
+    };
+    i' = i + 1;
+  }.res
+}
 
 /// Looks up a tensor descriptor by raw UTF-8 byte `name` inside `hdr`.
-gguf_find_tensor(hdr: GgufHeader, name: [int]) -> GgufTensorInfo | #notFound = loop {
-  initial i = 0;
-  initial .res: GgufTensorInfo | #notFound = #notFound;
-  while i < hdr.tensors.len && res is #notFound;
-  t = hdr.tensors[i] else #outOfBounds -> GgufTensorInfo(name: [], dims: [], ggml_type: 0, offset: 0);
-  if u8_eq(t.name, name) {
-    res' = t;
-  };
-  i' = i + 1;
-}.res;
+gguf_find_tensor(hdr: GgufHeader, name: [int]) -> GgufTensorInfo | #notFound {
+  tensors = hdr.tensors;
+  nt = tensors.len;
+  nlen = name.len;
+  loop {
+    initial i = 0;
+    initial .res: GgufTensorInfo | #notFound = #notFound;
+    while i < nt && res is #notFound;
+    t = tensors[i] else #outOfBounds -> GgufTensorInfo(name: [], dims: [], ggml_type: 0, offset: 0);
+    if t.name.len == nlen && u8_eq(t.name, name) {
+      res' = t;
+    };
+    i' = i + 1;
+  }.res
+}
 
 /// Computes the overflow-checked byte footprint of `t` (`0=F32, 1=F16, 2=Q4_0, 8=Q8_0`).
 gguf_tensor_byte_size(t: GgufTensorInfo) -> int | GgufError {
   dp = checked_dims_prod(t.dims);
   match dp[1] {
-    #ok -> if t.ggml_type == GGML_TYPE[#f32] {
-      if dp[0] > 9223372036854775807 div GGML_BYTES[#f32] { #overflow } else { dp[0] * GGML_BYTES[#f32] }
-    } else if t.ggml_type == GGML_TYPE[#f16] {
-      if dp[0] > 9223372036854775807 div GGML_BYTES[#f16] { #overflow } else { dp[0] * GGML_BYTES[#f16] }
-    } else if t.ggml_type == GGML_TYPE[#q4_0] || t.ggml_type == GGML_TYPE[#q8_0] {
-      bsz = if t.ggml_type == GGML_TYPE[#q4_0] { GGML_BYTES[#q4Block] } else { GGML_BYTES[#q8Block] };
-      if (t.dims[0] else #outOfBounds -> 0) mod GGML_BYTES[#blockElems] != 0 { #badDims } else {
-        nb = dp[0] div GGML_BYTES[#blockElems];
-        if nb > 9223372036854775807 div bsz { #overflow } else { nb * bsz }
-      }
-    } else { #badValueType },
+    #ok -> {
+      gt = t.ggml_type;
+      if gt == 0 { if dp[0] > 9223372036854775807 div 4 { #overflow } else { dp[0] * 4 } } else if gt == 1 {
+        if dp[0] > 9223372036854775807 div 2 { #overflow } else { dp[0] * 2 }
+      } else if gt == 2 || gt == 8 {
+        bsz = if gt == 2 { 18 } else { 34 };
+        if (t.dims[0] else #outOfBounds -> 0) mod 32 != 0 { #badDims } else {
+          nb = dp[0] div 32;
+          if nb > 9223372036854775807 div bsz { #overflow } else { nb * bsz }
+        }
+      } else { #badValueType }
+    },
     e -> e,
   }
 }
 
 /// Verifies every tensor in `hdr` is aligned and fits within `file_len` (`#truncated` on short payload).
 gguf_validate_file_bounds(hdr: GgufHeader, file_len: int) -> bool | GgufError {
-  aligned = gguf_align_up(hdr.data_offset, hdr.alignment)
+  align = hdr.alignment;
+  aligned = gguf_align_up(hdr.data_offset, align)
     else (#badMagic
     | #unsupportedVersion
     | #truncated
@@ -271,14 +288,16 @@ gguf_validate_file_bounds(hdr: GgufHeader, file_len: int) -> bool | GgufError {
     #truncated
   } else {
     payload_len = file_len - hdr.data_offset;
+    tensors = hdr.tensors;
+    nt = tensors.len;
     st = loop {
       initial i = 0;
       initial .res: #ok | GgufError = #ok;
-      while i < hdr.tensors.len && res is #ok;
-      t = hdr.tensors[i] else #outOfBounds -> GgufTensorInfo(name: [], dims: [], ggml_type: -1, offset: -1);
-      res' = if t.offset < 0 || t.offset > 9223372036854775807 { #overflow } else if t.offset
-        mod hdr.alignment
-        != 0 { #invalidAlignment } else {
+      while i < nt && res is #ok;
+      t = tensors[i] else #outOfBounds -> GgufTensorInfo(name: [], dims: [], ggml_type: -1, offset: -1);
+      res' = if t.offset < 0 || t.offset > 9223372036854775807 { #overflow } else if t.offset mod align != 0 {
+        #invalidAlignment
+      } else {
         match gguf_tensor_byte_size(t) {
           #badDims -> #badDims,
           #overflow -> #overflow,
@@ -293,38 +312,83 @@ gguf_validate_file_bounds(hdr: GgufHeader, file_len: int) -> bool | GgufError {
   }
 }
 
-local gguf_kv_int_str(hdr: GgufHeader, key: Utf8String, dflt: int, req: bool) -> (
-  int,
-  #ok | #truncated | #overflow | #badValueType,
-) = loop {
-  initial i = 0;
-  initial .res: (int, #ok | #truncated | #overflow | #badValueType) = if req { (0, #truncated) } else {
-    (dflt, #ok)
-  };
-  initial .done = false;
-  while i < hdr.kvs.len && !done;
-  kv = hdr.kvs[i] else #outOfBounds -> GgufKv(key: [], val: #bool(false));
-  if ascii_u8_to_str(kv.key) == key {
-    done' = true;
-    res' = match kv.val {
-      #u32(v) -> (v, #ok),
-      #i32(v) -> (v, #ok),
-      #u64(v) -> if v < 0 || v > 9223372036854775807 { (0, #overflow) } else { (v, #ok) },
-      (#f32Bits(_) | #bool(_) | #str(_)) -> (0, #badValueType),
+/// Decodes a GGUF integer metadata value into `(value, status)`.
+local decode_kv_int(val: GgufValue) -> (int, #ok | #truncated | #overflow | #badValueType) = match val {
+  #u32(v) -> (v, #ok),
+  #i32(v) -> (v, #ok),
+  #u64(v) -> if v < 0 || v > 9223372036854775807 { (0, #overflow) } else { (v, #ok) },
+  (#f32Bits(_) | #bool(_) | #str(_)) -> (0, #badValueType),
+};
+
+/// Single-pass zero-alloc scan of the 7 Llama hyperparameter metadata keys.
+local scan_llama_config_kvs(kvs: [GgufKv]) -> (
+  (int, #ok | #truncated | #overflow | #badValueType),
+  (int, #ok | #truncated | #overflow | #badValueType),
+  (int, #ok | #truncated | #overflow | #badValueType),
+  (int, #ok | #truncated | #overflow | #badValueType),
+  (int, #ok | #truncated | #overflow | #badValueType),
+  (int, #ok | #truncated | #overflow | #badValueType),
+  (int, #ok | #truncated | #overflow | #badValueType),
+  bool,
+) {
+  nk = kvs.len;
+  st = loop {
+    initial i = 0;
+    initial .vs: (int, #ok | #truncated | #overflow | #badValueType) = (0, #truncated);
+    initial .nl: (int, #ok | #truncated | #overflow | #badValueType) = (0, #truncated);
+    initial .dm: (int, #ok | #truncated | #overflow | #badValueType) = (0, #truncated);
+    initial .hd: (int, #ok | #truncated | #overflow | #badValueType) = (0, #truncated);
+    initial .nh: (int, #ok | #truncated | #overflow | #badValueType) = (0, #truncated);
+    initial .ms: (int, #ok | #truncated | #overflow | #badValueType) = (0, #truncated);
+    initial .nkv: (int, #ok | #truncated | #overflow | #badValueType) = (0, #ok);
+    initial .has_vs = false;
+    initial .has_nl = false;
+    initial .has_dm = false;
+    initial .has_hd = false;
+    initial .has_nh = false;
+    initial .has_ms = false;
+    initial .has_nkv = false;
+    while i < nk;
+    kv = kvs[i] else #outOfBounds -> GgufKv(key: [], val: #bool(false));
+    k = kv.key;
+    kl = k.len;
+    if kl == 16 && !has_vs && ascii_u8_to_str(k) == "llama.vocab_size" {
+      vs' = decode_kv_int(kv.val);
+      has_vs' = true;
+    } else if kl == 17 && !has_nl && ascii_u8_to_str(k) == "llama.block_count" {
+      nl' = decode_kv_int(kv.val);
+      has_nl' = true;
+    } else if kl == 22 && !has_dm && ascii_u8_to_str(k) == "llama.embedding_length" {
+      dm' = decode_kv_int(kv.val);
+      has_dm' = true;
+    } else if kl == 25 && !has_hd && ascii_u8_to_str(k) == "llama.feed_forward_length" {
+      hd' = decode_kv_int(kv.val);
+      has_hd' = true;
+    } else if kl == 26 && !has_nh && ascii_u8_to_str(k) == "llama.attention.head_count" {
+      nh' = decode_kv_int(kv.val);
+      has_nh' = true;
+    } else if kl == 20 && !has_ms && ascii_u8_to_str(k) == "llama.context_length" {
+      ms' = decode_kv_int(kv.val);
+      has_ms' = true;
+    } else if kl == 29 && !has_nkv && ascii_u8_to_str(k) == "llama.attention.head_count_kv" {
+      nkv' = decode_kv_int(kv.val);
+      has_nkv' = true;
     };
+    i' = i + 1;
   };
-  i' = i + 1;
-}.res;
+  (st.vs, st.nl, st.dm, st.hd, st.nh, st.ms, st.nkv, st.has_nkv)
+}
 
 /// Extracts and validates Llama hyperparameters from `hdr`, rejecting negative, zero, or OOM dimensions.
 gguf_parse_llama_config(hdr: GgufHeader) -> GgufLlamaConfig | GgufError {
-  vs = gguf_kv_int_str(hdr, "llama.vocab_size", 0, true);
-  nl = gguf_kv_int_str(hdr, "llama.block_count", 0, true);
-  dm = gguf_kv_int_str(hdr, "llama.embedding_length", 0, true);
-  hd = gguf_kv_int_str(hdr, "llama.feed_forward_length", 0, true);
-  nh = gguf_kv_int_str(hdr, "llama.attention.head_count", 0, true);
-  ms = gguf_kv_int_str(hdr, "llama.context_length", 0, true);
-  nk = gguf_kv_int_str(hdr, "llama.attention.head_count_kv", nh[0], false);
+  sc = scan_llama_config_kvs(hdr.kvs);
+  vs = sc[0];
+  nl = sc[1];
+  dm = sc[2];
+  hd = sc[3];
+  nh = sc[4];
+  ms = sc[5];
+  nk = if sc[7] { sc[6] } else { (nh[0], #ok) };
   err = if !(vs[1] is #ok) { vs[1] } else if !(nl[1] is #ok) { nl[1] } else if !(dm[1] is #ok) {
     dm[1]
   } else if !(hd[1] is #ok) { hd[1] } else if !(nh[1] is #ok) { nh[1] } else if !(ms[1] is #ok) {

@@ -1,0 +1,292 @@
+// Low-level Perceus `RC = 1` open-addressed hash table, flat doubly-linked LRU, and singleflight
+// slot-mutation helpers (`libzed::sys::eop::cache_ops`, `PortCaps = []`).
+//
+// Imported by `src.sys.eop.cache`. Uses backward-shift tombstone-free deletion and `else #outOfBounds -> []`
+// in-place array updates so Perceus preserves unique `RC = 1` reuse.
+
+import src.core.ds.{fill_ints};
+
+/// Bounds-checked in-place `int` array update preserving Perceus `RC = 1` reuse.
+sf_set_i(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Bounds-checked in-place `bool` array update preserving Perceus `RC = 1` reuse.
+sf_set_b(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Bounds-checked in-place `[int]` array update preserving Perceus `RC = 1` reuse.
+sf_set_iv(xs: [[int]], idx: int, val: [int]) -> [[int]] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Computes the next power of two `>= max(16, n)`.
+sf_next_pow2(n: int) -> int[16..] = loop {
+  initial .p: int[16..] = 16;
+  while p < n;
+  p' = p * 2;
+}.p;
+
+/// Strictly `O(1)` zero-allocation integer key mixer returning a bucket index in `0..=mask`.
+sf_hash_slot_core(key: int, mask: int[0..]) -> int[0..] {
+  sign_bit = if key < 0 then 1 else 0;
+  mag = if key < 0 then -(key + 1) else key;
+  lo = bitAnd(mag, 536870911);
+  hi = bitAnd(shr(mag, 29), 536870911);
+  u = bitXor(lo * 2 + sign_bit, hi);
+  h = bitXor(bitAnd(u, 536870911) * 2654435761 + 17, shr(u, 13));
+  max(0, bitAnd(h, mask))
+}
+
+/// Tail-recursive zero-allocation linear probe returning `slot_id >= 0` or `#notFound`.
+sf_ht_find_rec(ht: [int], keys: [int], mask: int[0..], key: int, pos: int[0..], steps: int[0..]) -> int
+  | #notFound = if steps > mask { #notFound } else {
+  b = ht[pos] else #outOfBounds -> 0;
+  if b == 0 { #notFound } else {
+    sid = b - 1;
+    if (keys[sid] else #outOfBounds -> key - 1) == key { sid } else {
+      sf_ht_find_rec(ht, keys, mask, key, max(0, bitAnd(pos + 1, mask)), steps + 1)
+    }
+  }
+};
+
+/// Inserts `sid + 1` into open-addressed table `ht` at the first empty bucket from `key`'s hash.
+sf_ht_insert(ht: [int], key: int, sid: int[0..]) -> [int] {
+  mask = max(0, ht.len - 1);
+  pos = loop {
+    initial .p: int[0..] = sf_hash_slot_core(key, mask);
+    initial st = 0;
+    while (ht[p] else #outOfBounds -> 0) != 0 && st <= mask;
+    p' = max(0, bitAnd(p + 1, mask));
+    st' = st + 1;
+  }.p;
+  sf_set_i(ht, pos, sid + 1)
+}
+
+/// Deletes `sid` from `ht` using backward-shift compaction so zero tombstones ever accumulate.
+sf_ht_delete(ht: [int], keys: [int], key: int, sid: int[0..]) -> [int] {
+  mask = max(0, ht.len - 1);
+  loc = loop {
+    initial p: int[0..] = sf_hash_slot_core(key, mask);
+    initial st = 0;
+    initial .found = -1;
+    while found < 0 && st <= mask;
+    b = ht[p] else #outOfBounds -> 0;
+    if b == 0 {
+      break;
+    } else if b - 1 == sid {
+      found' = p;
+    } else {
+      p' = max(0, bitAnd(p + 1, mask));
+      st' = st + 1;
+    };
+  }.found;
+  if loc < 0 { ht } else {
+    loop {
+      initial hole = loc;
+      initial cur = bitAnd(loc + 1, mask);
+      initial .arr = sf_set_i(ht, loc, 0);
+      initial done = false;
+      while !done;
+      b = arr[cur] else #outOfBounds -> 0;
+      if b == 0 {
+        done' = true;
+      } else {
+        ek = keys[b - 1] else #outOfBounds -> 0;
+        home = sf_hash_slot_core(ek, mask);
+        d_cur = bitAnd(cur - home, mask);
+        d_hole = bitAnd(hole - home, mask);
+        if d_hole < d_cur {
+          arr' = sf_set_i(sf_set_i(arr, hole, b), cur, 0);
+          hole' = cur;
+        };
+        cur' = bitAnd(cur + 1, mask);
+      };
+    }.arr
+  }
+}
+
+/// Rebuilds `ht` at power-of-two capacity `new_cap` from all live entries in `alive`/`keys`.
+sf_ht_rehash(keys: [int], alive: [bool], new_cap: int[16..]) -> [int] {
+  n = keys.len;
+  loop i {
+    initial .nh = fill_ints(new_cap, 0);
+    while i < n;
+    is_live = alive[i] else #outOfBounds -> false;
+    if is_live {
+      k = keys[i] else #outOfBounds -> 0;
+      nh' = sf_ht_insert(nh, k, i);
+    };
+  }.nh
+}
+
+/// Unlinks slot `idx` from the doubly-linked LRU list in `O(1)`.
+sf_lru_unlink(head: int, tail: int, prev: [int], next: [int], idx: int) -> (int, int, [int], [int]) {
+  pr = prev[idx] else #outOfBounds -> -1;
+  nx = next[idx] else #outOfBounds -> -1;
+  nh = if pr < 0 then nx else head;
+  nt = if nx < 0 then pr else tail;
+  n1 = if pr >= 0 { sf_set_i(next, pr, nx) } else { next };
+  p1 = if nx >= 0 { sf_set_i(prev, nx, pr) } else { prev };
+  (nh, nt, sf_set_i(p1, idx, -1), sf_set_i(n1, idx, -1))
+}
+
+/// Pushes detached slot `idx` onto the MRU front (`head`) of the LRU list in `O(1)`.
+sf_lru_push_front(head: int, tail: int, prev: [int], next: [int], idx: int) -> (int, int, [int], [int]) {
+  p1 = sf_set_i(prev, idx, -1);
+  n1 = sf_set_i(next, idx, head);
+  p2 = if head >= 0 { sf_set_i(p1, head, idx) } else { p1 };
+  nt = if tail < 0 then idx else tail;
+  (idx, nt, p2, n1)
+}
+
+/// Promotes `sid` to MRU head if not already head (`O(1)`, `RC = 1`).
+sf_lru_touch(head: int, tail: int, prev: [int], next: [int], sid: int) -> (int, int, [int], [int]) = if head
+  == sid { (head, tail, prev, next) } else {
+  u = sf_lru_unlink(head, tail, prev, next, sid);
+  sf_lru_push_front(u[0], u[1], u[2], u[3], sid)
+};
+
+/// Updated slot-storage arrays returned by `sf_insert_new_slot` (`RC = 1`).
+struct SfSlotInsert {
+  lru_head: int,
+  lru_tail: int,
+  keys: [int],
+  vals: [int],
+  expires_at: [int],
+  alive: [bool],
+  lru_prev: [int],
+  lru_next: [int],
+  ht: [int],
+  free_slots: [int],
+}
+
+/// Allocates or recycles a cache slot and inserts `(key, value, exp)` in `O(1)` amortized (`RC = 1`).
+sf_insert_new_slot(
+  lc: int[0..],
+  hd: int,
+  tl: int,
+  ks: [int],
+  vs: [int],
+  ex: [int],
+  al: [bool],
+  pr: [int],
+  nx: [int],
+  ht_cur: [int],
+  fs: [int],
+  key: int,
+  value: int,
+  exp: int,
+) -> SfSlotInsert {
+  ht0 = if (lc + 1) * 2 >= ht_cur.len { sf_ht_rehash(ks, al, sf_next_pow2(ht_cur.len * 2)) } else { ht_cur };
+  if fs.len > 0 {
+    popped = match fs.pop() { #empty -> ([], 0), p -> p };
+    sid = max(0, popped[1]);
+    f = sf_lru_push_front(hd, tl, pr, nx, sid);
+    SfSlotInsert(
+      lru_head: f[0],
+      lru_tail: f[1],
+      keys: sf_set_i(ks, sid, key),
+      vals: sf_set_i(vs, sid, value),
+      expires_at: sf_set_i(ex, sid, exp),
+      alive: sf_set_b(al, sid, true),
+      lru_prev: f[2],
+      lru_next: f[3],
+      ht: sf_ht_insert(ht0, key, sid),
+      free_slots: popped[0],
+    )
+  } else {
+    sid = ks.len;
+    f = sf_lru_push_front(hd, tl, pr.push(-1), nx.push(-1), sid);
+    SfSlotInsert(
+      lru_head: f[0],
+      lru_tail: f[1],
+      keys: ks.push(key),
+      vals: vs.push(value),
+      expires_at: ex.push(exp),
+      alive: al.push(true),
+      lru_prev: f[2],
+      lru_next: f[3],
+      ht: sf_ht_insert(ht0, key, sid),
+      free_slots: fs,
+    )
+  }
+}
+
+/// Updated singleflight arrays and decision fields returned by `sf_flight_acquire_op` (`RC = 1`).
+struct SfFlightUpdate {
+  flight_index: int ->? int,
+  flight_active: [bool],
+  flight_waiters: [[int]],
+  free_flight_slots: [int],
+  in_flight_delta: int[0..],
+  miss_delta: int[0..],
+  coal_delta: int[0..],
+  up_delta: int[0..],
+  is_leader: bool,
+  flight_id: int[0..],
+  waiter_rank: int[1..],
+}
+
+/// Registers a new leader flight or coalesces `caller_id` onto an existing flight (`RC = 1`).
+sf_flight_acquire_op(
+  fi: int ->? int,
+  fa: [bool],
+  fw: [[int]],
+  ffs: [int],
+  key: int,
+  caller_id: int,
+) -> SfFlightUpdate = match fi.get(key) {
+  #notFound -> if ffs.len > 0 {
+    popped = match ffs.pop() { #empty -> ([], 0), p -> p };
+    fid = max(0, popped[1]);
+    SfFlightUpdate(
+      flight_index: fi.set(key, fid),
+      flight_active: sf_set_b(fa, fid, true),
+      flight_waiters: sf_set_iv(fw, fid, [caller_id]),
+      free_flight_slots: popped[0],
+      in_flight_delta: 1,
+      miss_delta: 1,
+      coal_delta: 0,
+      up_delta: 1,
+      is_leader: true,
+      flight_id: fid,
+      waiter_rank: 1,
+    )
+  } else {
+    fid = fw.len;
+    SfFlightUpdate(
+      flight_index: fi.set(key, fid),
+      flight_active: fa.push(true),
+      flight_waiters: fw.push([caller_id]),
+      free_flight_slots: ffs,
+      in_flight_delta: 1,
+      miss_delta: 1,
+      coal_delta: 0,
+      up_delta: 1,
+      is_leader: true,
+      flight_id: fid,
+      waiter_rank: 1,
+    )
+  },
+  fid -> {
+    empty_row: [int] = [];
+    cur_ws = fw[fid] else #outOfBounds -> empty_row;
+    fw1 = sf_set_iv(fw, fid, empty_row);
+    ws = cur_ws.push(caller_id);
+    SfFlightUpdate(
+      flight_index: fi,
+      flight_active: fa,
+      flight_waiters: sf_set_iv(fw1, fid, ws),
+      free_flight_slots: ffs,
+      in_flight_delta: 0,
+      miss_delta: 0,
+      coal_delta: 1,
+      up_delta: 0,
+      is_leader: false,
+      flight_id: max(0, fid),
+      waiter_rank: max(1, ws.len),
+    )
+  },
+};

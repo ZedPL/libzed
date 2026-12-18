@@ -3,6 +3,7 @@
 
 import src.core.ds.{fill_bools, fill_ints};
 import src.sys.event_loop.channel.{Channel, chan_abort_writer, chan_close_reader};
+import src.sys.event_loop.loop_group_topo.{kosaraju_assign_sccs, kosaraju_finish_order, lg_set_b, lg_set_i};
 import src.sys.event_loop.supervision.{
   ReopenRuntime,
   reopen_check_reset,
@@ -68,16 +69,6 @@ struct LoopGroup {
 
 // --- 2. Perceus `RC = 1` Helpers ---
 
-/// Bounds-checked in-place `int` update preserving Perceus `RC = 1` reuse.
-local lg_set_i(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
-  xs.set(idx, val) else #outOfBounds -> []
-} else { xs };
-
-/// Bounds-checked in-place `bool` update preserving Perceus `RC = 1` reuse.
-local lg_set_b(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
-  xs.set(idx, val) else #outOfBounds -> []
-} else { xs };
-
 /// Bounds-checked in-place `LoopNode` update preserving Perceus `RC = 1` reuse.
 local lg_set_node(xs: [LoopNode], idx: int, val: LoopNode) -> [LoopNode] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> []
@@ -87,6 +78,26 @@ local lg_set_node(xs: [LoopNode], idx: int, val: LoopNode) -> [LoopNode] = if id
 local lg_set_chan(xs: [Channel], idx: int, val: Channel) -> [Channel] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
+
+/// Replaces `lg.nodes[idx]` with `nd` while unpacking `lg` so `nodes` updates at `RC = 1`.
+local lg_with_node(lg: LoopGroup, idx: int, nd: LoopNode) -> LoopGroup {
+  on_exit = lg.on_exit;
+  drain_grace_ms = lg.drain_grace_ms;
+  nodes = lg.nodes;
+  edges = lg.edges;
+  channel_count = lg.channel_count;
+  group_cancelled = lg.group_cancelled;
+  exit_code = lg.exit_code;
+  LoopGroup(
+    on_exit:,
+    drain_grace_ms:,
+    nodes: lg_set_node(nodes, idx, nd),
+    edges:,
+    channel_count:,
+    group_cancelled:,
+    exit_code:,
+  )
+}
 
 /// Sentinel fallback `ChannelEdge` for unreachable `#outOfBounds` branches.
 local lg_fallback_edge() -> ChannelEdge = ChannelEdge(
@@ -127,22 +138,57 @@ lg_new(
   exit_code: 0,
 );
 
-/// Registers a `LoopNodeSpec` in `lg` and returns `(updated_group, loop_index)`.
+/// Registers a `LoopNodeSpec` in `lg` and returns `(updated_group, loop_index)` (`RC = 1`).
 lg_add_loop(lg: LoopGroup, spec: LoopNodeSpec, seed: int, now_ms: int[0..]) -> (LoopGroup, int[0..]) {
-  idx = lg.nodes.len;
+  on_exit = lg.on_exit;
+  drain_grace_ms = lg.drain_grace_ms;
+  nodes = lg.nodes;
+  edges = lg.edges;
+  channel_count = lg.channel_count;
+  group_cancelled = lg.group_cancelled;
+  exit_code = lg.exit_code;
+  idx = nodes.len;
   rt = match spec.restart {
     #never -> #none,
     #onError(reopen, _) -> reopen_new(reopen, seed + idx, now_ms),
     #always(reopen, _) -> reopen_new(reopen, seed + idx, now_ms),
   };
   node = LoopNode(spec:, status: #running, reopen_rt: rt, restart_count: 0);
-  (lg with { nodes = lg.nodes.push(node) }, idx)
+  (
+    LoopGroup(
+      on_exit:,
+      drain_grace_ms:,
+      nodes: nodes.push(node),
+      edges:,
+      channel_count:,
+      group_cancelled:,
+      exit_code:,
+    ),
+    idx,
+  )
 }
 
-/// Registers a directed `ChannelEdge` between two loops in `lg`.
-lg_add_edge(lg: LoopGroup, edge: ChannelEdge) -> LoopGroup = lg with { edges = lg.edges.push(edge) };
+/// Registers a directed `ChannelEdge` between two loops in `lg` (`RC = 1`).
+lg_add_edge(lg: LoopGroup, edge: ChannelEdge) -> LoopGroup {
+  on_exit = lg.on_exit;
+  drain_grace_ms = lg.drain_grace_ms;
+  nodes = lg.nodes;
+  edges = lg.edges;
+  channel_count = lg.channel_count;
+  group_cancelled = lg.group_cancelled;
+  exit_code = lg.exit_code;
+  LoopGroup(
+    on_exit:,
+    drain_grace_ms:,
+    nodes:,
+    edges: edges.push(edge),
+    channel_count:,
+    group_cancelled:,
+    exit_code:,
+  )
+}
 
-// --- 4. `O(V + E)` CSR Adjacency, Kahn DAG Check, & Iterative Kosaraju SCC ---
+// --- 4. `O(V + E)` CSR Adjacency & Static Topology Verification ---
 
 /// Builds compressed sparse row `(offsets, targets)` adjacency in `O(V + E)`.
 local build_csr(v_count: int[0..], edges: [ChannelEdge], rev: bool) -> ([int], [int]) {
@@ -182,104 +228,29 @@ local build_csr(v_count: int[0..], edges: [ChannelEdge], rev: bool) -> ([int], [
   (offs, tgts)
 }
 
-/// Iterative Kosaraju pass 1: computes post-order finish stack across all `v_count` vertices in `O(V + E)`.
-local kosaraju_finish_order(v_count: int[0..], offs: [int], tgts: [int]) -> [int] = loop root {
-  initial .vis = fill_bools(v_count, false);
-  initial .order: [int] = [];
-  initial st_n = fill_ints(v_count, 0);
-  initial st_e = fill_ints(v_count, 0);
-  while root < v_count;
-  seen = vis[root] else #outOfBounds -> true;
-  if !seen {
-    walk = loop {
-      initial .v_arr = lg_set_b(vis, root, true);
-      initial .sn = lg_set_i(st_n, 0, root);
-      initial .se = lg_set_i(st_e, 0, offs[root] else #outOfBounds -> 0);
-      initial sp = 1;
-      initial .ord = order;
-      while sp > 0;
-      top = sp - 1;
-      u = sn[top] else #outOfBounds -> 0;
-      ei = se[top] else #outOfBounds -> 0;
-      end = offs[u + 1] else #outOfBounds -> 0;
-      if ei < end {
-        se_step = lg_set_i(se, top, ei + 1);
-        w = tgts[ei] else #outOfBounds -> 0;
-        w_seen = v_arr[w] else #outOfBounds -> true;
-        if !w_seen {
-          v_arr' = lg_set_b(v_arr, w, true);
-          sn' = lg_set_i(sn, sp, w);
-          se' = lg_set_i(se_step, sp, offs[w] else #outOfBounds -> 0);
-          sp' = sp + 1;
-        } else {
-          se' = se_step;
-        };
-      } else {
-        sp' = top;
-        ord' = ord.push(u);
-      };
-    };
-    vis' = walk.v_arr;
-    order' = walk.ord;
-    st_n' = walk.sn;
-    st_e' = walk.se;
-  };
-}.order;
-
-/// Iterative Kosaraju pass 2: assigns strongly-connected component IDs on transpose CSR in `O(V + E)`.
-local kosaraju_assign_sccs(v_count: int[0..], order: [int], r_offs: [int], r_tgts: [int]) -> [int] = loop k {
-  initial .comp = fill_ints(v_count, -1);
-  initial cid = 0;
-  while k < order.len;
-  u = order[order.len - 1 - k] else #outOfBounds -> 0;
-  c_u = comp[u] else #outOfBounds -> 0;
-  if c_u < 0 {
-    bfs = loop {
-      initial .ca = lg_set_i(comp, u, cid);
-      initial .q: [int] = [u];
-      initial qh = 0;
-      while qh < q.len;
-      cur = q[qh] else #outOfBounds -> 0;
-      qh' = qh + 1;
-      s = r_offs[cur] else #outOfBounds -> 0;
-      e = r_offs[cur + 1] else #outOfBounds -> 0;
-      inner = loop j {
-        initial .ca2 = ca;
-        initial .q2 = q;
-        while j < e - s;
-        w = r_tgts[s + j] else #outOfBounds -> 0;
-        if (ca2[w] else #outOfBounds -> 0) < 0 {
-          ca2' = lg_set_i(ca2, w, cid);
-          q2' = q2.push(w);
-        };
-      };
-      ca' = inner.ca2;
-      q' = inner.q2;
-    };
-    comp' = bfs.ca;
-    cid' = cid + 1;
-  };
-}.comp;
-
 /// Checks whether every declared channel `0..<channel_count` is owned by at least one loop (`O(V + C)`).
 local lg_check_channel_ownership(lg: LoopGroup) -> bool {
   c_n = lg.channel_count;
   if c_n == 0 { true } else {
+    nodes = lg.nodes;
+    n_nodes = nodes.len;
     marked = loop i {
       initial .has_r = fill_bools(c_n, false);
       initial .has_w = fill_bools(c_n, false);
-      while i < lg.nodes.len;
-      nd = lg.nodes[i] else #outOfBounds -> lg_fallback_node();
+      while i < n_nodes;
+      nd = nodes[i] else #outOfBounds -> lg_fallback_node();
+      rchs = nd.spec.owned_read_channels;
+      wchs = nd.spec.owned_write_channels;
       hr2 = loop j {
         initial .a = has_r;
-        while j < nd.spec.owned_read_channels.len;
-        cid = nd.spec.owned_read_channels[j] else #outOfBounds -> -1;
+        while j < rchs.len;
+        cid = rchs[j] else #outOfBounds -> -1;
         a' = lg_set_b(a, cid, true);
       }.a;
       hw2 = loop j {
         initial .a = has_w;
-        while j < nd.spec.owned_write_channels.len;
-        cid = nd.spec.owned_write_channels[j] else #outOfBounds -> -1;
+        while j < wchs.len;
+        cid = wchs[j] else #outOfBounds -> -1;
         a' = lg_set_b(a, cid, true);
       }.a;
       has_r' = hr2;
@@ -299,16 +270,18 @@ local lg_check_channel_ownership(lg: LoopGroup) -> bool {
 lg_verify_topology(lg: LoopGroup) -> TopologyCert | EventLoopError {
   if !lg_check_channel_ownership(lg) { #channelUnownedEndpoint } else {
     v_n = lg.nodes.len;
-    if v_n == 0 || lg.edges.len == 0 { #acyclic } else {
-      (f_offs, f_tgts) = build_csr(v_n, lg.edges, false);
-      (r_offs, r_tgts) = build_csr(v_n, lg.edges, true);
+    edges = lg.edges;
+    m = edges.len;
+    if v_n == 0 || m == 0 { #acyclic } else {
+      (f_offs, f_tgts) = build_csr(v_n, edges, false);
+      (r_offs, r_tgts) = build_csr(v_n, edges, true);
       order = kosaraju_finish_order(v_n, f_offs, f_tgts);
       scc = kosaraju_assign_sccs(v_n, order, r_offs, r_tgts);
       scan = loop i {
         initial .has_cycle = false;
         initial .has_deadlock = false;
-        while i < lg.edges.len && !has_deadlock;
-        e = lg.edges[i] else #outOfBounds -> lg_fallback_edge();
+        while i < m && !has_deadlock;
+        e = edges[i] else #outOfBounds -> lg_fallback_edge();
         valid_e = e.from_loop < v_n && e.to_loop < v_n;
         cu = scc[e.from_loop] else #outOfBounds -> -1;
         cv = scc[e.to_loop] else #outOfBounds -> -2;
@@ -329,18 +302,20 @@ lg_verify_topology(lg: LoopGroup) -> TopologyCert | EventLoopError {
 
 /// Drops all read/write channels owned by `spec` when handover is `#dropOnRestart` or loop terminates.
 local drop_loop_channels(spec: LoopNodeSpec, channels: [Channel]) -> [Channel] {
+  rchs = spec.owned_read_channels;
+  wchs = spec.owned_write_channels;
   c1 = loop i {
     initial .cs = channels;
-    while i < spec.owned_read_channels.len;
-    cid = spec.owned_read_channels[i] else #outOfBounds -> -1;
+    while i < rchs.len;
+    cid = rchs[i] else #outOfBounds -> -1;
     if cid >= 0 && cid < cs.len {
       cs' = match cs[cid] { #outOfBounds -> cs, ch -> lg_set_chan(cs, cid, chan_close_reader(ch)) };
     };
   }.cs;
   loop i {
     initial .cs = c1;
-    while i < spec.owned_write_channels.len;
-    cid = spec.owned_write_channels[i] else #outOfBounds -> -1;
+    while i < wchs.len;
+    cid = wchs[i] else #outOfBounds -> -1;
     if cid >= 0 && cid < cs.len {
       cs' = match cs[cid] { #outOfBounds -> cs, ch -> lg_set_chan(cs, cid, chan_abort_writer(ch)) };
     };
@@ -356,7 +331,54 @@ local apply_group_exit(lg: LoopGroup, is_error: bool, exit_code: int) -> LoopGro
   #cancelAllOnAnyExit -> lg with { group_cancelled = true, exit_code = exit_code },
 };
 
-/// Handles a crash of member loop `loop_idx` at `now_ms`, preserving channels under `#keepChannels`.
+/// Evaluates a restartable node crash under `handover` and `ReopenRuntime`.
+local lg_restart_or_fail(
+  lg: LoopGroup,
+  loop_idx: int[0..],
+  nd: LoopNode,
+  handover: HandoverPolicy,
+  reason: CloseReason,
+  exit_code: int,
+  now_ms: int[0..],
+  channels: [Channel],
+) -> (LoopGroup, [Channel]) = match nd.reopen_rt {
+  #none -> {
+    lg1 = lg_with_node(lg, loop_idx, nd with { status = #failed(exit: exit_code) });
+    (apply_group_exit(lg1, true, exit_code), drop_loop_channels(nd.spec, channels))
+  },
+  rt -> {
+    (rt2, dec) = reopen_on_close(rt, reason, now_ms);
+    match dec {
+      #schedule(attempt, _, retry_at_ms) -> {
+        nd2 = nd with { status = #restarting(attempt:, next_retry_ms: retry_at_ms), reopen_rt = rt2 };
+        ch2 = match handover {
+          #keepChannels -> channels,
+          #dropOnRestart -> drop_loop_channels(nd.spec, channels),
+        };
+        (lg_with_node(lg, loop_idx, nd2), ch2)
+      },
+      #waitWindow(_, retry_at_ms) -> {
+        nd2 = nd with {
+          status = #restarting(attempt: max(1, rt2.attempt), next_retry_ms: retry_at_ms),
+          reopen_rt = rt2,
+        };
+        ch2 = match handover {
+          #keepChannels -> channels,
+          #dropOnRestart -> drop_loop_channels(nd.spec, channels),
+        };
+        (lg_with_node(lg, loop_idx, nd2), ch2)
+      },
+      #exhausted(_, _) -> {
+        nd2 = nd with { status = #failed(exit: exit_code), reopen_rt = rt2 };
+        lg1 = lg_with_node(lg, loop_idx, nd2);
+        (apply_group_exit(lg1, true, exit_code), drop_loop_channels(nd.spec, channels))
+      },
+    }
+  },
+};
+
+/// Handles a crash of member loop `loop_idx` at `now_ms`, preserving channels under `#keepChannels`
+/// (`RC = 1`).
 lg_on_loop_crash(
   lg: LoopGroup,
   loop_idx: int[0..],
@@ -369,55 +391,36 @@ lg_on_loop_crash(
     nd = lg.nodes[loop_idx] else #outOfBounds -> lg_fallback_node();
     match nd.spec.restart {
       #never -> {
-        nd2 = nd with { status = #failed(exit: exit_code) };
-        lg1 = lg with { nodes = lg_set_node(lg.nodes, loop_idx, nd2) };
+        lg1 = lg_with_node(lg, loop_idx, nd with { status = #failed(exit: exit_code) });
         (apply_group_exit(lg1, true, exit_code), drop_loop_channels(nd.spec, channels))
       },
-      (#onError(_, handover) | #always(_, handover)) -> match nd.reopen_rt {
-        #none -> {
-          nd2 = nd with { status = #failed(exit: exit_code) };
-          lg1 = lg with { nodes = lg_set_node(lg.nodes, loop_idx, nd2) };
-          (apply_group_exit(lg1, true, exit_code), drop_loop_channels(nd.spec, channels))
-        },
-        rt -> {
-          (rt2, dec) = reopen_on_close(rt, reason, now_ms);
-          match dec {
-            #schedule(attempt, _, retry_at_ms) -> {
-              nd2 = nd with { status = #restarting(attempt:, next_retry_ms: retry_at_ms), reopen_rt = rt2 };
-              ch2 = match handover {
-                #keepChannels -> channels,
-                #dropOnRestart -> drop_loop_channels(nd.spec, channels),
-              };
-              (lg with { nodes = lg_set_node(lg.nodes, loop_idx, nd2) }, ch2)
-            },
-            #waitWindow(_, retry_at_ms) -> {
-              nd2 = nd with {
-                status = #restarting(attempt: max(1, rt2.attempt), next_retry_ms: retry_at_ms),
-                reopen_rt = rt2,
-              };
-              ch2 = match handover {
-                #keepChannels -> channels,
-                #dropOnRestart -> drop_loop_channels(nd.spec, channels),
-              };
-              (lg with { nodes = lg_set_node(lg.nodes, loop_idx, nd2) }, ch2)
-            },
-            #exhausted(_, _) -> {
-              nd2 = nd with { status = #failed(exit: exit_code), reopen_rt = rt2 };
-              lg1 = lg with { nodes = lg_set_node(lg.nodes, loop_idx, nd2) };
-              (apply_group_exit(lg1, true, exit_code), drop_loop_channels(nd.spec, channels))
-            },
-          }
-        },
-      },
+      (#onError(_, handover) | #always(_, handover)) -> lg_restart_or_fail(
+        lg,
+        loop_idx,
+        nd,
+        handover,
+        reason,
+        exit_code,
+        now_ms,
+        channels,
+      ),
     }
   }
 }
 
-/// Completes any scheduled loop restarts whose `next_retry_ms <= now_ms` (`O(V)`).
+/// Completes any scheduled loop restarts whose `next_retry_ms <= now_ms` (`O(V)`, `RC = 1`).
 lg_tick_restarts(lg: LoopGroup, now_ms: int[0..]) -> LoopGroup {
+  on_exit = lg.on_exit;
+  drain_grace_ms = lg.drain_grace_ms;
+  nodes0 = lg.nodes;
+  edges = lg.edges;
+  channel_count = lg.channel_count;
+  group_cancelled = lg.group_cancelled;
+  exit_code = lg.exit_code;
+  n = nodes0.len;
   updated = loop i {
-    initial .nds = lg.nodes;
-    while i < nds.len;
+    initial .nds = nodes0;
+    while i < n;
     nd = nds[i] else #outOfBounds -> lg_fallback_node();
     nds2 = match nd.status {
       #restarting(_, retry_at) -> if now_ms >= retry_at {
@@ -436,5 +439,5 @@ lg_tick_restarts(lg: LoopGroup, now_ms: int[0..]) -> LoopGroup {
     };
     nds' = nds2;
   }.nds;
-  lg with { nodes = updated }
+  LoopGroup(on_exit:, drain_grace_ms:, nodes: updated, edges:, channel_count:, group_cancelled:, exit_code:)
 }

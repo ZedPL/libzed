@@ -1,0 +1,116 @@
+// Fast single-`#colInt` hash-index builder and probe helpers (`libzed::dataframe::join_int`,
+// `PortCaps = []`).
+//
+// Avoids string composite-key allocation on single-integer-key joins by storing right-side bucket heads in a
+// flat `RobinHoodMap` paired with an intrusive `next_row: [int]` chain.
+
+import src.collections.robin_hood.{RobinHoodMap, rh_get, rh_insert, rh_with_capacity};
+import src.core.ds.arrays.{fill_bools_raw, fill_ints_raw};
+import src.core.ds.bitset.{bs_words_test};
+import src.dataframe.types.{Column};
+
+/// Flat intrusive hash index for a single `#colInt` join key.
+struct IntHashIndex { head: RobinHoodMap, next_row: [int] }
+
+/// Aligned left/right row-index arrays produced by equi-join probing.
+struct JoinPairs { l_idxs: [int], r_idxs: [int] }
+
+/// Sentinel row index marking an unmatched join row (`-1`).
+JOIN_INT_CFG = { #joinNoRow -> -1 };
+
+/// Appends unmatched right-side rows `(-1, rr)` for `#joinOuter` joins.
+append_unmatched_right(
+  l_out: [int],
+  r_out: [int],
+  r_seen: [bool],
+  r_rows: int[0..],
+  is_outer: bool,
+) -> JoinPairs = if !is_outer { JoinPairs(l_idxs: l_out, r_idxs: r_out) } else {
+  no_row = JOIN_INT_CFG[#joinNoRow];
+  fin = loop rr {
+    initial .lo = l_out;
+    initial .ro = r_out;
+    while rr < r_rows;
+    if !(r_seen[rr] else #outOfBounds -> false) {
+      lo' = lo.push(no_row);
+      ro' = ro.push(rr);
+    };
+  };
+  JoinPairs(l_idxs: fin.lo, r_idxs: fin.ro)
+};
+
+/// Fast `O(m)` flat intrusive hash index for a single `#colInt` join key using `RobinHoodMap`.
+build_int_hash_index(r_col: Column, n_rows: int[0..]) -> IntHashIndex {
+  rv = r_col.valid;
+  ri = r_col.ints;
+  no_row = JOIN_INT_CFG[#joinNoRow];
+  st = loop k {
+    initial .head: RobinHoodMap = rh_with_capacity(max(8, n_rows * 2));
+    initial .next_row = fill_ints_raw(n_rows, no_row);
+    while k < n_rows;
+    r = n_rows - 1 - k;
+    if bs_words_test(rv, r) {
+      kv = ri[r] else #outOfBounds -> 0;
+      prev = rh_get(head, kv) else #notFound -> no_row;
+      if r >= 0 && r < next_row.len {
+        next_row' = next_row.set(r, prev) else #outOfBounds -> [];
+      };
+      head' = rh_insert(head, kv, r);
+    };
+  };
+  IntHashIndex(head: st.head, next_row: st.next_row)
+}
+
+/// Fast `O(n + matches)` probe for single `#colInt` equi-joins (`#joinInner`, `#joinLeft`, `#joinOuter`).
+probe_int_join_pairs(
+  l_col: Column,
+  l_rows: int[0..],
+  r_head: RobinHoodMap,
+  r_next: [int],
+  r_rows: int[0..],
+  is_left_or_outer: bool,
+  is_outer: bool,
+) -> JoinPairs {
+  no_row = JOIN_INT_CFG[#joinNoRow];
+  lv = l_col.valid;
+  li = l_col.ints;
+  st = loop lr {
+    initial .l_out: [int] = [];
+    initial .r_out: [int] = [];
+    initial .r_seen: [bool] = if is_outer { fill_bools_raw(r_rows, false) } else { [] };
+    while lr < l_rows;
+    if !bs_words_test(lv, lr) {
+      if is_left_or_outer {
+        l_out' = l_out.push(lr);
+        r_out' = r_out.push(no_row);
+      };
+    } else {
+      kv = li[lr] else #outOfBounds -> 0;
+      start = rh_get(r_head, kv) else #notFound -> no_row;
+      if start == no_row {
+        if is_left_or_outer {
+          l_out' = l_out.push(lr);
+          r_out' = r_out.push(no_row);
+        };
+      } else {
+        sub = loop {
+          initial cur = start;
+          initial .lo = l_out;
+          initial .ro = r_out;
+          initial .rs = r_seen;
+          while cur >= 0;
+          lo' = lo.push(lr);
+          ro' = ro.push(cur);
+          if is_outer && cur < rs.len {
+            rs' = rs.set(cur, true) else #outOfBounds -> [];
+          };
+          cur' = r_next[cur] else #outOfBounds -> no_row;
+        };
+        l_out' = sub.lo;
+        r_out' = sub.ro;
+        r_seen' = sub.rs;
+      };
+    };
+  };
+  append_unmatched_right(st.l_out, st.r_out, st.r_seen, r_rows, is_outer)
+}

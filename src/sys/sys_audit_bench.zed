@@ -1,0 +1,214 @@
+// Hardware-PMU `1x -> 8x` scaling & zero-alloc audit benchmark for `libzed::sys` (`PortCaps = []`).
+//
+// Covers `sys.cache`, `sys.parallel`, `sys.fs.paths`, `sys.pmu.scaling`, `sys.proc`, `sys.arch`,
+// `sys.eop.cache`, `sys.signal_deadline`, and `sys.cli.helpers`, plus fail-closed negative controls.
+
+import src.sys.arch.isa.contract.{str_has_prefix};
+import src.sys.arch.os.macos.proc.{sbpl_escape};
+import src.sys.arch.os.path.{path_components};
+import src.sys.arch.os.windows.fs.{win_reserved_device_name};
+import src.sys.arch.os.windows.proc.{win_quote_arg};
+import src.sys.arch.spec.{target_abi_for, target_tier_allowed};
+import src.sys.cache.{
+  flat_cache_delete,
+  flat_cache_insert,
+  flat_cache_new,
+  lru_cache_new,
+  lru_cache_put,
+  rc_cache_insert,
+  rc_cache_new,
+  rc_cache_release,
+  rc_cache_sweep_zero,
+};
+import src.sys.cli.helpers.{cli_split_long_eq_str};
+import src.sys.eop.schedule.{sched_exp_delay_o1};
+import src.sys.fs.paths.{fs_normalize_path_u8, fs_path_is_under_u8, fs_str_to_u8};
+import src.sys.parallel.{par_chunk_reduce_add, reduce_tree_add, reduce_tree_f64_add, reduce_tree_max};
+import src.sys.pmu.{ScalingInput, bench_eval_scaling};
+import src.sys.pmu.scaling.{pmu_str_has_prefix};
+import src.sys.signal_deadline.signal_port.{signal_port_new, signal_raise};
+
+/// Pre-built constant strings hoisted out of `ExpectZero` loops to eliminate setup noise.
+local AUDIT_COM9 = "COM9.txt";
+
+local AUDIT_NORMAL = "normal.zed";
+
+local AUDIT_PMU_HAY = "libzed_bench";
+
+local AUDIT_PMU_PRE = "libzed_";
+
+local AUDIT_ISA_HAY = "lock cmpxchg";
+
+local AUDIT_ISA_PRE = "lock ";
+
+local AUDIT_FLAG = "--verbose";
+
+local AUDIT_AUX = "AUX.log";
+
+local AUDIT_README = "readme.md";
+
+local AUDIT_PLAIN_ARG = "plain_arg";
+
+local AUDIT_SBPL_PATH = "/usr/bin/tool";
+
+local AUDIT_LDADD_HAY = "ldaddal x0";
+
+local AUDIT_LDADD_PRE = "ldadd";
+
+local AUDIT_OUT_FLAG = "--output";
+
+/// 1. `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`): zero-alloc ABI/tier, Windows device, prefix, and CLI
+///    checks.
+bench_o1_sys_zero_checks(n: int) -> int {
+  k = max(1, n);
+  t_ok = match target_abi_for(#linux, #x86_64) { #unknownTarget -> 0, _ -> 1 };
+  tier_ok = if target_tier_allowed(#x86_64, #v4plus) then 1 else 0;
+  r1 = if win_reserved_device_name(AUDIT_COM9) then 1 else 0;
+  r2 = if win_reserved_device_name(AUDIT_NORMAL) then 0 else 1;
+  p1 = if pmu_str_has_prefix(AUDIT_PMU_HAY, AUDIT_PMU_PRE) then 1 else 0;
+  p2 = if str_has_prefix(AUDIT_ISA_HAY, AUDIT_ISA_PRE) then 1 else 0;
+  c1 = match cli_split_long_eq_str(AUDIT_FLAG) { #noEq -> 1, _ -> 0 };
+  t_ok + tier_ok + r1 + r2 + p1 + p2 + c1 + k mod 7
+}
+
+/// 2. `O(log n)` `ExpectZero` (`0 -> 0 B`, `<= 2.0x`): bounded exponential backoff delay computation.
+bench_ologn_zero_sched_exp(n: int) -> int {
+  k = max(1, n);
+  sched_exp_delay_o1(10, 2, 1_000_000_000, k) mod 997
+}
+
+/// 3. `O(n)` `ExpectZero` (`0 -> 0 B`, `<= 9.0x`): repeated zero-alloc Windows/macOS/CLI/ISA fast paths.
+bench_zero_sys_fast_paths(n: int) -> int {
+  cnt = max(8, n);
+  loop i {
+    initial .acc = 0;
+    while i < cnt;
+    d1 = if win_reserved_device_name(AUDIT_AUX) then 1 else 0;
+    d2 = if win_reserved_device_name(AUDIT_README) then 0 else 1;
+    q = win_quote_arg(AUDIT_PLAIN_ARG);
+    e = sbpl_escape(AUDIT_SBPL_PATH);
+    p = if str_has_prefix(AUDIT_LDADD_HAY, AUDIT_LDADD_PRE) then 1 else 0;
+    s = match cli_split_long_eq_str(AUDIT_OUT_FLAG) { #noEq -> 1, _ -> 0 };
+    acc' = acc + d1 + d2 + q.byte_len + e.byte_len + p + s;
+  }.acc
+}
+
+/// 4. `O(n)` `MustAllocate`: `FlatCache`, `LruCache`, and `RcCache` `RC = 1` in-place mutations.
+bench_alloc_sys_caches(n: int) -> int {
+  cnt = max(8, n);
+  fc = loop i {
+    initial .c = flat_cache_new(cnt * 2);
+    while i < cnt;
+    c1 = flat_cache_insert(c, i, i * 3 + 1, i * 7);
+    c' = if i mod 4 == 0 { flat_cache_delete(c1, i, i * 3 + 1) } else { c1 };
+  }.c;
+  lc = loop i {
+    initial .c = lru_cache_new(cnt * 64);
+    while i < cnt;
+    (c1, _) = lru_cache_put(c, i, i + 1, 32);
+    c' = c1;
+  }.c;
+  rc0 = loop i {
+    initial .c = rc_cache_new();
+    while i < cnt;
+    (c1, h) = rc_cache_insert(c, i, 16);
+    c' = if i mod 2 == 0 { rc_cache_release(c1, h) } else { c1 };
+  }.c;
+  (rc1, freed) = rc_cache_sweep_zero(rc0);
+  fc.count + lc.live_count + rc1.live_count + freed
+}
+
+/// 5. `O(n)` `MustAllocate`: fused `parallel` integer/f64 reductions without intermediate `O(log n)` arrays.
+bench_alloc_parallel_reduce(n: int) -> int {
+  cnt = max(8, n);
+  xs = loop i {
+    initial .out: [int] = [];
+    while i < cnt;
+    out' = out.push(i mod 31);
+  }.out;
+  fs = loop i {
+    initial .out: [f64] = [];
+    while i < cnt;
+    out' = out.push(f64(i mod 17) * 0.25);
+  }.out;
+  s1 = reduce_tree_add(xs);
+  s2 = reduce_tree_max(xs) else #empty -> 0;
+  s3 = par_chunk_reduce_add(xs, 4);
+  fsum = reduce_tree_f64_add(fs);
+  s1 + s2 + s3 + (if fsum >= 0.0 then 1 else 0)
+}
+
+/// 6. `O(n)` `MustAllocate`: `fs_normalize_path_u8`, `fs_path_is_under_u8`, `path_components`,
+///    `signal_raise`.
+bench_alloc_fs_and_signal(n: int) -> int {
+  cnt = max(8, n);
+  raw = loop i {
+    initial .out: [int] = [47];
+    while i < cnt;
+    out' = out.push(97).push(47);
+  }.out;
+  norm = fs_normalize_path_u8(raw) else #pathTraversal -> [];
+  under = if fs_path_is_under_u8(norm, fs_str_to_u8("/a")) then 1 else 0;
+  sp = loop i {
+    initial .p = signal_port_new();
+    while i < cnt;
+    p' = signal_raise(p, #sigTerm);
+  }.p;
+  comps_len = (path_components("a/b/c/d/e/f/g/h")
+    else (#notFound | #notADirectory | #denied | #badName | #unsupported) -> []).len;
+  norm.len + under + sp.trace.len + comps_len
+}
+
+/// Deliberate `O(n^2)` loop verifying `bench_eval_scaling` rejects quadratic regressions.
+local audit_quad_neg(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < i;
+    s' = s + 1;
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Smoke-tests all audit drivers and verifies fail-closed negative controls.
+test_sys_audit_bench_and_neg_controls() -> bool {
+  a = bench_o1_sys_zero_checks(16) > 0;
+  b = bench_ologn_zero_sched_exp(16) >= 0;
+  c = bench_zero_sys_fast_paths(16) > 0;
+  d = bench_alloc_sys_caches(16) > 0;
+  e = bench_alloc_parallel_reduce(16) > 0;
+  f = bench_alloc_fs_and_signal(16) > 0;
+  // Fail-closed negative controls: quadratic work, unexpected alloc, zero-alloc violation, and heap leak.
+  q1 = audit_quad_neg(16);
+  q8 = audit_quad_neg(128);
+  neg_quad = bench_eval_scaling(
+    ScalingInput(
+      small_work: max(0, q1),
+      large_work: max(0, q8),
+      small_bytes: 0,
+      large_bytes: 0,
+      live_after: 0,
+    ),
+    #linear,
+    #expectZero,
+  ) is #failWorkRegression;
+  neg_alloc = bench_eval_scaling(
+    ScalingInput(small_work: 100, large_work: 800, small_bytes: 64, large_bytes: 512, live_after: 0),
+    #linear,
+    #expectZero,
+  ) is #failUnexpectedAlloc;
+  neg_zero = bench_eval_scaling(
+    ScalingInput(small_work: 100, large_work: 800, small_bytes: 0, large_bytes: 0, live_after: 0),
+    #linear,
+    #mustAllocate,
+  ) is #failZeroAlloc;
+  neg_leak = bench_eval_scaling(
+    ScalingInput(small_work: 100, large_work: 800, small_bytes: 0, large_bytes: 0, live_after: 1),
+    #linear,
+    #expectZero,
+  ) is #failHeapLeak;
+  a && b && c && d && e && f && neg_quad && neg_alloc && neg_zero && neg_leak
+}
+
+main() -> int = if test_sys_audit_bench_and_neg_controls() then 0 else 1;

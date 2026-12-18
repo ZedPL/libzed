@@ -14,21 +14,21 @@ import src.core.intern.{
   spelling_new,
   spelling_suggest,
 };
-import src.text.text.{join_str, u8_index_of, u8_starts_with, utf8_is_cont, utf8_lead_len};
+import src.text.text.{join_str, u8_index_of, utf8_is_cont, utf8_lead_len};
 
-/// Decodes a UTF-8 `[int]` byte slice into a `Utf8String` (`O(N)`), preserving valid multi-byte UTF-8 scalars
-/// via `from_codepoint` and substituting `"?"` for invalid bytes.
-local cli_utf8_u8_to_str(bs: [int]) -> Utf8String {
+/// Decodes `bs[start..<end_idx]` into a `Utf8String` (`O(N)`), avoiding intermediate `.slice` allocations,
+/// preserving valid multi-byte UTF-8 scalars via `from_codepoint` and substituting `"?"` for invalid bytes.
+local cli_utf8_u8_range_to_str(bs: [int], start: int, end_idx: int) -> Utf8String {
   frags = loop {
-    initial i = 0;
+    initial i = start;
     initial .out: [Utf8String] = [];
-    while i < bs.len;
+    while i < end_idx;
     b0 = bs[i] else #outOfBounds -> 256;
     slen = utf8_lead_len(b0);
     if b0 is int[0..=127] {
       out' = out.push(from_codepoint(b0));
       i' = i + 1;
-    } else if slen is int[2..=4] && i + slen <= bs.len {
+    } else if slen is int[2..=4] && i + slen <= end_idx {
       mask0 = match slen { 2 -> 31, 3 -> 15, 4 -> 7 };
       dec = loop {
         initial k = 1;
@@ -57,14 +57,14 @@ local cli_utf8_u8_to_str(bs: [int]) -> Utf8String {
   join_str(frags, "")
 }
 
+/// Decodes a UTF-8 `[int]` byte slice into a `Utf8String` (`O(N)`).
+local cli_utf8_u8_to_str(bs: [int]) -> Utf8String = cli_utf8_u8_range_to_str(bs, 0, bs.len);
+
 /// Builds a fast lookup `Set(Utf8String)` from the list of allowed subcommand names.
-cli_build_subcmd_set(subs: [Utf8String]) -> Set(Utf8String) = loop {
-  initial i = 0;
+cli_build_subcmd_set(subs: [Utf8String]) -> Set(Utf8String) = loop i {
   initial .s: Set(Utf8String) = Set();
   while i < subs.len;
-  name = subs[i] else #outOfBounds -> "";
-  s' = s.insert(name);
-  i' = i + 1;
+  s' = s.insert(subs[i] else #outOfBounds -> "");
 }.s;
 
 /// Returns `true` when `tok` starts with `"-"` (ASCII `45`, immediately below `"."` `46`), classifying an
@@ -72,47 +72,60 @@ cli_build_subcmd_set(subs: [Utf8String]) -> Set(Utf8String) = loop {
 cli_looks_like_flag(tok: Utf8String) -> bool = tok == "-" || len(tok) > 1 && tok < "." && tok >= "-";
 
 /// Converts a `Utf8String` into its exact `[int]` UTF-8 byte sequence in `O(byte_len)`.
-cli_str_to_u8(s: Utf8String) -> [int] = loop i {
-  initial .out: [int] = [];
-  while i < s.byte_len;
-  out' = out.push(s.byte_at(i) else #outOfBounds -> 0);
-}.out;
+cli_str_to_u8(s: Utf8String) -> [int] {
+  raw = s.bytes();
+  n = raw.len;
+  loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(raw.get(i) else #outOfBounds -> 0);
+  }.out
+}
 
 /// Splits a byte-encoded `--flag=value` token into `(flag_str, value_str)` or `#noEq`, preserving full
 /// multi-byte UTF-8 and rejecting empty flag names (`--=val`).
-cli_split_flag_eq_u8(tok: [int]) -> (Utf8String, Utf8String) | #noEq = if !u8_starts_with(tok, [45, 45]) {
-  #noEq
-} else {
+cli_split_flag_eq_u8(tok: [int]) -> (Utf8String, Utf8String) | #noEq = if tok.len < 4
+  || (tok[0] else #outOfBounds -> 0) != 45
+  || (tok[1] else #outOfBounds -> 0) != 45 { #noEq } else {
   match u8_index_of(tok, 61) {
     #notFound -> #noEq,
     eq_pos -> if eq_pos <= 2 { #noEq } else {
-      (cli_utf8_u8_to_str(tok.slice(0, eq_pos)), cli_utf8_u8_to_str(tok.slice(eq_pos + 1, tok.len)))
+      (cli_utf8_u8_range_to_str(tok, 0, eq_pos), cli_utf8_u8_range_to_str(tok, eq_pos + 1, tok.len))
     },
   }
 };
 
 /// Splits a `--flag=value` `Utf8String` into `(flag_str, value_str)` or `#noEq`, preserving embedded `=`
 /// characters in `value_str` and full UTF-8 scalars.
-cli_split_long_eq_str(tok: Utf8String) -> (Utf8String, Utf8String) | #noEq = if tok.byte_len < 4
-  || (tok.byte_at(0) else #outOfBounds -> 0) != 45
-  || (tok.byte_at(1) else #outOfBounds -> 0) != 45 { #noEq } else {
-  parts = tok.split("=");
-  if parts.len < 2 { #noEq } else {
-    flag_part = parts[0] else #outOfBounds -> "";
-    if flag_part.byte_len <= 2 { #noEq } else {
+cli_split_long_eq_str(tok: Utf8String) -> (Utf8String, Utf8String) | #noEq {
+  n = tok.byte_len;
+  if n < 4 || (tok.byte_at(0) else #outOfBounds -> 0) != 45 || (tok.byte_at(1) else #outOfBounds -> 0) != 45 {
+    #noEq
+  } else {
+    eq_pos = loop {
+      initial i = 2;
+      initial .found = -1;
+      while i < n && found < 0;
+      if (tok.byte_at(i) else #outOfBounds -> 0) == 61 {
+        found' = i;
+      };
+      i' = i + 1;
+    }.found;
+    if eq_pos <= 2 { #noEq } else {
+      parts = tok.split("=");
+      flag_part = parts[0] else #outOfBounds -> "";
       val_part = if parts.len == 2 { parts[1] else #outOfBounds -> "" } else {
         join_str(parts.slice(1, parts.len), "=")
       };
       (flag_part, val_part)
     }
   }
-};
+}
 
 /// Indexes `known_u8` into a fresh `SpellingIndex` and returns the closest candidate within edit distance
 /// `<= 2` of `unknown_u8`, or `""` when no close match exists.
 cli_suggest_flag_u8(known_u8: [[int]], unknown_u8: [int]) -> Utf8String {
-  built = loop {
-    initial i = 0;
+  built = loop i {
     initial .it = interner_new();
     initial .sp = spelling_new();
     while i < known_u8.len;
@@ -121,7 +134,6 @@ cli_suggest_flag_u8(known_u8: [[int]], unknown_u8: [int]) -> Utf8String {
     res = interner_intern(it, s);
     it' = res[0];
     sp' = spelling_insert(sp, res[1], w);
-    i' = i + 1;
   };
   sugs = spelling_suggest(built.sp, unknown_u8, 2, 1);
   if sugs.len == 0 { "" } else {
@@ -132,12 +144,20 @@ cli_suggest_flag_u8(known_u8: [[int]], unknown_u8: [int]) -> Utf8String {
 
 /// Suggests the closest string in `known` within edit distance `<= 2` of `unknown`, or `""`.
 cli_suggest_str(known: [Utf8String], unknown: Utf8String) -> Utf8String {
-  known_u8 = loop i {
-    initial .out: [[int]] = [];
+  built = loop i {
+    initial .it = interner_new();
+    initial .sp = spelling_new();
     while i < known.len;
-    out' = out.push(cli_str_to_u8(known[i] else #outOfBounds -> ""));
-  }.out;
-  cli_suggest_flag_u8(known_u8, cli_str_to_u8(unknown))
+    s = known[i] else #outOfBounds -> "";
+    res = interner_intern(it, s);
+    it' = res[0];
+    sp' = spelling_insert(sp, res[1], cli_str_to_u8(s));
+  };
+  sugs = spelling_suggest(built.sp, cli_str_to_u8(unknown), 2, 1);
+  if sugs.len == 0 { "" } else {
+    best = sugs[0] else #outOfBounds -> Suggestion(sym: sym_idx(-1), dist: 9);
+    if sym_raw(best.sym) < 0 { "" } else { interner_resolve(built.it, best.sym) else #outOfBounds -> "" }
+  }
 }
 
 /// Formats the header lines (`Usage:`, summary, and optional `Commands:` list) for `--help`.

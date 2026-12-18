@@ -1,6 +1,7 @@
 // Bounded typed `Channel` (`#spsc`/`#mpsc`/`#broadcast`) and duplex `BiChannel` with full 6-state endpoint
 // lifecycle FSM (`libzed::sys::event_loop::channel`, `PortCaps = []`, §7.9).
 
+import src.sys.event_loop.channel_ops.{CHAN_RING_CFG, ch_clamp_cursors, ch_min_cursor, ch_set_int};
 import src.sys.event_loop.types.{
   CloseReason,
   DEFAULT_HIGH_WATER,
@@ -15,9 +16,6 @@ import src.sys.event_loop.types.{
 };
 
 // --- 1. Channel Policy & 6-State Lifecycle FSM Types (§7.9) ---
-
-/// Minimum ring capacity allocated for a channel buffer.
-CHAN_RING_CFG = { #minCap -> 8, #growth -> 2 };
 
 /// Channel fan-in / fan-out topology (`#spsc`, `#mpsc`, or `#broadcast`).
 type ChannelTopology = #spsc | #mpsc | #broadcast(subscribers: int[1..=4096]);
@@ -67,11 +65,6 @@ local ch_fallback_item() -> ChannelItem = ChannelItem(value_id: 0, bytes: 0, sen
 /// Bounds-checked in-place `ChannelItem` update preserving Perceus `RC = 1` reuse.
 local ch_set_item(xs: [ChannelItem], idx: int, val: ChannelItem) -> [ChannelItem] = if idx >= 0
   && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
-
-/// Bounds-checked in-place `int` update preserving Perceus `RC = 1` reuse.
-local ch_set_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
-  xs.set(idx, val) else #outOfBounds -> []
-} else { xs };
 
 /// Returns default `#spsc` `ChannelPolicy` (`#buffer`, `#drainBuffered`, `#availability`, DoS-safe bounds).
 default_channel_policy(topology: ChannelTopology = #spsc) -> ChannelPolicy = ChannelPolicy(
@@ -178,107 +171,181 @@ chan_check_timeout(ch: Channel, now_ms: int[0..]) -> Channel {
   }
 }
 
-/// Ensures `ch.ring` has capacity for `needed` items, linearizing active slots (`O(n)` amortized).
+/// Ensures `ch.ring` has capacity for `needed` items, copying live slots once into
+/// `(head_seq + i) mod target`.
 local ch_ensure_cap(ch: Channel, needed: int[1..]) -> Channel {
   cur_cap = ch.ring.len;
   if cur_cap >= needed { ch } else {
+    ring0 = ch.ring;
+    hs = ch.head_seq;
     target = min(
       ch.policy.queue.high_water + 1,
       max(CHAN_RING_CFG[#minCap], max(needed, cur_cap * CHAN_RING_CFG[#growth])),
     );
-    len = chan_len(ch);
+    len = max(0, ch.tail_seq - hs);
     empty_it = ch_fallback_item();
     grown = loop i {
       initial .out: [ChannelItem] = [];
       while i < target;
-      item = if i < len && cur_cap > 0 {
-        seq = ch.head_seq + i;
-        slot = seq mod cur_cap;
-        ch.ring[slot] else #outOfBounds -> empty_it
-      } else { empty_it };
-      out' = out.push(item);
+      out' = out.push(empty_it);
     }.out;
-    // Place active items at `(head_seq + i) mod target` for direct sequence indexing.
-    aligned = loop i {
-      initial .arr = grown;
-      while i < len;
-      seq = ch.head_seq + i;
-      dst = seq mod target;
-      src = if cur_cap > 0 then seq mod cur_cap else 0;
-      it = ch.ring[src] else #outOfBounds -> empty_it;
-      arr' = ch_set_item(arr, dst, it);
-    }.arr;
+    aligned = if cur_cap == 0 || len == 0 { grown } else {
+      loop i {
+        initial .arr = grown;
+        while i < len;
+        seq = hs + i;
+        dst = seq mod target;
+        src = seq mod cur_cap;
+        it = ring0[src] else #outOfBounds -> empty_it;
+        arr' = ch_set_item(arr, dst, it);
+      }.arr
+    };
     ch with { ring = aligned }
   }
 }
 
-/// Computes minimum subscriber cursor across all broadcast subscribers (`O(subscribers)`).
-local ch_min_cursor(cursors: [int], fallback: int[0..]) -> int[0..] = if cursors.len == 0 { fallback } else {
-  max(
-    0,
-    loop i {
-      initial .mn = max(0, cursors[0] else #outOfBounds -> fallback);
-      while i < cursors.len;
-      v = max(0, cursors[i] else #outOfBounds -> mn);
-      if v < mn {
-        mn' = v;
-      };
-    }.mn,
-  )
-};
-
-/// Advances lagging subscriber cursors when `#dropOldest` evicts `head_seq`.
-local ch_clamp_cursors(cursors: [int], min_seq: int[0..]) -> [int] = loop i {
-  initial .out = cursors;
-  while i < cursors.len;
-  v = out[i] else #outOfBounds -> min_seq;
-  if v < min_seq {
-    out' = ch_set_int(out, i, min_seq);
-  };
-}.out;
-
-/// Appends `item` into `ch` at `tail_seq` assuming capacity is available.
+/// Appends `item` into `ch` at `tail_seq` assuming capacity is available (`RC = 1`).
 local ch_push_raw(ch: Channel, item: ChannelItem) -> (Channel, SendOutcome) {
   len = chan_len(ch);
   ch1 = ch_ensure_cap(ch, len + 1);
-  cap = ch1.ring.len;
-  slot = ch1.tail_seq mod cap else #divByZero -> 0;
-  ring2 = ch_set_item(ch1.ring, slot, item);
-  next_tail = ch1.tail_seq + 1;
-  next_len = next_tail - ch1.head_seq;
-  next_bytes = ch1.queued_bytes + item.bytes;
-  bp = next_len >= ch1.policy.queue.high_water || next_bytes >= ch1.policy.queue.max_bytes;
-  ch2 = ch1 with { ring = ring2, tail_seq = next_tail, queued_bytes = next_bytes, backpressured = bp };
+  pol = ch1.policy;
+  st = ch1.state;
+  cr = ch1.close_reason;
+  cat = ch1.created_at_ms;
+  wc = ch1.writer_count;
+  rc = ch1.reader_count;
+  wa = ch1.writer_attached;
+  ra = ch1.reader_attached;
+  ring = ch1.ring;
+  hs = ch1.head_seq;
+  ts = ch1.tail_seq;
+  sc = ch1.sub_cursors;
+  qb = ch1.queued_bytes;
+  dc = ch1.dropped_count;
+  cap = ring.len;
+  slot = ts mod cap else #divByZero -> 0;
+  ring2 = ch_set_item(ring, slot, item);
+  next_tail = ts + 1;
+  next_len = next_tail - hs;
+  next_bytes = qb + item.bytes;
+  bp = next_len >= pol.queue.high_water || next_bytes >= pol.queue.max_bytes;
+  ch2 = Channel(
+    policy: pol,
+    state: st,
+    close_reason: cr,
+    created_at_ms: cat,
+    writer_count: wc,
+    reader_count: rc,
+    writer_attached: wa,
+    reader_attached: ra,
+    ring: ring2,
+    head_seq: hs,
+    tail_seq: next_tail,
+    sub_cursors: sc,
+    queued_bytes: next_bytes,
+    backpressured: bp,
+    dropped_count: dc,
+  );
   (ch2, if bp then #backpressured else #ok)
 }
 
-/// Evicts oldest items from `ch0` until `item` fits within both `high_water` and `max_bytes`.
+/// Evicts oldest items from `ch0` until `item` fits within both `high_water` and `max_bytes` (`RC = 1`).
 local ch_drop_oldest_for(ch0: Channel, item: ChannelItem) -> (Channel, SendOutcome) {
   q = ch0.policy.queue;
   if item.bytes > q.max_bytes { (ch0, #rejected) } else if chan_len(ch0) == 0 || ch0.ring.len == 0 {
     ch_push_raw(ch0, item)
   } else {
-    cap = ch0.ring.len;
+    pol = ch0.policy;
+    st = ch0.state;
+    cr = ch0.close_reason;
+    cat = ch0.created_at_ms;
+    wc = ch0.writer_count;
+    rc = ch0.reader_count;
+    wa = ch0.writer_attached;
+    ra = ch0.reader_attached;
+    ring = ch0.ring;
+    hs0 = ch0.head_seq;
+    ts = ch0.tail_seq;
+    sc = ch0.sub_cursors;
+    qb0 = ch0.queued_bytes;
+    bp = ch0.backpressured;
+    dc0 = ch0.dropped_count;
+    cap = ring.len;
+    hw = q.high_water;
+    mb = q.max_bytes;
     evicted = loop {
-      initial .hs = ch0.head_seq;
-      initial .qb = ch0.queued_bytes;
-      initial .dc = ch0.dropped_count;
-      while ch0.tail_seq > hs && (ch0.tail_seq - hs >= q.high_water || qb + item.bytes > q.max_bytes);
+      initial .hs = hs0;
+      initial .qb = qb0;
+      initial .dc = dc0;
+      while ts > hs && (ts - hs >= hw || qb + item.bytes > mb);
       old_slot = hs mod cap else #divByZero -> 0;
-      old_it = ch0.ring[old_slot] else #outOfBounds -> ch_fallback_item();
+      old_it = ring[old_slot] else #outOfBounds -> ch_fallback_item();
       hs' = hs + 1;
       qb' = max(0, qb - old_it.bytes);
       dc' = dc + 1;
     };
     next_hs = max(0, evicted.hs);
-    cursors2 = ch_clamp_cursors(ch0.sub_cursors, next_hs);
-    ch_trim = ch0 with {
-      head_seq = next_hs,
-      sub_cursors = cursors2,
-      queued_bytes = max(0, evicted.qb),
-      dropped_count = max(0, evicted.dc),
-    };
+    cursors2 = ch_clamp_cursors(sc, next_hs);
+    ch_trim = Channel(
+      policy: pol,
+      state: st,
+      close_reason: cr,
+      created_at_ms: cat,
+      writer_count: wc,
+      reader_count: rc,
+      writer_attached: wa,
+      reader_attached: ra,
+      ring:,
+      head_seq: next_hs,
+      tail_seq: ts,
+      sub_cursors: cursors2,
+      queued_bytes: max(0, evicted.qb),
+      backpressured: bp,
+      dropped_count: max(0, evicted.dc),
+    );
     match ch_push_raw(ch_trim, item) { (ch_pushed, _) -> (ch_pushed, #droppedOldest) }
+  }
+}
+
+/// Coalesces `item` onto the tail slot of `ch0` preserving Perceus `RC = 1` on `ring`.
+local ch_coalesce_tail(ch0: Channel, item: ChannelItem) -> (Channel, SendOutcome) {
+  cap = ch0.ring.len;
+  last_slot = (ch0.tail_seq - 1) mod cap else #divByZero -> 0;
+  prev = ch0.ring[last_slot] else #outOfBounds -> ch_fallback_item();
+  rem_bytes = max(0, ch0.queued_bytes - prev.bytes) + item.bytes;
+  if rem_bytes > ch0.policy.queue.max_bytes { (ch0, #rejected) } else {
+    pol = ch0.policy;
+    st = ch0.state;
+    cr = ch0.close_reason;
+    cat = ch0.created_at_ms;
+    wc = ch0.writer_count;
+    rc = ch0.reader_count;
+    wa = ch0.writer_attached;
+    ra = ch0.reader_attached;
+    ring = ch0.ring;
+    hs = ch0.head_seq;
+    ts = ch0.tail_seq;
+    sc = ch0.sub_cursors;
+    bp = ch0.backpressured;
+    dc = ch0.dropped_count;
+    ch2 = Channel(
+      policy: pol,
+      state: st,
+      close_reason: cr,
+      created_at_ms: cat,
+      writer_count: wc,
+      reader_count: rc,
+      writer_attached: wa,
+      reader_attached: ra,
+      ring: ch_set_item(ring, last_slot, item),
+      head_seq: hs,
+      tail_seq: ts,
+      sub_cursors: sc,
+      queued_bytes: rem_bytes,
+      backpressured: bp,
+      dropped_count: dc,
+    );
+    (ch2, #coalesced)
   }
 }
 
@@ -305,17 +372,7 @@ chan_send(ch: Channel, item: ChannelItem, now_ms: int[0..]) -> (Channel, SendOut
             #dropNewest -> (ch0 with { dropped_count = ch0.dropped_count + 1 }, #droppedNewest),
             #dropOldest -> ch_drop_oldest_for(ch0, item),
             #coalesce -> if item.bytes > q.max_bytes { (ch0, #rejected) } else if len == 0
-              || ch0.ring.len == 0 { ch_push_raw(ch0, item) } else {
-              cap = ch0.ring.len;
-              last_slot = (ch0.tail_seq - 1) mod cap else #divByZero -> 0;
-              prev = ch0.ring[last_slot] else #outOfBounds -> ch_fallback_item();
-              rem_bytes = max(0, ch0.queued_bytes - prev.bytes) + item.bytes;
-              if rem_bytes > q.max_bytes { (ch0, #rejected) } else {
-                ring2 = ch_set_item(ch0.ring, last_slot, item);
-                ch2 = ch0 with { ring = ring2, queued_bytes = rem_bytes };
-                (ch2, #coalesced)
-              }
-            },
+              || ch0.ring.len == 0 { ch_push_raw(ch0, item) } else { ch_coalesce_tail(ch0, item) },
           }
         }
       }
@@ -328,23 +385,49 @@ chan_recv(ch: Channel, sub_idx: int[0..] = 0) -> (Channel, RecvOutcome) {
   cur_seq = max(0, ch.sub_cursors[sub_idx] else #outOfBounds -> ch.tail_seq);
   has_item = cur_seq < ch.tail_seq && ch.ring.len > 0;
   if has_item {
-    cap = ch.ring.len;
+    pol = ch.policy;
+    st = ch.state;
+    cr = ch.close_reason;
+    cat = ch.created_at_ms;
+    wc = ch.writer_count;
+    rc = ch.reader_count;
+    wa = ch.writer_attached;
+    ra = ch.reader_attached;
+    ring = ch.ring;
+    hs = ch.head_seq;
+    ts = ch.tail_seq;
+    sc = ch.sub_cursors;
+    qb = ch.queued_bytes;
+    bp = ch.backpressured;
+    dc = ch.dropped_count;
+    cap = ring.len;
     slot = cur_seq mod cap else #divByZero -> 0;
-    it = ch.ring[slot] else #outOfBounds -> ch_fallback_item();
-    cursors2 = ch_set_int(ch.sub_cursors, sub_idx, cur_seq + 1);
-    new_head = ch_min_cursor(cursors2, ch.tail_seq);
-    evicted_bytes = if new_head > ch.head_seq then it.bytes else 0;
-    next_bytes = max(0, ch.queued_bytes - evicted_bytes);
-    next_len = max(0, ch.tail_seq - new_head);
-    q = ch.policy.queue;
-    resumed = ch.backpressured && next_len <= q.low_water && next_bytes <= q.low_water_bytes;
-    next_bp = if resumed then false else ch.backpressured;
-    ch2 = ch with {
-      head_seq = new_head,
-      sub_cursors = cursors2,
-      queued_bytes = next_bytes,
-      backpressured = next_bp,
-    };
+    it = ring[slot] else #outOfBounds -> ch_fallback_item();
+    cursors2 = ch_set_int(sc, sub_idx, cur_seq + 1);
+    new_head = if cursors2.len == 1 { cur_seq + 1 } else { ch_min_cursor(cursors2, ts) };
+    evicted_bytes = if new_head > hs then it.bytes else 0;
+    next_bytes = max(0, qb - evicted_bytes);
+    next_len = max(0, ts - new_head);
+    q = pol.queue;
+    resumed = bp && next_len <= q.low_water && next_bytes <= q.low_water_bytes;
+    next_bp = if resumed then false else bp;
+    ch2 = Channel(
+      policy: pol,
+      state: st,
+      close_reason: cr,
+      created_at_ms: cat,
+      writer_count: wc,
+      reader_count: rc,
+      writer_attached: wa,
+      reader_attached: ra,
+      ring:,
+      head_seq: new_head,
+      tail_seq: ts,
+      sub_cursors: cursors2,
+      queued_bytes: next_bytes,
+      backpressured: next_bp,
+      dropped_count: dc,
+    );
     (ch2, #item(item: it, writer_resumed: resumed))
   } else {
     match ch.state {

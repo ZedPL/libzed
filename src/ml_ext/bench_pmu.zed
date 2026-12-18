@@ -9,7 +9,10 @@
 //! 4. `bench_o1_rope_rmsnorm_scalar`: `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`) RoPE angle + RMSNorm check.
 //! 5. `test_pmu_scaling_negative_controls`: verifies `bench_eval_scaling` fails closed on violations.
 
-import src.ml_ext.gguf.{GGUF_SPEC, GgufFile, gguf_decode, gguf_encode};
+import src.ml.torch_nn.{LinearLayer, linear_forward};
+import src.ml.torch_tensor.{Tensor, tensor_cross_entropy_loss};
+import src.ml_ext.gguf.{GGUF_SPEC, GgufFile, GgufTensorInfo, gguf_decode, gguf_encode};
+import src.ml_ext.llama.{apply_rope, kv_cache_new, kv_cache_push};
 import src.ml_ext.gguf_kv.{GgufKv, gguf_kv_int};
 import src.ml_ext.llama_tok.{rms_norm_scalar_o1, rope_angle_o1};
 import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
@@ -183,4 +186,83 @@ test_pmu_scaling_negative_controls() -> bool {
     ),
   );
   quad_fail && o1_slow_fail && o1_alloc_fail && leak_fail && lin_ok && o1_ok
+}
+
+/// `O(n log n)` / `O(n)` `MustAllocate`: encodes a GGUF v3 file with `tcnt = max(8, n div 8)` distinct
+/// tensors, exercising the `O(T log T)` merge-sort duplicate-tensor check.
+bench_alloc_gguf_dup_tensors_nlogn(n: int) -> int {
+  tcnt = max(8, n div 8);
+  ts = loop i {
+    initial .out: [GgufTensorInfo] = [];
+    while i < tcnt;
+    nm = [116, bitAnd(i, 63) + 48, bitAnd(shr(i, 6), 63) + 48];
+    out' = out.push(GgufTensorInfo(name: nm, dims: [4], ggml_type: #f32, offset: i * 32));
+  }.out;
+  pay = loop i {
+    initial .out: [int] = [];
+    while i < tcnt * 32;
+    out' = out.push(0);
+  }.out;
+  file = GgufFile(version: GGUF_SPEC[#version3], alignment: 32, kv: [], tensors: ts, tensor_data: pay);
+  match gguf_encode(file) {
+    (#badMagic | #unsupportedVersion | #truncated | #alignmentViolation | #duplicateTensor) -> 0,
+    raw -> raw.len,
+  }
+}
+
+/// `O(n)` `MustAllocate`: runs fused `linear_forward` (`[batch, 8] -> [batch, 4]`) and fused
+/// `tensor_cross_entropy_loss` over `batch = max(4, n div 8)`.
+bench_alloc_ml_linear_ce_fused(n: int) -> int {
+  batch = max(4, n div 8);
+  w = Tensor(
+    shape: [4, 8],
+    strides: [8, 1],
+    data: loop i {
+      initial .out: [f64] = [];
+      while i < 32;
+      out' = out.push(0.1 * f64(i mod 5 - 2));
+    }.out,
+  );
+  lin = LinearLayer(weight: w, bias: [0.1, -0.1, 0.05, -0.05]);
+  x = Tensor(
+    shape: [batch, 8],
+    strides: [8, 1],
+    data: loop i {
+      initial .out: [f64] = [];
+      while i < batch * 8;
+      out' = out.push(0.05 * f64(i mod 7 - 3));
+    }.out,
+  );
+  tgts = loop i {
+    initial .out: [int] = [];
+    while i < batch;
+    out' = out.push(i mod 4);
+  }.out;
+  match linear_forward(lin, x) {
+    (#badShape | #emptyInput | #nonFinite | #badParam) -> 0,
+    logits -> match tensor_cross_entropy_loss(logits, tgts) {
+      (#badShape | #emptyInput | #nonFinite | #badParam) -> 0,
+      loss -> if loss >= 0.0 && loss - loss == 0.0 then batch else 0,
+    },
+  }
+}
+
+/// `O(n)` `MustAllocate`: runs multi-head `apply_rope` (8 heads x 8 dim) and RC=1 `kv_cache_push` over
+/// `steps = max(4, n div 8)` steps.
+bench_alloc_ml_rope_kv_ring(n: int) -> int {
+  steps = max(4, n div 8);
+  q = loop i {
+    initial .out: [f64] = [];
+    while i < 64;
+    out' = out.push(0.1 * f64(i mod 9 - 4));
+  }.out;
+  st = loop s {
+    initial .c = kv_cache_new(16, 8, 8);
+    initial .acc = 0;
+    while s < steps;
+    r = apply_rope(q, s, 8, 8, 10000.0);
+    c' = kv_cache_push(c, r, r);
+    acc' = acc + r.len;
+  };
+  st.acc + st.c.count
 }

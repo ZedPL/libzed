@@ -5,8 +5,9 @@
 // aggregations (`#aggCount`, `#aggSum`, `#aggMean`, `#aggMin`, `#aggMax`, `#aggStd`, `#aggVar`, `#aggMedian`,
 // `#aggFirst`, `#aggLast`) with exact `#missing` propagation.
 
+import src.collections.robin_hood.{RobinHoodMap, rh_get, rh_insert, rh_with_capacity};
 import src.core.ds.arrays.{fill_ints_raw};
-import src.core.ds.bitset.{bs_words_set};
+import src.core.ds.bitset.{bs_words_set, bs_words_test};
 import src.dataframe.sort.{df_sort_f64};
 import src.dataframe.types.{
   Column,
@@ -44,34 +45,90 @@ struct GroupIndex { n_groups: int[0..], group_first: [int], group_last: [int], r
 /// Total singleton-key integer configuration map for `groupby`.
 GROUPBY_CFG = { #groupEnd -> -1 };
 
-/// Builds a flat `O(n)` intrusive group index over `key_cols` in first-seen deterministic group order.
-df_build_group_index(key_cols: [Column], n_rows: int[0..]) -> GroupIndex {
+/// Fast `O(n)` intrusive group index for a single `#colInt` key column using flat `RobinHoodMap`.
+local build_group_index_int(c: Column, n_rows: int[0..]) -> GroupIndex {
+  cv = c.valid;
+  ci = c.ints;
+  end_tok = GROUPBY_CFG[#groupEnd];
   st = loop r {
-    initial seen: Map(Utf8String, int) = Map();
+    initial seen: RobinHoodMap = rh_with_capacity(min(max(8, n_rows * 2), 1024));
+    initial null_gid = end_tok;
     initial .firsts: [int] = [];
     initial .lasts: [int] = [];
-    initial .nexts = fill_ints_raw(n_rows, GROUPBY_CFG[#groupEnd]);
+    initial .nexts = fill_ints_raw(n_rows, end_tok);
     while r < n_rows;
-    k = df_row_composite_key_nullable(key_cols, r);
-    match seen.get(k) {
-      #notFound -> {
-        gid = firsts.len;
-        seen' = seen.set(k, gid);
-        firsts' = firsts.push(r);
-        lasts' = lasts.push(r);
-      },
-      gid -> {
-        prev = lasts[gid] else #outOfBounds -> GROUPBY_CFG[#groupEnd];
-        if prev >= 0 && prev < nexts.len {
-          nexts' = nexts.set(prev, r) else #outOfBounds -> [];
-        };
-        if gid >= 0 && gid < lasts.len {
-          lasts' = lasts.set(gid, r) else #outOfBounds -> [];
-        };
-      },
+    if bs_words_test(cv, r) {
+      kv = ci[r] else #outOfBounds -> 0;
+      match rh_get(seen, kv) {
+        #notFound -> {
+          gid = firsts.len;
+          seen' = rh_insert(seen, kv, gid);
+          firsts' = firsts.push(r);
+          lasts' = lasts.push(r);
+        },
+        gid -> {
+          prev = lasts[gid] else #outOfBounds -> end_tok;
+          if prev >= 0 && prev < nexts.len {
+            nexts' = nexts.set(prev, r) else #outOfBounds -> [];
+          };
+          if gid >= 0 && gid < lasts.len {
+            lasts' = lasts.set(gid, r) else #outOfBounds -> [];
+          };
+        },
+      };
+    } else if null_gid == end_tok {
+      gid = firsts.len;
+      null_gid' = gid;
+      firsts' = firsts.push(r);
+      lasts' = lasts.push(r);
+    } else {
+      prev = lasts[null_gid] else #outOfBounds -> end_tok;
+      if prev >= 0 && prev < nexts.len {
+        nexts' = nexts.set(prev, r) else #outOfBounds -> [];
+      };
+      if null_gid >= 0 && null_gid < lasts.len {
+        lasts' = lasts.set(null_gid, r) else #outOfBounds -> [];
+      };
     };
   };
   GroupIndex(n_groups: st.firsts.len, group_first: st.firsts, group_last: st.lasts, row_next: st.nexts)
+}
+
+/// Builds a flat `O(n)` intrusive group index over `key_cols` in first-seen deterministic group order.
+df_build_group_index(key_cols: [Column], n_rows: int[0..]) -> GroupIndex {
+  use_int = key_cols.len == 1 && (key_cols[0] else #outOfBounds -> col_int_dense("", [])).kind == #colInt;
+  if use_int {
+    c0 = key_cols[0] else #outOfBounds -> col_int_dense("", []);
+    build_group_index_int(c0, n_rows)
+  } else {
+    end_tok = GROUPBY_CFG[#groupEnd];
+    st = loop r {
+      initial seen: Map(Utf8String, int) = Map();
+      initial .firsts: [int] = [];
+      initial .lasts: [int] = [];
+      initial .nexts = fill_ints_raw(n_rows, end_tok);
+      while r < n_rows;
+      k = df_row_composite_key_nullable(key_cols, r);
+      match seen.get(k) {
+        #notFound -> {
+          gid = firsts.len;
+          seen' = seen.set(k, gid);
+          firsts' = firsts.push(r);
+          lasts' = lasts.push(r);
+        },
+        gid -> {
+          prev = lasts[gid] else #outOfBounds -> end_tok;
+          if prev >= 0 && prev < nexts.len {
+            nexts' = nexts.set(prev, r) else #outOfBounds -> [];
+          };
+          if gid >= 0 && gid < lasts.len {
+            lasts' = lasts.set(gid, r) else #outOfBounds -> [];
+          };
+        },
+      };
+    };
+    GroupIndex(n_groups: st.firsts.len, group_first: st.firsts, group_last: st.lasts, row_next: st.nexts)
+  }
 }
 
 /// Collects all non-missing numeric `f64` values for group `gid` by walking its intrusive chain.
@@ -94,18 +151,23 @@ local collect_group_nums(c: Column, g: GroupIndex, gid: int) -> [f64] {
 /// Computes `#aggCount` (count of non-missing cells per group) as an `#colInt` column.
 local eval_agg_count(c: Column, g: GroupIndex, alias: Utf8String) -> Column {
   ng = g.n_groups;
+  g_first = g.group_first;
+  r_next = g.row_next;
+  cv = c.valid;
+  cn = c.n_rows;
+  end_tok = GROUPBY_CFG[#groupEnd];
   counts = loop gid {
     initial .out: [int] = [];
     while gid < ng;
-    start = g.group_first[gid] else #outOfBounds -> GROUPBY_CFG[#groupEnd];
+    start = g_first[gid] else #outOfBounds -> end_tok;
     cnt = loop {
       initial cur = start;
       initial .acc = 0;
       while cur >= 0;
-      if col_is_valid(c, cur) {
+      if cur < cn && bs_words_test(cv, cur) {
         acc' = acc + 1;
       };
-      cur' = g.row_next[cur] else #outOfBounds -> GROUPBY_CFG[#groupEnd];
+      cur' = r_next[cur] else #outOfBounds -> end_tok;
     }.acc;
     out' = out.push(cnt);
   }.out;
@@ -223,16 +285,64 @@ local eval_median(vals: [f64]) -> f64 | #missing {
   }
 }
 
+/// Zero-allocation streaming reduction for `#aggSum`, `#aggMean`, `#aggMin`, and `#aggMax` over one group.
+local stream_group_one(
+  is_int: bool,
+  cn: int,
+  cv: [int],
+  ci: [int],
+  cf: [f64],
+  r_next: [int],
+  start: int,
+  op: AggKind,
+) -> f64 | #missing {
+  end_tok = GROUPBY_CFG[#groupEnd];
+  st = loop {
+    initial cur = start;
+    initial .cnt = 0;
+    initial .acc = 0.0;
+    while cur >= 0;
+    if cur < cn && bs_words_test(cv, cur) {
+      v = if is_int { int_to_f64(ci[cur] else #outOfBounds -> 0) } else { cf[cur] else #outOfBounds -> 0.0 };
+      acc' = if cnt == 0 { v } else {
+        match op {
+          #aggMin -> if v < acc { v } else { acc },
+          #aggMax -> if v > acc { v } else { acc },
+          _ -> acc + v,
+        }
+      };
+      cnt' = cnt + 1;
+    };
+    cur' = r_next[cur] else #outOfBounds -> end_tok;
+  };
+  if st.cnt == 0 { #missing } else if op == #aggMean { st.acc / int_to_f64(st.cnt) } else { st.acc }
+}
+
 /// Evaluates a numeric aggregation (`sum`/`mean`/`min`/`max`/`var`/`std`/`median`) across all groups.
 local eval_agg_numeric(c: Column, g: GroupIndex, op: AggKind, alias: Utf8String) -> Column | #typeMismatch {
   if c.kind != #colInt && c.kind != #colFloat { #typeMismatch } else {
     ng = g.n_groups;
+    is_stream = op == #aggSum || op == #aggMean || op == #aggMin || op == #aggMax;
+    is_int = c.kind == #colInt;
+    cn = c.n_rows;
+    cv = c.valid;
+    ci = c.ints;
+    cf = c.floats;
+    g_first = g.group_first;
+    r_next = g.row_next;
+    end_tok = GROUPBY_CFG[#groupEnd];
     st = loop gid {
       initial .vals: [f64] = [];
       initial .valid: [int] = [];
       while gid < ng;
-      xs = collect_group_nums(c, g, gid);
-      match reduce_nums_one(xs, op) {
+      res = if is_stream {
+        start = g_first[gid] else #outOfBounds -> end_tok;
+        stream_group_one(is_int, cn, cv, ci, cf, r_next, start, op)
+      } else {
+        xs = collect_group_nums(c, g, gid);
+        reduce_nums_one(xs, op)
+      };
+      match res {
         #missing -> {
           vals' = vals.push(0.0);
         },

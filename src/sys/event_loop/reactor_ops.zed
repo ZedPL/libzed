@@ -1,0 +1,106 @@
+// Low-level reactor record builders, pressure-delta helpers, and slot-init helpers
+// (`libzed::sys::event_loop::reactor_ops`, `PortCaps = []`, §7.1–§7.8).
+
+import src.sys.event_loop.backpressure.{EnqueueOutcome, GlobalPressure, gp_on_dequeue, gp_on_enqueue};
+import src.sys.event_loop.heap.{EventRecord};
+import src.sys.event_loop.supervision.{KeepAliveRuntime, ReopenRuntime, ka_new, reopen_new};
+import src.sys.event_loop.types.{ArrivalStamp, DispatchMode, SourceId, SourceSpec, default_queue_bounds};
+
+/// Priority threshold separating control/signal sources from data traffic under global pause.
+REACTOR_CFG = { #controlPriorityThreshold -> 50, #livenessPayloadId -> -1, #systemKeyId -> 0 };
+
+/// Extracts `max_in_flight` cap from `DispatchMode` (`1` for `#serial`).
+dispatch_max_in_flight(mode: DispatchMode) -> int[1..] = match mode {
+  #serial -> 1,
+  #concurrent(m, _) -> m,
+  #keyed(m, _, _) -> m,
+};
+
+/// Sentinel fallback `SourceSpec` used strictly inside unreachable `#outOfBounds` branches.
+el_fallback_spec() -> SourceSpec = SourceSpec(
+  tag: "",
+  kind: #stream,
+  priority: 0,
+  wait: #registered(trigger: #level),
+  keep_alive: #none,
+  on_close: #removePort,
+  liveness: #none,
+  queue: default_queue_bounds(#block),
+);
+
+/// Builds a synthetic `EventRecord` for an opt-in `LivenessEvent`.
+el_make_liveness_rec(
+  now_ms: int[0..],
+  next_seq: int[0..],
+  spec: SourceSpec,
+  sid: SourceId,
+) -> EventRecord = EventRecord(
+  stamp: ArrivalStamp(at_ms: now_ms, seq: next_seq, priority: spec.priority, source: sid),
+  payload_id: REACTOR_CFG[#livenessPayloadId],
+  payload_bytes: 0,
+  key_id: REACTOR_CFG[#systemKeyId],
+  is_liveness: true,
+  kind_tag: spec.tag,
+);
+
+/// Builds a data `EventRecord` for an ingested source event.
+el_make_data_rec(
+  now_ms: int[0..],
+  next_seq: int[0..],
+  spec: SourceSpec,
+  sid: SourceId,
+  payload_id: int,
+  payload_bytes: int[0..],
+  key_id: int,
+) -> EventRecord = EventRecord(
+  stamp: ArrivalStamp(at_ms: now_ms, seq: next_seq, priority: spec.priority, source: sid),
+  payload_id:,
+  payload_bytes:,
+  key_id:,
+  is_liveness: false,
+  kind_tag: spec.tag,
+);
+
+/// Initializes `(keep_alive, reopen, poll_next_ms)` runtime fields for a newly attached `SourceSpec`.
+el_init_slot_runtimes(spec: SourceSpec, seed: int, sid_raw: int[0..], now_ms: int[0..]) -> (
+  KeepAliveRuntime | #none,
+  ReopenRuntime | #none,
+  int[0..] | #none,
+) {
+  ka_rt = match spec.keep_alive { #none -> #none, ka -> ka_new(ka, now_ms) };
+  reopen_rt = match spec.on_close {
+    #reopen(rp) -> reopen_new(rp, seed + sid_raw, now_ms),
+    (#terminateLoop(_) | #removePort) -> #none,
+  };
+  poll_at = match spec.wait {
+    #poll(interval_ms, _, _) -> now_ms + interval_ms,
+    (#registered(_) | #blocking(_, _)) -> #none,
+  };
+  (ka_rt, reopen_rt, poll_at)
+}
+
+/// Returns `true` iff `out` requires inserting the ingested `EventRecord` into the chronological heap.
+el_outcome_pushed(out: EnqueueOutcome, old_len: int[0..], new_len: int[0..]) -> bool = match out {
+  (#ok | #droppedOldest | #coalesced) -> true,
+  (#backpressured | #droppedNewest | #rejected) -> new_len > old_len,
+};
+
+/// Applies per-event and byte deltas from `sq_push` to `GlobalPressure`.
+el_apply_ingest_pressure(
+  pressure: GlobalPressure,
+  old_len: int[0..],
+  old_bytes: int[0..],
+  new_len: int[0..],
+  new_bytes: int[0..],
+) -> GlobalPressure {
+  ev_inc = max(0, new_len - old_len);
+  ev_dec = max(0, old_len - new_len);
+  bytes_inc = max(0, new_bytes - old_bytes);
+  bytes_dec = max(0, old_bytes - new_bytes);
+  gp_after_dec = if ev_dec > 0 || bytes_dec > 0 { gp_on_dequeue(pressure, ev_dec, bytes_dec) } else {
+    pressure
+  };
+  if ev_inc > 0 || bytes_inc > 0 {
+    gp_on_enqueue(gp_after_dec, ev_inc, bytes_inc, REACTOR_CFG[#controlPriorityThreshold])
+  } else { gp_after_dec }
+}

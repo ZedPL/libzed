@@ -62,20 +62,31 @@ flat_cache_new(min_cap: int) -> FlatCache {
 
 /// Strictly tail-recursive `O(1)` zero-allocation linear probe (`0 -> 0 B` `ExpectZero`). Returns `-1` on
 /// miss (empty slot or full table wrap), or the stored integer value.
-local flat_probe_tail(c: FlatCache, k_lo: int, k_hi: int, slot: int, steps: int) -> int = if steps >= c.cap {
+local flat_probe_tail(
+  states: [int],
+  keys_lo: [int],
+  keys_hi: [int],
+  vals: [int],
+  cap: int,
+  mask: int,
+  k_lo: int,
+  k_hi: int,
+  slot: int,
+  steps: int,
+) -> int = if steps >= cap {
   // Full table wrap: key absent (defensive termination guard).
   -1
 } else {
-  st = c_get(c.states, slot, 0);
+  st = c_get(states, slot, 0);
   if st == 0 {
     // Empty slot terminates the linear-probe cluster immediately.
     -1
-  } else if st == 1 && c_get(c.keys_lo, slot, 0) == k_lo && c_get(c.keys_hi, slot, 0) == k_hi {
+  } else if st == 1 && c_get(keys_lo, slot, 0) == k_lo && c_get(keys_hi, slot, 0) == k_hi {
     // Exact 120-bit key hit in an occupied slot.
-    c_get(c.vals, slot, 0)
+    c_get(vals, slot, 0)
   } else {
     // Skip tombstones (`st == 2`) and colliding keys using power-of-2 wrap mask.
-    flat_probe_tail(c, k_lo, k_hi, bitAnd(slot + 1, c.cap - 1), steps + 1)
+    flat_probe_tail(states, keys_lo, keys_hi, vals, cap, mask, k_lo, k_hi, bitAnd(slot + 1, mask), steps + 1)
   }
 };
 
@@ -89,7 +100,19 @@ local flat_cache_valid(c: FlatCache) -> bool = c.cap >= 1
 
 /// Constant-time `O(1)` zero-alloc lookup; returns `-1` on miss or malformed table, else value.
 flat_cache_get_o1(c: FlatCache, k_lo: int, k_hi: int) -> int = if !flat_cache_valid(c) { -1 } else {
-  flat_probe_tail(c, k_lo, k_hi, flat_slot_start(k_lo, k_hi, c.cap), 0)
+  cap = c.cap;
+  flat_probe_tail(
+    c.states,
+    c.keys_lo,
+    c.keys_hi,
+    c.vals,
+    cap,
+    cap - 1,
+    k_lo,
+    k_hi,
+    flat_slot_start(k_lo, k_hi, cap),
+    0,
+  )
 };
 
 /// Constant-time `O(1)` zero-alloc lookup keyed directly by a 256-bit `Digest256`.
@@ -131,6 +154,11 @@ local flat_insert_no_grow(c: FlatCache, k_lo: int, k_hi: int, val: int) -> FlatC
 
 /// Rebuilds `c` into a clean tombstone-free table of power-of-two capacity `new_cap`.
 local flat_rehash(c: FlatCache, new_cap: int) -> FlatCache {
+  old_cap = c.cap;
+  old_sts = c.states;
+  old_klo = c.keys_lo;
+  old_khi = c.keys_hi;
+  old_vs = c.vals;
   fresh = FlatCache(
     cap: new_cap,
     count: 0,
@@ -144,9 +172,9 @@ local flat_rehash(c: FlatCache, new_cap: int) -> FlatCache {
   loop {
     initial i = 0;
     initial .out = fresh;
-    while i < c.cap;
-    if c_get(c.states, i, 0) == 1 {
-      out' = flat_insert_no_grow(out, c_get(c.keys_lo, i, 0), c_get(c.keys_hi, i, 0), c_get(c.vals, i, 0));
+    while i < old_cap;
+    if c_get(old_sts, i, 0) == 1 {
+      out' = flat_insert_no_grow(out, c_get(old_klo, i, 0), c_get(old_khi, i, 0), c_get(old_vs, i, 0));
     };
     i' = i + 1;
   }.out
@@ -166,9 +194,32 @@ flat_cache_insert(c: FlatCache, k_lo: int, k_hi: int, val: int) -> FlatCache = i
 
 /// Marks `(k_lo, k_hi)` as a tombstone (`state = 2`) if present, leaving `c` unchanged on miss.
 flat_cache_delete(c: FlatCache, k_lo: int, k_hi: int) -> FlatCache = if !flat_cache_valid(c) { c } else {
-  match flat_scan_delete_slot(c.states, c.keys_lo, c.keys_hi, c.cap, k_lo, k_hi) {
-    #notFound -> c,
-    pos -> c with { count = c.count - 1, tombstones = c.tombstones + 1, states = c_set(c.states, pos, 2) },
+  cap = c.cap;
+  cnt = c.count;
+  tombs = c.tombstones;
+  klo = c.keys_lo;
+  khi = c.keys_hi;
+  vs = c.vals;
+  sts = c.states;
+  match flat_scan_delete_slot(sts, klo, khi, cap, k_lo, k_hi) {
+    #notFound -> FlatCache(
+      cap:,
+      count: cnt,
+      tombstones: tombs,
+      keys_lo: klo,
+      keys_hi: khi,
+      vals: vs,
+      states: sts,
+    ),
+    pos -> FlatCache(
+      cap:,
+      count: cnt - 1,
+      tombstones: tombs + 1,
+      keys_lo: klo,
+      keys_hi: khi,
+      vals: vs,
+      states: c_set(sts, pos, 2),
+    ),
   }
 };
 
@@ -208,49 +259,135 @@ lru_cache_new(max_bytes: int) -> LruCache = LruCache(
 
 /// Unlinks entry `idx` from `c`'s MRU..LRU doubly-linked list.
 local lru_unlink(c: LruCache, idx: int) -> LruCache {
-  lk = lru_unlink_links(c.head, c.tail, c.prev, c.next, idx);
-  c with { head = lk[0], tail = lk[1], prev = lk[2], next = lk[3] }
+  max_bytes = c.max_bytes;
+  used_bytes = c.used_bytes;
+  live_count = c.live_count;
+  head = c.head;
+  tail = c.tail;
+  keys = c.keys;
+  vals = c.vals;
+  sizes = c.sizes;
+  alive = c.alive;
+  prev = c.prev;
+  next = c.next;
+  lk = lru_unlink_links(head, tail, prev, next, idx);
+  LruCache(
+    max_bytes:,
+    used_bytes:,
+    live_count:,
+    head: lk[0],
+    tail: lk[1],
+    keys:,
+    vals:,
+    sizes:,
+    alive:,
+    prev: lk[2],
+    next: lk[3],
+  )
 }
 
 /// Moves detached entry `idx` to the MRU front of `c`'s doubly-linked list.
 local lru_push_front(c: LruCache, idx: int) -> LruCache {
-  lk = lru_push_front_links(c.head, c.tail, c.prev, c.next, idx);
-  c with { head = lk[0], tail = lk[1], prev = lk[2], next = lk[3] }
+  max_bytes = c.max_bytes;
+  used_bytes = c.used_bytes;
+  live_count = c.live_count;
+  head = c.head;
+  tail = c.tail;
+  keys = c.keys;
+  vals = c.vals;
+  sizes = c.sizes;
+  alive = c.alive;
+  prev = c.prev;
+  next = c.next;
+  lk = lru_push_front_links(head, tail, prev, next, idx);
+  LruCache(
+    max_bytes:,
+    used_bytes:,
+    live_count:,
+    head: lk[0],
+    tail: lk[1],
+    keys:,
+    vals:,
+    sizes:,
+    alive:,
+    prev: lk[2],
+    next: lk[3],
+  )
 }
 
 /// Evicts least-recently-used tail entries until `used_bytes <= max_bytes`.
-lru_cache_evict_to_budget(c: LruCache) -> LruCache = loop {
-  initial .cur = c;
-  while cur.used_bytes > cur.max_bytes && cur.tail >= 0;
-  // Unlink the current LRU tail victim and mark its arena slot dead (`alive = 0`).
-  victim = cur.tail;
-  vsz = c_get(cur.sizes, victim, 0);
-  unl = lru_unlink(cur, victim);
-  cur' = unl with {
-    used_bytes = unl.used_bytes - vsz,
-    live_count = unl.live_count - 1,
-    alive = c_set(unl.alive, victim, 0),
+lru_cache_evict_to_budget(c: LruCache) -> LruCache {
+  max_bytes = c.max_bytes;
+  keys = c.keys;
+  vals = c.vals;
+  sizes = c.sizes;
+  res = loop {
+    initial .used = c.used_bytes;
+    initial .live = c.live_count;
+    initial .hd = c.head;
+    initial .tl = c.tail;
+    initial .al = c.alive;
+    initial .pr = c.prev;
+    initial .nx = c.next;
+    while used > max_bytes && tl >= 0;
+    victim = tl;
+    vsz = c_get(sizes, victim, 0);
+    lk = lru_unlink_links(hd, tl, pr, nx, victim);
+    used' = used - vsz;
+    live' = live - 1;
+    hd' = lk[0];
+    tl' = lk[1];
+    al' = c_set(al, victim, 0);
+    pr' = lk[2];
+    nx' = lk[3];
   };
-}.cur;
+  LruCache(
+    max_bytes:,
+    used_bytes: res.used,
+    live_count: res.live,
+    head: res.hd,
+    tail: res.tl,
+    keys:,
+    vals:,
+    sizes:,
+    alive: res.al,
+    prev: res.pr,
+    next: res.nx,
+  )
+}
 
 /// Inserts `(key, val)` at MRU head and evicts LRU tail entries until `used_bytes <= max_bytes`. Returns
 /// `(updated_cache, entry_idx)`.
 lru_cache_put(c: LruCache, key: int, val: int, byte_size: int) -> (LruCache, int) {
   // Clamp every entry to at least 1 byte so eviction progress is strictly monotonic.
   sz = max(1, byte_size);
-  idx = c.keys.len;
+  max_bytes = c.max_bytes;
+  used_bytes = c.used_bytes;
+  live_count = c.live_count;
+  head = c.head;
+  tail = c.tail;
+  keys = c.keys;
+  vals = c.vals;
+  sizes = c.sizes;
+  alive = c.alive;
+  prev = c.prev;
+  next = c.next;
+  idx = keys.len;
   // Append detached arena slot first, link at MRU head, then enforce `max_bytes`.
-  appended = c with {
-    used_bytes = c.used_bytes + sz,
-    live_count = c.live_count + 1,
-    keys = c.keys.push(key),
-    vals = c.vals.push(val),
-    sizes = c.sizes.push(sz),
-    alive = c.alive.push(1),
-    prev = c.prev.push(-1),
-    next = c.next.push(-1),
-  };
-  linked = lru_push_front(appended, idx);
+  lk = lru_push_front_links(head, tail, prev.push(-1), next.push(-1), idx);
+  linked = LruCache(
+    max_bytes:,
+    used_bytes: used_bytes + sz,
+    live_count: live_count + 1,
+    head: lk[0],
+    tail: lk[1],
+    keys: keys.push(key),
+    vals: vals.push(val),
+    sizes: sizes.push(sz),
+    alive: alive.push(1),
+    prev: lk[2],
+    next: lk[3],
+  );
   (lru_cache_evict_to_budget(linked), idx)
 }
 
@@ -289,15 +426,21 @@ rc_cache_new() -> RcCache = RcCache(
 /// Appends a live entry with initial refcount `1` and size `max(1, byte_size)`.
 rc_cache_insert(c: RcCache, val: int, byte_size: int) -> (RcCache, int) {
   sz = max(1, byte_size);
-  id = c.vals.len;
-  next_c = c with {
-    vals = c.vals.push(val),
-    sizes = c.sizes.push(sz),
-    refcounts = c.refcounts.push(1),
-    alive = c.alive.push(1),
-    live_bytes = c.live_bytes + sz,
-    live_count = c.live_count + 1,
-  };
+  vals = c.vals;
+  sizes = c.sizes;
+  refcounts = c.refcounts;
+  alive = c.alive;
+  live_bytes = c.live_bytes;
+  live_count = c.live_count;
+  id = vals.len;
+  next_c = RcCache(
+    vals: vals.push(val),
+    sizes: sizes.push(sz),
+    refcounts: refcounts.push(1),
+    alive: alive.push(1),
+    live_bytes: live_bytes + sz,
+    live_count: live_count + 1,
+  );
   (next_c, id)
 }
 
@@ -305,20 +448,45 @@ rc_cache_insert(c: RcCache, val: int, byte_size: int) -> (RcCache, int) {
 rc_cache_retain(c: RcCache, id: int) -> RcCache = if id < 0
   || id >= c.alive.len
   || c_get(c.alive, id, 0) != 1 { c } else {
-  c with { refcounts = c_set(c.refcounts, id, c_get(c.refcounts, id, 0) + 1) }
+  vals = c.vals;
+  sizes = c.sizes;
+  refcounts = c.refcounts;
+  alive = c.alive;
+  live_bytes = c.live_bytes;
+  live_count = c.live_count;
+  RcCache(
+    vals:,
+    sizes:,
+    refcounts: c_set(refcounts, id, c_get(refcounts, id, 0) + 1),
+    alive:,
+    live_bytes:,
+    live_count:,
+  )
 };
 
 /// Decrements the refcount of live entry `id` floored at `0` (no-op if dead/invalid).
 rc_cache_release(c: RcCache, id: int) -> RcCache = if id < 0
   || id >= c.alive.len
   || c_get(c.alive, id, 0) != 1 { c } else {
-  rc = c_get(c.refcounts, id, 0);
-  c with { refcounts = c_set(c.refcounts, id, sat_sub(rc, 1)) }
+  vals = c.vals;
+  sizes = c.sizes;
+  refcounts = c.refcounts;
+  alive = c.alive;
+  live_bytes = c.live_bytes;
+  live_count = c.live_count;
+  rc = c_get(refcounts, id, 0);
+  RcCache(vals:, sizes:, refcounts: c_set(refcounts, id, sat_sub(rc, 1)), alive:, live_bytes:, live_count:)
 };
 
 /// Deterministic `O(N)` sweep reclaiming every alive entry whose refcount reached `0`. Returns
 /// `(updated_cache, freed_entry_count)`.
 rc_cache_sweep_zero(c: RcCache) -> (RcCache, int) {
-  sw = rc_sweep_arrays(c.alive, c.refcounts, c.sizes, c.live_bytes, c.live_count);
-  (c with { alive = sw[0], live_bytes = sw[1], live_count = sw[2] }, sw[3])
+  vals = c.vals;
+  sizes = c.sizes;
+  refcounts = c.refcounts;
+  alive = c.alive;
+  live_bytes = c.live_bytes;
+  live_count = c.live_count;
+  sw = rc_sweep_arrays(alive, refcounts, sizes, live_bytes, live_count);
+  (RcCache(vals:, sizes:, refcounts:, alive: sw[0], live_bytes: sw[1], live_count: sw[2]), sw[3])
 }

@@ -23,7 +23,41 @@ import src.sys.event_loop.supervision.{
 };
 import src.sys.event_loop.types.{CloseReason, EventLoopError, LoopCmd, SourceId};
 
-// --- 1. Port Closure Supervision (`ClosePolicy`) ---
+// --- 1. Local `RC = 1` Slot Update Helper ---
+
+/// Replaces `el.slots[idx]` with `slot` while unpacking `el` so `slots` updates at `RC = 1`.
+local el_with_slot(el: EventLoop, idx: int, slot: SourceSlot) -> EventLoop {
+  config = el.config;
+  now_ms = el.now_ms;
+  next_seq = el.next_seq;
+  seed = el.seed;
+  slots = el.slots;
+  heap = el.heap;
+  pressure = el.pressure;
+  timers = el.timers;
+  liveness_log = el.liveness_log;
+  replay_log = el.replay_log;
+  key_in_flight = el.key_in_flight;
+  stopped = el.stopped;
+  exit_code = el.exit_code;
+  EventLoop(
+    config:,
+    now_ms:,
+    next_seq:,
+    seed:,
+    slots: el_set_slot(slots, idx, slot),
+    heap:,
+    pressure:,
+    timers:,
+    liveness_log:,
+    replay_log:,
+    key_in_flight:,
+    stopped:,
+    exit_code:,
+  )
+}
+
+// --- 2. Port Closure Supervision (`ClosePolicy`) ---
 
 /// Handles `#reopen` policy decision for a single closing `SourceSlot`.
 local handle_reopen_close(
@@ -38,7 +72,7 @@ local handle_reopen_close(
     match dec {
       #schedule(attempt, delay_ms, retry_at_ms) -> {
         slot2 = slot with { state = #reopening(attempt:, next_retry_ms: retry_at_ms), reopen = rt2 };
-        el1 = el0 with { slots = el_set_slot(el0.slots, sid.raw, slot2) };
+        el1 = el_with_slot(el0, sid.raw, slot2);
         el_emit_liveness(
           el1,
           slot2,
@@ -48,7 +82,7 @@ local handle_reopen_close(
       #waitWindow(delay_ms, retry_at_ms) -> {
         att = max(1, rt2.attempt);
         slot2 = slot with { state = #reopening(attempt: att, next_retry_ms: retry_at_ms), reopen = rt2 };
-        el1 = el0 with { slots = el_set_slot(el0.slots, sid.raw, slot2) };
+        el1 = el_with_slot(el0, sid.raw, slot2);
         el_emit_liveness(
           el1,
           slot2,
@@ -61,7 +95,7 @@ local handle_reopen_close(
           state = #exhausted(attempts:, last_reason: reason),
           reopen = rt2,
         };
-        el1 = el0 with { slots = el_set_slot(el0.slots, sid.raw, slot2) };
+        el1 = el_with_slot(el0, sid.raw, slot2);
         el2 = el_emit_liveness(
           el1,
           slot2,
@@ -88,13 +122,12 @@ el_notify_close(el: EventLoop, sid: SourceId, reason: CloseReason) -> EventLoop 
     match slot.spec.on_close {
       #terminateLoop(exit) -> {
         slot2 = slot with { active = false, state = #closed(reason:) };
-        el0 with { slots = el_set_slot(el0.slots, sid.raw, slot2), stopped = true, exit_code = exit }
+        el_with_slot(el0, sid.raw, slot2) with { stopped = true, exit_code = exit }
       },
       #removePort -> if !slot.active { el } else {
         slot2 = slot with { active = false, state = #closed(reason:) };
         rem_open = max(0, el0.pressure.open_ports - 1);
-        el1 = el0 with {
-          slots = el_set_slot(el0.slots, sid.raw, slot2),
+        el1 = el_with_slot(el0, sid.raw, slot2) with {
           pressure = el0.pressure with { open_ports = rem_open },
         };
         el_check_empty(el1)
@@ -104,7 +137,7 @@ el_notify_close(el: EventLoop, sid: SourceId, reason: CloseReason) -> EventLoop 
   }
 }
 
-// --- 2. Virtual Clock Progression (Keep-Alive, Reopen, & `resetAfter`) ---
+// --- 3. Virtual Clock Progression (Keep-Alive, Reopen, & `resetAfter`) ---
 
 /// Ticks one `#reopening` slot when `cur.now_ms >= retry_at`.
 local tick_reopening_slot(
@@ -117,7 +150,7 @@ local tick_reopening_slot(
   rcnt = match rt2 { #none -> 0, rt -> rt.reopen_count };
   ka2 = match slot.spec.keep_alive { #none -> #none, ka -> ka_new(ka, cur.now_ms) };
   slot2 = slot with { active = true, state = #open, reopen = rt2, keep_alive = ka2 };
-  el1 = cur with { slots = el_set_slot(cur.slots, idx, slot2) };
+  el1 = el_with_slot(cur, idx, slot2);
   el_emit_liveness(el1, slot2, #portAvailable(source: slot.id, tag: slot.spec.tag, reopen_count: rcnt))
 } else {
   err = #ioError(op: "reopen", path: slot.spec.tag, why: #refused, text: "refused");
@@ -126,37 +159,39 @@ local tick_reopening_slot(
 
 /// Ticks one `#open` or `#degraded` slot (`resetAfter` check + `KeepAliveRuntime` probe tick).
 local tick_open_slot(cur: EventLoop, idx: int[0..], slot: SourceSlot) -> EventLoop {
-  rt_chk = match slot.reopen { #none -> #none, rt -> reopen_check_reset(rt, cur.now_ms) };
-  slot_r = slot with { reopen = rt_chk };
-  match slot_r.keep_alive {
-    #none -> cur with { slots = el_set_slot(cur.slots, idx, slot_r) },
-    ka -> {
-      (ka2, tick) = ka_tick(ka, cur.now_ms);
-      slot_k = slot_r with { keep_alive = ka2 };
-      match tick {
-        (#none | #probeDue(_)) -> cur with { slots = el_set_slot(cur.slots, idx, slot_k) },
-        #degraded(missed) -> {
-          next_st = #degraded(missed_probes: missed);
-          slot_d = slot_k with { state = next_st };
-          el1 = cur with { slots = el_set_slot(cur.slots, idx, slot_d) };
-          el_emit_liveness(
-            el1,
-            slot_d,
-            #portStateChanged(
-              source: slot.id,
-              tag: slot.spec.tag,
-              from: slot.state,
-              to: next_st,
-              reason: #ok,
-            ),
-          )
-        },
-        #timeout -> {
-          el1 = cur with { slots = el_set_slot(cur.slots, idx, slot_k) };
-          match el_notify_close(el1, slot.id, #keepAliveTimeout) { #sourceNotFound -> el1, nxt -> nxt }
-        },
-      }
-    },
+  if slot.reopen is #none && slot.keep_alive is #none { cur } else {
+    rt_chk = match slot.reopen { #none -> #none, rt -> reopen_check_reset(rt, cur.now_ms) };
+    slot_r = slot with { reopen = rt_chk };
+    match slot_r.keep_alive {
+      #none -> el_with_slot(cur, idx, slot_r),
+      ka -> {
+        (ka2, tick) = ka_tick(ka, cur.now_ms);
+        slot_k = slot_r with { keep_alive = ka2 };
+        match tick {
+          (#none | #probeDue(_)) -> el_with_slot(cur, idx, slot_k),
+          #degraded(missed) -> {
+            next_st = #degraded(missed_probes: missed);
+            slot_d = slot_k with { state = next_st };
+            el1 = el_with_slot(cur, idx, slot_d);
+            el_emit_liveness(
+              el1,
+              slot_d,
+              #portStateChanged(
+                source: slot.id,
+                tag: slot.spec.tag,
+                from: slot.state,
+                to: next_st,
+                reason: #ok,
+              ),
+            )
+          },
+          #timeout -> {
+            el1 = el_with_slot(cur, idx, slot_k);
+            match el_notify_close(el1, slot.id, #keepAliveTimeout) { #sourceNotFound -> el1, nxt -> nxt }
+          },
+        }
+      },
+    }
   }
 }
 
@@ -178,7 +213,80 @@ el_advance_time(el: EventLoop, delta_ms: int[0..], reopen_succeeds: bool = true)
   }.cur
 }
 
-// --- 3. Atomic `LoopCmd` Execution ---
+// --- 4. Atomic `LoopCmd` Execution ---
+
+/// Appends a scheduled `TimerEntry` onto `r.timers` while preserving Perceus `RC = 1`.
+local el_cmd_after(r: EventLoop, id: int, delay_ms: int[0..], payload_id: int) -> EventLoop {
+  config = r.config;
+  now_ms = r.now_ms;
+  next_seq = r.next_seq;
+  seed = r.seed;
+  slots = r.slots;
+  heap = r.heap;
+  pressure = r.pressure;
+  timers = r.timers;
+  liveness_log = r.liveness_log;
+  replay_log = r.replay_log;
+  key_in_flight = r.key_in_flight;
+  stopped = r.stopped;
+  exit_code = r.exit_code;
+  te = TimerEntry(id:, fire_at_ms: now_ms + delay_ms, payload_id:, cancelled: false);
+  EventLoop(
+    config:,
+    now_ms:,
+    next_seq:,
+    seed:,
+    slots:,
+    heap:,
+    pressure:,
+    timers: timers.push(te),
+    liveness_log:,
+    replay_log:,
+    key_in_flight:,
+    stopped:,
+    exit_code:,
+  )
+}
+
+/// Marks matching `tid` timers as cancelled while preserving Perceus `RC = 1` on `r.timers`.
+local el_cmd_cancel_timer(r: EventLoop, tid: int) -> EventLoop {
+  config = r.config;
+  now_ms = r.now_ms;
+  next_seq = r.next_seq;
+  seed = r.seed;
+  slots = r.slots;
+  heap = r.heap;
+  pressure = r.pressure;
+  timers = r.timers;
+  liveness_log = r.liveness_log;
+  replay_log = r.replay_log;
+  key_in_flight = r.key_in_flight;
+  stopped = r.stopped;
+  exit_code = r.exit_code;
+  ts = loop j {
+    initial .out = timers;
+    while j < out.len;
+    t = out[j] else #outOfBounds -> el_fallback_timer();
+    if t.id == tid {
+      out' = el_set_timer(out, j, t with { cancelled = true });
+    };
+  }.out;
+  EventLoop(
+    config:,
+    now_ms:,
+    next_seq:,
+    seed:,
+    slots:,
+    heap:,
+    pressure:,
+    timers: ts,
+    liveness_log:,
+    replay_log:,
+    key_in_flight:,
+    stopped:,
+    exit_code:,
+  )
+}
 
 /// Applies a single `LoopCmd` to `r` at a handler transition boundary.
 local apply_one_cmd(r: EventLoop, cmd: LoopCmd) -> EventLoop | EventLoopError = match cmd {
@@ -191,27 +299,11 @@ local apply_one_cmd(r: EventLoop, cmd: LoopCmd) -> EventLoop | EventLoopError = 
     } else {
       next_open = if slot.active { r.pressure.open_ports } else { r.pressure.open_ports + 1 };
       slot2 = slot with { active = true, state = #open };
-      r with {
-        slots = el_set_slot(r.slots, sid.raw, slot2),
-        pressure = r.pressure with { open_ports = next_open },
-      }
+      el_with_slot(r, sid.raw, slot2) with { pressure = r.pressure with { open_ports = next_open } }
     }
   } else { #sourceNotFound },
-  #after(id, delay_ms, payload_id) -> {
-    te = TimerEntry(id:, fire_at_ms: r.now_ms + delay_ms, payload_id:, cancelled: false);
-    r with { timers = r.timers.push(te) }
-  },
-  #cancelTimer(tid) -> {
-    ts = loop j {
-      initial .out = r.timers;
-      while j < out.len;
-      t = out[j] else #outOfBounds -> el_fallback_timer();
-      if t.id == tid {
-        out' = el_set_timer(out, j, t with { cancelled = true });
-      };
-    }.out;
-    r with { timers = ts }
-  },
+  #after(id, delay_ms, payload_id) -> el_cmd_after(r, id, delay_ms, payload_id),
+  #cancelTimer(tid) -> el_cmd_cancel_timer(r, tid),
   #stop(exit, _) -> r with { stopped = true, exit_code = exit },
 };
 
