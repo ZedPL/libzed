@@ -1,0 +1,397 @@
+//! Wolaz + Buffa zero-allocation pure-Zed Protobuf wire codec (`src.proto.protobuf`, `PortCaps = []`).
+//! Single-pass reverse encoder, zero-copy borrowed-view decoder, fused pipelines, and 1/2-byte varints.
+
+PROTO_MAX_FIELD_NUM = 536870911;
+
+/// Decoded base-128 varint [value] and next byte offset [next_off].
+struct ProtoVarint { value: int = 0, next_off: int = 0 }
+
+/// Decoded wire tag [field_num], [wire_type], and next byte offset [next_off].
+struct ProtoTag { field_num: int = 0, wire_type: int = 0, next_off: int = 0 }
+
+/// Buffa zero-copy borrowed slice view `[off, off + len)` inside an input wire buffer.
+struct ProtoSliceView { off: int = 0, len: int = 0, next_off: int = 0 }
+
+/// Zero-copy span summary of matching wire field(s): [first_off], [end_off], [records], [elems].
+struct ProtoFieldSpan { first_off: int = -1, end_off: int = 0, records: int = 0, elems: int = 0 }
+
+local pb_byte(buf: [int], i: int) -> int = bitAnd(buf[i] else #outOfBounds -> 0, 255);
+
+// --- 1. ZigZag, Tag & Exact Pre-Sizing Primitives ---
+
+/// ZigZag-encodes signed integer [v] to an unsigned integer (`0, -1, 1, -2, 2 -> 0, 1, 2, 3, 4`).
+pb_zigzag_encode(v: int) -> int = if v >= 0 { shl(v, 1) } else { 0 - shl(v, 1) - 1 };
+
+/// ZigZag-decodes unsigned integer [u] back to a signed integer.
+pb_zigzag_decode(u: int) -> int = bitXor(shr(u, 1), 0 - bitAnd(u, 1));
+
+/// Encodes `(field_num << 3) | wire_type`; fails closed with `#protoInvalidTag` or `#protoInvalidWireType`.
+pb_make_tag(field_num: int, wire_type: int) -> int | #protoInvalidTag | #protoInvalidWireType {
+  if field_num <= 0 || field_num > PROTO_MAX_FIELD_NUM || field_num is int[19000..=19999] {
+    #protoInvalidTag
+  } else if !(wire_type is int[0..=2, 5]) { #protoInvalidWireType } else {
+    bitOr(shl(field_num, 3), wire_type)
+  }
+}
+
+/// Computes exact base-128 varint byte length (`1..=10`) for unsigned 64-bit [val].
+pb_varint_len(val: int) -> int = if val < 128 { 1 } else if val < 16384 { 2 } else if val < 2097152 {
+  3
+} else if val < 268435456 { 4 } else if val < shl(1, 35) { 5 } else if val < shl(1, 42) { 6 } else if val
+  < shl(1, 49) { 7 } else if val < shl(1, 56) { 8 } else if val < shl(1, 63) { 9 } else { 10 };
+
+/// Computes exact total wire byte length of packed repeated varints [vals].
+pb_packed_varints_len(vals: [int]) -> int = loop i {
+  initial .tot = 0;
+  while i < vals.len;
+  tot' = tot + pb_varint_len(vals[i] else #outOfBounds -> 0);
+}.tot;
+
+// --- 2. 1-Byte & 2-Byte Fast-Path Forward Varint / Tag Codec ---
+
+/// Appends unsigned 64-bit [val] as base-128 varint into [out] (1-byte & 2-byte fast paths).
+pb_encode_varint_into(out: [int], val: int) -> [int] | #protoVarintOverflow {
+  if val < 0 || val >= shl(1, 64) { #protoVarintOverflow } else if val < 128 { out.push(val) } else if val
+    < 16384 { out.push(bitOr(bitAnd(val, 127), 128)).push(shr(val, 7)) } else {
+    loop step {
+      initial cur = val;
+      initial .acc = out;
+      while step < 10 && cur > 0;
+      low = bitAnd(cur, 127);
+      nxt = shr(cur, 7);
+      acc' = acc.push(if nxt > 0 { bitOr(low, 128) } else { low });
+      cur' = nxt;
+    }.acc
+  }
+}
+
+/// Decodes a base-128 varint (`<= 10` bytes, 10th byte `<= 1`) starting at [off] with 1-byte and 2-byte fast
+/// paths and hoisted length bound.
+pb_decode_varint(buf: [int], off: int) -> ProtoVarint | #protoTruncated | #protoVarintOverflow {
+  n = buf.len;
+  if off < 0 || off >= n { #protoTruncated } else {
+    b0 = pb_byte(buf, off);
+    if b0 < 128 { ProtoVarint(value: b0, next_off: off + 1) } else if off + 1 >= n { #protoTruncated } else {
+      b1 = pb_byte(buf, off + 1);
+      if b1 < 128 { ProtoVarint(value: bitOr(bitAnd(b0, 127), shl(b1, 7)), next_off: off + 2) } else {
+        v01 = bitOr(bitAnd(b0, 127), shl(bitAnd(b1, 127), 7));
+        lp = loop step {
+          initial .val = v01;
+          initial .done = false;
+          initial .err = 0;
+          initial .end_off = off + 2;
+          while !done && err == 0 && step < 8;
+          idx = step + 2;
+          p = off + idx;
+          if p >= n {
+            err' = 1;
+          } else {
+            b = pb_byte(buf, p);
+            cont = bitAnd(b, 128) != 0;
+            if idx == 9 && (cont || b > 1) {
+              err' = 2;
+            } else {
+              val' = bitOr(val, shl(bitAnd(b, 127), idx * 7));
+              end_off' = p + 1;
+              done' = !cont;
+            }
+          }
+        };
+        if lp.err == 1 { #protoTruncated } else if lp.err == 2 || !lp.done { #protoVarintOverflow } else {
+          ProtoVarint(value: lp.val, next_off: lp.end_off)
+        }
+      }
+    }
+  }
+}
+
+/// Decodes a Protobuf wire tag at [off] with 1-byte fast path for fields `1..=15`.
+pb_decode_tag(buf: [int], off: int) -> ProtoTag
+  | #protoTruncated
+  | #protoVarintOverflow
+  | #protoInvalidTag
+  | #protoInvalidWireType {
+  n = buf.len;
+  if off < 0 || off >= n { #protoTruncated } else {
+    b0 = pb_byte(buf, off);
+    if b0 < 128 {
+      fnum = shr(b0, 3);
+      wtype = bitAnd(b0, 7);
+      if fnum <= 0 { #protoInvalidTag } else if !(wtype is int[0..=2, 5]) { #protoInvalidWireType } else {
+        ProtoTag(field_num: fnum, wire_type: wtype, next_off: off + 1)
+      }
+    } else {
+      match pb_decode_varint(buf, off) {
+        #protoTruncated -> #protoTruncated,
+        #protoVarintOverflow -> #protoVarintOverflow,
+        vi -> {
+          fnum = shr(vi.value, 3);
+          wtype = bitAnd(vi.value, 7);
+          if fnum <= 0 || fnum > PROTO_MAX_FIELD_NUM || fnum is int[19000..=19999] {
+            #protoInvalidTag
+          } else if !(wtype is int[0..=2, 5]) { #protoInvalidWireType } else {
+            ProtoTag(field_num: fnum, wire_type: wtype, next_off: vi.next_off)
+          }
+        },
+      }
+    }
+  }
+}
+
+// --- 4. Buffa Zero-Copy Borrowed-View Decoding & Fused Pipelines ---
+
+/// Decodes a length-delimited field payload at [off] as a zero-copy [ProtoSliceView] into [buf].
+pb_decode_view(buf: [int], off: int) -> ProtoSliceView | #protoTruncated | #protoVarintOverflow {
+  n = buf.len;
+  match pb_decode_varint(buf, off) {
+    #protoTruncated -> #protoTruncated,
+    #protoVarintOverflow -> #protoVarintOverflow,
+    vi -> {
+      len = vi.value;
+      start = vi.next_off;
+      if len < 0 || len > n - start { #protoTruncated } else {
+        ProtoSliceView(off: start, len:, next_off: start + len)
+      }
+    },
+  }
+}
+
+/// Branchless high-bit counter for packed varints in `buf[start..end_off]` (hoisted bounds).
+pb_count_packed_varints(buf: [int], start: int, end_off: int) -> int {
+  hi = min(end_off, buf.len);
+  lo = max(start, 0);
+  loop {
+    initial i = lo;
+    initial .cnt = 0;
+    while i < hi;
+    b = pb_byte(buf, i);
+    cnt' = cnt + (1 - shr(b, 7));
+    i' = i + 1;
+  }.cnt
+}
+
+/// Fused zero-copy decode-and-sum over packed varints in `buf[start..end_off]` with 1-byte and 2-byte fast
+/// paths and zero intermediate array or record allocations.
+pb_sum_packed_varints_fused(buf: [int], start: int, end_off: int) -> int
+  | #protoTruncated
+  | #protoVarintOverflow {
+  n = buf.len;
+  if start < 0 || end_off < start || end_off > n { #protoTruncated } else {
+    lp = loop {
+      initial p = start;
+      initial .sum = 0;
+      initial .err = 0;
+      while p < end_off && err == 0;
+      b0 = pb_byte(buf, p);
+      if b0 < 128 {
+        sum' = sum + b0;
+        p' = p + 1;
+      } else if p + 1 < end_off {
+        b1 = pb_byte(buf, p + 1);
+        if b1 < 128 {
+          sum' = sum + bitOr(bitAnd(b0, 127), shl(b1, 7));
+          p' = p + 2;
+        } else {
+          match pb_decode_varint(buf, p) {
+            #protoTruncated -> {
+              err' = 1;
+            },
+            #protoVarintOverflow -> {
+              err' = 2;
+            },
+            vi -> if vi.next_off > end_off {
+              err' = 1;
+            } else {
+              sum' = sum + vi.value;
+              p' = vi.next_off;
+            },
+          }
+        }
+      } else {
+        err' = 1;
+      }
+    };
+    if lp.err == 1 { #protoTruncated } else if lp.err == 2 { #protoVarintOverflow } else { lp.sum }
+  }
+}
+
+/// Skips one wire value of [wire_type] starting at [off], returning the next offset.
+local pb_skip_field(buf: [int], off: int, wire_type: int) -> int
+  | #protoTruncated
+  | #protoVarintOverflow
+  | #protoInvalidWireType {
+  n = buf.len;
+  match wire_type {
+    0 -> match pb_decode_varint(buf, off) {
+      #protoTruncated -> #protoTruncated,
+      #protoVarintOverflow -> #protoVarintOverflow,
+      vi -> vi.next_off,
+    },
+    1 -> if off + 8 > n { #protoTruncated } else { off + 8 },
+    2 -> match pb_decode_view(buf, off) {
+      #protoTruncated -> #protoTruncated,
+      #protoVarintOverflow -> #protoVarintOverflow,
+      vw -> vw.next_off,
+    },
+    5 -> if off + 4 > n { #protoTruncated } else { off + 4 },
+    _ -> #protoInvalidWireType,
+  }
+}
+
+/// Single-pass zero-copy scanner computing [ProtoFieldSpan] for [target_field] in [buf].
+pb_scan_field_span(buf: [int], target_field: int, packed: bool) -> ProtoFieldSpan
+  | #protoTruncated
+  | #protoVarintOverflow
+  | #protoInvalidTag
+  | #protoInvalidWireType {
+  n = buf.len;
+  lp = loop {
+    initial p = 0;
+    initial .first = -1;
+    initial .last_end = 0;
+    initial .recs = 0;
+    initial .elems = 0;
+    initial .err = 0;
+    while p < n && err == 0;
+    match pb_decode_tag(buf, p) {
+      #protoTruncated -> {
+        err' = 1;
+      },
+      #protoVarintOverflow -> {
+        err' = 2;
+      },
+      #protoInvalidTag -> {
+        err' = 3;
+      },
+      #protoInvalidWireType -> {
+        err' = 4;
+      },
+      tg -> if tg.field_num == target_field && packed && tg.wire_type == 2 {
+        match pb_decode_view(buf, tg.next_off) {
+          #protoTruncated -> {
+            err' = 1;
+          },
+          #protoVarintOverflow -> {
+            err' = 2;
+          },
+          vw -> {
+            first' = if first < 0 { vw.off } else { first };
+            last_end' = vw.next_off;
+            recs' = recs + 1;
+            elems' = elems + pb_count_packed_varints(buf, vw.off, vw.next_off);
+            p' = vw.next_off;
+          },
+        }
+      } else {
+        match pb_skip_field(buf, tg.next_off, tg.wire_type) {
+          #protoTruncated -> {
+            err' = 1;
+          },
+          #protoVarintOverflow -> {
+            err' = 2;
+          },
+          #protoInvalidWireType -> {
+            err' = 4;
+          },
+          nxt -> {
+            if tg.field_num == target_field {
+              first' = if first < 0 { tg.next_off } else { first };
+              last_end' = nxt;
+              recs' = recs + 1;
+              elems' = elems + 1;
+            };
+            p' = nxt;
+          },
+        }
+      },
+    }
+  };
+  if lp.err == 1 { #protoTruncated } else if lp.err == 2 { #protoVarintOverflow } else if lp.err == 3 {
+    #protoInvalidTag
+  } else if lp.err == 4 { #protoInvalidWireType } else {
+    ProtoFieldSpan(first_off: lp.first, end_off: lp.last_end, records: lp.recs, elems: lp.elems)
+  }
+}
+
+/// Fused zero-copy wire scan -> decode -> sum for all varint (wire type 0) and packed varint (wire type 2)
+/// occurrences of [target_field] in [buf], with zero intermediate allocations.
+pb_sum_repeated_varint_fused(buf: [int], target_field: int) -> int
+  | #protoTruncated
+  | #protoVarintOverflow
+  | #protoInvalidTag
+  | #protoInvalidWireType {
+  n = buf.len;
+  lp = loop {
+    initial p = 0;
+    initial .tot = 0;
+    initial .err = 0;
+    while p < n && err == 0;
+    match pb_decode_tag(buf, p) {
+      #protoTruncated -> {
+        err' = 1;
+      },
+      #protoVarintOverflow -> {
+        err' = 2;
+      },
+      #protoInvalidTag -> {
+        err' = 3;
+      },
+      #protoInvalidWireType -> {
+        err' = 4;
+      },
+      tg -> if tg.field_num == target_field && tg.wire_type == 0 {
+        match pb_decode_varint(buf, tg.next_off) {
+          #protoTruncated -> {
+            err' = 1;
+          },
+          #protoVarintOverflow -> {
+            err' = 2;
+          },
+          vi -> {
+            tot' = tot + vi.value;
+            p' = vi.next_off;
+          },
+        }
+      } else if tg.field_num == target_field && tg.wire_type == 2 {
+        match pb_decode_view(buf, tg.next_off) {
+          #protoTruncated -> {
+            err' = 1;
+          },
+          #protoVarintOverflow -> {
+            err' = 2;
+          },
+          vw -> match pb_sum_packed_varints_fused(buf, vw.off, vw.next_off) {
+            #protoTruncated -> {
+              err' = 1;
+            },
+            #protoVarintOverflow -> {
+              err' = 2;
+            },
+            s -> {
+              tot' = tot + s;
+              p' = vw.next_off;
+            },
+          },
+        }
+      } else {
+        match pb_skip_field(buf, tg.next_off, tg.wire_type) {
+          #protoTruncated -> {
+            err' = 1;
+          },
+          #protoVarintOverflow -> {
+            err' = 2;
+          },
+          #protoInvalidWireType -> {
+            err' = 4;
+          },
+          nxt -> {
+            p' = nxt;
+          },
+        }
+      },
+    }
+  };
+  if lp.err == 1 { #protoTruncated } else if lp.err == 2 { #protoVarintOverflow } else if lp.err == 3 {
+    #protoInvalidTag
+  } else if lp.err == 4 { #protoInvalidWireType } else { lp.tot }
+}
