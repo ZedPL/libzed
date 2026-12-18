@@ -1,0 +1,486 @@
+//! Pure-Zed regex parser (recursive-descent AST) and Thompson NFA compiler (`PortCaps = []`).
+//!
+//! Supports literals, escapes (`\d`, `\w`, `\s`, `\D`, `\W`, `\S`, `\n`, `\t`, `\r`, metachar escapes), `.`
+//! wildcard, character classes (`[abc]`, `[a-z]`, `[^...]`), grouping `(...)`, alternation `|`, quantifiers
+//! `*`, `+`, `?`, and bounded `{m}`, `{m,}`, `{m,n}` with fail-closed syntax and state budgets.
+
+/// Limits and bitset geometry constants for regex parsing and Thompson NFA construction.
+RX_CFG = {
+  #max_pat_len -> 4096,
+  #max_depth -> 64,
+  #max_repeat -> 64,
+  #max_states -> 1024,
+  #max_classes -> 128,
+  #cls_words -> 8,
+  #word_bits -> 32,
+};
+
+/// AST node kinds for parsed regular expressions.
+RX_AST = {
+  #empty -> 0,
+  #lit -> 1,
+  #any -> 2,
+  #class -> 3,
+  #concat -> 4,
+  #alt -> 5,
+  #star -> 6,
+  #plus -> 7,
+  #opt -> 8,
+  #repeat -> 9,
+};
+
+/// Thompson NFA state kinds.
+RX_NFA = { #match -> 0, #split -> 1, #lit -> 2, #any -> 3, #class -> 4 };
+
+/// Flat AST arena with 256-bit character class storage (8 x 32-bit words per class).
+struct RegexAst { kinds: [int], a0: [int], a1: [int], val: [int], class_words: [int], root: int }
+
+/// Compiled Thompson NFA with flat state arrays and 256-bit character class bitsets.
+struct RegexNfa {
+  kinds: [int],
+  out1: [int],
+  out2: [int],
+  arg: [int],
+  class_words: [int],
+  start: int,
+  accept: int,
+}
+
+local struct ParseSt {
+  pat: Utf8String,
+  pos: int,
+  depth: int,
+  kinds: [int],
+  a0: [int],
+  a1: [int],
+  val: [int],
+  class_words: [int],
+  err: int,
+}
+
+local struct NfaSt { kinds: [int], out1: [int], out2: [int], arg: [int], err: int }
+
+local gi(xs: [int], i: int, d: int) -> int = xs[i] else #outOfBounds -> d;
+
+local sb_at(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> -1;
+
+/// Returns `true` iff byte [b] (`0..=255`) is a member of character class [cid] in [class_words].
+nfa_class_matches(class_words: [int], cid: int, b: int) -> bool = if b < 0 || b > 255 || cid < 0 {
+  false
+} else {
+  base = cid * RX_CFG[#cls_words];
+  wi = b div RX_CFG[#word_bits];
+  bi = b mod RX_CFG[#word_bits];
+  bitAnd(gi(class_words, base + wi, 0), shl(1, bi)) != 0
+};
+
+local cls_empty() -> [int] = [0, 0, 0, 0, 0, 0, 0, 0];
+
+local cls_set(bits: [int], b: int) -> [int] = if b < 0 || b > 255 { bits } else {
+  wi = b div RX_CFG[#word_bits];
+  bi = b mod RX_CFG[#word_bits];
+  old = gi(bits, wi, 0);
+  bits.set(wi, bitOr(old, shl(1, bi))) else #outOfBounds -> []
+};
+
+local cls_set_range(bits: [int], lo: int, hi: int) -> [int] = loop b {
+  initial .out = bits;
+  while lo + b <= hi;
+  out' = cls_set(out, lo + b);
+}.out;
+
+local cls_invert(bits: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < RX_CFG[#cls_words];
+  out' = out.push(bitXor(gi(bits, i, 0), 4294967295));
+}.out;
+
+local cls_shorthand(code: int) -> [int] {
+  neg = code == 68 || code == 87 || code == 83;
+  lo = if neg then code + 32 else code;
+  b = if lo == 100 { cls_set_range(cls_empty(), 48, 57) } else if lo == 119 {
+    cls_set(cls_set_range(cls_set_range(cls_set_range(cls_empty(), 48, 57), 65, 90), 97, 122), 95)
+  } else { cls_set(cls_set(cls_set(cls_set(cls_empty(), 32), 9), 10), 13) };
+  if neg then cls_invert(b) else b
+}
+
+local cls_or(a: [int], b: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < RX_CFG[#cls_words];
+  out' = out.push(bitOr(gi(a, i, 0), gi(b, i, 0)));
+}.out;
+
+local is_shorthand(c: int) -> bool = c == 100 || c == 68 || c == 119 || c == 87 || c == 115 || c == 83;
+
+local esc_char(c: int) -> int = if c == 110 then 10 else if c == 116 then 9 else if c == 114 then 13 else c;
+
+local st_with(st: ParseSt, pos: int, depth: int, err: int) -> ParseSt = ParseSt(
+  pat: st.pat,
+  pos:,
+  depth:,
+  kinds: st.kinds,
+  a0: st.a0,
+  a1: st.a1,
+  val: st.val,
+  class_words: st.class_words,
+  err:,
+);
+
+local st_fail(st: ParseSt, code: int) -> ParseSt = st_with(
+  st,
+  st.pos,
+  st.depth,
+  if st.err != 0 then st.err else code,
+);
+
+local st_pos(st: ParseSt, pos: int) -> ParseSt = st_with(st, pos, st.depth, st.err);
+
+local st_add_node(st: ParseSt, k: int, a0: int, a1: int, v: int) -> (ParseSt, int) = (
+  ParseSt(
+    pat: st.pat,
+    pos: st.pos,
+    depth: st.depth,
+    kinds: st.kinds.push(k),
+    a0: st.a0.push(a0),
+    a1: st.a1.push(a1),
+    val: st.val.push(v),
+    class_words: st.class_words,
+    err: st.err,
+  ),
+  st.kinds.len,
+);
+
+local st_add_class(st: ParseSt, bits: [int]) -> (ParseSt, int) {
+  cid = st.class_words.len div RX_CFG[#cls_words];
+  if cid >= RX_CFG[#max_classes] { (st_fail(st, 2), -1) } else {
+    cw = loop i {
+      initial .out = st.class_words;
+      while i < RX_CFG[#cls_words];
+      out' = out.push(gi(bits, i, 0));
+    }.out;
+    st1 = ParseSt(
+      pat: st.pat,
+      pos: st.pos,
+      depth: st.depth,
+      kinds: st.kinds,
+      a0: st.a0,
+      a1: st.a1,
+      val: st.val,
+      class_words: cw,
+      err: st.err,
+    );
+    st_add_node(st1, RX_AST[#class], 0, 0, cid)
+  }
+}
+
+local parse_class_item(pat: Utf8String, p: int) -> (int, int, bool, bool) {
+  b = sb_at(pat, p);
+  if b < 0 { (-1, p, false, false) } else if b == 92 {
+    nxt = sb_at(pat, p + 1);
+    if nxt < 0 { (-1, p + 1, false, false) } else if is_shorthand(nxt) { (nxt, p + 2, true, true) } else {
+      (esc_char(nxt), p + 2, false, true)
+    }
+  } else { (b, p + 1, false, true) }
+}
+
+local parse_char_class(st: ParseSt) -> (ParseSt, int) {
+  p0 = st.pos + 1;
+  neg = sb_at(st.pat, p0) == 94;
+  p1 = if neg then p0 + 1 else p0;
+  res = loop {
+    initial .p = p1;
+    initial .bits = cls_empty();
+    initial .count = 0;
+    initial .ok = true;
+    initial .done = false;
+    while !done && ok;
+    b = sb_at(st.pat, p);
+    if b < 0 {
+      ok' = false;
+    } else if b == 93 && count > 0 {
+      p' = p + 1;
+      done' = true;
+    } else {
+      (ch, p_a, is_sh, item_ok) = parse_class_item(st.pat, p);
+      if !item_ok {
+        ok' = false;
+      } else if is_sh {
+        bits' = cls_or(bits, cls_shorthand(ch));
+        p' = p_a;
+        count' = count + 1;
+      } else if sb_at(st.pat, p_a) == 45 && sb_at(st.pat, p_a + 1) != 93 && sb_at(st.pat, p_a + 1) >= 0 {
+        (hi, p_b, hi_sh, hi_ok) = parse_class_item(st.pat, p_a + 1);
+        if !hi_ok || hi_sh || hi < ch {
+          ok' = false;
+        } else {
+          bits' = cls_set_range(bits, ch, hi);
+          p' = p_b;
+          count' = count + 1;
+        };
+      } else {
+        bits' = cls_set(bits, ch);
+        p' = p_a;
+        count' = count + 1;
+      };
+    };
+  };
+  if !res.ok || res.count == 0 { (st_fail(st, 1), -1) } else {
+    final_bits = if neg then cls_invert(res.bits) else res.bits;
+    st_add_class(st_pos(st, res.p), final_bits)
+  }
+}
+
+local parse_uint(pat: Utf8String, p0: int) -> (int, int, bool) {
+  r = loop {
+    initial .p = p0;
+    initial .acc = 0;
+    initial .digits = 0;
+    initial .ok = true;
+    while ok && sb_at(pat, p) >= 48 && sb_at(pat, p) <= 57;
+    d = sb_at(pat, p) - 48;
+    nxt = acc * 10 + d;
+    if nxt > 1000000 {
+      ok' = false;
+    } else {
+      acc' = nxt;
+      digits' = digits + 1;
+      p' = p + 1;
+    };
+  };
+  (r.acc, r.p, r.ok && r.digits > 0)
+}
+
+local parse_brace_quant(st: ParseSt, atom: int) -> (ParseSt, int) {
+  (lo, p1, lo_ok) = parse_uint(st.pat, st.pos + 1);
+  if !lo_ok { (st_fail(st, 1), -1) } else {
+    b1 = sb_at(st.pat, p1);
+    if b1 == 125 {
+      if lo > RX_CFG[#max_repeat] { (st_fail(st, 2), -1) } else {
+        st_add_node(st_pos(st, p1 + 1), RX_AST[#repeat], atom, lo, lo)
+      }
+    } else if b1 == 44 {
+      if sb_at(st.pat, p1 + 1) == 125 {
+        if lo > RX_CFG[#max_repeat] { (st_fail(st, 2), -1) } else {
+          st_add_node(st_pos(st, p1 + 2), RX_AST[#repeat], atom, lo, -1)
+        }
+      } else {
+        (hi, p2, hi_ok) = parse_uint(st.pat, p1 + 1);
+        if !hi_ok || sb_at(st.pat, p2) != 125 || hi < lo { (st_fail(st, 1), -1) } else if hi
+          > RX_CFG[#max_repeat] { (st_fail(st, 2), -1) } else {
+          st_add_node(st_pos(st, p2 + 1), RX_AST[#repeat], atom, lo, hi)
+        }
+      }
+    } else { (st_fail(st, 1), -1) }
+  }
+}
+
+local is_quant_byte(b: int) -> bool = b == 42 || b == 43 || b == 63 || b == 123;
+
+local parse_atom(st: ParseSt) -> (ParseSt, int) {
+  b = sb_at(st.pat, st.pos);
+  if b < 0 || b == 124 || b == 41 { (st_fail(st, 1), -1) } else if is_quant_byte(b) || b == 125 {
+    (st_fail(st, 1), -1)
+  } else if b == 40 {
+    if st.depth >= RX_CFG[#max_depth] { (st_fail(st, 2), -1) } else {
+      (st_mid, inner) = parse_alt(st_with(st, st.pos + 1, st.depth + 1, st.err));
+      if st_mid.err != 0 || sb_at(st_mid.pat, st_mid.pos) != 41 { (st_fail(st_mid, 1), -1) } else {
+        (st_with(st_mid, st_mid.pos + 1, st.depth, st_mid.err), inner)
+      }
+    }
+  } else if b == 91 { parse_char_class(st) } else if b == 46 {
+    st_add_node(st_pos(st, st.pos + 1), RX_AST[#any], 0, 0, 0)
+  } else if b == 92 {
+    nxt = sb_at(st.pat, st.pos + 1);
+    if nxt < 0 { (st_fail(st, 1), -1) } else if is_shorthand(nxt) {
+      st_add_class(st_pos(st, st.pos + 2), cls_shorthand(nxt))
+    } else { st_add_node(st_pos(st, st.pos + 2), RX_AST[#lit], 0, 0, esc_char(nxt)) }
+  } else { st_add_node(st_pos(st, st.pos + 1), RX_AST[#lit], 0, 0, b) }
+}
+
+local parse_quant(st: ParseSt) -> (ParseSt, int) {
+  (st1, atom) = parse_atom(st);
+  if st1.err != 0 { (st1, -1) } else {
+    b = sb_at(st1.pat, st1.pos);
+    (st2, node) = if b == 42 { st_add_node(st_pos(st1, st1.pos + 1), RX_AST[#star], atom, 0, 0) } else if b
+      == 43 { st_add_node(st_pos(st1, st1.pos + 1), RX_AST[#plus], atom, 0, 0) } else if b == 63 {
+      st_add_node(st_pos(st1, st1.pos + 1), RX_AST[#opt], atom, 0, 0)
+    } else if b == 123 { parse_brace_quant(st1, atom) } else { (st1, atom) };
+    if st2.err != 0 { (st2, -1) } else if is_quant_byte(sb_at(st2.pat, st2.pos)) {
+      (st_fail(st2, 1), -1)
+    } else { (st2, node) }
+  }
+}
+
+local parse_concat(st: ParseSt) -> (ParseSt, int) {
+  b0 = sb_at(st.pat, st.pos);
+  if b0 < 0 || b0 == 124 || b0 == 41 { st_add_node(st, RX_AST[#empty], 0, 0, 0) } else {
+    (st1, first) = parse_quant(st);
+    r = loop {
+      initial .cur = st1;
+      initial .acc = first;
+      while cur.err == 0
+        && sb_at(cur.pat, cur.pos) >= 0
+        && sb_at(cur.pat, cur.pos) != 124
+        && sb_at(cur.pat, cur.pos) != 41;
+      (s_a, rhs) = parse_quant(cur);
+      (s_b, joined) = if s_a.err != 0 then (s_a, acc) else st_add_node(s_a, RX_AST[#concat], acc, rhs, 0);
+      cur' = s_b;
+      acc' = joined;
+    };
+    (r.cur, r.acc)
+  }
+}
+
+local parse_alt(st: ParseSt) -> (ParseSt, int) {
+  (st1, first) = parse_concat(st);
+  r = loop {
+    initial .cur = st1;
+    initial .acc = first;
+    while cur.err == 0 && sb_at(cur.pat, cur.pos) == 124;
+    (s_a, rhs) = parse_concat(st_pos(cur, cur.pos + 1));
+    (s_b, joined) = if s_a.err != 0 then (s_a, acc) else st_add_node(s_a, RX_AST[#alt], acc, rhs, 0);
+    cur' = s_b;
+    acc' = joined;
+  };
+  (r.cur, r.acc)
+}
+
+/// Parses [pattern] into a validated [RegexAst], failing closed with `#syntaxError` or `#tooComplex`.
+regex_parse_ast(pattern: Utf8String) -> RegexAst | #syntaxError | #tooComplex {
+  if pattern.byte_len > RX_CFG[#max_pat_len] { #tooComplex } else {
+    e: [int] = [];
+    st0 = ParseSt(pat: pattern, pos: 0, depth: 0, kinds: e, a0: e, a1: e, val: e, class_words: e, err: 0);
+    (st1, root) = parse_alt(st0);
+    if st1.err == 2 { #tooComplex } else if st1.err != 0 || st1.pos != pattern.byte_len {
+      #syntaxError
+    } else {
+      RegexAst(kinds: st1.kinds, a0: st1.a0, a1: st1.a1, val: st1.val, class_words: st1.class_words, root:)
+    }
+  }
+}
+
+local nfa_add(ns: NfaSt, k: int, o1: int, o2: int, arg: int) -> (NfaSt, int) = if ns.err != 0
+  || ns.kinds.len >= RX_CFG[#max_states] {
+  (NfaSt(kinds: ns.kinds, out1: ns.out1, out2: ns.out2, arg: ns.arg, err: 2), -1)
+} else {
+  id = ns.kinds.len;
+  ns1 = NfaSt(
+    kinds: ns.kinds.push(k),
+    out1: ns.out1.push(o1),
+    out2: ns.out2.push(o2),
+    arg: ns.arg.push(arg),
+    err: ns.err,
+  );
+  (ns1, id)
+};
+
+local nfa_patch(ns: NfaSt, sid: int, o1: int, o2: int) -> NfaSt = if ns.err != 0 { ns } else {
+  no1 = ns.out1.set(sid, o1) else #outOfBounds -> [];
+  no2 = ns.out2.set(sid, o2) else #outOfBounds -> [];
+  NfaSt(kinds: ns.kinds, out1: no1, out2: no2, arg: ns.arg, err: ns.err)
+};
+
+local emit_star_or_plus(ast: RegexAst, child: int, ns: NfaSt, is_plus: bool) -> (NfaSt, int, int) {
+  (n1, s1, e1) = emit_ast(ast, child, ns);
+  (n2, sp) = nfa_add(n1, RX_NFA[#split], s1, -1, 0);
+  (n3, fin) = nfa_add(n2, RX_NFA[#split], -1, -1, 0);
+  n4 = nfa_patch(nfa_patch(n3, sp, s1, fin), e1, sp, -1);
+  (n4, if is_plus then s1 else sp, fin)
+}
+
+local emit_opt(ast: RegexAst, child: int, ns: NfaSt) -> (NfaSt, int, int) {
+  (ns1, s1, e1) = emit_ast(ast, child, ns);
+  (ns2, sp) = nfa_add(ns1, RX_NFA[#split], s1, -1, 0);
+  (ns3, fin) = nfa_add(ns2, RX_NFA[#split], -1, -1, 0);
+  ns4 = nfa_patch(nfa_patch(ns3, sp, s1, fin), e1, fin, -1);
+  (ns4, sp, fin)
+}
+
+local emit_repeat(ast: RegexAst, child: int, lo: int, hi: int, ns: NfaSt) -> (NfaSt, int, int) {
+  req = loop i {
+    initial .cur = ns;
+    initial .s0 = -1;
+    initial .e0 = -1;
+    while i < lo && cur.err == 0;
+    (n1, sc, ec) = emit_ast(ast, child, cur);
+    cur' = if s0 < 0 then n1 else nfa_patch(n1, e0, sc, -1);
+    s0' = if s0 < 0 then sc else s0;
+    e0' = ec;
+  };
+  if req.cur.err != 0 { (req.cur, -1, -1) } else if hi < 0 {
+    (n1, sp, fin) = emit_star_or_plus(ast, child, req.cur, false);
+    if req.s0 < 0 { (n1, sp, fin) } else { (nfa_patch(n1, req.e0, sp, -1), req.s0, fin) }
+  } else {
+    opt_cnt = hi - lo;
+    opt_r = loop j {
+      initial .cur = req.cur;
+      initial .s0 = req.s0;
+      initial .e0 = req.e0;
+      while j < opt_cnt && cur.err == 0;
+      (n1, sc, ec) = emit_opt(ast, child, cur);
+      cur' = if s0 < 0 then n1 else nfa_patch(n1, e0, sc, -1);
+      s0' = if s0 < 0 then sc else s0;
+      e0' = ec;
+    };
+    if opt_r.s0 < 0 {
+      (n1, st_id) = nfa_add(opt_r.cur, RX_NFA[#split], -1, -1, 0);
+      (n1, st_id, st_id)
+    } else { (opt_r.cur, opt_r.s0, opt_r.e0) }
+  }
+}
+
+local emit_ast(ast: RegexAst, nid: int, ns: NfaSt) -> (NfaSt, int, int) {
+  if ns.err != 0 { (ns, -1, -1) } else {
+    k = gi(ast.kinds, nid, -1);
+    a0 = gi(ast.a0, nid, 0);
+    a1 = gi(ast.a1, nid, 0);
+    v = gi(ast.val, nid, 0);
+    if k == RX_AST[#empty] {
+      (n1, s) = nfa_add(ns, RX_NFA[#split], -1, -1, 0);
+      (n1, s, s)
+    } else if k == RX_AST[#lit] || k == RX_AST[#any] || k == RX_AST[#class] {
+      nk = if k == RX_AST[#lit] then RX_NFA[#lit] else if k
+        == RX_AST[#any] then RX_NFA[#any] else RX_NFA[#class];
+      (n1, s) = nfa_add(ns, nk, -1, -1, v);
+      (n2, e) = nfa_add(n1, RX_NFA[#split], -1, -1, 0);
+      (nfa_patch(n2, s, e, -1), s, e)
+    } else if k == RX_AST[#concat] {
+      (n1, s1, e1) = emit_ast(ast, a0, ns);
+      (n2, s2, e2) = emit_ast(ast, a1, n1);
+      (nfa_patch(n2, e1, s2, -1), s1, e2)
+    } else if k == RX_AST[#alt] {
+      (n1, s1, e1) = emit_ast(ast, a0, ns);
+      (n2, s2, e2) = emit_ast(ast, a1, n1);
+      (n3, sp) = nfa_add(n2, RX_NFA[#split], s1, s2, 0);
+      (n4, fin) = nfa_add(n3, RX_NFA[#split], -1, -1, 0);
+      (nfa_patch(nfa_patch(n4, e1, fin, -1), e2, fin, -1), sp, fin)
+    } else if k == RX_AST[#star] || k == RX_AST[#plus] {
+      emit_star_or_plus(ast, a0, ns, k == RX_AST[#plus])
+    } else if k == RX_AST[#opt] { emit_opt(ast, a0, ns) } else { emit_repeat(ast, a0, a1, v, ns) }
+  }
+}
+
+/// Compiles [pattern] directly to a Thompson [RegexNfa], failing closed on invalid syntax or budget overflow.
+regex_compile_nfa(pattern: Utf8String) -> RegexNfa | #syntaxError | #tooComplex {
+  match regex_parse_ast(pattern) {
+    #syntaxError -> #syntaxError,
+    #tooComplex -> #tooComplex,
+    ast -> {
+      ns0 = NfaSt(kinds: [], out1: [], out2: [], arg: [], err: 0);
+      (ns1, s0, e0) = emit_ast(ast, ast.root, ns0);
+      (ns2, acc) = nfa_add(ns1, RX_NFA[#match], -1, -1, 0);
+      ns3 = nfa_patch(ns2, e0, acc, -1);
+      if ns3.err != 0 { #tooComplex } else {
+        RegexNfa(
+          kinds: ns3.kinds,
+          out1: ns3.out1,
+          out2: ns3.out2,
+          arg: ns3.arg,
+          class_words: ast.class_words,
+          start: s0,
+          accept: acc,
+        )
+      }
+    },
+  }
+}
