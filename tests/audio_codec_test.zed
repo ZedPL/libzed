@@ -1,0 +1,495 @@
+//! Unit, lossless round-trip parity, fail-closed negative-control, and Core-0 PMU `1x -> 8x` scaling tests
+//! for `libzed.audio` (`src/audio/{wav_riff,flac_frame}.zed`, `PortCaps = []`).
+
+import src.audio.flac_frame.{
+  FlacConfig,
+  flac_crc16,
+  flac_crc16_step,
+  flac_crc8,
+  flac_decode_frame,
+  flac_encode_frame,
+};
+import src.audio.wav_riff.{
+  WavFormat,
+  wav_decode,
+  wav_encode,
+  wav_encode_with_junk,
+  wav_format_new,
+  wav_parse_header,
+  wav_pcm_digest,
+  wav_samples_equal,
+};
+import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
+
+/// Synthesizes a smooth multi-harmonic integer waveform of `count` samples scaled to `amp`.
+local synth_wave(count: int, amp: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < count;
+  p1 = i * 2 mod 64;
+  t1 = if p1 < 32 { p1 - 16 } else { 48 - p1 };
+  p2 = (i * 3 + 5) mod 32;
+  t2 = if p2 < 16 { p2 - 8 } else { 24 - p2 };
+  s = t1 * amp / 20 + t2 * amp / 40;
+  out' = out.push(s);
+}.out;
+
+/// Synthesizes correlated stereo PCM (`L` smooth wave, `R = L + small_diff`) of `frames` stereo pairs.
+local synth_stereo(frames: int, amp: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < frames;
+  p = i * 5 mod 64;
+  base = if p < 32 { p - 16 } else { 48 - p } * amp / 20;
+  diff = (i * 13 + 3) mod 17 - 8;
+  out' = out.push(base).push(base - diff);
+}.out;
+
+/// Synthesizes deterministic pseudo-random noise in `[-amp, amp]`.
+local synth_noise(count: int, amp: int) -> [int] = loop i {
+  initial .seed = 1234567;
+  initial .out: [int] = [];
+  while i < count;
+  nxt = bitAnd(seed * 1103515245 + 12345, 0x7FFFFFFF);
+  span = amp * 2 + 1;
+  v = if span > 0 { nxt mod span - amp } else { 0 };
+  seed' = nxt;
+  out' = out.push(v);
+}.out;
+
+/// Helper that recomputes and writes the trailing 16-bit FLAC footer CRC-16 for a tampered frame buffer.
+local restamp_crc16(raw: [int]) -> [int] = if raw.len < 2 { raw } else {
+  pend = raw.len - 2;
+  c = flac_crc16(raw, 0, pend);
+  b1 = raw.set(pend, bitAnd(shr(c, 8), 255)) else #outOfBounds -> raw;
+  b1.set(pend + 1, bitAnd(c, 255)) else #outOfBounds -> b1
+};
+
+/// Verifies bit-exact WAV/RIFF encode/decode across 8/16/24/32-bit PCM, odd-byte padding, and `JUNK` chunk
+/// skipping.
+@test
+test_wav_pcm_depths_and_junk_roundtrip() -> bool {
+  s8 = [-128, -42, 0, 17, 127];
+  s16 = synth_stereo(48, 24000);
+  s24 = synth_stereo(32, 6000000);
+  s32 = [-2147483648, -1000000, 0, 123456789, 2147483647];
+
+  ok8 = match wav_encode(WavFormat(channels: 1, sample_rate: 8000, bits_per_sample: 8), s8) {
+    (#invalidFormat | #sampleCountMismatch | #sampleOutOfRange) -> false,
+    raw -> raw.len mod 2 == 0
+      && match wav_decode(raw) {
+        (#truncated
+        | #badMagic
+        | #invalidFormat
+        | #missingFmt
+        | #missingData
+        | #badChunk
+        | #sampleCountMismatch) -> false,
+        dec -> dec.frame_count == 5 && dec.skipped_chunks == 0 && wav_samples_equal(dec.samples, s8),
+      },
+  };
+  ok16 = match wav_encode_with_junk(
+    WavFormat(channels: 2, sample_rate: 44100, bits_per_sample: 16),
+    s16,
+    13,
+  ) {
+    (#invalidFormat | #sampleCountMismatch | #sampleOutOfRange) -> false,
+    raw -> match wav_decode(raw) {
+      (#truncated
+      | #badMagic
+      | #invalidFormat
+      | #missingFmt
+      | #missingData
+      | #badChunk
+      | #sampleCountMismatch) -> false,
+      dec -> dec.frame_count == 48
+        && dec.skipped_chunks == 1
+        && wav_samples_equal(dec.samples, s16)
+        && wav_pcm_digest(dec.samples) == wav_pcm_digest(s16),
+    },
+  };
+  ok24 = match wav_encode(WavFormat(channels: 2, sample_rate: 48000, bits_per_sample: 24), s24) {
+    (#invalidFormat | #sampleCountMismatch | #sampleOutOfRange) -> false,
+    raw -> match wav_decode(raw) {
+      (#truncated
+      | #badMagic
+      | #invalidFormat
+      | #missingFmt
+      | #missingData
+      | #badChunk
+      | #sampleCountMismatch) -> false,
+      dec -> dec.frame_count == 32 && wav_samples_equal(dec.samples, s24),
+    },
+  };
+  ok32 = match wav_encode(WavFormat(channels: 1, sample_rate: 96000, bits_per_sample: 32), s32) {
+    (#invalidFormat | #sampleCountMismatch | #sampleOutOfRange) -> false,
+    raw -> match wav_decode(raw) {
+      (#truncated
+      | #badMagic
+      | #invalidFormat
+      | #missingFmt
+      | #missingData
+      | #badChunk
+      | #sampleCountMismatch) -> false,
+      dec -> dec.frame_count == 5 && wav_samples_equal(dec.samples, s32),
+    },
+  };
+  ok8 && ok16 && ok24 && ok32
+}
+
+/// Verifies fail-closed WAV/RIFF negative controls on bad magic, truncation, non-PCM tag, and misalignment.
+@test
+test_wav_negative_controls() -> bool {
+  bad_fmt = wav_format_new(0, 44100, 16) is #invalidFormat && wav_format_new(2, 44100, 12) is #invalidFormat;
+  oob_s = wav_encode(
+    WavFormat(channels: 1, sample_rate: 44100, bits_per_sample: 16),
+    [40000],
+  ) is #sampleOutOfRange;
+  misalign = wav_encode(
+    WavFormat(channels: 2, sample_rate: 44100, bits_per_sample: 16),
+    [1, 2, 3],
+  ) is #sampleCountMismatch;
+  good: [int] = match wav_encode(
+    WavFormat(channels: 2, sample_rate: 44100, bits_per_sample: 16),
+    [10, -10, 20, -20],
+  ) {
+    (#invalidFormat | #sampleCountMismatch | #sampleOutOfRange) -> [],
+    b -> b,
+  };
+  trunc_hdr = wav_parse_header([0x52, 0x49, 0x46]) is #truncated;
+  bad_magic = wav_parse_header(good.set(0, 0x58) else #outOfBounds -> []) is #badMagic;
+  non_pcm = wav_parse_header(good.set(20, 3) else #outOfBounds -> []) is #invalidFormat;
+  bad_ba = wav_parse_header(good.set(32, 7) else #outOfBounds -> []) is #badChunk;
+  trunc_data = wav_decode(
+    loop i {
+      initial .o: [int] = [];
+      while i < good.len - 2;
+      o' = o.push(good[i] else #outOfBounds -> 0);
+    }.o,
+  ) is #truncated;
+  bad_fmt && oob_s && misalign && trunc_hdr && bad_magic && non_pcm && bad_ba && trunc_data
+}
+
+/// Verifies RFC 9639 CRC-8/CRC-16 vectors and bit-exact FLAC round-trips across CONSTANT, VERBATIM, FIXED,
+/// and LPC subframes.
+@test
+test_flac_crc_and_subframe_predictors() -> bool {
+  ascii_1_9 = [49, 50, 51, 52, 53, 54, 55, 56, 57];
+  crc_ok = flac_crc8(ascii_1_9, 0, 9) == 0xF4 && flac_crc16(ascii_1_9, 0, 9) == 0xFEE8;
+  dc = loop i {
+    initial .o: [int] = [];
+    while i < 64;
+    o' = o.push(-1234);
+  }.o;
+  wave = synth_wave(64, 18000);
+  noise = synth_noise(64, 12000);
+  w24 = synth_wave(128, 4000000);
+  c_dc = FlacConfig(
+    sample_rate: 44100,
+    bits_per_sample: 16,
+    channels: 1,
+    channel_mode: 0,
+    predictor_mode: 0,
+    lpc_order: 4,
+    rice_order: 2,
+    frame_number: 0,
+  );
+  ok_const = match flac_encode_frame(c_dc, dc) {
+    (#invalidConfig | #sampleCountMismatch | #sampleOutOfRange) -> false,
+    raw -> raw.len < 20
+      && match flac_decode_frame(raw) {
+        (#truncated
+        | #badSync
+        | #badHeaderCrc8
+        | #badFooterCrc16
+        | #invalidHeader
+        | #invalidSubframe
+        | #corruptResidual) -> false,
+        f -> (f.subframe_types[0] else #outOfBounds -> -1) == 0 && wav_samples_equal(f.samples, dc),
+      },
+  };
+  c_verb = FlacConfig(
+    sample_rate: 11025,
+    bits_per_sample: 16,
+    channels: 1,
+    channel_mode: 0,
+    predictor_mode: 1,
+    lpc_order: 4,
+    rice_order: 0,
+    frame_number: 300,
+  );
+  ok_verb = match flac_encode_frame(c_verb, noise) {
+    (#invalidConfig | #sampleCountMismatch | #sampleOutOfRange) -> false,
+    raw -> match flac_decode_frame(raw) {
+      (#truncated
+      | #badSync
+      | #badHeaderCrc8
+      | #badFooterCrc16
+      | #invalidHeader
+      | #invalidSubframe
+      | #corruptResidual) -> false,
+      f -> f.sample_rate == 11025
+        && f.frame_number == 300
+        && (f.subframe_types[0] else #outOfBounds -> -1) == 1
+        && wav_samples_equal(f.samples, noise),
+    },
+  };
+  c_fix = FlacConfig(
+    sample_rate: 48000,
+    bits_per_sample: 16,
+    channels: 1,
+    channel_mode: 0,
+    predictor_mode: 2,
+    lpc_order: 4,
+    rice_order: 2,
+    frame_number: 7,
+  );
+  ok_fix = match flac_encode_frame(c_fix, wave) {
+    (#invalidConfig | #sampleCountMismatch | #sampleOutOfRange) -> false,
+    raw -> raw.len < 128
+      && match flac_decode_frame(raw) {
+        (#truncated
+        | #badSync
+        | #badHeaderCrc8
+        | #badFooterCrc16
+        | #invalidHeader
+        | #invalidSubframe
+        | #corruptResidual) -> false,
+        f -> {
+          st = f.subframe_types[0] else #outOfBounds -> -1;
+          st >= 8 && st <= 12 && wav_samples_equal(f.samples, wave)
+        },
+      },
+  };
+  c_lpc = FlacConfig(
+    sample_rate: 96000,
+    bits_per_sample: 24,
+    channels: 1,
+    channel_mode: 0,
+    predictor_mode: 3,
+    lpc_order: 6,
+    rice_order: 2,
+    frame_number: 42,
+  );
+  ok_lpc = match flac_encode_frame(c_lpc, w24) {
+    (#invalidConfig | #sampleCountMismatch | #sampleOutOfRange) -> false,
+    raw -> raw.len < 384
+      && match flac_decode_frame(raw) {
+        (#truncated
+        | #badSync
+        | #badHeaderCrc8
+        | #badFooterCrc16
+        | #invalidHeader
+        | #invalidSubframe
+        | #corruptResidual) -> false,
+        f -> f.sample_rate == 96000
+          && f.bits_per_sample == 24
+          && (f.subframe_types[0] else #outOfBounds -> -1) == 37
+          && wav_samples_equal(f.samples, w24),
+      },
+  };
+  crc_ok && ok_const && ok_verb && ok_fix && ok_lpc
+}
+
+/// Verifies bit-exact FLAC lossless round-trip across all 4 stereo channel modes (indep, left-side,
+/// right-side, mid-side).
+@test
+test_flac_stereo_decorrelation_modes() -> bool {
+  stereo = synth_stereo(64, 20000);
+  modes = [1, 8, 9, 10];
+  loop i {
+    initial .ok = true;
+    while i < modes.len && ok;
+    m = modes[i] else #outOfBounds -> 1;
+    cfg = FlacConfig(
+      sample_rate: 44100,
+      bits_per_sample: 16,
+      channels: 2,
+      channel_mode: m,
+      predictor_mode: if m == 10 { 3 } else { 2 },
+      lpc_order: 4,
+      rice_order: 2,
+      frame_number: i,
+    );
+    ok' = match flac_encode_frame(cfg, stereo) {
+      (#invalidConfig | #sampleCountMismatch | #sampleOutOfRange) -> false,
+      raw -> raw.len < 256
+        && match flac_decode_frame(raw) {
+          (#truncated
+          | #badSync
+          | #badHeaderCrc8
+          | #badFooterCrc16
+          | #invalidHeader
+          | #invalidSubframe
+          | #corruptResidual) -> false,
+          f -> f.channels == 2 && f.channel_mode == m && wav_samples_equal(f.samples, stereo),
+        },
+    };
+  }.ok
+}
+
+/// Verifies fail-closed FLAC negative controls (bad CRC-16, bad CRC-8, bad sync, truncation, bad subframe,
+/// invalid config) and PMU scaling regression guardrails.
+@test
+test_flac_fail_closed_negative_controls() -> bool {
+  cfg = FlacConfig(
+    sample_rate: 44100,
+    bits_per_sample: 16,
+    channels: 1,
+    channel_mode: 0,
+    predictor_mode: 3,
+    lpc_order: 4,
+    rice_order: 2,
+    frame_number: 1,
+  );
+  raw: [int] = match flac_encode_frame(cfg, synth_wave(64, 10000)) {
+    (#invalidConfig | #sampleCountMismatch | #sampleOutOfRange) -> [],
+    b -> b,
+  };
+  bad_crc16 = flac_decode_frame(
+    raw.set(raw.len - 3, bitXor(raw[raw.len - 3] else #outOfBounds -> 0, 1)) else #outOfBounds -> [],
+  ) is #badFooterCrc16;
+  bad_crc8 = flac_decode_frame(
+    restamp_crc16(raw.set(6, bitXor(raw[6] else #outOfBounds -> 0, 1)) else #outOfBounds -> []),
+  ) is #badHeaderCrc8;
+  bad_sync = flac_decode_frame(restamp_crc16(raw.set(0, 0x00) else #outOfBounds -> [])) is #badSync;
+  bad_sub = flac_decode_frame(restamp_crc16(raw.set(7, 0xFF) else #outOfBounds -> [])) is #invalidSubframe;
+  trunc_short = flac_decode_frame([0xFF, 0xF8, 0x69, 0x08]) is #truncated;
+  bad_cfg = flac_encode_frame(
+    FlacConfig(
+      sample_rate: 44100,
+      bits_per_sample: 12,
+      channels: 1,
+      channel_mode: 0,
+      predictor_mode: 0,
+      lpc_order: 4,
+      rice_order: 0,
+      frame_number: 0,
+    ),
+    [0, 1],
+  ) is #invalidConfig;
+  oob = flac_encode_frame(cfg, [40000, 0, 0, 0, 0, 0, 0, 0]) is #sampleOutOfRange;
+  ok_lin = bench_eval_scaling(
+    ScalingInput(small_work: 10000, large_work: 81000, small_bytes: 1024, large_bytes: 8192, live_after: 0),
+    #linear,
+    #mustAllocate,
+  );
+  bad_quad = bench_eval_scaling(
+    ScalingInput(small_work: 10000, large_work: 640000, small_bytes: 1024, large_bytes: 8192, live_after: 0),
+    #linear,
+    #mustAllocate,
+  );
+  bad_leak = bench_eval_scaling(
+    ScalingInput(small_work: 10000, large_work: 80000, small_bytes: 1024, large_bytes: 8192, live_after: 1),
+    #linear,
+    #mustAllocate,
+  );
+  bad_crc16
+    && bad_crc8
+    && bad_sync
+    && bad_sub
+    && trunc_short
+    && bad_cfg
+    && oob
+    && bench_verdict_passed(ok_lin)
+    && bad_quad is #failWorkRegression
+    && bad_leak is #failHeapLeak
+}
+
+/// Linear `O(n)` PMU benchmark: WAV/RIFF 16-bit stereo PCM encode + decode round-trip over `n` frames.
+bench_alloc_wav_pcm_roundtrip(n: int) -> int {
+  frames = if n < 16 { 16 } else { n };
+  pcm = synth_stereo(frames, 20000);
+  match wav_encode(WavFormat(channels: 2, sample_rate: 44100, bits_per_sample: 16), pcm) {
+    (#invalidFormat | #sampleCountMismatch | #sampleOutOfRange) -> 0,
+    raw -> match wav_decode(raw) {
+      (#truncated
+      | #badMagic
+      | #invalidFormat
+      | #missingFmt
+      | #missingData
+      | #badChunk
+      | #sampleCountMismatch) -> 0,
+      dec -> wav_pcm_digest(dec.samples),
+    },
+  }
+}
+
+/// Linear `O(n)` PMU benchmark: FLAC mid-side stereo FIXED + Rice frame encode + decode over `n` frames.
+bench_alloc_flac_fixed_roundtrip(n: int) -> int {
+  frames = if n < 16 { 16 } else { n };
+  pcm = synth_stereo(frames, 18000);
+  cfg = FlacConfig(
+    sample_rate: 44100,
+    bits_per_sample: 16,
+    channels: 2,
+    channel_mode: 10,
+    predictor_mode: 2,
+    lpc_order: 4,
+    rice_order: 2,
+    frame_number: 0,
+  );
+  match flac_encode_frame(cfg, pcm) {
+    (#invalidConfig | #sampleCountMismatch | #sampleOutOfRange) -> 0,
+    raw -> match flac_decode_frame(raw) {
+      (#truncated
+      | #badSync
+      | #badHeaderCrc8
+      | #badFooterCrc16
+      | #invalidHeader
+      | #invalidSubframe
+      | #corruptResidual) -> 0,
+      f -> wav_pcm_digest(f.samples),
+    },
+  }
+}
+
+/// Linear `O(n)` PMU benchmark: FLAC mono LPC-4 + Rice frame encode + decode over `n` samples.
+bench_alloc_flac_lpc_roundtrip(n: int) -> int {
+  cnt = if n < 16 { 16 } else { n };
+  pcm = synth_wave(cnt, 18000);
+  cfg = FlacConfig(
+    sample_rate: 48000,
+    bits_per_sample: 16,
+    channels: 1,
+    channel_mode: 0,
+    predictor_mode: 3,
+    lpc_order: 4,
+    rice_order: 2,
+    frame_number: 1,
+  );
+  match flac_encode_frame(cfg, pcm) {
+    (#invalidConfig | #sampleCountMismatch | #sampleOutOfRange) -> 0,
+    raw -> match flac_decode_frame(raw) {
+      (#truncated
+      | #badSync
+      | #badHeaderCrc8
+      | #badFooterCrc16
+      | #invalidHeader
+      | #invalidSubframe
+      | #corruptResidual) -> 0,
+      f -> wav_pcm_digest(f.samples),
+    },
+  }
+}
+
+/// Constant `O(1)` `ExpectZero` PMU benchmark: streaming RFC 9639 FLAC CRC-16 byte step (zero heap alloc).
+bench_o1_flac_crc16_step(n: int) -> int = loop i {
+  initial .crc = 0;
+  while i < 128;
+  crc' = flac_crc16_step(crc, bitAnd(i * 31 + n, 255));
+}.crc;
+
+/// Deterministic 4-way parity driver running all tests and returning a non-zero PCM digest on pass (`0` on
+/// failure).
+main() -> int {
+  ok = test_wav_pcm_depths_and_junk_roundtrip()
+    && test_wav_negative_controls()
+    && test_flac_crc_and_subframe_predictors()
+    && test_flac_stereo_decorrelation_modes()
+    && test_flac_fail_closed_negative_controls();
+  if !ok { 0 } else {
+    d1 = bench_alloc_wav_pcm_roundtrip(64);
+    d2 = bench_alloc_flac_fixed_roundtrip(64);
+    d3 = bench_alloc_flac_lpc_roundtrip(64);
+    bitAnd(bitXor(bitXor(d1, d2), d3), 0x7FFFFFFF)
+  }
+}

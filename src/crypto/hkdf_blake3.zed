@@ -1,0 +1,488 @@
+//! Constant-time `@cryptosafe` BLAKE3 cryptographic hash, keyed MAC, and RFC 5869 `HKDF-BLAKE3` key
+//! derivation in pure Zed (`PortCaps = []`).
+//!
+//! Zero secret-dependent branches, zero secret-dependent loop bounds, and zero secret-dependent table
+//! indexing. Supports full BLAKE3 Merkle-tree chunking, XOF output, keyed mode, and derive-key mode.
+
+import src.crypto.aead_chacha_poly.{hex_to_bytes};
+
+local U32_MASK = 4294967295;
+
+local FLAG_CHUNK_START = 1;
+
+local FLAG_CHUNK_END = 2;
+
+local FLAG_PARENT = 4;
+
+local FLAG_ROOT = 8;
+
+local FLAG_KEYED_HASH = 16;
+
+local FLAG_DERIVE_CTX = 32;
+
+local FLAG_DERIVE_MAT = 64;
+
+local MAX_HKDF_LEN = 8160;
+
+/// BLAKE3 output block state ready for root XOF extraction or parent chaining-value chaining.
+struct Blake3Out { cv: [int], block_words: [int], counter: int, block_len: int, flags: int }
+
+@cryptosafe
+local blake3_iv() -> [int] {
+  hb = hex_to_bytes(H0_HEX);
+  loop i {
+    initial .o: [int] = [];
+    while i < 8;
+    o' = o.push(ld_be32(hb, shl(i, 3)));
+  }.o
+}
+
+@cryptosafe
+local gb(bs: [int], idx: int) -> int = bitAnd(bs[idx] else #outOfBounds -> 0, 255);
+
+@cryptosafe
+local gw(ws: [int], idx: int) -> int = ws[idx] else #outOfBounds -> 0;
+
+@cryptosafe
+local sw(ws: [int], idx: int, v: int) -> [int] = ws.set(idx, v) else #outOfBounds -> ws;
+
+@cryptosafe
+local add32(a: int, b: int) -> int = bitAnd(a + b, U32_MASK);
+
+@cryptosafe
+local rotr32(x: int, n: int[1..=31]) -> int {
+  v = bitAnd(x, U32_MASK);
+  bitAnd(bitOr(shr(v, n), shl(v, 32 - n)), U32_MASK)
+}
+
+@cryptosafe
+local load_block_words(bs: [int], off: int, take: int) -> [int] = loop w {
+  initial .ws: [int] = [];
+  while w < 16;
+  b0 = if shl(w, 2) < take then gb(bs, off + shl(w, 2)) else 0;
+  b1 = if shl(w, 2) + 1 < take then gb(bs, off + shl(w, 2) + 1) else 0;
+  b2 = if shl(w, 2) + 2 < take then gb(bs, off + shl(w, 2) + 2) else 0;
+  b3 = if shl(w, 2) + 3 < take then gb(bs, off + shl(w, 2) + 3) else 0;
+  word = bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)));
+  ws' = ws.push(word);
+}.ws;
+
+@cryptosafe
+local bytes_to_words8(key: [int]) -> [int] = loop w {
+  initial .ws: [int] = [];
+  while w < 8;
+  off = shl(w, 2);
+  word = bitOr(
+    bitOr(gb(key, off), shl(gb(key, off + 1), 8)),
+    bitOr(shl(gb(key, off + 2), 16), shl(gb(key, off + 3), 24)),
+  );
+  ws' = ws.push(word);
+}.ws;
+
+@cryptosafe
+local b3_g(st: [int], ai: int, bi: int, ci: int, di: int, mx: int, my: int) -> [int] {
+  a0 = add32(add32(gw(st, ai), gw(st, bi)), mx);
+  d0 = rotr32(bitXor(gw(st, di), a0), 16);
+  c0 = add32(gw(st, ci), d0);
+  b0 = rotr32(bitXor(gw(st, bi), c0), 12);
+  a1 = add32(add32(a0, b0), my);
+  d1 = rotr32(bitXor(d0, a1), 8);
+  c1 = add32(c0, d1);
+  b1 = rotr32(bitXor(b0, c1), 7);
+  sw(sw(sw(sw(st, ai, a1), bi, b1), ci, c1), di, d1)
+}
+
+@cryptosafe
+local b3_round(s: [int], m: [int]) -> [int] {
+  s1 = b3_g(s, 0, 4, 8, 12, gw(m, 0), gw(m, 1));
+  s2 = b3_g(s1, 1, 5, 9, 13, gw(m, 2), gw(m, 3));
+  s3 = b3_g(s2, 2, 6, 10, 14, gw(m, 4), gw(m, 5));
+  s4 = b3_g(s3, 3, 7, 11, 15, gw(m, 6), gw(m, 7));
+  s5 = b3_g(s4, 0, 5, 10, 15, gw(m, 8), gw(m, 9));
+  s6 = b3_g(s5, 1, 6, 11, 12, gw(m, 10), gw(m, 11));
+  s7 = b3_g(s6, 2, 7, 8, 13, gw(m, 12), gw(m, 13));
+  b3_g(s7, 3, 4, 9, 14, gw(m, 14), gw(m, 15))
+}
+
+@cryptosafe
+local PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+
+@cryptosafe
+local b3_permute(m: [int]) -> [int] = loop i {
+  initial .o: [int] = [];
+  while i < 16;
+  o' = o.push(gw(m, gw(PERM, i)));
+}.o;
+
+@cryptosafe
+local b3_compress(cv: [int], m0: [int], counter: int, block_len: int, flags: int) -> [int] {
+  iv = blake3_iv();
+  init0 = loop i {
+    initial .o: [int] = [];
+    while i < 12;
+    o' = o.push(if i < 8 then gw(cv, i) else gw(iv, i - 8));
+  }.o;
+  init = init0
+    .push(bitAnd(counter, U32_MASK))
+    .push(bitAnd(shr(counter, 32), U32_MASK))
+    .push(bitAnd(block_len, U32_MASK))
+    .push(bitAnd(flags, U32_MASK));
+  fin = loop r {
+    initial .s = init;
+    initial .m = m0;
+    while r < 7;
+    s' = b3_round(s, m);
+    m' = if r < 6 then b3_permute(m) else m;
+  }.s;
+  loop i {
+    initial .out: [int] = [];
+    while i < 16;
+    v = if i < 8 then bitXor(gw(fin, i), gw(fin, i + 8)) else bitXor(gw(fin, i), gw(cv, i - 8));
+    out' = out.push(v);
+  }.out
+}
+
+@cryptosafe
+local b3_cv(out: Blake3Out) -> [int] {
+  full = b3_compress(out.cv, out.block_words, out.counter, out.block_len, out.flags);
+  loop i {
+    initial .res: [int] = [];
+    while i < 8;
+    res' = res.push(gw(full, i));
+  }.res
+}
+
+@cryptosafe
+local b3_chunk_out(
+  key_words: [int],
+  data: [int],
+  off: int,
+  chunk_len: int,
+  chunk_idx: int,
+  flags: int,
+) -> Blake3Out {
+  n_blocks = if chunk_len == 0 then 1 else shr(chunk_len + 63, 6);
+  st = loop b {
+    initial .cv = key_words;
+    while b < n_blocks - 1;
+    bw = load_block_words(data, off + shl(b, 6), 64);
+    bf = bitOr(flags, if b == 0 then FLAG_CHUNK_START else 0);
+    full = b3_compress(cv, bw, chunk_idx, 64, bf);
+    cv' = loop i {
+      initial .c: [int] = [];
+      while i < 8;
+      c' = c.push(gw(full, i));
+    }.c;
+  }.cv;
+  last_b = n_blocks - 1;
+  last_off = off + shl(last_b, 6);
+  last_len = chunk_len - shl(last_b, 6);
+  last_flags = bitOr(bitOr(flags, FLAG_CHUNK_END), if last_b == 0 then FLAG_CHUNK_START else 0);
+  Blake3Out(
+    cv: st,
+    block_words: load_block_words(data, last_off, last_len),
+    counter: chunk_idx,
+    block_len: last_len,
+    flags: last_flags,
+  )
+}
+
+@cryptosafe
+local b3_parent_out(left_cv: [int], right_cv: [int], key_words: [int], flags: int) -> Blake3Out {
+  bw = loop i {
+    initial .w: [int] = [];
+    while i < 16;
+    w' = w.push(if i < 8 then gw(left_cv, i) else gw(right_cv, i - 8));
+  }.w;
+  Blake3Out(cv: key_words, block_words: bw, counter: 0, block_len: 64, flags: bitOr(flags, FLAG_PARENT))
+}
+
+@cryptosafe
+local b3_root_bytes(root: Blake3Out, out_len: int) -> [int] {
+  n_blocks = shr(out_len + 63, 6);
+  root_flags = bitOr(root.flags, FLAG_ROOT);
+  loop blk {
+    initial .out: [int] = [];
+    while blk < n_blocks;
+    words = b3_compress(root.cv, root.block_words, blk, root.block_len, root_flags);
+    rem = out_len - shl(blk, 6);
+    take = if rem < 64 then rem else 64;
+    out' = loop j {
+      initial .acc = out;
+      while j < take;
+      w = gw(words, shr(j, 2));
+      sh = shl(bitAnd(j, 3), 3);
+      acc' = acc.push(bitAnd(shr(w, sh), 255));
+    }.acc;
+  }.out
+}
+
+@cryptosafe
+local blake3_core(key_words: [int], data: [int], flags: int, out_len: int) -> [int] {
+  if data.len <= 1024 { b3_root_bytes(b3_chunk_out(key_words, data, 0, data.len, 0, flags), out_len) } else {
+    n_chunks = shr(data.len + 1023, 10);
+    st = loop c {
+      initial .stack: [[int]] = [];
+      while c < n_chunks - 1;
+      cv0 = b3_cv(b3_chunk_out(key_words, data, shl(c, 10), 1024, c, flags));
+      total = c + 1;
+      merged = loop step {
+        initial .t = total;
+        initial .cur = cv0;
+        initial .stk = stack;
+        while step < 32 && bitAnd(t, 1) == 0 && stk.len > 0;
+        (next_stk, left) = stk.pop() else #empty -> (stk, key_words);
+        stk' = next_stk;
+        cur' = b3_cv(b3_parent_out(left, cur, key_words, flags));
+        t' = shr(t, 1);
+      };
+      stack' = merged.stk.push(merged.cur);
+    }.stack;
+    last_idx = n_chunks - 1;
+    last_off = shl(last_idx, 10);
+    last_out = b3_chunk_out(key_words, data, last_off, data.len - last_off, last_idx, flags);
+    root = loop step {
+      initial .cur = last_out;
+      initial .stk = st;
+      while step < 64 && stk.len > 0;
+      (next_stk, left) = stk.pop() else #empty -> (stk, key_words);
+      stk' = next_stk;
+      cur' = b3_parent_out(left, b3_cv(cur), key_words, flags);
+    }.cur;
+    b3_root_bytes(root, out_len)
+  }
+}
+
+/// Computes standard BLAKE3 digest of [data] with arbitrary [out_len] (`out_len >= 0`).
+@cryptosafe
+blake3_hash(data: [int], out_len: int) -> [int] | #invalidOutLen = if out_len < 0 { #invalidOutLen } else {
+  blake3_core(blake3_iv(), data, 0, out_len)
+};
+
+/// Computes keyed BLAKE3 MAC of [data] under 32-byte [key] with [out_len] bytes.
+@cryptosafe
+blake3_keyed_hash(key: [int], data: [int], out_len: int) -> [int]
+  | #invalidKeyLen
+  | #invalidOutLen = if key.len != 32 { #invalidKeyLen } else if out_len < 0 { #invalidOutLen } else {
+  blake3_core(bytes_to_words8(key), data, FLAG_KEYED_HASH, out_len)
+};
+
+/// Computes BLAKE3 native `derive_key` over [context] bytes and [key_material] bytes.
+@cryptosafe
+blake3_derive_key(context: [int], key_material: [int], out_len: int) -> [int] | #invalidOutLen = if out_len
+  < 0 { #invalidOutLen } else {
+  ctx_key = blake3_core(blake3_iv(), context, FLAG_DERIVE_CTX, 32);
+  blake3_core(bytes_to_words8(ctx_key), key_material, FLAG_DERIVE_MAT, out_len)
+};
+
+// --- 2. RFC 5869 HKDF-BLAKE3 (Extract-then-Expand) ---
+
+/// HKDF-BLAKE3 Extract: normalizes [salt] to 32 bytes and returns 32-byte pseudorandom key `PRK`.
+@cryptosafe
+hkdf_blake3_extract(salt: [int], ikm: [int]) -> [int] {
+  salt_key = if salt.len <= 32 {
+    loop i {
+      initial .sk: [int] = [];
+      while i < 32;
+      sk' = sk.push(if i < salt.len then gb(salt, i) else 0);
+    }.sk
+  } else { blake3_core(blake3_iv(), salt, 0, 32) };
+  blake3_core(bytes_to_words8(salt_key), ikm, FLAG_KEYED_HASH, 32)
+}
+
+/// HKDF-BLAKE3 Expand: derives [out_len] (`0..=8160`) bytes from 32-byte [prk] and [info].
+@cryptosafe
+hkdf_blake3_expand(prk: [int], info: [int], out_len: int) -> [int] | #invalidPrkLen | #invalidOutLen {
+  if prk.len != 32 { #invalidPrkLen } else if out_len < 0 || out_len > MAX_HKDF_LEN { #invalidOutLen } else {
+    prk_w = bytes_to_words8(prk);
+    n_blocks = shr(out_len + 31, 5);
+    loop ctr {
+      initial .prev: [int] = [];
+      initial .okm: [int] = [];
+      while ctr < n_blocks;
+      msg0 = loop i {
+        initial .m = prev;
+        while i < info.len;
+        m' = m.push(gb(info, i));
+      }.m;
+      t = blake3_core(prk_w, msg0.push(ctr + 1), FLAG_KEYED_HASH, 32);
+      rem = out_len - shl(ctr, 5);
+      take = if rem < 32 then rem else 32;
+      okm' = loop j {
+        initial .acc = okm;
+        while j < take;
+        acc' = acc.push(gb(t, j));
+      }.acc;
+      prev' = t;
+    }.okm
+  }
+}
+
+/// One-shot HKDF-BLAKE3 Extract + Expand deriving [out_len] bytes from [salt], [ikm], and [info].
+@cryptosafe
+hkdf_blake3(salt: [int], ikm: [int], info: [int], out_len: int) -> [int] | #invalidOutLen {
+  prk = hkdf_blake3_extract(salt, ikm);
+  match hkdf_blake3_expand(prk, info, out_len) {
+    #invalidPrkLen -> #invalidOutLen,
+    #invalidOutLen -> #invalidOutLen,
+    okm -> okm,
+  }
+}
+
+// --- 4. Constant-Time Hex Utility & FIPS 180-4 SHA-512 (for Ed25519) ---
+
+/// Pair of 32-bit unsigned limbs representing a 64-bit word for `SHA-512`.
+struct U64W { hi: int, lo: int }
+
+local H0_HEX = "6a09e667f3bcc908bb67ae8584caa73b3c6ef372fe94f82ba54ff53a5f1d36f1"
+  ++ "510e527fade682d19b05688c2b3e6c1f1f83d9abfb41bd6b5be0cd19137e2179";
+
+local K_HEX = "428a2f98d728ae227137449123ef65cdb5c0fbcfec4d3b2fe9b5dba58189dbbc3956c25bf348b538"
+  ++ "59f111f1b605d019923f82a4af194f9bab1c5ed5da6d8118d807aa98a303024212835b0145706fbe243185be4ee4b28c"
+  ++ "550c7dc3d5ffb4e272be5d74f27b896f80deb1fe3b1696b19bdc06a725c71235c19bf174cf692694e49b69c19ef14ad2"
+  ++ "efbe4786384f25e30fc19dc68b8cd5b5240ca1cc77ac9c652de92c6f592b02754a7484aa6ea6e4835cb0a9dcbd41fbd4"
+  ++ "76f988da831153b5983e5152ee66dfaba831c66d2db43210b00327c898fb213fbf597fc7beef0ee4c6e00bf33da88fc2"
+  ++ "d5a79147930aa72506ca6351e003826f142929670a0e6e7027b70a8546d22ffc2e1b21385c26c9264d2c6dfc5ac42aed"
+  ++ "53380d139d95b3df650a73548baf63de766a0abb3c77b2a881c2c92e47edaee692722c851482353ba2bfe8a14cf10364"
+  ++ "a81a664bbc423001c24b8b70d0f89791c76c51a30654be30d192e819d6ef5218d69906245565a910f40e35855771202a"
+  ++ "106aa07032bbd1b819a4c116b8d2d0c81e376c085141ab532748774cdf8eeb9934b0bcb5e19b48a8391c0cb3c5c95a63"
+  ++ "4ed8aa4ae3418acb5b9cca4f7763e373682e6ff3d6b2b8a3748f82ee5defb2fc78a5636f43172f6084c87814a1f0ab72"
+  ++ "8cc702081a6439ec90befffa23631e28a4506cebde82bde9bef9a3f7b2c67915c67178f2e372532bca273eceea26619c"
+  ++ "d186b8c721c0c207eada7dd6cde0eb1ef57d4f7fee6ed17806f067aa72176fba0a637dc5a2c898a6113f9804bef90dae"
+  ++ "1b710b35131c471b28db77f523047d8432caab7b40c724933c9ebe0a15c9bebc431d67c49c100d4c4cc5d4becb3e42b6"
+  ++ "597f299cfc657e2a5fcb6fab3ad6faec6c44198c4a475817";
+
+@cryptosafe
+local u64_add(a: U64W, b: U64W) -> U64W {
+  lo = a.lo + b.lo;
+  U64W(hi: bitAnd(a.hi + b.hi + shr(lo, 32), U32_MASK), lo: bitAnd(lo, U32_MASK))
+}
+
+@cryptosafe
+local u64_xor(a: U64W, b: U64W) -> U64W = U64W(hi: bitXor(a.hi, b.hi), lo: bitXor(a.lo, b.lo));
+
+@cryptosafe
+local u64_rotr(a: U64W, n: int[1..=63]) -> U64W = if n < 32 {
+  U64W(
+    hi: bitAnd(bitOr(shr(a.hi, n), shl(a.lo, 32 - n)), U32_MASK),
+    lo: bitAnd(bitOr(shr(a.lo, n), shl(a.hi, 32 - n)), U32_MASK),
+  )
+} else if n == 32 { U64W(hi: a.lo, lo: a.hi) } else {
+  k = n - 32;
+  U64W(
+    hi: bitAnd(bitOr(shr(a.lo, k), shl(a.hi, 32 - k)), U32_MASK),
+    lo: bitAnd(bitOr(shr(a.hi, k), shl(a.lo, 32 - k)), U32_MASK),
+  )
+};
+
+@cryptosafe
+local u64_shr(a: U64W, n: int[1..=31]) -> U64W = U64W(
+  hi: shr(a.hi, n),
+  lo: bitAnd(bitOr(shr(a.lo, n), shl(a.hi, 32 - n)), U32_MASK),
+);
+
+@cryptosafe
+local ld_be32(bs: [int], off: int) -> int = bitOr(
+  bitOr(shl(gb(bs, off), 24), shl(gb(bs, off + 1), 16)),
+  bitOr(shl(gb(bs, off + 2), 8), gb(bs, off + 3)),
+);
+
+@cryptosafe
+local ps_be32(out: [int], w: int) -> [int] = out
+  .push(bitAnd(shr(w, 24), 255))
+  .push(bitAnd(shr(w, 16), 255))
+  .push(bitAnd(shr(w, 8), 255))
+  .push(bitAnd(w, 255));
+
+@cryptosafe
+local sha512_block(hv: [U64W], pad: [int], off: int, kb: [int]) -> [U64W] {
+  z = U64W(hi: 0, lo: 0);
+  w16 = loop i {
+    initial .ws: [U64W] = [];
+    while i < 16;
+    ws' = ws.push(U64W(hi: ld_be32(pad, off + shl(i, 3)), lo: ld_be32(pad, off + shl(i, 3) + 4)));
+  }.ws;
+  w80 = loop i {
+    initial .ws = w16;
+    while i < 64;
+    j = i + 16;
+    w15 = ws[j - 15] else #outOfBounds -> z;
+    w2 = ws[j - 2] else #outOfBounds -> z;
+    s0 = u64_xor(u64_xor(u64_rotr(w15, 1), u64_rotr(w15, 8)), u64_shr(w15, 7));
+    s1 = u64_xor(u64_xor(u64_rotr(w2, 19), u64_rotr(w2, 61)), u64_shr(w2, 6));
+    ws' = ws.push(
+      u64_add(u64_add(ws[j - 16] else #outOfBounds -> z, s0), u64_add(ws[j - 7] else #outOfBounds -> z, s1)),
+    );
+  }.ws;
+  r = loop t {
+    initial .a = hv[0] else #outOfBounds -> z;
+    initial .b = hv[1] else #outOfBounds -> z;
+    initial .c = hv[2] else #outOfBounds -> z;
+    initial .d = hv[3] else #outOfBounds -> z;
+    initial .e = hv[4] else #outOfBounds -> z;
+    initial .f = hv[5] else #outOfBounds -> z;
+    initial .g = hv[6] else #outOfBounds -> z;
+    initial .h = hv[7] else #outOfBounds -> z;
+    while t < 80;
+    s1 = u64_xor(u64_xor(u64_rotr(e, 14), u64_rotr(e, 18)), u64_rotr(e, 41));
+    ch = U64W(
+      hi: bitXor(bitAnd(e.hi, f.hi), bitAnd(bitXor(e.hi, U32_MASK), g.hi)),
+      lo: bitXor(bitAnd(e.lo, f.lo), bitAnd(bitXor(e.lo, U32_MASK), g.lo)),
+    );
+    kw = U64W(hi: ld_be32(kb, shl(t, 3)), lo: ld_be32(kb, shl(t, 3) + 4));
+    t1 = u64_add(u64_add(u64_add(h, s1), ch), u64_add(kw, w80[t] else #outOfBounds -> z));
+    s0 = u64_xor(u64_xor(u64_rotr(a, 28), u64_rotr(a, 34)), u64_rotr(a, 39));
+    maj = U64W(
+      hi: bitXor(bitXor(bitAnd(a.hi, b.hi), bitAnd(a.hi, c.hi)), bitAnd(b.hi, c.hi)),
+      lo: bitXor(bitXor(bitAnd(a.lo, b.lo), bitAnd(a.lo, c.lo)), bitAnd(b.lo, c.lo)),
+    );
+    t2 = u64_add(s0, maj);
+    h' = g;
+    g' = f;
+    f' = e;
+    e' = u64_add(d, t1);
+    d' = c;
+    c' = b;
+    b' = a;
+    a' = u64_add(t1, t2);
+  };
+  rv = [r.a, r.b, r.c, r.d, r.e, r.f, r.g, r.h];
+  loop i {
+    initial .o: [U64W] = [];
+    while i < 8;
+    o' = o.push(u64_add(hv[i] else #outOfBounds -> z, rv[i] else #outOfBounds -> z));
+  }.o
+}
+
+/// Computes the 64-byte FIPS 180-4 `SHA-512` digest of [msg].
+@cryptosafe
+sha512(msg: [int]) -> [int] {
+  kb = hex_to_bytes(K_HEX);
+  hb = hex_to_bytes(H0_HEX);
+  h0 = loop i {
+    initial .o: [U64W] = [];
+    while i < 8;
+    o' = o.push(U64W(hi: ld_be32(hb, shl(i, 3)), lo: ld_be32(hb, shl(i, 3) + 4)));
+  }.o;
+  bl = shl(msg.len, 3);
+  pb = msg.push(128);
+  rem = bitAnd(pb.len, 127);
+  zp = if rem <= 112 then 112 - rem else 240 - rem;
+  p0 = loop i {
+    initial .p = pb;
+    while i < zp + 8;
+    p' = p.push(0);
+  }.p;
+  pad = ps_be32(ps_be32(p0, bitAnd(shr(bl, 32), U32_MASK)), bitAnd(bl, U32_MASK));
+  hf = loop blk {
+    initial .hv = h0;
+    while blk < shr(pad.len, 7);
+    hv' = sha512_block(hv, pad, shl(blk, 7), kb);
+  }.hv;
+  loop i {
+    initial .o: [int] = [];
+    while i < 8;
+    w = hf[i] else #outOfBounds -> U64W(hi: 0, lo: 0);
+    o' = ps_be32(ps_be32(o, w.hi), w.lo);
+  }.o
+}

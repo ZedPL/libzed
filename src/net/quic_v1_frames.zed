@@ -1,0 +1,420 @@
+//! Pure-Zed RFC 9000 QUIC v1 variable-length integer (1/2/4/8-byte) & frame/stream-state codec
+//! (`PortCaps = []`, `--total`-friendly, strict bounded memory caps, zero unbounded allocations).
+
+/// RFC 9000 varint bounds, frame type codes, and strict DoS safety limits.
+QUIC_CFG = {
+  #v1Max -> 63,
+  #v2Max -> 16383,
+  #v4Max -> 1073741823,
+  #v8Max -> 4611686018427387903,
+  #maxFramePayload -> 1200,
+  #maxAckRanges -> 32,
+  #framePadding -> 0,
+  #framePing -> 1,
+  #frameAck -> 2,
+  #frameResetStream -> 4,
+  #frameStopSending -> 5,
+  #frameCrypto -> 6,
+  #frameStreamMin -> 8,
+  #frameStreamMax -> 15,
+  #frameMaxData -> 16,
+  #frameMaxStreamData -> 17,
+  #frameConnClose -> 28,
+};
+
+/// Fail-closed QUIC v1 codec and stream-state error atoms.
+type QuicErr = #ok
+  | #truncated
+  | #varintOutOfRange
+  | #overlongVarint
+  | #unknownFrameType
+  | #frameTooLarge
+  | #ackRangeLimitExceeded
+  | #flowControlViolation
+  | #finalSizeViolation
+  | #invalidStreamTransition;
+
+/// RFC 9000 §3.2 receive-side stream state machine states.
+type RecvStreamState = #recv | #sizeKnown | #dataRecvd | #resetRecvd;
+
+/// Decoded RFC 9000 §16 variable-length integer.
+struct VarintDecResult { val: int, encoded_len: int, next_pos: int, ok: bool, err: QuicErr }
+
+/// Decoded RFC 9000 §12.4 QUIC v1 frame summary (bounded payload, zero unbounded allocations).
+struct QuicFrame {
+  frame_type: int,
+  stream_id: int,
+  offset: int,
+  fin: bool,
+  largest_ack: int,
+  ack_delay: int,
+  ack_range_count: int,
+  first_ack_range: int,
+  error_code: int,
+  final_size: int,
+  max_data: int,
+  payload: [int],
+}
+
+/// Frame decode result with next buffer cursor and fail-closed error status.
+struct FrameDecResult { frame: QuicFrame, next_pos: int, ok: bool, err: QuicErr }
+
+/// Bounded RFC 9000 §3 stream state enforcing flow control (`max_stream_data`) and `final_size`.
+struct QuicStream {
+  local _tag: #quicStream = #quicStream,
+  stream_id: int,
+  state: RecvStreamState,
+  recv_highest: int,
+  recv_bytes: int,
+  final_size: int,
+  has_final_size: bool,
+  max_stream_data: int,
+  reset_err: int,
+}
+
+/// Stream state transition result.
+struct StreamStepResult { stream: QuicStream, ok: bool, err: QuicErr }
+
+/// Safe byte read with `-1` sentinel on out-of-bounds.
+local byte_at(buf: [int], idx: int) -> int = buf[idx] else #outOfBounds -> -1;
+
+/// Empty sentinel frame for fail-closed error returns.
+local empty_frame(ft: int) -> QuicFrame = QuicFrame(
+  frame_type: ft,
+  stream_id: 0,
+  offset: 0,
+  fin: false,
+  largest_ack: 0,
+  ack_delay: 0,
+  ack_range_count: 0,
+  first_ack_range: 0,
+  error_code: 0,
+  final_size: 0,
+  max_data: 0,
+  payload: [],
+);
+
+/// Returns minimal RFC 9000 §16 varint byte length (`1`, `2`, `4`, or `8`), or `0` if out of range.
+quic_varint_len(val: int) -> int = if val < 0 || val > QUIC_CFG[#v8Max] { 0 } else if val
+  <= QUIC_CFG[#v1Max] { 1 } else if val <= QUIC_CFG[#v2Max] { 2 } else if val <= QUIC_CFG[#v4Max] { 4 } else {
+  8
+};
+
+/// Encodes [val] into canonical minimal 1/2/4/8-byte RFC 9000 §16 varint wire bytes.
+quic_varint_encode(val: int) -> [int] | #varintOutOfRange {
+  if val < 0 || val > QUIC_CFG[#v8Max] { #varintOutOfRange } else if val <= QUIC_CFG[#v1Max] {
+    [val]
+  } else if val <= QUIC_CFG[#v2Max] { [bitOr(64, bitAnd(shr(val, 8), 63)), bitAnd(val, 255)] } else if val
+    <= QUIC_CFG[#v4Max] {
+    [
+      bitOr(128, bitAnd(shr(val, 24), 63)),
+      bitAnd(shr(val, 16), 255),
+      bitAnd(shr(val, 8), 255),
+      bitAnd(val, 255),
+    ]
+  } else {
+    [
+      bitOr(192, bitAnd(shr(val, 56), 63)),
+      bitAnd(shr(val, 48), 255),
+      bitAnd(shr(val, 40), 255),
+      bitAnd(shr(val, 32), 255),
+      bitAnd(shr(val, 24), 255),
+      bitAnd(shr(val, 16), 255),
+      bitAnd(shr(val, 8), 255),
+      bitAnd(val, 255),
+    ]
+  }
+}
+
+/// Decodes an RFC 9000 §16 varint at [pos]; when `require_canonical` is `true`, rejects overlong forms.
+quic_varint_decode(buf: [int], pos: int, require_canonical: bool) -> VarintDecResult {
+  if pos < 0 || pos >= buf.len {
+    VarintDecResult(val: 0, encoded_len: 0, next_pos: pos, ok: false, err: #truncated)
+  } else {
+    b0 = byte_at(buf, pos);
+    prefix = bitAnd(shr(b0, 6), 3);
+    elen = if prefix == 0 { 1 } else if prefix == 1 { 2 } else if prefix == 2 { 4 } else { 8 };
+    if pos + elen > buf.len {
+      VarintDecResult(val: 0, encoded_len: elen, next_pos: pos, ok: false, err: #truncated)
+    } else {
+      val = loop i {
+        initial .acc = bitAnd(b0, 63);
+        while i < elen - 1;
+        acc' = bitOr(shl(acc, 8), bitAnd(byte_at(buf, pos + 1 + i), 255));
+      }.acc;
+      if require_canonical && quic_varint_len(val) != elen {
+        VarintDecResult(val: 0, encoded_len: elen, next_pos: pos + elen, ok: false, err: #overlongVarint)
+      } else { VarintDecResult(val:, encoded_len: elen, next_pos: pos + elen, ok: true, err: #ok) }
+    }
+  }
+}
+
+/// Appends [src] onto [dst] (bounded helper).
+local append_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(byte_at(src, i));
+}.out;
+
+/// Appends canonical varint [val] onto [dst], returning `#varintOutOfRange` if out of bounds.
+local push_varint(dst: [int], val: int) -> [int] | #varintOutOfRange = match quic_varint_encode(val) {
+  #varintOutOfRange -> #varintOutOfRange,
+  enc -> append_bytes(dst, enc),
+};
+
+/// Encodes an RFC 9000 `STREAM` frame with explicit `OFF` (when `offset > 0`), `LEN`, and `FIN` flags.
+quic_encode_stream_frame(stream_id: int, offset: int, fin: bool, payload: [int]) -> [int]
+  | #frameTooLarge
+  | #varintOutOfRange {
+  if payload.len > QUIC_CFG[#maxFramePayload] { #frameTooLarge } else {
+    ft0 = bitOr(QUIC_CFG[#frameStreamMin], 2);
+    ft1 = if offset > 0 { bitOr(ft0, 4) } else { ft0 };
+    ft = if fin { bitOr(ft1, 1) } else { ft1 };
+    match push_varint([ft], stream_id) {
+      #varintOutOfRange -> #varintOutOfRange,
+      b1 -> {
+        b2 = if offset > 0 { push_varint(b1, offset) } else { b1 };
+        match b2 {
+          #varintOutOfRange -> #varintOutOfRange,
+          b2_ok -> match push_varint(b2_ok, payload.len) {
+            #varintOutOfRange -> #varintOutOfRange,
+            b3 -> append_bytes(b3, payload),
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Encodes an RFC 9000 `ACK` (`0x02`) frame (single range, `ack_range_count = 0`).
+quic_encode_ack_frame(largest_ack: int, ack_delay: int, first_ack_range: int) -> [int] | #varintOutOfRange {
+  match push_varint([QUIC_CFG[#frameAck]], largest_ack) {
+    #varintOutOfRange -> #varintOutOfRange,
+    b1 -> match push_varint(b1, ack_delay) {
+      #varintOutOfRange -> #varintOutOfRange,
+      b2 -> match push_varint(b2, 0) {
+        #varintOutOfRange -> #varintOutOfRange,
+        b3 -> push_varint(b3, first_ack_range),
+      },
+    },
+  }
+}
+
+/// Decodes a `STREAM` (`0x08..=0x0f`) frame with strict canonical varints and payload cap.
+local decode_stream_frame(buf: [int], pos: int, ft: int) -> FrameDecResult {
+  has_off = bitAnd(ft, 4) != 0;
+  has_len = bitAnd(ft, 2) != 0;
+  fin = bitAnd(ft, 1) != 0;
+  sr = quic_varint_decode(buf, pos + 1, true);
+  if !sr.ok { FrameDecResult(frame: empty_frame(ft), next_pos: pos, ok: false, err: sr.err) } else {
+    off_r = if has_off { quic_varint_decode(buf, sr.next_pos, true) } else {
+      VarintDecResult(val: 0, encoded_len: 0, next_pos: sr.next_pos, ok: true, err: #ok)
+    };
+    if !off_r.ok { FrameDecResult(frame: empty_frame(ft), next_pos: pos, ok: false, err: off_r.err) } else {
+      len_r = if has_len { quic_varint_decode(buf, off_r.next_pos, true) } else {
+        VarintDecResult(
+          val: buf.len - off_r.next_pos,
+          encoded_len: 0,
+          next_pos: off_r.next_pos,
+          ok: true,
+          err: #ok,
+        )
+      };
+      if !len_r.ok {
+        FrameDecResult(frame: empty_frame(ft), next_pos: pos, ok: false, err: len_r.err)
+      } else if len_r.val > QUIC_CFG[#maxFramePayload] {
+        FrameDecResult(frame: empty_frame(ft), next_pos: len_r.next_pos, ok: false, err: #frameTooLarge)
+      } else if len_r.next_pos + len_r.val > buf.len {
+        FrameDecResult(frame: empty_frame(ft), next_pos: len_r.next_pos, ok: false, err: #truncated)
+      } else {
+        pay = loop i {
+          initial .out: [int] = [];
+          while i < len_r.val;
+          out' = out.push(byte_at(buf, len_r.next_pos + i));
+        }.out;
+        f = QuicFrame(
+          frame_type: ft,
+          stream_id: sr.val,
+          offset: off_r.val,
+          fin:,
+          largest_ack: 0,
+          ack_delay: 0,
+          ack_range_count: 0,
+          first_ack_range: 0,
+          error_code: 0,
+          final_size: 0,
+          max_data: 0,
+          payload: pay,
+        );
+        FrameDecResult(frame: f, next_pos: len_r.next_pos + len_r.val, ok: true, err: #ok)
+      }
+    }
+  }
+}
+
+/// Decodes an `ACK` (`0x02`) frame with strict `QUIC_CFG[#maxAckRanges]` bound.
+local decode_ack_frame(buf: [int], pos: int, ft: int) -> FrameDecResult {
+  r1 = quic_varint_decode(buf, pos + 1, true);
+  if !r1.ok { FrameDecResult(frame: empty_frame(ft), next_pos: pos, ok: false, err: r1.err) } else {
+    r2 = quic_varint_decode(buf, r1.next_pos, true);
+    if !r2.ok { FrameDecResult(frame: empty_frame(ft), next_pos: pos, ok: false, err: r2.err) } else {
+      r3 = quic_varint_decode(buf, r2.next_pos, true);
+      if !r3.ok {
+        FrameDecResult(frame: empty_frame(ft), next_pos: pos, ok: false, err: r3.err)
+      } else if r3.val > QUIC_CFG[#maxAckRanges] {
+        FrameDecResult(frame: empty_frame(ft), next_pos: r3.next_pos, ok: false, err: #ackRangeLimitExceeded)
+      } else {
+        r4 = quic_varint_decode(buf, r3.next_pos, true);
+        if !r4.ok { FrameDecResult(frame: empty_frame(ft), next_pos: pos, ok: false, err: r4.err) } else {
+          f = QuicFrame(
+            frame_type: ft,
+            stream_id: 0,
+            offset: 0,
+            fin: false,
+            largest_ack: r1.val,
+            ack_delay: r2.val,
+            ack_range_count: r3.val,
+            first_ack_range: r4.val,
+            error_code: 0,
+            final_size: 0,
+            max_data: 0,
+            payload: [],
+          );
+          FrameDecResult(frame: f, next_pos: r4.next_pos, ok: true, err: #ok)
+        }
+      }
+    }
+  }
+}
+
+/// Decodes a `RESET_STREAM` (`0x04`) frame (`stream_id`, `error_code`, `final_size`).
+local decode_reset_frame(buf: [int], pos: int, ft: int) -> FrameDecResult {
+  r1 = quic_varint_decode(buf, pos + 1, true);
+  if !r1.ok { FrameDecResult(frame: empty_frame(ft), next_pos: pos, ok: false, err: r1.err) } else {
+    r2 = quic_varint_decode(buf, r1.next_pos, true);
+    if !r2.ok { FrameDecResult(frame: empty_frame(ft), next_pos: pos, ok: false, err: r2.err) } else {
+      r3 = quic_varint_decode(buf, r2.next_pos, true);
+      if !r3.ok { FrameDecResult(frame: empty_frame(ft), next_pos: pos, ok: false, err: r3.err) } else {
+        f = QuicFrame(
+          frame_type: ft,
+          stream_id: r1.val,
+          offset: 0,
+          fin: false,
+          largest_ack: 0,
+          ack_delay: 0,
+          ack_range_count: 0,
+          first_ack_range: 0,
+          error_code: r2.val,
+          final_size: r3.val,
+          max_data: 0,
+          payload: [],
+        );
+        FrameDecResult(frame: f, next_pos: r3.next_pos, ok: true, err: #ok)
+      }
+    }
+  }
+}
+
+/// Decodes an RFC 9000 §12.4 QUIC v1 frame starting at [pos], failing closed on malformed/DoS inputs.
+quic_decode_frame(buf: [int], pos: int) -> FrameDecResult {
+  if pos < 0 || pos >= buf.len {
+    FrameDecResult(frame: empty_frame(0), next_pos: pos, ok: false, err: #truncated)
+  } else {
+    ft = byte_at(buf, pos);
+    if ft == QUIC_CFG[#framePadding] || ft == QUIC_CFG[#framePing] {
+      FrameDecResult(frame: empty_frame(ft), next_pos: pos + 1, ok: true, err: #ok)
+    } else if ft == QUIC_CFG[#frameAck] { decode_ack_frame(buf, pos, ft) } else if ft
+      == QUIC_CFG[#frameResetStream] { decode_reset_frame(buf, pos, ft) } else if ft
+      >= QUIC_CFG[#frameStreamMin]
+      && ft <= QUIC_CFG[#frameStreamMax] { decode_stream_frame(buf, pos, ft) } else if ft
+      == QUIC_CFG[#frameMaxData] {
+      r1 = quic_varint_decode(buf, pos + 1, true);
+      if !r1.ok { FrameDecResult(frame: empty_frame(ft), next_pos: pos, ok: false, err: r1.err) } else {
+        f = QuicFrame(
+          frame_type: ft,
+          stream_id: 0,
+          offset: 0,
+          fin: false,
+          largest_ack: 0,
+          ack_delay: 0,
+          ack_range_count: 0,
+          first_ack_range: 0,
+          error_code: 0,
+          final_size: 0,
+          max_data: r1.val,
+          payload: [],
+        );
+        FrameDecResult(frame: f, next_pos: r1.next_pos, ok: true, err: #ok)
+      }
+    } else { FrameDecResult(frame: empty_frame(ft), next_pos: pos, ok: false, err: #unknownFrameType) }
+  }
+}
+
+/// Creates a new RFC 9000 §3.2 receive-side stream with bounded flow-control limit [max_stream_data].
+quic_stream_new(stream_id: int, max_stream_data: int) -> QuicStream = QuicStream(
+  stream_id:,
+  state: #recv,
+  recv_highest: 0,
+  recv_bytes: 0,
+  final_size: 0,
+  has_final_size: false,
+  max_stream_data: if max_stream_data < 0 then 0 else max_stream_data,
+  reset_err: 0,
+);
+
+/// Applies a received `STREAM` frame to [s], enforcing RFC 9000 §4.1 flow control & §4.5 final size.
+quic_stream_on_data(s: QuicStream, offset: int, data_len: int, fin: bool) -> StreamStepResult {
+  end_off = offset + data_len;
+  if offset < 0 || data_len < 0 || end_off > s.max_stream_data {
+    StreamStepResult(stream: s, ok: false, err: #flowControlViolation)
+  } else if s.has_final_size && end_off > s.final_size {
+    StreamStepResult(stream: s, ok: false, err: #finalSizeViolation)
+  } else if fin && s.has_final_size && end_off != s.final_size {
+    StreamStepResult(stream: s, ok: false, err: #finalSizeViolation)
+  } else if fin && end_off < s.recv_highest {
+    StreamStepResult(stream: s, ok: false, err: #finalSizeViolation)
+  } else {
+    new_high = if end_off > s.recv_highest then end_off else s.recv_highest;
+    new_recv = s.recv_bytes + data_len;
+    has_fin = s.has_final_size || fin;
+    fsize = if fin then end_off else s.final_size;
+    next_st = match s.state {
+      #resetRecvd -> #resetRecvd,
+      _ -> if has_fin && new_recv >= fsize { #dataRecvd } else if has_fin { #sizeKnown } else { #recv },
+    };
+    s2 = QuicStream(
+      stream_id: s.stream_id,
+      state: next_st,
+      recv_highest: new_high,
+      recv_bytes: new_recv,
+      final_size: fsize,
+      has_final_size: has_fin,
+      max_stream_data: s.max_stream_data,
+      reset_err: s.reset_err,
+    );
+    StreamStepResult(stream: s2, ok: true, err: #ok)
+  }
+}
+
+/// Applies a received `RESET_STREAM` frame to [s], enforcing RFC 9000 §4.5 final-size immutability.
+quic_stream_on_reset(s: QuicStream, error_code: int, final_size: int) -> StreamStepResult {
+  if final_size < 0 || final_size > s.max_stream_data {
+    StreamStepResult(stream: s, ok: false, err: #flowControlViolation)
+  } else if final_size < s.recv_highest {
+    StreamStepResult(stream: s, ok: false, err: #finalSizeViolation)
+  } else if s.has_final_size && final_size != s.final_size {
+    StreamStepResult(stream: s, ok: false, err: #finalSizeViolation)
+  } else {
+    s2 = QuicStream(
+      stream_id: s.stream_id,
+      state: #resetRecvd,
+      recv_highest: s.recv_highest,
+      recv_bytes: s.recv_bytes,
+      final_size:,
+      has_final_size: true,
+      max_stream_data: s.max_stream_data,
+      reset_err: error_code,
+    );
+    StreamStepResult(stream: s2, ok: true, err: #ok)
+  }
+}

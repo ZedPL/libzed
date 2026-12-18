@@ -1,0 +1,395 @@
+//! Nonlinear EKF/UKF estimation and physical-unit PID/LQR/MPC controllers with built-in AD
+//! (`libzed::copper::ekf_control`, `PortCaps = []`).
+//!
+//! Computes exact analytical dynamics Jacobians (`jvp`), measurement Jacobians (`grad`/`vjp`), and MPC cost
+//! gradients/Hessian-vector products (`grad`/`hvp`) directly via Zed compiler AD with zero finite-difference
+//! approximations in production code.
+
+local DYN_GRAV = 0.55;
+
+local DYN_DAMP = 0.12;
+
+local MEAS_BIAS = 0.30;
+
+local MEAS_HARM = 0.18;
+
+local CTL_C = {
+  #eps -> 1.0e-12,
+  #one -> 1.0,
+  #half -> 0.5,
+  #dareIters -> 240,
+  #dareTol -> 1.0e-10,
+  #mpcDamp -> 1.0e-3,
+  #mpcSteps -> 6,
+  #ukfW0m -> 0.3333333333333333,
+  #ukfWi -> 0.16666666666666666,
+  #ukfScale -> 1.7320508075688772,
+  #o1Kp -> 2.8,
+  #o1Ki -> 0.4,
+  #o1Kd -> 0.18,
+  #o1Limit -> 8.0,
+};
+
+/// Row-major 2x2 matrix for covariance, Jacobian, and Riccati algebra.
+struct Mat2 { a00: f64 = 1.0, a01: f64 = 0.0, a10: f64 = 0.0, a11: f64 = 1.0 }
+
+/// 2-state EKF posterior `(x0, x1)` and 2x2 covariance `p`.
+struct EkfState { x0: f64 = 0.0, x1: f64 = 0.0, p: Mat2 = Mat2() }
+
+/// 2-state UKF posterior `(x0, x1)` and 2x2 covariance `p`.
+struct UkfState { x0: f64 = 0.0, x1: f64 = 0.0, p: Mat2 = Mat2() }
+
+/// PID controller tuning gains and symmetric actuator saturation limit.
+struct PidGains {
+  kp: f64 = 2.5,
+  ki: f64 = 0.3,
+  kd: f64 = 0.15,
+  integ_limit: f64 = 4.0,
+  out_limit: f64 = 12.0,
+}
+
+/// Persistent PID controller integrator and previous-error memory.
+struct PidState { integ: f64 = 0.0, prev_err: f64 = 0.0, initialized: bool = false }
+
+/// Discrete-time LQR feedback gain `K = [k0, k1]` and converged Riccati cost `P`.
+struct LqrGain { k0: f64 = 0.0, k1: f64 = 0.0, p: Mat2 = Mat2(), converged: bool = false }
+
+/// Receding-horizon MPC result carrying unit-typed torque `u0 [N*m]` and terminal objective cost.
+struct MpcResult { u0: f64 with units("N*m"), u1: f64 with units("N*m"), cost: f64 }
+
+/// Clamp scalar `v` to `[-lim, lim]`.
+clamp_sym(v: f64, lim: f64) -> f64 = if v > lim { lim } else if v < -lim { -lim } else { v };
+
+/// Multiply two 2x2 matrices `a * b`.
+mat2_mul(a: Mat2, b: Mat2) -> Mat2 = Mat2(
+  a00: a.a00 * b.a00 + a.a01 * b.a10,
+  a01: a.a00 * b.a01 + a.a01 * b.a11,
+  a10: a.a10 * b.a00 + a.a11 * b.a10,
+  a11: a.a10 * b.a01 + a.a11 * b.a11,
+);
+
+/// Add two 2x2 matrices `a + b`.
+mat2_add(a: Mat2, b: Mat2) -> Mat2 = Mat2(
+  a00: a.a00 + b.a00,
+  a01: a.a01 + b.a01,
+  a10: a.a10 + b.a10,
+  a11: a.a11 + b.a11,
+);
+
+/// Transpose a 2x2 matrix.
+mat2_transpose(a: Mat2) -> Mat2 = Mat2(a00: a.a00, a01: a.a10, a10: a.a01, a11: a.a11);
+
+/// Symmetrize a 2x2 covariance matrix `0.5 * (P + P^T)`.
+mat2_sym(a: Mat2) -> Mat2 {
+  off = (a.a01 + a.a10) * CTL_C[#half];
+  Mat2(a00: a.a00, a01: off, a10: off, a11: a.a11)
+}
+
+/// Nonlinear discrete pendulum/joint position transition `x0_{k+1}` (differentiable via AD).
+dyn_pos(x0: f64, x1: f64, u: f64, dt: f64) -> f64 {
+  acc = u - DYN_GRAV * sin(x0) - DYN_DAMP * x1;
+  x0 + dt * x1 + 0.5 * dt * dt * acc
+}
+
+/// Nonlinear discrete pendulum/joint velocity transition `x1_{k+1}` (differentiable via AD).
+dyn_vel(x0: f64, x1: f64, u: f64, dt: f64) -> f64 {
+  acc = u - DYN_GRAV * sin(x0) - DYN_DAMP * x1;
+  x1 + dt * acc
+}
+
+/// Smooth nonlinear range-rate observation model `h(x0, x1)` (differentiable via AD).
+meas_obs(x0: f64, x1: f64) -> f64 = sqrt(x0 * x0 + MEAS_BIAS) + MEAS_HARM * sin(x0) + 0.05 * x1;
+
+/// Exact 2x2 dynamics Jacobian `F = d(f)/d(x)` computed via forward-mode compiler `jvp`.
+ekf_jacobian_f_ad(x0: f64, x1: f64, u: f64, dt: f64) -> Mat2 {
+  (_, f00) = jvp(dyn_pos, x0, x1, u, dt, 1.0, 0.0, 0.0, 0.0);
+  (_, f01) = jvp(dyn_pos, x0, x1, u, dt, 0.0, 1.0, 0.0, 0.0);
+  (_, f10) = jvp(dyn_vel, x0, x1, u, dt, 1.0, 0.0, 0.0, 0.0);
+  (_, f11) = jvp(dyn_vel, x0, x1, u, dt, 0.0, 1.0, 0.0, 0.0);
+  Mat2(a00: f00, a01: f01, a10: f10, a11: f11)
+}
+
+/// Exact 1x2 measurement Jacobian `H = d(h)/d(x)` computed via reverse-mode compiler `grad`.
+ekf_jacobian_h_ad(x0: f64, x1: f64) -> (f64, f64) = grad(meas_obs, x0, x1);
+
+/// Exact measurement value and VJP cotangent pullback `(h(x), dL/dx0, dL/dx1)` via compiler `vjp`.
+ekf_meas_pullback_ad(x0: f64, x1: f64, cotangent: f64) -> (f64, f64, f64) {
+  (val, g) = vjp(meas_obs, x0, x1, cotangent);
+  (g0, g1) = g;
+  (val, g0, g1)
+}
+
+/// EKF prediction step propagating mean and covariance with exact AD Jacobian `F`.
+ekf_predict(st: EkfState, u: f64, dt: f64, q_proc: Mat2) -> EkfState {
+  nx0 = dyn_pos(st.x0, st.x1, u, dt);
+  nx1 = dyn_vel(st.x0, st.x1, u, dt);
+  f = ekf_jacobian_f_ad(st.x0, st.x1, u, dt);
+  fpft = mat2_mul(mat2_mul(f, st.p), mat2_transpose(f));
+  EkfState(x0: nx0, x1: nx1, p: mat2_sym(mat2_add(fpft, q_proc)))
+}
+
+/// EKF measurement update using exact AD Jacobian `H` and Joseph-form covariance stabilization.
+ekf_update(st: EkfState, z: f64, r_meas: f64) -> EkfState {
+  (h0, h1) = ekf_jacobian_h_ad(st.x0, st.x1);
+  innov = z - meas_obs(st.x0, st.x1);
+  ph0 = st.p.a00 * h0 + st.p.a01 * h1;
+  ph1 = st.p.a10 * h0 + st.p.a11 * h1;
+  s = h0 * ph0 + h1 * ph1 + r_meas;
+  inv_s = if fabs(s) < CTL_C[#eps] { 0.0 } else { CTL_C[#one] / s };
+  k0 = ph0 * inv_s;
+  k1 = ph1 * inv_s;
+  ikh = Mat2(a00: CTL_C[#one] - k0 * h0, a01: -k0 * h1, a10: -k1 * h0, a11: CTL_C[#one] - k1 * h1);
+  p_joseph = mat2_mul(mat2_mul(ikh, st.p), mat2_transpose(ikh));
+  krkt = Mat2(a00: k0 * k0 * r_meas, a01: k0 * k1 * r_meas, a10: k1 * k0 * r_meas, a11: k1 * k1 * r_meas);
+  EkfState(x0: st.x0 + k0 * innov, x1: st.x1 + k1 * innov, p: mat2_sym(mat2_add(p_joseph, krkt)))
+}
+
+/// Lower-triangular 2x2 Cholesky factor `L` such that `L * L^T = P` (clamped positive diagonal).
+chol2_lower(p: Mat2) -> (f64, f64, f64) {
+  d0 = if p.a00 > CTL_C[#eps] { p.a00 } else { CTL_C[#eps] };
+  l00 = sqrt(d0);
+  l10 = p.a10 / l00;
+  rem = p.a11 - l10 * l10;
+  l11 = sqrt(if rem > CTL_C[#eps] { rem } else { CTL_C[#eps] });
+  (l00, l10, l11)
+}
+
+/// UKF 5-point symmetric sigma-point prediction for the 2-state nonlinear pendulum dynamics.
+ukf_predict(st: UkfState, u: f64, dt: f64, q_proc: Mat2) -> UkfState {
+  (l00, l10, l11) = chol2_lower(st.p);
+  sc = CTL_C[#ukfScale];
+  y0x = dyn_pos(st.x0, st.x1, u, dt);
+  y0y = dyn_vel(st.x0, st.x1, u, dt);
+  y1x = dyn_pos(st.x0 + sc * l00, st.x1 + sc * l10, u, dt);
+  y1y = dyn_vel(st.x0 + sc * l00, st.x1 + sc * l10, u, dt);
+  y2x = dyn_pos(st.x0, st.x1 + sc * l11, u, dt);
+  y2y = dyn_vel(st.x0, st.x1 + sc * l11, u, dt);
+  y3x = dyn_pos(st.x0 - sc * l00, st.x1 - sc * l10, u, dt);
+  y3y = dyn_vel(st.x0 - sc * l00, st.x1 - sc * l10, u, dt);
+  y4x = dyn_pos(st.x0, st.x1 - sc * l11, u, dt);
+  y4y = dyn_vel(st.x0, st.x1 - sc * l11, u, dt);
+  w0 = CTL_C[#ukfW0m];
+  wi = CTL_C[#ukfWi];
+  mx = w0 * y0x + wi * (y1x + y2x + y3x + y4x);
+  my = w0 * y0y + wi * (y1y + y2y + y3y + y4y);
+  p00 = w0 * (y0x - mx) * (y0x - mx)
+    + wi
+      * ((y1x - mx) * (y1x - mx)
+        + (y2x - mx) * (y2x - mx)
+        + (y3x - mx) * (y3x - mx)
+        + (y4x - mx) * (y4x - mx))
+    + q_proc.a00;
+  p01 = w0 * (y0x - mx) * (y0y - my)
+    + wi
+      * ((y1x - mx) * (y1y - my)
+        + (y2x - mx) * (y2y - my)
+        + (y3x - mx) * (y3y - my)
+        + (y4x - mx) * (y4y - my))
+    + q_proc.a01;
+  p11 = w0 * (y0y - my) * (y0y - my)
+    + wi
+      * ((y1y - my) * (y1y - my)
+        + (y2y - my) * (y2y - my)
+        + (y3y - my) * (y3y - my)
+        + (y4y - my) * (y4y - my))
+    + q_proc.a11;
+  UkfState(x0: mx, x1: my, p: Mat2(a00: p00, a01: p01, a10: p01, a11: p11))
+}
+
+/// UKF 5-point symmetric sigma-point measurement update.
+ukf_update(st: UkfState, z: f64, r_meas: f64) -> UkfState {
+  (l00, l10, l11) = chol2_lower(st.p);
+  sc = CTL_C[#ukfScale];
+  d1x = sc * l00;
+  d1y = sc * l10;
+  d2y = sc * l11;
+  z0 = meas_obs(st.x0, st.x1);
+  z1 = meas_obs(st.x0 + d1x, st.x1 + d1y);
+  z2 = meas_obs(st.x0, st.x1 + d2y);
+  z3 = meas_obs(st.x0 - d1x, st.x1 - d1y);
+  z4 = meas_obs(st.x0, st.x1 - d2y);
+  w0 = CTL_C[#ukfW0m];
+  wi = CTL_C[#ukfWi];
+  zm = w0 * z0 + wi * (z1 + z2 + z3 + z4);
+  s = w0 * (z0 - zm) * (z0 - zm)
+    + wi * ((z1 - zm) * (z1 - zm) + (z2 - zm) * (z2 - zm) + (z3 - zm) * (z3 - zm) + (z4 - zm) * (z4 - zm))
+    + r_meas;
+  pxz0 = wi * (d1x * (z1 - zm) - d1x * (z3 - zm));
+  pxz1 = wi * (d1y * (z1 - zm) + d2y * (z2 - zm) - d1y * (z3 - zm) - d2y * (z4 - zm));
+  inv_s = if fabs(s) < CTL_C[#eps] { 0.0 } else { CTL_C[#one] / s };
+  k0 = pxz0 * inv_s;
+  k1 = pxz1 * inv_s;
+  innov = z - zm;
+  np = Mat2(
+    a00: st.p.a00 - k0 * k0 * s,
+    a01: st.p.a01 - k0 * k1 * s,
+    a10: st.p.a10 - k1 * k0 * s,
+    a11: st.p.a11 - k1 * k1 * s,
+  );
+  UkfState(x0: st.x0 + k0 * innov, x1: st.x1 + k1 * innov, p: mat2_sym(np))
+}
+
+/// Physical-unit-safe PID angular controller (`rad`, `s` -> torque `N*m`).
+pid_control_units(
+  target: f64 with units("rad"),
+  measured: f64 with units("rad"),
+  dt: f64 with units("s"),
+  cfg: PidGains,
+  st: PidState,
+) -> (f64 with units("N*m"), PidState) {
+  err = (target without units("rad")) - (measured without units("rad"));
+  dt_s = dt without units("s");
+  integ = clamp_sym(st.integ + err * dt_s, cfg.integ_limit);
+  deriv = if st.initialized && dt_s > CTL_C[#eps] { (err - st.prev_err) / dt_s } else { 0.0 };
+  out = clamp_sym(cfg.kp * err + cfg.ki * integ + cfg.kd * deriv, cfg.out_limit);
+  (out with units("N*m"), PidState(integ:, prev_err: err, initialized: true))
+}
+
+/// Solve 2x2 discrete-time algebraic Riccati equation (DARE) for optimal LQR feedback gain `K`.
+lqr_solve_dare(a: Mat2, b0: f64, b1: f64, q: Mat2, r: f64) -> LqrGain {
+  at = mat2_transpose(a);
+  lp = loop k {
+    initial .p = q;
+    initial .k0 = 0.0;
+    initial .k1 = 0.0;
+    initial .conv = false;
+    while k < CTL_C[#dareIters];
+    pb0 = p.a00 * b0 + p.a01 * b1;
+    pb1 = p.a10 * b0 + p.a11 * b1;
+    denom = r + b0 * pb0 + b1 * pb1;
+    inv_d = if fabs(denom) < CTL_C[#eps] { 0.0 } else { CTL_C[#one] / denom };
+    pa = mat2_mul(p, a);
+    btpa0 = b0 * pa.a00 + b1 * pa.a10;
+    btpa1 = b0 * pa.a01 + b1 * pa.a11;
+    nk0 = btpa0 * inv_d;
+    nk1 = btpa1 * inv_d;
+    atpa = mat2_mul(at, pa);
+    np = mat2_sym(
+      Mat2(
+        a00: q.a00 + atpa.a00 - btpa0 * nk0,
+        a01: q.a01 + atpa.a01 - btpa0 * nk1,
+        a10: q.a10 + atpa.a10 - btpa1 * nk0,
+        a11: q.a11 + atpa.a11 - btpa1 * nk1,
+      ),
+    );
+    diff = fabs(np.a00 - p.a00) + fabs(np.a01 - p.a01) + fabs(np.a11 - p.a11);
+    p' = np;
+    k0' = nk0;
+    k1' = nk1;
+    conv' = conv || diff < CTL_C[#dareTol];
+  };
+  LqrGain(k0: lp.k0, k1: lp.k1, p: lp.p, converged: lp.conv)
+}
+
+/// Apply LQR feedback gain to physical-unit position/velocity errors (`m`, `m/s` -> `N*m`).
+lqr_control_units(
+  pos_err: f64 with units("m"),
+  vel_err: f64 with units("m/s"),
+  gain: LqrGain,
+) -> f64 with units("N*m") {
+  u = -(gain.k0 * (pos_err without units("m")) + gain.k1 * (vel_err without units("m/s")));
+  u with units("N*m")
+}
+
+/// 2-step nonlinear receding-horizon MPC objective `J(u0, u1)` (differentiable via AD).
+mpc_horizon_cost(u0: f64, u1: f64, x0: f64, x1: f64, dt: f64, x_ref: f64) -> f64 {
+  a0 = u0 - DYN_GRAV * sin(x0) - DYN_DAMP * x1;
+  x1_0 = x0 + dt * x1 + 0.5 * dt * dt * a0;
+  x1_1 = x1 + dt * a0;
+  a1 = u1 - DYN_GRAV * sin(x1_0) - DYN_DAMP * x1_1;
+  x2_0 = x1_0 + dt * x1_1 + 0.5 * dt * dt * a1;
+  x2_1 = x1_1 + dt * a1;
+  e1 = x1_0 - x_ref;
+  e2 = x2_0 - x_ref;
+  4.0 * e1 * e1 + 0.5 * x1_1 * x1_1 + 8.0 * e2 * e2 + 1.0 * x2_1 * x2_1 + 0.08 * (u0 * u0 + u1 * u1)
+}
+
+/// Exact MPC objective gradient `(dJ/du0, dJ/du1)` computed via reverse-mode compiler `grad`.
+mpc_grad_ad(u0: f64, u1: f64, x0: f64, x1: f64, dt: f64, x_ref: f64) -> (f64, f64) {
+  (g0, g1, _, _, _, _) = grad(mpc_horizon_cost, u0, u1, x0, x1, dt, x_ref);
+  (g0, g1)
+}
+
+/// 2-step rollout terminal position `x2_0` (differentiable via compiler `jvp`).
+mpc_rollout_x2_0(u0: f64, u1: f64, x0: f64, x1: f64, dt: f64) -> f64 {
+  a0 = u0 - DYN_GRAV * sin(x0) - DYN_DAMP * x1;
+  x1_0 = x0 + dt * x1 + 0.5 * dt * dt * a0;
+  x1_1 = x1 + dt * a0;
+  a1 = u1 - DYN_GRAV * sin(x1_0) - DYN_DAMP * x1_1;
+  x1_0 + dt * x1_1 + 0.5 * dt * dt * a1
+}
+
+/// 2-step rollout terminal velocity `x2_1` (differentiable via compiler `jvp`).
+mpc_rollout_x2_1(u0: f64, u1: f64, x0: f64, x1: f64, dt: f64) -> f64 {
+  a0 = u0 - DYN_GRAV * sin(x0) - DYN_DAMP * x1;
+  x1_0 = x0 + dt * x1 + 0.5 * dt * dt * a0;
+  x1_1 = x1 + dt * a0;
+  a1 = u1 - DYN_GRAV * sin(x1_0) - DYN_DAMP * x1_1;
+  x1_1 + dt * a1
+}
+
+/// Exact SPD Gauss-Newton Hessian `(h00, h01, h11)` for 2-step MPC via forward-mode compiler `jvp`.
+mpc_gn_hessian_ad(u0: f64, u1: f64, x0: f64, x1: f64, dt: f64) -> (f64, f64, f64) {
+  (_, j10_u0) = jvp(dyn_pos, x0, x1, u0, dt, 0.0, 0.0, 1.0, 0.0);
+  (_, j11_u0) = jvp(dyn_vel, x0, x1, u0, dt, 0.0, 0.0, 1.0, 0.0);
+  (_, j20_u0) = jvp(mpc_rollout_x2_0, u0, u1, x0, x1, dt, 1.0, 0.0, 0.0, 0.0, 0.0);
+  (_, j20_u1) = jvp(mpc_rollout_x2_0, u0, u1, x0, x1, dt, 0.0, 1.0, 0.0, 0.0, 0.0);
+  (_, j21_u0) = jvp(mpc_rollout_x2_1, u0, u1, x0, x1, dt, 1.0, 0.0, 0.0, 0.0, 0.0);
+  (_, j21_u1) = jvp(mpc_rollout_x2_1, u0, u1, x0, x1, dt, 0.0, 1.0, 0.0, 0.0, 0.0);
+  h00 = 8.0 * j10_u0 * j10_u0 + 1.0 * j11_u0 * j11_u0 + 16.0 * j20_u0 * j20_u0 + 2.0 * j21_u0 * j21_u0 + 0.16;
+  h01 = 16.0 * j20_u0 * j20_u1 + 2.0 * j21_u0 * j21_u1;
+  h11 = 16.0 * j20_u1 * j20_u1 + 2.0 * j21_u1 * j21_u1 + 0.16;
+  (h00, h01, h11)
+}
+
+/// Damped Gauss-Newton receding-horizon MPC step using exact AD `grad` + `jvp` with `N*m` saturation.
+mpc_solve_step(
+  x0: f64 with units("rad"),
+  x1: f64 with units("rad/s"),
+  x_ref: f64 with units("rad"),
+  dt: f64 with units("s"),
+  u_limit: f64 with units("N*m"),
+) -> MpcResult {
+  px0 = x0 without units("rad");
+  px1 = x1 without units("rad/s");
+  pref = x_ref without units("rad");
+  dt_s = dt without units("s");
+  ulim = u_limit without units("N*m");
+  lp = loop k {
+    initial .u0 = 0.0;
+    initial .u1 = 0.0;
+    while k < CTL_C[#mpcSteps];
+    (g0, g1) = mpc_grad_ad(u0, u1, px0, px1, dt_s, pref);
+    (h00, h01, h11) = mpc_gn_hessian_ad(u0, u1, px0, px1, dt_s);
+    a00 = h00 + CTL_C[#mpcDamp];
+    a11 = h11 + CTL_C[#mpcDamp];
+    det = a00 * a11 - h01 * h01;
+    nu0 = if fabs(det) > CTL_C[#eps] { clamp_sym(u0 - (a11 * g0 - h01 * g1) / det, ulim) } else { u0 };
+    nu1 = if fabs(det) > CTL_C[#eps] { clamp_sym(u1 - (-h01 * g0 + a00 * g1) / det, ulim) } else { u1 };
+    u0' = nu0;
+    u1' = nu1;
+  };
+  c = mpc_horizon_cost(lp.u0, lp.u1, px0, px1, dt_s, pref);
+  MpcResult(u0: lp.u0 with units("N*m"), u1: lp.u1 with units("N*m"), cost: c)
+}
+
+/// Zero-allocation scalar PID control step (`O(1)`, `0 -> 0 B` heap).
+pid_step_zero_alloc(target: f64, meas: f64, dt: f64, integ: f64, prev_err: f64) -> f64 {
+  err = target - meas;
+  ni = clamp_sym(integ + err * dt, 4.0);
+  deriv = if dt > 1.0e-12 { (err - prev_err) / dt } else { 0.0 };
+  clamp_sym(CTL_C[#o1Kp] * err + CTL_C[#o1Ki] * ni + CTL_C[#o1Kd] * deriv, CTL_C[#o1Limit])
+}
+
+/// Zero-allocation scalar fused EKF-update + LQR control step (`O(1)`, `0 -> 0 B` heap).
+lqr_ekf_step_zero_alloc(x0: f64, x1: f64, p00: f64, p01: f64, p11: f64, z: f64, k0: f64, k1: f64) -> f64 {
+  (h0, h1) = ekf_jacobian_h_ad(x0, x1);
+  innov = z - meas_obs(x0, x1);
+  ph0 = p00 * h0 + p01 * h1;
+  ph1 = p01 * h0 + p11 * h1;
+  s = h0 * ph0 + h1 * ph1 + 0.04;
+  inv_s = 1.0 / s;
+  nx0 = x0 + ph0 * inv_s * innov;
+  nx1 = x1 + ph1 * inv_s * innov;
+  clamp_sym(-(k0 * nx0 + k1 * nx1), CTL_C[#o1Limit])
+}

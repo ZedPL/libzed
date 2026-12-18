@@ -1,0 +1,282 @@
+//! Unit, round-trip encode/decode, `O(1)` `<type>_free` zero-double-free, linear-placement, and
+//! negative-control tests for `src/graph/cyclic_arena_ffi.zed` (`docs/TODO.md` §13.3, `PortCaps = []`).
+
+import src.collections.keyed_graph_backlinks.{
+  GraphKey,
+  GraphVal,
+  KeyedGraph,
+  kg_add_edge,
+  kg_contains,
+  kg_edge_count,
+  kg_get,
+  kg_insert_node,
+  kg_len,
+  kg_new,
+  kg_node_view,
+  kg_remove_node,
+  kg_verify_invariants,
+  nv_backlink_count,
+  nv_bfs,
+  nv_out_count,
+};
+import src.graph.cyclic_arena_ffi.{
+  CAF_EDGE_OFF,
+  CAF_HDR_OFF,
+  CAF_NODE_OFF,
+  CAF_SIZE,
+  cyclic_arena_alloc,
+  cyclic_arena_byte_size,
+  cyclic_arena_bytes,
+  cyclic_arena_c_header,
+  cyclic_arena_export,
+  cyclic_arena_free,
+  cyclic_arena_header_counts,
+  cyclic_arena_import,
+  cyclic_arena_is_live,
+  cyclic_arena_validate,
+};
+
+/// Test fixture and adversarial DoS byte constants.
+TEST_CFG = {
+  #dosLow -> 255,
+  #dosHi -> 127,
+  #badVer -> 99,
+  #truncLen -> 24,
+  #invalidUtf8Byte -> 255,
+  #scaleNodes -> 256,
+};
+
+local set_byte(xs: [int], idx: int, v: int) -> [int] = xs.set(idx, v) else #outOfBounds -> [];
+
+local patch_le32(xs: [int], off: int, b0: int, b1: int, b2: int, b3: int) -> [int] = set_byte(
+  set_byte(set_byte(set_byte(xs, off, b0), off + 1, b1), off + 2, b2),
+  off + 3,
+  b3,
+);
+
+local must_ins(g: KeyedGraph, k: GraphKey, v: GraphVal) -> KeyedGraph = kg_insert_node(g, k, v)
+  else #duplicateKey -> g;
+
+local must_edge(g: KeyedGraph, u: GraphKey, c: GraphKey) -> KeyedGraph = kg_add_edge(g, u, c)
+  else (#notFound | #duplicateEdge) -> g;
+
+/// Builds a cyclic Option-A `KeyedGraph` with mixed `int`/`Utf8String` keys, `int`/`Utf8String`/`bool`
+/// values, self-loops, 2-cycle, 3-cycle, fan-in backlinks, and a deleted sparse slot.
+local build_mixed_cyclic_fixture() -> KeyedGraph {
+  g0 = must_ins(
+    must_ins(
+      must_ins(must_ins(must_ins(kg_new(), "alpha", 101), "beta", "payload-β"), 7, true),
+      "dead_slot",
+      0,
+    ),
+    99,
+    false,
+  );
+  g1 = must_edge(
+    must_edge(
+      must_edge(
+        must_edge(
+          must_edge(must_edge(must_edge(must_edge(g0, "alpha", "beta"), "beta", 7), 7, "alpha"), 7, 99),
+          99,
+          7,
+        ),
+        "alpha",
+        "alpha",
+      ),
+      "dead_slot",
+      "alpha",
+    ),
+    "beta",
+    "dead_slot",
+  );
+  kg_remove_node(g1, "dead_slot") else #notFound -> g1
+}
+
+/// Verifies lossless round-trip encode/decode of heterogeneous cyclic graphs with self-loops, multi-node
+/// SCCs, UTF-8 payloads, sparse/recycled slots, and `NodeView` traversal parity.
+test_cyclic_arena_roundtrip_cycles_and_self_loops() -> bool {
+  g = build_mixed_cyclic_fixture();
+  buf = cyclic_arena_export(g);
+  expected_bytes = cyclic_arena_byte_size(kg_len(g), kg_edge_count(g), 19);
+  size_ok = buf.len == expected_bytes;
+  hdr_ok = match cyclic_arena_header_counts(buf) {
+    #invalidMagic -> false,
+    #unsupportedVersion -> false,
+    #corruptArena -> false,
+    #oomGuard -> false,
+    #invalidUtf8 -> false,
+    #invariantViolation -> false,
+    counts -> counts[0] == 5 && counts[1] == 4 && counts[2] == 6,
+  };
+  rt_ok = cyclic_arena_validate(buf)
+    && match cyclic_arena_import(buf) {
+      #invalidMagic -> false,
+      #unsupportedVersion -> false,
+      #corruptArena -> false,
+      #oomGuard -> false,
+      #invalidUtf8 -> false,
+      #invariantViolation -> false,
+      g2 -> {
+        inv_ok = kg_verify_invariants(g2)
+          && kg_len(g2) == kg_len(g)
+          && kg_edge_count(g2) == kg_edge_count(g)
+          && !kg_contains(g2, "dead_slot");
+        vals_ok = kg_get(g2, "alpha") == 101
+          && kg_get(g2, "beta") == "payload-β"
+          && kg_get(g2, 7) == true
+          && kg_get(g2, 99) == false;
+        view_ok = match kg_node_view(g2, "alpha") {
+          #notFound -> false,
+          va -> nv_out_count(va) == 2 && nv_backlink_count(va) == 2 && nv_bfs(va).len == 4,
+        };
+        inv_ok && vals_ok && view_ok
+      },
+    };
+  size_ok && hdr_ok && rt_ok
+}
+
+/// Verifies empty and singleton self-loop graphs encode to minimal contiguous arenas and round-trip.
+test_cyclic_arena_empty_and_singleton() -> bool {
+  empty_buf = cyclic_arena_export(kg_new());
+  empty_ok = empty_buf.len == CAF_SIZE[#header]
+    && cyclic_arena_validate(empty_buf)
+    && match cyclic_arena_import(empty_buf) {
+      #invalidMagic -> false,
+      #unsupportedVersion -> false,
+      #corruptArena -> false,
+      #oomGuard -> false,
+      #invalidUtf8 -> false,
+      #invariantViolation -> false,
+      g -> kg_verify_invariants(g) && kg_len(g) == 0 && kg_edge_count(g) == 0,
+    };
+
+  s0 = must_ins(kg_new(), "self", -42);
+  s1 = must_edge(s0, "self", "self");
+  s_buf = cyclic_arena_export(s1);
+  sing_ok = s_buf.len == cyclic_arena_byte_size(1, 1, 4)
+    && match cyclic_arena_import(s_buf) {
+      #invalidMagic -> false,
+      #unsupportedVersion -> false,
+      #corruptArena -> false,
+      #oomGuard -> false,
+      #invalidUtf8 -> false,
+      #invariantViolation -> false,
+      g -> kg_verify_invariants(g) && kg_len(g) == 1 && kg_edge_count(g) == 1 && kg_get(g, "self") == -42,
+    };
+  empty_ok && sing_ok
+}
+
+/// Verifies `O(1)` `<type>_free` single-buffer teardown, `#doubleFree` prevention, `#useAfterFree` rejection,
+/// and generated C11 header structure.
+test_cyclic_arena_o1_free_and_zero_double_free() -> bool {
+  g = build_mixed_cyclic_fixture();
+  h0 = cyclic_arena_alloc(g, 1);
+  live_ok = cyclic_arena_is_live(h0)
+    && h0.byte_len == cyclic_arena_byte_size(kg_len(g), kg_edge_count(g), 19)
+    && match cyclic_arena_bytes(h0) { #useAfterFree -> false, bs -> cyclic_arena_validate(bs) };
+
+  (h1, st1) = cyclic_arena_free(h0);
+  freed_ok = st1 is #freed
+    && !cyclic_arena_is_live(h1)
+    && h1.byte_len == 0
+    && h1.bytes.len == 0
+    && cyclic_arena_bytes(h1) is #useAfterFree;
+
+  (h2, st2) = cyclic_arena_free(h1);
+  no_double_free_ok = st2 is #doubleFree && !cyclic_arena_is_live(h2) && h2.bytes.len == 0;
+
+  hdr = cyclic_arena_c_header("cyclic_graph");
+  c_hdr_ok = hdr.bytes().len > 100;
+  live_ok && freed_ok && no_double_free_ok && c_hdr_ok
+}
+
+/// Verifies fail-closed negative controls: bad magic, unsupported version, truncation, OOM DoS
+/// `slot_cap = 0x7FFFFFFF`, invalid UTF-8 string pool bytes, duplicate live slot, and tampered intrusive
+/// backlink handles.
+test_cyclic_arena_negative_controls_and_oom_guard() -> bool {
+  g = build_mixed_cyclic_fixture();
+  buf = cyclic_arena_export(g);
+  empty_buf = cyclic_arena_export(kg_new());
+
+  bad_magic = set_byte(buf, CAF_HDR_OFF[#magic], 0);
+  bad_ver = set_byte(buf, CAF_HDR_OFF[#version], TEST_CFG[#badVer]);
+  trunc = buf.slice(0, TEST_CFG[#truncLen]);
+  hdr_neg = cyclic_arena_import(bad_magic) is #invalidMagic
+    && cyclic_arena_import(bad_ver) is #unsupportedVersion
+    && cyclic_arena_import(trunc) is #corruptArena
+    && !cyclic_arena_validate(bad_magic)
+    && !cyclic_arena_validate(trunc);
+
+  empty_dos = patch_le32(
+    empty_buf,
+    CAF_HDR_OFF[#slotCap],
+    TEST_CFG[#dosLow],
+    TEST_CFG[#dosLow],
+    TEST_CFG[#dosLow],
+    TEST_CFG[#dosHi],
+  );
+  live_dos = patch_le32(
+    buf,
+    CAF_HDR_OFF[#slotCap],
+    TEST_CFG[#dosLow],
+    TEST_CFG[#dosLow],
+    TEST_CFG[#dosLow],
+    TEST_CFG[#dosHi],
+  );
+  oom_neg = cyclic_arena_import(empty_dos) is #oomGuard
+    && cyclic_arena_import(live_dos) is #oomGuard
+    && !cyclic_arena_validate(empty_dos)
+    && !cyclic_arena_validate(live_dos);
+
+  bad_utf8 = set_byte(buf, buf.len - 1, TEST_CFG[#invalidUtf8Byte]);
+  utf8_neg = cyclic_arena_import(bad_utf8) is #invalidUtf8 && !cyclic_arena_validate(bad_utf8);
+
+  node1_slot_off = CAF_SIZE[#header] + CAF_SIZE[#nodeDesc] + CAF_NODE_OFF[#slot];
+  dup_slot = patch_le32(buf, node1_slot_off, 0, 0, 0, 0);
+  dup_neg = cyclic_arena_import(dup_slot) is #corruptArena;
+
+  first_out_bl_idx_off = CAF_SIZE[#header] + kg_len(g) * CAF_SIZE[#nodeDesc] + CAF_EDGE_OFF[#dualIdx];
+  bad_bl = patch_le32(buf, first_out_bl_idx_off, 99, 0, 0, 0);
+  inv_neg = cyclic_arena_import(bad_bl) is #invariantViolation && !cyclic_arena_validate(bad_bl);
+
+  hdr_neg && oom_neg && utf8_neg && dup_neg && inv_neg
+}
+
+/// Verifies `O(V + E)` contiguous placement, lossless round-trip, and `O(1)` teardown on a 256-node cyclic
+/// ring + chord graph (256 nodes, 512 directed edges, single giant SCC).
+test_cyclic_arena_linear_placement_scale() -> bool {
+  n = TEST_CFG[#scaleNodes];
+  g_nodes = loop i {
+    initial .g = kg_new();
+    while i < n;
+    g' = must_ins(g, i, i * 3 + 1);
+  }.g;
+  g_cyc = loop i {
+    initial .g = g_nodes;
+    while i < n;
+    g1 = must_edge(g, i, (i + 1) mod n);
+    g' = must_edge(g1, i, (i + 7) mod n);
+  }.g;
+
+  h0 = cyclic_arena_alloc(g_cyc, 42);
+  size_ok = h0.byte_len == cyclic_arena_byte_size(n, n * 2, 0);
+  rt_ok = match cyclic_arena_bytes(h0) {
+    #useAfterFree -> false,
+    bs -> match cyclic_arena_import(bs) {
+      #invalidMagic -> false,
+      #unsupportedVersion -> false,
+      #corruptArena -> false,
+      #oomGuard -> false,
+      #invalidUtf8 -> false,
+      #invariantViolation -> false,
+      g2 -> kg_verify_invariants(g2)
+        && kg_len(g2) == n
+        && kg_edge_count(g2) == n * 2
+        && kg_get(g2, 0) == 1
+        && kg_get(g2, n - 1) == (n - 1) * 3 + 1,
+    },
+  };
+  (h1, st1) = cyclic_arena_free(h0);
+  (h2, st2) = cyclic_arena_free(h1);
+  size_ok && rt_ok && st1 is #freed && st2 is #doubleFree && h2.bytes.len == 0
+}

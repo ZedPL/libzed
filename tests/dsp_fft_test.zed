@@ -1,0 +1,389 @@
+//! Verification, 4-way parity, and Core-0 Hardware-PMU `1x -> 8x` scaling suite for
+//! `src.dsp.{fft_split_radix, fir_biquad_stft}` (`PortCaps = []`).
+//!
+//! Run tests: `zedc test --dot-assign tests/dsp_fft_test.zed`. Run Core-0 PMU: `ZED_RT_ASSERT_UNIQUE=1
+//! ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 zedc bench --dot-assign --require-pmu te
+
+import src.dsp.fft_split_radix.{
+  ComplexBuf,
+  complex_buf_from_real,
+  complex_buf_new,
+  complex_max_abs_diff,
+  fft_radix2,
+  fft_split_radix,
+  ifft_radix2,
+  ifft_split_radix,
+  is_power_of_two,
+  log2_pow2,
+  magnitude_spectrum,
+  parseval_error,
+  signal_energy,
+};
+import src.dsp.fir_biquad_stft.{
+  BiquadCoeffs,
+  StftResult,
+  apply_window,
+  biquad_bandpass,
+  biquad_freq_response_mag,
+  biquad_highpass,
+  biquad_lowpass,
+  biquad_notch,
+  biquad_process,
+  biquad_stream_energy_zero_alloc,
+  blackman_harris_window,
+  fir_filter,
+  fir_lowpass_windowed_sinc,
+  hann_window,
+  stft,
+  stft_peak_bin,
+};
+import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
+
+/// Two times pi for deterministic test signals.
+local TWO_PI: f64 = 6.283185307179586476925286766559;
+
+/// Safe `f64` index helper.
+local get_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> 0.0;
+
+/// Unwraps `ComplexBuf` or returns empty sentinel.
+local unwrap_buf(res: ComplexBuf | #emptyInput | #lengthMismatch | #notPowerOfTwo) -> ComplexBuf = match res {
+  (#emptyInput | #lengthMismatch | #notPowerOfTwo) -> ComplexBuf(re: [], im: []),
+  b -> b,
+};
+
+/// Unwraps `BiquadCoeffs` or returns zero sentinel.
+local unwrap_bq(res: BiquadCoeffs | #invalidParam) -> BiquadCoeffs = match res {
+  #invalidParam -> BiquadCoeffs(b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0),
+  c -> c,
+};
+
+/// Empty `StftResult` sentinel with typed `[ComplexBuf]` array.
+local empty_stft() -> StftResult {
+  empty_frames: [ComplexBuf] = [];
+  StftResult(frame_size: 0, hop_size: 0, num_frames: 0, frames: empty_frames)
+}
+
+/// Generates a deterministic multi-tone complex signal of length `n`.
+local make_complex_signal(n: int) -> ComplexBuf {
+  st = loop i {
+    initial .re: [f64] = [];
+    initial .im: [f64] = [];
+    while i < n;
+    t = f64(i) / f64(n);
+    r = 1.25 * cos(TWO_PI * 3.0 * t) - 0.6 * sin(TWO_PI * 7.0 * t) + 0.15;
+    m = 0.45 * sin(TWO_PI * 5.0 * t) + 0.2 * cos(TWO_PI * 2.0 * t);
+    re' = re.push(r);
+    im' = im.push(m);
+  };
+  ComplexBuf(re: st.re, im: st.im)
+}
+
+/// Generates a real pure cosine of frequency `freq_hz` at `sample_rate` for `n` samples.
+local make_tone(n: int, freq_hz: f64, sample_rate: f64) -> [f64] {
+  w = TWO_PI * freq_hz / sample_rate;
+  loop i {
+    initial .out: [f64] = [];
+    while i < n;
+    out' = out.push(cos(w * f64(i)));
+  }.out
+}
+
+/// Verifies Radix-2 == Split-Radix and FFT-IFFT round-trip within `1e-12` across N = 1..1024.
+test_fft_radix2_split_radix_and_roundtrip() -> bool {
+  sizes = [1, 2, 4, 8, 16, 64, 256, 1024];
+  loop idx {
+    initial .ok = true;
+    while idx < sizes.len && ok;
+    n = sizes[idx] else #outOfBounds -> 1;
+    sig = make_complex_signal(n);
+    f_r2 = unwrap_buf(fft_radix2(sig));
+    f_sr = unwrap_buf(fft_split_radix(sig));
+    eq_err = complex_max_abs_diff(f_r2, f_sr) else #lengthMismatch -> 1.0;
+    rt_r2 = unwrap_buf(ifft_radix2(f_r2));
+    rt_sr = unwrap_buf(ifft_split_radix(f_sr));
+    err_r2 = complex_max_abs_diff(sig, rt_r2) else #lengthMismatch -> 1.0;
+    err_sr = complex_max_abs_diff(sig, rt_sr) else #lengthMismatch -> 1.0;
+    ok' = f_r2.re.len == n && f_sr.re.len == n && eq_err < 1.0e-12 && err_r2 < 1.0e-12 && err_sr < 1.0e-12;
+  }.ok
+}
+
+/// Verifies Parseval energy conservation `|sum |x|^2 - (1/N) sum |X|^2| < 1e-11` for Radix-2 & Split-Radix.
+test_parseval_energy_conservation() -> bool {
+  sizes = [16, 64, 256, 1024];
+  loop idx {
+    initial .ok = true;
+    while idx < sizes.len && ok;
+    n = sizes[idx] else #outOfBounds -> 16;
+    sig = make_complex_signal(n);
+    f_r2 = unwrap_buf(fft_radix2(sig));
+    f_sr = unwrap_buf(fft_split_radix(sig));
+    e_r2 = match parseval_error(sig, f_r2) { (#emptyInput | #lengthMismatch) -> 1.0, v -> v };
+    e_sr = match parseval_error(sig, f_sr) { (#emptyInput | #lengthMismatch) -> 1.0, v -> v };
+    e_sig = signal_energy(sig);
+    ok' = e_sig > 0.0 && e_r2 < 1.0e-11 && e_sr < 1.0e-11;
+  }.ok
+}
+
+/// Verifies fail-closed rejection of non-power-of-two lengths, empty inputs, and invalid DSP parameters.
+test_non_power_of_two_and_param_fail_closed() -> bool {
+  bad_sizes = [0, 3, 5, 6, 12, 100];
+  pow2_ok = loop idx {
+    initial .ok = true;
+    while idx < bad_sizes.len && ok;
+    n = bad_sizes[idx] else #outOfBounds -> 3;
+    ok' = !is_power_of_two(n) && log2_pow2(n) is #notPowerOfTwo;
+  }.ok;
+  b3 = ComplexBuf(re: [1.0, 2.0, 3.0], im: [0.0, 0.0, 0.0]);
+  b_empty = ComplexBuf(re: [], im: []);
+  b_mis = ComplexBuf(re: [1.0, 2.0], im: [0.0]);
+  fft_bad = fft_radix2(b3) is #notPowerOfTwo
+    && ifft_radix2(b3) is #notPowerOfTwo
+    && fft_split_radix(b3) is #notPowerOfTwo
+    && ifft_split_radix(b3) is #notPowerOfTwo
+    && fft_split_radix(b_empty) is #emptyInput
+    && fft_split_radix(b_mis) is #lengthMismatch
+    && complex_buf_new([1.0, 2.0, 3.0], [0.0, 0.0, 0.0]) is #notPowerOfTwo
+    && complex_buf_from_real([1.0, 2.0, 3.0]) is #notPowerOfTwo;
+  stft_bad = stft([1.0, 2.0, 3.0, 4.0], 6, 2, #hann) is #notPowerOfTwo
+    && stft([1.0, 2.0, 3.0, 4.0], 4, 0, #hann) is #invalidHop
+    && stft([1.0, 2.0, 3.0, 4.0], 4, 8, #hann) is #invalidHop
+    && stft([], 4, 2, #hann) is #emptyInput;
+  filt_bad = fir_lowpass_windowed_sinc(4, 0.2) is #invalidParam
+    && fir_lowpass_windowed_sinc(15, 0.5) is #invalidParam
+    && biquad_lowpass(48000.0, 24000.0, 0.707) is #invalidParam
+    && biquad_highpass(48000.0, 1000.0, 0.0) is #invalidParam
+    && biquad_bandpass(0.0, 1000.0, 1.0) is #invalidParam
+    && biquad_notch(48000.0, -5.0, 1.0) is #invalidParam;
+  pow2_ok && fft_bad && stft_bad && filt_bad
+}
+
+/// Verifies FIR impulse response reproduces taps exactly, unity DC gain, and lowpass attenuation.
+test_fir_impulse_and_frequency_response() -> bool {
+  taps = fir_lowpass_windowed_sinc(31, 0.15) else #invalidParam -> [];
+  imp = loop i {
+    initial .x: [f64] = [];
+    while i < 31;
+    x' = x.push(if i == 0 then 1.0 else 0.0);
+  }.x;
+  h_out = fir_filter(imp, taps) else #emptyInput -> [];
+  imp_err = loop i {
+    initial .mx = 0.0;
+    while i < 31;
+    d = abs(get_f(h_out, i) - get_f(taps, i));
+    mx' = if d > mx then d else mx;
+  }.mx;
+  dc_sum = loop i {
+    initial .s = 0.0;
+    while i < 31;
+    s' = s + get_f(taps, i);
+  }.s;
+  // Passband tone (f/fs = 0.04) vs stopband tone (f/fs = 0.38).
+  pass_sig = make_tone(128, 0.04, 1.0);
+  stop_sig = make_tone(128, 0.38, 1.0);
+  pass_out = fir_filter(pass_sig, taps) else #emptyInput -> [];
+  stop_out = fir_filter(stop_sig, taps) else #emptyInput -> [];
+  pass_peak = loop i {
+    initial .mx = 0.0;
+    while i < 64;
+    v = abs(get_f(pass_out, 64 + i));
+    mx' = if v > mx then v else mx;
+  }.mx;
+  stop_peak = loop i {
+    initial .mx = 0.0;
+    while i < 64;
+    v = abs(get_f(stop_out, 64 + i));
+    mx' = if v > mx then v else mx;
+  }.mx;
+  taps.len == 31 && imp_err < 1.0e-15 && abs(dc_sum - 1.0) < 1.0e-14 && pass_peak > 0.95 && stop_peak < 0.05
+}
+
+/// Verifies RBJ Biquad lowpass/highpass/bandpass/notch analytic & time-domain frequency/impulse accuracy.
+test_biquad_impulse_and_frequency_response() -> bool {
+  fs = 8000.0;
+  q_bw = 0.7071067811865476;
+  lp = unwrap_bq(biquad_lowpass(fs, 1000.0, q_bw));
+  hp = unwrap_bq(biquad_highpass(fs, 1000.0, q_bw));
+  bp = unwrap_bq(biquad_bandpass(fs, 1000.0, 2.0));
+  nt = unwrap_bq(biquad_notch(fs, 1000.0, 2.0));
+  // Analytic checks: Butterworth -3 dB at cutoff, DC=1 for LP, Nyquist=1 for HP, BP peak=1, Notch null=0.
+  lp_dc = biquad_freq_response_mag(lp, 0.0, fs) else #invalidParam -> -1.0;
+  lp_fc = biquad_freq_response_mag(lp, 1000.0, fs) else #invalidParam -> -1.0;
+  hp_fc = biquad_freq_response_mag(hp, 1000.0, fs) else #invalidParam -> -1.0;
+  hp_nyq = biquad_freq_response_mag(hp, 4000.0, fs) else #invalidParam -> -1.0;
+  bp_fc = biquad_freq_response_mag(bp, 1000.0, fs) else #invalidParam -> -1.0;
+  nt_fc = biquad_freq_response_mag(nt, 1000.0, fs) else #invalidParam -> -1.0;
+  // Impulse response of LP at n=0 must equal b0, and steady-state 1000 Hz sinusoid must match |H(1000)|.
+  imp = [1.0, 0.0, 0.0, 0.0];
+  imp_lp = biquad_process(lp, imp);
+  imp_ok = abs(get_f(imp_lp, 0) - lp.b0) < 1.0e-15;
+  tone = make_tone(512, 1000.0, fs);
+  y_lp = biquad_process(lp, tone);
+  y_nt = biquad_process(nt, tone);
+  lp_steady = loop i {
+    initial .mx = 0.0;
+    while i < 128;
+    v = abs(get_f(y_lp, 384 + i));
+    mx' = if v > mx then v else mx;
+  }.mx;
+  nt_steady = loop i {
+    initial .mx = 0.0;
+    while i < 128;
+    v = abs(get_f(y_nt, 384 + i));
+    mx' = if v > mx then v else mx;
+  }.mx;
+  abs(lp_dc - 1.0) < 1.0e-14
+    && abs(lp_fc - q_bw) < 1.0e-12
+    && abs(hp_fc - q_bw) < 1.0e-12
+    && abs(hp_nyq - 1.0) < 1.0e-14
+    && abs(bp_fc - 1.0) < 1.0e-12
+    && nt_fc < 1.0e-14
+    && imp_ok
+    && abs(lp_steady - q_bw) < 1.0e-3
+    && nt_steady < 1.0e-3
+}
+
+/// Verifies Hann 50%-overlap COLA, Blackman-Harris bounds, and STFT peak-bin detection on pure tones.
+test_stft_hann_and_blackman_harris() -> bool {
+  wh = hann_window(64) else #emptyInput -> [];
+  wb = blackman_harris_window(64) else #emptyInput -> [];
+  cola_err = loop k {
+    initial .mx = 0.0;
+    while k < 32;
+    d = abs(get_f(wh, k) + get_f(wh, k + 32) - 1.0);
+    mx' = if d > mx then d else mx;
+  }.mx;
+  bh_ok = wb.len == 64 && abs(get_f(wb, 32) - 1.0) < 1.0e-14 && get_f(wb, 0) < 1.0e-4;
+  // Tone at exact bin 9 of 64-point FFT (`freq = 9`, `fs = 64`).
+  tone = make_tone(192, 9.0, 64.0);
+  s_hann = match stft(tone, 64, 32, #hann) {
+    (#emptyInput | #notPowerOfTwo | #invalidHop) -> empty_stft(),
+    r -> r,
+  };
+  s_bh = match stft(tone, 64, 32, #blackmanHarris) {
+    (#emptyInput | #notPowerOfTwo | #invalidHop) -> empty_stft(),
+    r -> r,
+  };
+  pk_h = stft_peak_bin(s_hann, 1) else #outOfBounds -> -1;
+  pk_b = stft_peak_bin(s_bh, 2) else #outOfBounds -> -1;
+  win_applied = apply_window(wh, wh) else #lengthMismatch -> [];
+  spec = magnitude_spectrum(s_hann.frames[0] else #outOfBounds -> ComplexBuf(re: [], im: []));
+  cola_err < 1.0e-14
+    && bh_ok
+    && s_hann.num_frames == 5
+    && s_bh.num_frames == 5
+    && pk_h == 9
+    && pk_b == 9
+    && win_applied.len == 64
+    && spec.len == 64
+}
+
+/// Fail-closed negative control proving `bench_eval_scaling` rejects quadratic work, `O(1)` drift, unexpected
+/// `ExpectZero` allocations, and live heap leaks.
+test_dsp_pmu_negative_controls() -> bool {
+  ok_lin = bench_eval_scaling(
+    ScalingInput(small_work: 10000, large_work: 82000, small_bytes: 1024, large_bytes: 8192, live_after: 0),
+    #linear,
+    #mustAllocate,
+  );
+  bad_quad = bench_eval_scaling(
+    ScalingInput(small_work: 10000, large_work: 640000, small_bytes: 1024, large_bytes: 8192, live_after: 0),
+    #linear,
+    #mustAllocate,
+  );
+  bad_o1_work = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 2600, small_bytes: 0, large_bytes: 0, live_after: 0),
+    #o1,
+    #expectZero,
+  );
+  bad_o1_alloc = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 64, large_bytes: 64, live_after: 0),
+    #o1,
+    #expectZero,
+  );
+  bad_leak = bench_eval_scaling(
+    ScalingInput(small_work: 10000, large_work: 80000, small_bytes: 1024, large_bytes: 8192, live_after: 1),
+    #linear,
+    #mustAllocate,
+  );
+  bench_verdict_passed(ok_lin)
+    && bad_quad is #failWorkRegression
+    && bad_o1_work is #failWorkRegression
+    && bad_o1_alloc is #failUnexpectedAlloc
+    && bad_leak is #failHeapLeak
+}
+
+// --- Core-0 Hardware-PMU `1x -> 8x` Scaling Benchmarks ---
+
+/// `O(n)` `MustAllocate`: `n` frames of in-place (`RC == 1`) 32-point Split-Radix FFT.
+bench_alloc_fft_split_radix(n: int) -> int {
+  frames = if n >= 1 then n else 1;
+  loop i {
+    initial .acc = 0;
+    while i < frames;
+    sig = make_complex_signal(32);
+    spec = unwrap_buf(fft_split_radix(sig));
+    acc' = acc + spec.re.len;
+  }.acc
+}
+
+/// `O(n)` `MustAllocate`: Hann-windowed STFT over `n + 64` samples (`frame=64, hop=32`).
+bench_alloc_stft_hann(n: int) -> int {
+  cnt = if n >= 64 then n else 64;
+  sig = make_tone(cnt + 64, 7.0, 64.0);
+  res = match stft(sig, 64, 32, #hann) {
+    (#emptyInput | #notPowerOfTwo | #invalidHop) -> empty_stft(),
+    r -> r,
+  };
+  res.num_frames
+}
+
+/// `O(n)` `MustAllocate`: 15-tap windowed-sinc FIR filter over `n` samples.
+bench_alloc_fir_filter(n: int) -> int {
+  cnt = if n >= 16 then n else 16;
+  taps = fir_lowpass_windowed_sinc(15, 0.2) else #invalidParam -> [];
+  sig = make_tone(cnt, 0.05, 1.0);
+  out = fir_filter(sig, taps) else #emptyInput -> [];
+  out.len
+}
+
+/// `O(n)` `ExpectZero`: zero-allocation streaming Direct Form II Transposed IIR Biquad filter.
+bench_zero_biquad_stream(n: int) -> int {
+  cnt = if n >= 16 then n else 16;
+  // Butterworth 1 kHz @ 8 kHz normalized DF2T coefficients (unboxed `f64` registers, `0 B` heap).
+  e = biquad_stream_energy_zero_alloc(
+    0.0976310729378175,
+    0.1952621458756350,
+    0.0976310729378175,
+    -0.9428090415820634,
+    0.3333333333333333,
+    cnt,
+    0,
+  );
+  if e >= 0.0 then cnt else 0
+}
+
+/// `O(1)` `ExpectZero`: zero-allocation fixed-iteration Biquad step hot path.
+bench_o1_biquad_step(n: int) -> int {
+  e = biquad_stream_energy_zero_alloc(
+    0.0976310729378175,
+    0.1952621458756350,
+    0.0976310729378175,
+    -0.9428090415820634,
+    0.3333333333333333,
+    128,
+    n,
+  );
+  if e >= 0.0 then 128 else 0
+}
+
+/// Deterministic 4-way parity driver (`--interp == --opt off == --opt release == stripped AOT ELF < 1 MB`).
+main() -> int {
+  t1 = if test_fft_radix2_split_radix_and_roundtrip() then 1 else 0;
+  t2 = if test_parseval_energy_conservation() then 2 else 0;
+  t3 = if test_non_power_of_two_and_param_fail_closed() then 4 else 0;
+  t4 = if test_fir_impulse_and_frequency_response() then 8 else 0;
+  t5 = if test_biquad_impulse_and_frequency_response() then 16 else 0;
+  t6 = if test_stft_hann_and_blackman_harris() then 32 else 0;
+  t7 = if test_dsp_pmu_negative_controls() then 64 else 0;
+  t1 + t2 + t3 + t4 + t5 + t6 + t7
+}

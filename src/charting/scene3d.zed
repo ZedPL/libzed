@@ -1,0 +1,346 @@
+// `Scene3D` to `Scene2D` renderer with `O(F log F)` painter's-algorithm depth sorting, bounding axis cage,
+// Viridis surface shading, and collision-free axis labels (`libzed.charting.scene3d`, `PortCaps = []`).
+
+import src.charting.components.{render_header_band, render_uniform_legend};
+import src.charting.metrics.{BBox, fmax, fmin, measure_text_px, text_bbox};
+import src.charting.scale.{fmt_f64};
+import src.charting.scene.{
+  Scene2D,
+  SceneNode,
+  scene_new,
+  scene_push_group,
+  style_fill,
+  style_fill_stroke,
+  style_stroke,
+};
+import src.charting.scene3d_geom.{
+  Camera3D,
+  Edge3D,
+  Face3D,
+  Point3D,
+  ProjectedPoint,
+  Scene3D,
+  camera_valid,
+  project_point_3d,
+};
+import src.charting.theme.{PlotConfig, viridis_hex};
+
+/// Internal `(depth, face_idx)` record for deterministic `O(F log F)` painter's sort.
+local struct DepthEntry { depth: f64, idx: int }
+
+/// Merges two descending-depth runs `a[l..m]` and `a[m..r]` into `acc` for `O(F log F)` painter's sort.
+local merge_depth_run(a: [DepthEntry], l: int, m: int, r: int, acc: [DepthEntry]) -> [DepthEntry] {
+  zero = DepthEntry(depth: 0.0, idx: 0);
+  loop {
+    initial i = l;
+    initial j = m;
+    initial .out = acc;
+    while i < m || j < r;
+    if i < m && j < r {
+      ei = a[i] else #outOfBounds -> zero;
+      ej = a[j] else #outOfBounds -> zero;
+      if ei.depth >= ej.depth {
+        out' = out.push(ei);
+        i' = i + 1;
+      } else {
+        out' = out.push(ej);
+        j' = j + 1;
+      };
+    } else if i < m {
+      out' = out.push(a[i] else #outOfBounds -> zero);
+      i' = i + 1;
+    } else {
+      out' = out.push(a[j] else #outOfBounds -> zero);
+      j' = j + 1;
+    };
+  }.out
+}
+
+/// Deterministic `O(F log F)` iterative bottom-up merge sort descending by `depth` (farthest first).
+local sort_depth_desc(entries: [DepthEntry]) -> [DepthEntry] {
+  n = entries.len;
+  if n <= 1 { entries } else {
+    loop {
+      initial width = 1;
+      initial .cur = entries;
+      while width < n;
+      next = loop {
+        initial start = 0;
+        initial .buf: [DepthEntry] = [];
+        while start < n;
+        mid = min(start + width, n);
+        end_i = min(start + width * 2, n);
+        buf' = merge_depth_run(cur, start, mid, end_i, buf);
+        start' = start + width * 2;
+      }.buf;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Emits the 12 bounding-box cage lines of `[-1, 1]^3` in subtle axis/grid stroke.
+local build_3d_axis_cage(cam: Camera3D, cx: f64, cy: f64, scale: f64, stroke_col: Utf8String) -> [SceneNode] {
+  corners = [
+    Point3D(x: -1.0, y: -1.0, z: -1.0),
+    Point3D(x: 1.0, y: -1.0, z: -1.0),
+    Point3D(x: 1.0, y: 1.0, z: -1.0),
+    Point3D(x: -1.0, y: 1.0, z: -1.0),
+    Point3D(x: -1.0, y: -1.0, z: 1.0),
+    Point3D(x: 1.0, y: -1.0, z: 1.0),
+    Point3D(x: 1.0, y: 1.0, z: 1.0),
+    Point3D(x: -1.0, y: 1.0, z: 1.0),
+  ];
+  proj = loop {
+    initial i = 0;
+    initial .acc: [ProjectedPoint] = [];
+    while i < corners.len;
+    p = corners[i] else #outOfBounds -> Point3D(x: 0.0, y: 0.0, z: 0.0);
+    acc' = acc.push(project_point_3d(p, cam, cx, cy, scale));
+    i' = i + 1;
+  }.acc;
+  edges = [
+    Edge3D(a: 0, b: 1),
+    Edge3D(a: 1, b: 2),
+    Edge3D(a: 2, b: 3),
+    Edge3D(a: 3, b: 0),
+    Edge3D(a: 4, b: 5),
+    Edge3D(a: 5, b: 6),
+    Edge3D(a: 6, b: 7),
+    Edge3D(a: 7, b: 4),
+    Edge3D(a: 0, b: 4),
+    Edge3D(a: 1, b: 5),
+    Edge3D(a: 2, b: 6),
+    Edge3D(a: 3, b: 7),
+  ];
+  st = style_stroke(stroke_col, stroke_width: 1.0, opacity: 0.7);
+  zero = ProjectedPoint(x: cx, y: cy, depth: 0.0, visible: false);
+  loop {
+    initial i = 0;
+    initial .acc: [SceneNode] = [];
+    while i < edges.len;
+    e = edges[i] else #outOfBounds -> Edge3D(a: 0, b: 0);
+    pa = proj[e.a] else #outOfBounds -> zero;
+    pb = proj[e.b] else #outOfBounds -> zero;
+    if pa.visible && pb.visible {
+      acc' = acc.push(#line(x1: pa.x, y1: pa.y, x2: pb.x, y2: pb.y, style: st));
+    };
+    i' = i + 1;
+  }.acc
+}
+
+/// Checks whether two padded text bounding boxes overlap.
+local bboxes_collide(a: BBox, b: BBox, pad: f64) -> bool = a.x1 - pad < b.x2 + pad
+  && b.x1 - pad < a.x2 + pad
+  && a.y1 - pad < b.y2 + pad
+  && b.y1 - pad < a.y2 + pad;
+
+/// Places 3D X/Y/Z axis labels at projected outer midpoints with guaranteed collision-free clamping.
+local build_3d_axis_labels(
+  s3: Scene3D,
+  cam: Camera3D,
+  cx: f64,
+  cy: f64,
+  scale: f64,
+  top_floor: f64,
+  cfg: PlotConfig,
+) -> [SceneNode] {
+  th = cfg.theme;
+  sz = fmax(12.0, th.tick_font_size);
+  anchors = [
+    Point3D(x: 0.0, y: -1.28, z: -1.12),
+    Point3D(x: 1.28, y: 0.0, z: -1.12),
+    Point3D(x: -1.28, y: -1.12, z: 0.10),
+  ];
+  lbls = [s3.x_label, s3.y_label, s3.z_label];
+  loop {
+    initial i = 0;
+    initial .placed: [BBox] = [];
+    initial .nodes: [SceneNode] = [];
+    while i < 3;
+    txt = lbls[i] else #outOfBounds -> "";
+    if txt.byte_len > 0 {
+      pt = project_point_3d(
+        anchors[i] else #outOfBounds -> Point3D(x: 0.0, y: 0.0, z: 0.0),
+        cam,
+        cx,
+        cy,
+        scale,
+      );
+      half_w = measure_text_px(txt, sz, true) * 0.5 + 8.0;
+      px = clamp(pt.x, half_w, fmax(half_w, cfg.width - half_w));
+      min_y = top_floor + sz + 6.0;
+      max_y = fmax(min_y, cfg.height - 10.0);
+      py0 = clamp(pt.y, min_y, max_y);
+      py = loop {
+        initial tries = 0;
+        initial .cand_y = py0;
+        while tries < 10;
+        bb = text_bbox(px, cand_y, txt, sz, true, #middle, 0.0);
+        hit = loop {
+          initial k = 0;
+          initial .col = false;
+          while k < placed.len && !col;
+          col' = bboxes_collide(bb, placed[k] else #outOfBounds -> bb, 3.0);
+          k' = k + 1;
+        }.col;
+        if !hit {
+          tries' = 10;
+        } else {
+          cand_y' = if cand_y + sz + 6.0 <= max_y { cand_y + sz + 6.0 } else {
+            fmax(min_y, cand_y - sz - 6.0)
+          };
+          tries' = tries + 1;
+        };
+      }.cand_y;
+      placed' = placed.push(text_bbox(px, py, txt, sz, true, #middle, 0.0));
+      nodes' = nodes.push(
+        #text(
+          x: px,
+          y: py,
+          content: txt,
+          font_size: sz,
+          font_weight: "bold",
+          fill: th.text_color,
+          anchor: #middle,
+          rotate_deg: 0.0,
+        ),
+      );
+    };
+    i' = i + 1;
+  }.nodes
+}
+
+/// Emits depth-sorted filled surface faces (`O(F log F)`) and/or wireframe edges (`O(E)`).
+local build_3d_geometry(
+  s3: Scene3D,
+  proj: [ProjectedPoint],
+  wire_col: Utf8String,
+  edge_col: Utf8String,
+) -> [SceneNode] {
+  zero = ProjectedPoint(x: 0.0, y: 0.0, depth: 0.0, visible: false);
+  if s3.faces.len > 0 {
+    entries = loop {
+      initial i = 0;
+      initial .acc: [DepthEntry] = [];
+      while i < s3.faces.len;
+      f = s3.faces[i] else #outOfBounds -> Face3D(i0: 0, i1: 0, i2: 0, i3: -1, color: "#0072B2");
+      p0 = proj[f.i0] else #outOfBounds -> zero;
+      p1 = proj[f.i1] else #outOfBounds -> zero;
+      p2 = proj[f.i2] else #outOfBounds -> zero;
+      if p0.visible && p1.visible && p2.visible {
+        if f.i3 >= 0 {
+          p3 = proj[f.i3] else #outOfBounds -> zero;
+          if p3.visible {
+            acc' = acc.push(DepthEntry(depth: (p0.depth + p1.depth + p2.depth + p3.depth) * 0.25, idx: i));
+          };
+        } else {
+          acc' = acc.push(DepthEntry(depth: (p0.depth + p1.depth + p2.depth) / 3.0, idx: i));
+        };
+      };
+      i' = i + 1;
+    }.acc;
+    sorted = sort_depth_desc(entries);
+    loop {
+      initial k = 0;
+      initial .acc: [SceneNode] = [];
+      while k < sorted.len;
+      de = sorted[k] else #outOfBounds -> DepthEntry(depth: 0.0, idx: 0);
+      f = s3.faces[de.idx] else #outOfBounds -> Face3D(i0: 0, i1: 0, i2: 0, i3: -1, color: "#0072B2");
+      p0 = proj[f.i0] else #outOfBounds -> zero;
+      p1 = proj[f.i1] else #outOfBounds -> zero;
+      p2 = proj[f.i2] else #outOfBounds -> zero;
+      d0 = "M " ++ fmt_f64(p0.x, 2) ++ " " ++ fmt_f64(p0.y, 2);
+      d1 = " L " ++ fmt_f64(p1.x, 2) ++ " " ++ fmt_f64(p1.y, 2);
+      d2 = " L " ++ fmt_f64(p2.x, 2) ++ " " ++ fmt_f64(p2.y, 2);
+      path_d = if f.i3 >= 0 {
+        p3 = proj[f.i3] else #outOfBounds -> zero;
+        d0 ++ d1 ++ d2 ++ " L " ++ fmt_f64(p3.x, 2) ++ " " ++ fmt_f64(p3.y, 2) ++ " Z"
+      } else { d0 ++ d1 ++ d2 ++ " Z" };
+      st = if s3.show_wireframe {
+        style_fill_stroke(f.color, wire_col, stroke_width: 0.8, opacity: 0.92)
+      } else { style_fill(f.color, opacity: 0.94) };
+      acc' = acc.push(#path(d: path_d, style: st));
+      k' = k + 1;
+    }.acc
+  } else {
+    st = style_stroke(edge_col, stroke_width: 1.4, opacity: 0.92);
+    loop {
+      initial i = 0;
+      initial .acc: [SceneNode] = [];
+      while i < s3.edges.len;
+      e = s3.edges[i] else #outOfBounds -> Edge3D(a: 0, b: 0);
+      pa = proj[e.a] else #outOfBounds -> zero;
+      pb = proj[e.b] else #outOfBounds -> zero;
+      if pa.visible && pb.visible {
+        acc' = acc.push(#line(x1: pa.x, y1: pa.y, x2: pb.x, y2: pb.y, style: st));
+      };
+      i' = i + 1;
+    }.acc
+  }
+}
+
+/// Projects a `Scene3D` into a publication-grade `Scene2D` passing `audit_scene` with zero text collisions.
+project_scene3d(s3: Scene3D, cam: Camera3D, cfg: PlotConfig) -> Scene2D {
+  th = cfg.theme;
+  s0 = scene_new(cfg.width, cfg.height, cfg.title, "Projected 3D scene", th.background);
+  (hdr_nodes, hdr_y) = render_header_band(cfg);
+  s1 = scene_push_group(s0, "header", #none, #noClip, hdr_nodes);
+  has_faces = s3.faces.len > 0;
+  leg_labels = if cfg.show_legend {
+    if has_faces { ["Low Z", "Mid Z", "High Z"] } else { ["Wireframe"] }
+  } else { [] };
+  leg_pal = if has_faces { [viridis_hex(0.05), viridis_hex(0.50), viridis_hex(0.95)] } else { th.palette };
+  (leg_nodes, leg_plan) = render_uniform_legend(
+    leg_labels,
+    leg_pal,
+    th,
+    cfg.width * 0.5,
+    hdr_y + 4.0,
+    fmax(120.0, cfg.width - 32.0),
+  );
+  s2 = if leg_nodes.len > 0 { scene_push_group(s1, "legend", #none, #noClip, leg_nodes) } else { s1 };
+  top_y = hdr_y + if leg_nodes.len > 0 { leg_plan.height + 14.0 } else { 8.0 };
+  if !camera_valid(cam) { s2 } else {
+    avail_w = fmax(80.0, cfg.width - 80.0);
+    avail_h = fmax(80.0, cfg.height - top_y - 44.0);
+    cx = cfg.width * 0.5;
+    cy = top_y + avail_h * 0.5;
+    scale = fmin(avail_w, avail_h) * 0.28;
+    proj = loop {
+      initial i = 0;
+      initial .acc: [ProjectedPoint] = [];
+      while i < s3.vertices.len;
+      p = s3.vertices[i] else #outOfBounds -> Point3D(x: 0.0, y: 0.0, z: 0.0);
+      acc' = acc.push(project_point_3d(p, cam, cx, cy, scale));
+      i' = i + 1;
+    }.acc;
+    s3_cage = if s3.show_axes {
+      scene_push_group(
+        s2,
+        "scene3d-cage",
+        #none,
+        #noClip,
+        build_3d_axis_cage(cam, cx, cy, scale, th.grid_color),
+      )
+    } else { s2 };
+    wire_col = if th.background == "#0F172A" { "#0F172A" } else { "#1E293B" };
+    edge_col = th.palette[0] else #outOfBounds -> "#0072B2";
+    s4 = scene_push_group(
+      s3_cage,
+      "scene3d-geom",
+      #none,
+      #noClip,
+      build_3d_geometry(s3, proj, wire_col, edge_col),
+    );
+    if s3.show_axes {
+      scene_push_group(
+        s4,
+        "scene3d-labels",
+        #none,
+        #noClip,
+        build_3d_axis_labels(s3, cam, cx, cy, scale, top_y, cfg),
+      )
+    } else { s4 }
+  }
+}

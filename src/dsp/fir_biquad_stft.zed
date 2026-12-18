@@ -1,0 +1,295 @@
+//! Pure-Zed Hann & Blackman-Harris windowed STFT, windowed-sinc FIR filters, and Direct Form II Transposed
+//! IIR Biquad filters using strict-IEEE `f64` math (`libzed::dsp::fir_biquad_stft`, `PortCaps = []`).
+
+import src.dsp.fft_split_radix.{ComplexBuf, fft_split_radix, is_power_of_two};
+
+/// Pi and two times pi in strict IEEE-754 `f64` precision.
+local PI: f64 = 3.1415926535897932384626433832795;
+
+local TWO_PI: f64 = 6.283185307179586476925286766559;
+
+/// Exact 4-term Blackman-Harris window coefficients.
+local BH_A0: f64 = 0.35875;
+
+local BH_A1: f64 = 0.48829;
+
+local BH_A2: f64 = 0.14128;
+
+local BH_A3: f64 = 0.01168;
+
+/// Safe `f64` element read with `0.0` fallback (never panics).
+local get_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> 0.0;
+
+/// Window family selector for STFT analysis.
+type WindowKind = #hann | #blackmanHarris;
+
+/// Windowed Short-Time Fourier Transform (STFT) output frames.
+struct StftResult { frame_size: int, hop_size: int, num_frames: int, frames: [ComplexBuf] }
+
+/// Normalized Direct Form II Transposed IIR Biquad filter coefficients (`a0 == 1.0`).
+struct BiquadCoeffs { b0: f64, b1: f64, b2: f64, a1: f64, a2: f64 }
+
+/// Scalar delay-line state `(z1, z2)` for zero-allocation Direct Form II Transposed Biquad filtering.
+struct BiquadState { z1: f64, z2: f64 }
+
+/// Constructs a zero-initialized Biquad delay-line state.
+biquad_state_zero() -> BiquadState = BiquadState(z1: 0.0, z2: 0.0);
+
+/// Periodic Hann window of length `n` (`0.5 * (1 - cos(2*pi*k/n))`); satisfies 50%-overlap COLA.
+hann_window(n: int) -> [f64] | #emptyInput = if n <= 0 { #emptyInput } else {
+  inv_n = TWO_PI / f64(n);
+  loop k {
+    initial .out: [f64] = [];
+    while k < n;
+    w = 0.5 * (1.0 - cos(inv_n * f64(k)));
+    out' = out.push(w);
+  }.out
+};
+
+/// Periodic 4-term Blackman-Harris window of length `n` (`-92 dB` sidelobe suppression).
+blackman_harris_window(n: int) -> [f64] | #emptyInput = if n <= 0 { #emptyInput } else {
+  inv_n = TWO_PI / f64(n);
+  loop k {
+    initial .out: [f64] = [];
+    while k < n;
+    a = inv_n * f64(k);
+    w = BH_A0 - BH_A1 * cos(a) + BH_A2 * cos(2.0 * a) - BH_A3 * cos(3.0 * a);
+    out' = out.push(w);
+  }.out
+};
+
+/// Elementwise window multiplication `signal[k] * win[k]`; fails closed on length mismatch.
+apply_window(signal: [f64], win: [f64]) -> [f64] | #lengthMismatch = if signal.len != win.len {
+  #lengthMismatch
+} else {
+  loop k {
+    initial .out: [f64] = [];
+    while k < signal.len;
+    out' = out.push(get_f(signal, k) * get_f(win, k));
+  }.out
+};
+
+/// Extracts one windowed frame starting at `offset` (zero-padded past `signal.len`) into a `ComplexBuf`.
+local build_windowed_frame(signal: [f64], win: [f64], offset: int, frame_size: int) -> ComplexBuf {
+  st = loop k {
+    initial .re: [f64] = [];
+    initial .im: [f64] = [];
+    while k < frame_size;
+    idx = offset + k;
+    s = if idx < signal.len then get_f(signal, idx) else 0.0;
+    re' = re.push(s * get_f(win, k));
+    im' = im.push(0.0);
+  };
+  ComplexBuf(re: st.re, im: st.im)
+}
+
+/// Computes Hann or Blackman-Harris windowed STFT using in-place Split-Radix FFT per frame.
+///
+/// Fails closed on empty signal, non-power-of-two `frame_size`, or `hop_size <= 0 || hop_size > frame_size`.
+stft(signal: [f64], frame_size: int, hop_size: int, kind: WindowKind) -> StftResult
+  | #emptyInput
+  | #notPowerOfTwo
+  | #invalidHop = if signal.len == 0 { #emptyInput } else if !is_power_of_two(frame_size) {
+  #notPowerOfTwo
+} else if hop_size <= 0 || hop_size > frame_size { #invalidHop } else {
+  win = match kind {
+    #hann -> hann_window(frame_size) else #emptyInput -> [],
+    #blackmanHarris -> blackman_harris_window(frame_size) else #emptyInput -> [],
+  };
+  num_frames = if signal.len <= frame_size { 1 } else { (signal.len - frame_size) div hop_size + 1 };
+  frames = loop f_idx {
+    initial .acc: [ComplexBuf] = [];
+    while f_idx < num_frames;
+    frame_in = build_windowed_frame(signal, win, f_idx * hop_size, frame_size);
+    spec = match fft_split_radix(frame_in) {
+      (#emptyInput | #lengthMismatch | #notPowerOfTwo) -> frame_in,
+      ok -> ok,
+    };
+    acc' = acc.push(spec);
+  }.acc;
+  StftResult(frame_size:, hop_size:, num_frames:, frames:)
+};
+
+/// Returns the positive-frequency bin index (`0 ..= frame_size / 2`) with largest magnitude in `frame_idx`.
+stft_peak_bin(res: StftResult, frame_idx: int) -> int | #outOfBounds = if frame_idx < 0
+  || frame_idx >= res.frames.len { #outOfBounds } else {
+  frame = res.frames[frame_idx] else #outOfBounds -> ComplexBuf(re: [], im: []);
+  half = res.frame_size div 2;
+  loop k {
+    initial .best_k = 0;
+    initial .best_mag2 = -1.0;
+    while k <= half;
+    r = get_f(frame.re, k);
+    m = get_f(frame.im, k);
+    mag2 = r * r + m * m;
+    best_k' = if mag2 > best_mag2 then k else best_k;
+    best_mag2' = if mag2 > best_mag2 then mag2 else best_mag2;
+  }.best_k
+};
+
+/// Direct-form causal FIR convolution `y[n] = sum_{k=0}^{M-1} h[k] * x[n - k]` (`O(N * M)`).
+fir_filter(signal: [f64], taps: [f64]) -> [f64] | #emptyInput = if signal.len == 0 || taps.len == 0 {
+  #emptyInput
+} else {
+  loop n {
+    initial .out: [f64] = [];
+    while n < signal.len;
+    k_lim = if n + 1 < taps.len then n + 1 else taps.len;
+    y = loop k {
+      initial .acc = 0.0;
+      while k < k_lim;
+      acc' = acc + get_f(taps, k) * get_f(signal, n - k);
+    }.acc;
+    out' = out.push(y);
+  }.out
+};
+
+/// Designs a Hann-windowed sinc FIR lowpass filter of odd length `num_taps >= 3` with normalized cutoff
+/// `0.0 < cutoff_norm < 0.5`, normalized to exact unity DC gain (`sum(h) == 1.0`).
+fir_lowpass_windowed_sinc(num_taps: int, cutoff_norm: f64) -> [f64] | #invalidParam = if num_taps < 3
+  || num_taps mod 2 == 0
+  || cutoff_norm <= 0.0
+  || cutoff_norm >= 0.5 { #invalidParam } else {
+  mid = (num_taps - 1) div 2;
+  denom = f64(num_taps - 1);
+  raw = loop k {
+    initial .h: [f64] = [];
+    initial .sum_h = 0.0;
+    while k < num_taps;
+    m = k - mid;
+    sinc = if m == 0 { 2.0 * cutoff_norm } else {
+      x = TWO_PI * cutoff_norm * f64(m);
+      sin(x) / (PI * f64(m))
+    };
+    w = 0.5 * (1.0 - cos(TWO_PI * f64(k) / denom));
+    tap = sinc * w;
+    h' = h.push(tap);
+    sum_h' = sum_h + tap;
+  };
+  inv_sum = 1.0 / raw.sum_h;
+  loop k {
+    initial .norm: [f64] = [];
+    while k < num_taps;
+    norm' = norm.push(get_f(raw.h, k) * inv_sum);
+  }.norm
+};
+
+/// Validates common RBJ Biquad design parameters (`sample_rate > 0`, `0 < freq < nyquist`, `q > 0`).
+local biquad_params_valid(sample_rate: f64, freq_hz: f64, q: f64) -> bool = sample_rate > 0.0
+  && freq_hz > 0.0
+  && freq_hz < 0.5 * sample_rate
+  && q > 0.0;
+
+/// RBJ Audio EQ Cookbook 2nd-order IIR Biquad lowpass filter coefficients.
+biquad_lowpass(sample_rate: f64, cutoff_hz: f64, q: f64) -> BiquadCoeffs
+  | #invalidParam = if !biquad_params_valid(sample_rate, cutoff_hz, q) { #invalidParam } else {
+  w0 = TWO_PI * cutoff_hz / sample_rate;
+  cw = cos(w0);
+  alpha = sin(w0) / (2.0 * q);
+  inv_a0 = 1.0 / (1.0 + alpha);
+  b1 = (1.0 - cw) * inv_a0;
+  b0 = 0.5 * b1;
+  BiquadCoeffs(b0:, b1:, b2: b0, a1: -2.0 * cw * inv_a0, a2: (1.0 - alpha) * inv_a0)
+};
+
+/// RBJ Audio EQ Cookbook 2nd-order IIR Biquad highpass filter coefficients.
+biquad_highpass(sample_rate: f64, cutoff_hz: f64, q: f64) -> BiquadCoeffs
+  | #invalidParam = if !biquad_params_valid(sample_rate, cutoff_hz, q) { #invalidParam } else {
+  w0 = TWO_PI * cutoff_hz / sample_rate;
+  cw = cos(w0);
+  alpha = sin(w0) / (2.0 * q);
+  inv_a0 = 1.0 / (1.0 + alpha);
+  b0 = 0.5 * (1.0 + cw) * inv_a0;
+  BiquadCoeffs(b0:, b1: -(1.0 + cw) * inv_a0, b2: b0, a1: -2.0 * cw * inv_a0, a2: (1.0 - alpha) * inv_a0)
+};
+
+/// RBJ Audio EQ Cookbook 2nd-order constant-0-dB-peak IIR Biquad bandpass filter coefficients.
+biquad_bandpass(sample_rate: f64, center_hz: f64, q: f64) -> BiquadCoeffs
+  | #invalidParam = if !biquad_params_valid(sample_rate, center_hz, q) { #invalidParam } else {
+  w0 = TWO_PI * center_hz / sample_rate;
+  cw = cos(w0);
+  alpha = sin(w0) / (2.0 * q);
+  inv_a0 = 1.0 / (1.0 + alpha);
+  BiquadCoeffs(
+    b0: alpha * inv_a0,
+    b1: 0.0,
+    b2: -alpha * inv_a0,
+    a1: -2.0 * cw * inv_a0,
+    a2: (1.0 - alpha) * inv_a0,
+  )
+};
+
+/// RBJ Audio EQ Cookbook 2nd-order IIR Biquad notch (band-stop) filter coefficients.
+biquad_notch(sample_rate: f64, center_hz: f64, q: f64) -> BiquadCoeffs
+  | #invalidParam = if !biquad_params_valid(sample_rate, center_hz, q) { #invalidParam } else {
+  w0 = TWO_PI * center_hz / sample_rate;
+  cw = cos(w0);
+  alpha = sin(w0) / (2.0 * q);
+  inv_a0 = 1.0 / (1.0 + alpha);
+  BiquadCoeffs(
+    b0: inv_a0,
+    b1: -2.0 * cw * inv_a0,
+    b2: inv_a0,
+    a1: -2.0 * cw * inv_a0,
+    a2: (1.0 - alpha) * inv_a0,
+  )
+};
+
+/// Single-sample `O(1)` zero-allocation Direct Form II Transposed Biquad step.
+biquad_step(c: BiquadCoeffs, st: BiquadState, x: f64) -> (f64, BiquadState) {
+  y = c.b0 * x + st.z1;
+  z1_next = c.b1 * x - c.a1 * y + st.z2;
+  z2_next = c.b2 * x - c.a2 * y;
+  (y, BiquadState(z1: z1_next, z2: z2_next))
+}
+
+/// Processes a signal slice through a Direct Form II Transposed IIR Biquad filter (`O(n)`).
+biquad_process(c: BiquadCoeffs, signal: [f64]) -> [f64] = loop i {
+  initial .out: [f64] = [];
+  initial .st = biquad_state_zero();
+  while i < signal.len;
+  (y, st1) = biquad_step(c, st, get_f(signal, i));
+  out' = out.push(y);
+  st' = st1;
+}.out;
+
+/// Evaluates exact theoretical Biquad frequency-response magnitude `|H(e^{j w})|` at `freq_hz`.
+biquad_freq_response_mag(c: BiquadCoeffs, freq_hz: f64, sample_rate: f64) -> f64
+  | #invalidParam = if sample_rate <= 0.0 || freq_hz < 0.0 || freq_hz > 0.5 * sample_rate {
+  #invalidParam
+} else {
+  w = TWO_PI * freq_hz / sample_rate;
+  c1 = cos(w);
+  s1 = sin(w);
+  c2 = cos(2.0 * w);
+  s2 = sin(2.0 * w);
+  num_re = c.b0 + c.b1 * c1 + c.b2 * c2;
+  num_im = -(c.b1 * s1 + c.b2 * s2);
+  den_re = 1.0 + c.a1 * c1 + c.a2 * c2;
+  den_im = -(c.a1 * s1 + c.a2 * s2);
+  sqrt((num_re * num_re + num_im * num_im) / (den_re * den_re + den_im * den_im))
+};
+
+/// Zero-allocation scalar Direct Form II Transposed IIR Biquad streaming kernel (`0 B` heap, `O(n)`).
+///
+/// Streams `cnt` deterministic alternating unit samples (`+1.0` / `-1.0` offset by `phase`) through the
+/// unboxed DF2T recurrence `(b0, b1, b2, a1, a2)` and returns the accumulated output energy.
+biquad_stream_energy_zero_alloc(
+  b0: f64,
+  b1: f64,
+  b2: f64,
+  a1: f64,
+  a2: f64,
+  cnt: int,
+  phase: int,
+) -> f64 = loop i {
+  initial .z1 = 0.0;
+  initial .z2 = 0.0;
+  initial .energy = 0.0;
+  while i < cnt;
+  x = if (i + phase) mod 2 == 0 then 1.0 else -1.0;
+  y = b0 * x + z1;
+  z1' = b1 * x - a1 * y + z2;
+  z2' = b2 * x - a2 * y;
+  energy' = energy + y * y;
+}.energy;

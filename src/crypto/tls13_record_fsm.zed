@@ -1,0 +1,330 @@
+// Pure-Zed `@cryptosafe` TLS 1.3 (RFC 8446) Transcript-Hash State Machine, Encrypted Record Framing /
+// Unframing (max plaintext 16384 B), Downgrade Sentinel Guard (§4.1.3), and Strict Handshake FSM (App A.1).
+
+import src.crypto.tls13_key_schedule.{
+  TlsKeySchedule,
+  TlsTrafficKeys,
+  ct_bytes_eq,
+  hmac_sha256,
+  sha256_bytes,
+  tls_concat_bytes,
+  tls_finished_verify_data,
+  tls_ks_advance_handshake,
+  tls_ks_advance_master,
+  tls_ks_init,
+  tls_slice_bytes,
+  tls_zero_bytes,
+};
+
+/// RFC 8446 Appendix A.1 client handshake state machine states.
+type TlsHsState = #start | #waitSh | #waitEe | #waitCertCr | #waitCert | #waitCv | #waitFinished | #connected;
+
+/// Handshake message types accepted by the TLS 1.3 state machine.
+type TlsHsMsgType = #encryptedExtensions | #certificateRequest | #certificate | #certificateVerify;
+
+/// Running handshake transcript buffer for SHA-256 transcript hashing.
+struct TlsTranscript { buf: [int], msg_count: int }
+
+/// Per-direction encrypted record framing state (traffic keys + 64-bit monotonic sequence number).
+struct TlsRecordState { keys: TlsTrafficKeys, seq: int }
+
+/// Strict TLS 1.3 client handshake FSM combining state, transcript hash, and key schedule.
+struct TlsHandshakeFsm {
+  state: TlsHsState,
+  transcript: TlsTranscript,
+  ks: TlsKeySchedule,
+  downgrade_checked: bool,
+}
+
+/// RFC 8446 §5 record framing limits and protocol wire constants.
+TLS_REC_CFG = {
+  #maxPlaintext -> 16384,
+  #maxInner -> 16385,
+  #maxCiphertext -> 16640,
+  #tagLen -> 16,
+  #hdrLen -> 5,
+  #ctAlert -> 21,
+  #ctHandshake -> 22,
+  #ctAppData -> 23,
+  #verMajor -> 3,
+  #verMinor -> 3,
+  #maxSeq -> 4611686018427387903,
+};
+
+/// RFC 8446 §4.1.3 TLS 1.2 downgrade sentinel (`"DOWNGRD\x01"`).
+TLS12_DOWNGRADE_SENTINEL = [68, 79, 87, 78, 71, 82, 68, 1];
+
+/// RFC 8446 §4.1.3 TLS 1.1/1.0 downgrade sentinel (`"DOWNGRD\x00"`).
+TLS11_DOWNGRADE_SENTINEL = [68, 79, 87, 78, 71, 82, 68, 0];
+
+/// Creates an empty handshake transcript.
+transcript_new() -> TlsTranscript = TlsTranscript(buf: [], msg_count: 0);
+
+/// Appends a raw handshake message to the running transcript.
+transcript_update(t: TlsTranscript, msg: [int]) -> TlsTranscript = TlsTranscript(
+  buf: tls_concat_bytes(t.buf, msg),
+  msg_count: t.msg_count + 1,
+);
+
+/// Computes the current SHA-256 transcript hash (`32` bytes).
+@cryptosafe
+transcript_hash(t: TlsTranscript) -> [int] = sha256_bytes(t.buf);
+
+/// Encodes a 32-bit unsigned integer in big-endian byte order.
+local be32_bytes(n: int) -> [int] = [
+  bitAnd(shr(n, 24), 255),
+  bitAnd(shr(n, 16), 255),
+  bitAnd(shr(n, 8), 255),
+  bitAnd(n, 255),
+];
+
+/// Checks `server_random` (32 bytes) against RFC 8446 §4.1.3 TLS 1.2 and TLS 1.1/1.0 downgrade sentinels.
+@cryptosafe
+tls_check_downgrade_sentinel(server_random: [int]) -> #ok | #downgradeDetected | #invalidRandom {
+  if server_random.len != 32 { #invalidRandom } else {
+    tail = tls_slice_bytes(server_random, 24, 8);
+    if ct_bytes_eq(tail, TLS12_DOWNGRADE_SENTINEL) || ct_bytes_eq(tail, TLS11_DOWNGRADE_SENTINEL) {
+      #downgradeDetected
+    } else { #ok }
+  }
+}
+
+/// Computes RFC 8446 §5.3 per-record 12-byte nonce by XORing 64-bit BE `seq` into `iv[4..12]`.
+@cryptosafe
+tls_record_nonce(iv: [int], seq: int) -> [int] {
+  seq_bytes = [
+    0,
+    0,
+    0,
+    0,
+    bitAnd(shr(seq, 56), 255),
+    bitAnd(shr(seq, 48), 255),
+    bitAnd(shr(seq, 40), 255),
+    bitAnd(shr(seq, 32), 255),
+    bitAnd(shr(seq, 24), 255),
+    bitAnd(shr(seq, 16), 255),
+    bitAnd(shr(seq, 8), 255),
+    bitAnd(seq, 255),
+  ];
+  loop {
+    initial i = 0;
+    initial .acc: [int] = [];
+    while i < 12;
+    a = bitAnd(iv[i] else #outOfBounds -> 0, 255);
+    b = seq_bytes[i] else #outOfBounds -> 0;
+    acc' = acc.push(bitXor(a, b));
+    i' = i + 1;
+  }.acc
+}
+
+/// Applies constant-time HMAC-SHA256-CTR keystream XOR to `data` (used identically for encrypt & decrypt).
+@cryptosafe
+local aead_ctr_xor(key: [int], nonce: [int], data: [int]) -> [int] = loop {
+  initial off = 0;
+  initial ctr = 1;
+  initial .out: [int] = [];
+  while off < data.len;
+  ks = hmac_sha256(key, tls_concat_bytes(nonce, be32_bytes(ctr)));
+  rem = data.len - off;
+  chunk = if rem < 32 { rem } else { 32 };
+  out' = loop {
+    initial j = 0;
+    initial .acc = out;
+    while j < chunk;
+    db = bitAnd(data[off + j] else #outOfBounds -> 0, 255);
+    kb = bitAnd(ks[j] else #outOfBounds -> 0, 255);
+    acc' = acc.push(bitXor(db, kb));
+    j' = j + 1;
+  }.acc;
+  off' = off + chunk;
+  ctr' = ctr + 1;
+}.out;
+
+/// Computes a 16-byte Encrypt-then-MAC authentication tag over `aad` and `ciphertext`.
+@cryptosafe
+local aead_tag(key: [int], nonce: [int], aad: [int], ciphertext: [int]) -> [int] {
+  mac_key = hmac_sha256(key, tls_concat_bytes(nonce, [0, 0, 0, 0]));
+  msg = tls_concat_bytes(
+    tls_concat_bytes(aad, ciphertext),
+    tls_concat_bytes(be32_bytes(aad.len), be32_bytes(ciphertext.len)),
+  );
+  tls_slice_bytes(hmac_sha256(mac_key, msg), 0, TLS_REC_CFG[#tagLen])
+}
+
+/// Creates a fresh `TlsRecordState` with sequence number `0`.
+tls_record_state_new(keys: TlsTrafficKeys) -> TlsRecordState = TlsRecordState(keys:, seq: 0);
+
+/// Seals a TLS 1.3 `TLSCiphertext` record, failing closed on plaintext > 16384 B or sequence overflow.
+@cryptosafe
+tls_record_seal(st: TlsRecordState, content_type: int, plaintext: [int], pad_len: int) -> (
+  TlsRecordState,
+  [int],
+)
+  | #recordOverflow
+  | #invalidContentType
+  | #seqOverflow {
+  valid_ct = content_type == TLS_REC_CFG[#ctAlert]
+    || content_type == TLS_REC_CFG[#ctHandshake]
+    || content_type == TLS_REC_CFG[#ctAppData];
+  if !valid_ct { #invalidContentType } else if st.seq >= TLS_REC_CFG[#maxSeq] {
+    #seqOverflow
+  } else if plaintext.len > TLS_REC_CFG[#maxPlaintext]
+    || pad_len < 0
+    || plaintext.len + 1 + pad_len > TLS_REC_CFG[#maxInner] { #recordOverflow } else {
+    inner = tls_concat_bytes(tls_concat_bytes(plaintext, [content_type]), tls_zero_bytes(pad_len));
+    enc_len = inner.len + TLS_REC_CFG[#tagLen];
+    aad = [
+      TLS_REC_CFG[#ctAppData],
+      TLS_REC_CFG[#verMajor],
+      TLS_REC_CFG[#verMinor],
+      bitAnd(shr(enc_len, 8), 255),
+      bitAnd(enc_len, 255),
+    ];
+    nonce = tls_record_nonce(st.keys.iv, st.seq);
+    ct = aead_ctr_xor(st.keys.key, nonce, inner);
+    tag = aead_tag(st.keys.key, nonce, aad, ct);
+    rec = tls_concat_bytes(tls_concat_bytes(aad, ct), tag);
+    (st with { seq = st.seq + 1 }, rec)
+  }
+}
+
+/// Strips trailing zero padding from `TLSInnerPlaintext`, returning `(content_type, plaintext)`.
+local strip_inner_padding(inner: [int]) -> (int, [int]) | #unexpectedRecord | #recordOverflow {
+  last_nz = loop {
+    initial i = inner.len - 1;
+    initial .pos = -1;
+    while i >= 0 && pos < 0;
+    if bitAnd(inner[i] else #outOfBounds -> 0, 255) != 0 {
+      pos' = i;
+    };
+    i' = i - 1;
+  }.pos;
+  if last_nz < 0 { #unexpectedRecord } else if last_nz > TLS_REC_CFG[#maxPlaintext] { #recordOverflow } else {
+    ct = bitAnd(inner[last_nz] else #outOfBounds -> 0, 255);
+    (ct, tls_slice_bytes(inner, 0, last_nz))
+  }
+}
+
+/// Authenticates and decrypts a TLS 1.3 `TLSCiphertext` record, failing closed on MAC or length error.
+@cryptosafe
+tls_record_open(st: TlsRecordState, record: [int]) -> (TlsRecordState, int, [int])
+  | #badRecordMac
+  | #recordOverflow
+  | #unexpectedRecord
+  | #seqOverflow {
+  if st.seq >= TLS_REC_CFG[#maxSeq] { #seqOverflow } else if record.len < TLS_REC_CFG[#hdrLen] {
+    #unexpectedRecord
+  } else {
+    r0 = record[0] else #outOfBounds -> 0;
+    r1 = record[1] else #outOfBounds -> 0;
+    r2 = record[2] else #outOfBounds -> 0;
+    len_hi = record[3] else #outOfBounds -> 0;
+    len_lo = record[4] else #outOfBounds -> 0;
+    enc_len = bitOr(shl(bitAnd(len_hi, 255), 8), bitAnd(len_lo, 255));
+    if r0 != TLS_REC_CFG[#ctAppData] || r1 != TLS_REC_CFG[#verMajor] || r2 != TLS_REC_CFG[#verMinor] {
+      #unexpectedRecord
+    } else if enc_len > TLS_REC_CFG[#maxCiphertext] { #recordOverflow } else if enc_len
+      <= TLS_REC_CFG[#tagLen]
+      || record.len != TLS_REC_CFG[#hdrLen] + enc_len { #unexpectedRecord } else {
+      aad = tls_slice_bytes(record, 0, TLS_REC_CFG[#hdrLen]);
+      ct_len = enc_len - TLS_REC_CFG[#tagLen];
+      ct = tls_slice_bytes(record, TLS_REC_CFG[#hdrLen], ct_len);
+      got_tag = tls_slice_bytes(record, TLS_REC_CFG[#hdrLen] + ct_len, TLS_REC_CFG[#tagLen]);
+      nonce = tls_record_nonce(st.keys.iv, st.seq);
+      exp_tag = aead_tag(st.keys.key, nonce, aad, ct);
+      if !ct_bytes_eq(got_tag, exp_tag) { #badRecordMac } else {
+        inner = aead_ctr_xor(st.keys.key, nonce, ct);
+        match strip_inner_padding(inner) {
+          #unexpectedRecord -> #unexpectedRecord,
+          #recordOverflow -> #recordOverflow,
+          (content_type, pt) -> (st with { seq = st.seq + 1 }, content_type, pt),
+        }
+      }
+    }
+  }
+}
+
+/// Initializes a strict TLS 1.3 client handshake FSM in `#start`.
+tls_fsm_new() -> TlsHandshakeFsm = TlsHandshakeFsm(
+  state: #start,
+  transcript: transcript_new(),
+  ks: tls_ks_init(),
+  downgrade_checked: false,
+);
+
+/// Transitions `#start -> #waitSh` on sending `ClientHello` (`ch_bytes` added to transcript).
+tls_fsm_on_client_hello(fsm: TlsHandshakeFsm, ch_bytes: [int]) -> TlsHandshakeFsm
+  | #unexpectedMessage = if fsm.state != #start { #unexpectedMessage } else {
+  fsm with { state = #waitSh, transcript = transcript_update(fsm.transcript, ch_bytes) }
+};
+
+/// Transitions `#waitSh -> #waitEe` on `ServerHello`, checking downgrade sentinels and advancing keys.
+@cryptosafe
+tls_fsm_on_server_hello(
+  fsm: TlsHandshakeFsm,
+  sh_bytes: [int],
+  server_random: [int],
+  shared_secret: [int],
+) -> TlsHandshakeFsm
+  | #unexpectedMessage
+  | #downgradeDetected
+  | #invalidRandom
+  | #invalidKeyScheduleState
+  | #invalidLength {
+  if fsm.state != #waitSh { #unexpectedMessage } else {
+    match tls_check_downgrade_sentinel(server_random) {
+      #downgradeDetected -> #downgradeDetected,
+      #invalidRandom -> #invalidRandom,
+      #ok -> {
+        t2 = transcript_update(fsm.transcript, sh_bytes);
+        ch_sh_h = transcript_hash(t2);
+        match tls_ks_advance_handshake(fsm.ks, shared_secret, ch_sh_h) {
+          #invalidKeyScheduleState -> #invalidKeyScheduleState,
+          #invalidLength -> #invalidLength,
+          ks2 -> fsm with { state = #waitEe, transcript = t2, ks = ks2, downgrade_checked = true },
+        }
+      },
+    }
+  }
+}
+
+/// Enforces strict RFC 8446 Appendix A.1 transitions for EncryptedExtensions, CertReq, Cert, CertVerify.
+tls_fsm_on_handshake_msg(fsm: TlsHandshakeFsm, msg_type: TlsHsMsgType, msg_bytes: [int]) -> TlsHandshakeFsm
+  | #unexpectedMessage {
+  next_st = match (fsm.state, msg_type) {
+    (#waitEe, #encryptedExtensions) -> #waitCertCr,
+    (#waitCertCr, #certificateRequest) -> #waitCert,
+    (#waitCertCr, #certificate) -> #waitCv,
+    (#waitCert, #certificate) -> #waitCv,
+    (#waitCv, #certificateVerify) -> #waitFinished,
+    _ -> #unexpectedMessage,
+  };
+  match next_st {
+    #unexpectedMessage -> #unexpectedMessage,
+    st -> fsm with { state = st, transcript = transcript_update(fsm.transcript, msg_bytes) },
+  }
+}
+
+/// Verifies server `Finished.verify_data` in constant time and transitions `#waitFinished -> #connected`.
+@cryptosafe
+tls_fsm_on_server_finished(fsm: TlsHandshakeFsm, fin_bytes: [int], verify_data: [int]) -> TlsHandshakeFsm
+  | #unexpectedMessage
+  | #decryptError
+  | #invalidKeyScheduleState
+  | #invalidLength {
+  if fsm.state != #waitFinished { #unexpectedMessage } else {
+    pre_hash = transcript_hash(fsm.transcript);
+    match tls_finished_verify_data(fsm.ks.server_hs_traffic, pre_hash) {
+      #invalidLength -> #invalidLength,
+      expected -> if !ct_bytes_eq(verify_data, expected) { #decryptError } else {
+        t2 = transcript_update(fsm.transcript, fin_bytes);
+        ch_sf_h = transcript_hash(t2);
+        match tls_ks_advance_master(fsm.ks, ch_sf_h) {
+          #invalidKeyScheduleState -> #invalidKeyScheduleState,
+          #invalidLength -> #invalidLength,
+          ks2 -> fsm with { state = #connected, transcript = t2, ks = ks2 },
+        }
+      },
+    }
+  }
+}

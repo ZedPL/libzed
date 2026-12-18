@@ -1,0 +1,383 @@
+//! Pure-Zed iterative in-place (`RC == 1`) Radix-2 and Split-Radix FFT / IFFT (`O(n log n)`) using
+//! strict-IEEE `f64` arithmetic (`libzed::dsp::fft_split_radix`, `PortCaps = []`).
+
+/// Two times pi in strict IEEE-754 `f64` precision.
+local TWO_PI: f64 = 6.283185307179586476925286766559;
+
+/// Structure-of-arrays complex buffer (`re.len == im.len`) for contiguous `RC == 1` in-place updates.
+struct ComplexBuf { re: [f64], im: [f64] }
+
+/// Safe `f64` element read with `0.0` fallback (never panics).
+local get_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> 0.0;
+
+/// Safe `f64` in-place (`RC == 1`) element write with unchanged fallback (never panics).
+local set_f(xs: [f64], i: int, v: f64) -> [f64] = xs.set(i, v) else #outOfBounds -> xs;
+
+/// Returns `true` iff `n` is a positive power of two (`n > 0 && (n & (n - 1)) == 0`).
+is_power_of_two(n: int) -> bool = n > 0 && bitAnd(n, n - 1) == 0;
+
+/// Exact base-2 logarithm for positive powers of two; fails closed with `#notPowerOfTwo` otherwise.
+log2_pow2(n: int) -> int | #notPowerOfTwo = if !is_power_of_two(n) { #notPowerOfTwo } else {
+  loop {
+    initial v = n;
+    initial .k = 0;
+    while v > 1;
+    v' = v div 2;
+    k' = k + 1;
+  }.k
+};
+
+/// Validates and constructs a power-of-two `ComplexBuf`; fails closed on empty, mismatched, or non-pow2.
+complex_buf_new(re: [f64], im: [f64]) -> ComplexBuf
+  | #emptyInput
+  | #lengthMismatch
+  | #notPowerOfTwo = if re.len == 0 || im.len == 0 { #emptyInput } else if re.len != im.len {
+  #lengthMismatch
+} else if !is_power_of_two(re.len) { #notPowerOfTwo } else { ComplexBuf(re:, im:) };
+
+/// Lifts a real `[f64]` signal into a zero-imaginary `ComplexBuf`, rejecting empty or non-pow2 lengths.
+complex_buf_from_real(xs: [f64]) -> ComplexBuf | #emptyInput | #notPowerOfTwo = if xs.len == 0 {
+  #emptyInput
+} else if !is_power_of_two(xs.len) { #notPowerOfTwo } else {
+  zeros = loop i {
+    initial .zs: [f64] = [];
+    while i < xs.len;
+    zs' = zs.push(0.0);
+  }.zs;
+  ComplexBuf(re: xs, im: zeros)
+};
+
+/// Validates a `ComplexBuf` length before running a transform.
+local validate_buf(buf: ComplexBuf) -> int | #emptyInput | #lengthMismatch | #notPowerOfTwo = if buf.re.len
+  == 0
+  || buf.im.len == 0 { #emptyInput } else if buf.re.len != buf.im.len {
+  #lengthMismatch
+} else if !is_power_of_two(buf.re.len) { #notPowerOfTwo } else { buf.re.len };
+
+/// Iterative in-place (`RC == 1`) bit-reversal permutation on `(re, im)` of power-of-two length `n`.
+local bit_reverse_inplace(re_in: [f64], im_in: [f64], n: int) -> ComplexBuf {
+  st = loop {
+    initial i = 1;
+    initial j = 0;
+    initial .re = re_in;
+    initial .im = im_in;
+    while i < n;
+    carry = loop {
+      initial .bit = n div 2;
+      initial .cur = j;
+      while bit > 0 && bitAnd(cur, bit) != 0;
+      cur' = bitXor(cur, bit);
+      bit' = bit div 2;
+    };
+    j_rev = bitXor(carry.cur, carry.bit);
+    swapped = if i < j_rev {
+      ri = get_f(re, i);
+      rj = get_f(re, j_rev);
+      ii = get_f(im, i);
+      ij = get_f(im, j_rev);
+      re1 = set_f(set_f(re, i, rj), j_rev, ri);
+      im1 = set_f(set_f(im, i, ij), j_rev, ii);
+      (re1, im1)
+    } else { (re, im) };
+    re' = swapped[0];
+    im' = swapped[1];
+    j' = j_rev;
+    i' = i + 1;
+  };
+  ComplexBuf(re: st.re, im: st.im)
+}
+
+/// Negates the imaginary buffer in-place (`RC == 1`) for inverse-via-conjugation symmetry.
+local conj_inplace(im_in: [f64], n: int) -> [f64] = loop i {
+  initial .im = im_in;
+  while i < n;
+  im' = set_f(im, i, -get_f(im, i));
+}.im;
+
+/// Scales `(re, im)` by `inv_n` and conjugates `im` in-place (`RC == 1`) for IFFT normalization.
+local conj_scale_inplace(re_in: [f64], im_in: [f64], n: int) -> ComplexBuf {
+  inv_n = 1.0 / f64(n);
+  st = loop i {
+    initial .re = re_in;
+    initial .im = im_in;
+    while i < n;
+    re' = set_f(re, i, get_f(re, i) * inv_n);
+    im' = set_f(im, i, -get_f(im, i) * inv_n);
+  };
+  ComplexBuf(re: st.re, im: st.im)
+}
+
+/// Executes one Radix-2 butterfly stage of span `len` (`half = len / 2`) in-place (`RC == 1`).
+local radix2_stage(re_in: [f64], im_in: [f64], n: int, len: int, sign: f64) -> ComplexBuf {
+  half = len div 2;
+  ang_step = sign * TWO_PI / f64(len);
+  st = loop {
+    initial base = 0;
+    initial .re = re_in;
+    initial .im = im_in;
+    while base < n;
+    inner = loop j {
+      initial .r = re;
+      initial .m = im;
+      while j < half;
+      ang = ang_step * f64(j);
+      wr = cos(ang);
+      wi = sin(ang);
+      i0 = base + j;
+      i1 = i0 + half;
+      ur = get_f(r, i0);
+      ui = get_f(m, i0);
+      vr = get_f(r, i1);
+      vi = get_f(m, i1);
+      tr = vr * wr - vi * wi;
+      ti = vr * wi + vi * wr;
+      r' = set_f(set_f(r, i0, ur + tr), i1, ur - tr);
+      m' = set_f(set_f(m, i0, ui + ti), i1, ui - ti);
+    };
+    re' = inner.r;
+    im' = inner.m;
+    base' = base + len;
+  };
+  ComplexBuf(re: st.re, im: st.im)
+}
+
+/// Core iterative in-place (`RC == 1`) Radix-2 DIT FFT (`sign = -1.0` forward, `+1.0` inverse).
+local fft_radix2_core(buf: ComplexBuf, n: int, sign: f64) -> ComplexBuf {
+  perm = bit_reverse_inplace(buf.re, buf.im, n);
+  st = loop {
+    initial len = 2;
+    initial .re = perm.re;
+    initial .im = perm.im;
+    while len <= n;
+    nxt = radix2_stage(re, im, n, len, sign);
+    re' = nxt.re;
+    im' = nxt.im;
+    len' = len * 2;
+  };
+  ComplexBuf(re: st.re, im: st.im)
+}
+
+/// Iterative in-place (`RC == 1`) Radix-2 Cooley-Tukey forward FFT (`O(n log n)`).
+fft_radix2(buf: ComplexBuf) -> ComplexBuf
+  | #emptyInput
+  | #lengthMismatch
+  | #notPowerOfTwo = match validate_buf(buf) {
+  #emptyInput -> #emptyInput,
+  #lengthMismatch -> #lengthMismatch,
+  #notPowerOfTwo -> #notPowerOfTwo,
+  n -> if n == 1 { buf } else { fft_radix2_core(buf, n, -1.0) },
+};
+
+/// Iterative in-place (`RC == 1`) Radix-2 Cooley-Tukey inverse FFT (`O(n log n)`).
+ifft_radix2(buf: ComplexBuf) -> ComplexBuf
+  | #emptyInput
+  | #lengthMismatch
+  | #notPowerOfTwo = match validate_buf(buf) {
+  #emptyInput -> #emptyInput,
+  #lengthMismatch -> #lengthMismatch,
+  #notPowerOfTwo -> #notPowerOfTwo,
+  n -> if n == 1 { buf } else {
+    raw = fft_radix2_core(buf, n, 1.0);
+    inv_n = 1.0 / f64(n);
+    st = loop i {
+      initial .re = raw.re;
+      initial .im = raw.im;
+      while i < n;
+      re' = set_f(re, i, get_f(re, i) * inv_n);
+      im' = set_f(im, i, get_f(im, i) * inv_n);
+    };
+    ComplexBuf(re: st.re, im: st.im)
+  },
+};
+
+/// Applies one L-shaped Split-Radix DIF butterfly group at offset `j` for block span `n2` (`n4 = n2 / 4`).
+local split_radix_l_group(
+  re_in: [f64],
+  im_in: [f64],
+  n: int,
+  n2: int,
+  n4: int,
+  j: int,
+  cc1: f64,
+  ss1: f64,
+  cc3: f64,
+  ss3: f64,
+) -> ComplexBuf {
+  outer = loop {
+    initial is_idx = j;
+    initial id = 2 * n2;
+    initial .re = re_in;
+    initial .im = im_in;
+    while is_idx < n;
+    inner = loop {
+      initial i0 = is_idx;
+      initial .r = re;
+      initial .m = im;
+      while i0 < n;
+      i1 = i0 + n4;
+      i2 = i1 + n4;
+      i3 = i2 + n4;
+      x0r = get_f(r, i0);
+      x1r = get_f(r, i1);
+      x2r = get_f(r, i2);
+      x3r = get_f(r, i3);
+      x0i = get_f(m, i0);
+      x1i = get_f(m, i1);
+      x2i = get_f(m, i2);
+      x3i = get_f(m, i3);
+      r1 = x0r - x2r;
+      r2 = x1r - x3r;
+      s1 = x0i - x2i;
+      s2 = x1i - x3i;
+      t1 = r1 + s2;
+      t2 = s1 - r2;
+      t3 = r1 - s2;
+      t4 = s1 + r2;
+      r_a = set_f(set_f(r, i0, x0r + x2r), i1, x1r + x3r);
+      r_b = set_f(set_f(r_a, i2, t1 * cc1 + t2 * ss1), i3, t3 * cc3 + t4 * ss3);
+      m_a = set_f(set_f(m, i0, x0i + x2i), i1, x1i + x3i);
+      m_b = set_f(set_f(m_a, i2, t2 * cc1 - t1 * ss1), i3, t4 * cc3 - t3 * ss3);
+      r' = r_b;
+      m' = m_b;
+      i0' = i0 + id;
+    };
+    re' = inner.r;
+    im' = inner.m;
+    is_idx' = 2 * id - n2 + j;
+    id' = 4 * id;
+  };
+  ComplexBuf(re: outer.re, im: outer.im)
+}
+
+/// Final length-2 DIF butterfly pass completing the iterative Split-Radix decomposition.
+local split_radix_len2_stage(re_in: [f64], im_in: [f64], n: int) -> ComplexBuf {
+  outer = loop {
+    initial is_idx = 0;
+    initial id = 4;
+    initial .re = re_in;
+    initial .im = im_in;
+    while is_idx < n;
+    inner = loop {
+      initial i0 = is_idx;
+      initial .r = re;
+      initial .m = im;
+      while i0 < n;
+      i1 = i0 + 1;
+      x0r = get_f(r, i0);
+      x1r = get_f(r, i1);
+      x0i = get_f(m, i0);
+      x1i = get_f(m, i1);
+      r' = set_f(set_f(r, i0, x0r + x1r), i1, x0r - x1r);
+      m' = set_f(set_f(m, i0, x0i + x1i), i1, x0i - x1i);
+      i0' = i0 + id;
+    };
+    re' = inner.r;
+    im' = inner.m;
+    is_idx' = 2 * id - 2;
+    id' = 4 * id;
+  };
+  ComplexBuf(re: outer.re, im: outer.im)
+}
+
+/// Core iterative in-place (`RC == 1`) DIF Split-Radix forward FFT (`O(n log n)`).
+local fft_split_radix_forward_core(re_in: [f64], im_in: [f64], n: int) -> ComplexBuf {
+  stages = loop {
+    initial n2 = n;
+    initial .re = re_in;
+    initial .im = im_in;
+    while n2 >= 4;
+    n4 = n2 div 4;
+    e_step = TWO_PI / f64(n2);
+    j_loop = loop j {
+      initial .r = re;
+      initial .m = im;
+      while j < n4;
+      a = e_step * f64(j);
+      a3 = 3.0 * a;
+      nxt = split_radix_l_group(r, m, n, n2, n4, j, cos(a), sin(a), cos(a3), sin(a3));
+      r' = nxt.re;
+      m' = nxt.im;
+    };
+    re' = j_loop.r;
+    im' = j_loop.m;
+    n2' = n2 div 2;
+  };
+  fin2 = split_radix_len2_stage(stages.re, stages.im, n);
+  bit_reverse_inplace(fin2.re, fin2.im, n)
+}
+
+/// Iterative in-place (`RC == 1`) Split-Radix forward FFT (`O(n log n)`); fails closed on non-power-of-two.
+fft_split_radix(buf: ComplexBuf) -> ComplexBuf
+  | #emptyInput
+  | #lengthMismatch
+  | #notPowerOfTwo = match validate_buf(buf) {
+  #emptyInput -> #emptyInput,
+  #lengthMismatch -> #lengthMismatch,
+  #notPowerOfTwo -> #notPowerOfTwo,
+  n -> if n == 1 { buf } else { fft_split_radix_forward_core(buf.re, buf.im, n) },
+};
+
+/// Iterative in-place (`RC == 1`) Split-Radix inverse FFT (`O(n log n)`); fails closed on non-power-of-two.
+ifft_split_radix(buf: ComplexBuf) -> ComplexBuf
+  | #emptyInput
+  | #lengthMismatch
+  | #notPowerOfTwo = match validate_buf(buf) {
+  #emptyInput -> #emptyInput,
+  #lengthMismatch -> #lengthMismatch,
+  #notPowerOfTwo -> #notPowerOfTwo,
+  n -> if n == 1 { buf } else {
+    im_conj = conj_inplace(buf.im, n);
+    fwd = fft_split_radix_forward_core(buf.re, im_conj, n);
+    conj_scale_inplace(fwd.re, fwd.im, n)
+  },
+};
+
+/// Computes total discrete signal energy `sum_i (re[i]^2 + im[i]^2)` in strict IEEE-754 `f64`.
+signal_energy(buf: ComplexBuf) -> f64 {
+  n = min(buf.re.len, buf.im.len);
+  loop i {
+    initial .acc = 0.0;
+    while i < n;
+    r = get_f(buf.re, i);
+    m = get_f(buf.im, i);
+    acc' = acc + r * r + m * m;
+  }.acc
+}
+
+/// Computes Parseval energy mismatch `|sum |x[n]|^2 - (1/N) * sum |X[k]|^2|`.
+parseval_error(time_buf: ComplexBuf, freq_buf: ComplexBuf) -> f64
+  | #emptyInput
+  | #lengthMismatch = if time_buf.re.len == 0 || freq_buf.re.len == 0 { #emptyInput } else if time_buf.re.len
+  != freq_buf.re.len
+  || time_buf.re.len != time_buf.im.len
+  || freq_buf.re.len != freq_buf.im.len { #lengthMismatch } else {
+  e_time = signal_energy(time_buf);
+  e_freq = signal_energy(freq_buf) / f64(time_buf.re.len);
+  abs(e_time - e_freq)
+};
+
+/// Computes magnitude spectrum `sqrt(re[k]^2 + im[k]^2)` for each bin `k`.
+magnitude_spectrum(buf: ComplexBuf) -> [f64] {
+  n = min(buf.re.len, buf.im.len);
+  loop i {
+    initial .out: [f64] = [];
+    while i < n;
+    r = get_f(buf.re, i);
+    m = get_f(buf.im, i);
+    out' = out.push(sqrt(r * r + m * m));
+  }.out
+}
+
+/// Maximum elementwise `max(|a.re - b.re|, |a.im - b.im|)` between two complex buffers.
+complex_max_abs_diff(a: ComplexBuf, b: ComplexBuf) -> f64 | #lengthMismatch = if a.re.len != b.re.len
+  || a.im.len != b.im.len
+  || a.re.len != a.im.len { #lengthMismatch } else {
+  loop i {
+    initial .mx = 0.0;
+    while i < a.re.len;
+    dr = abs(get_f(a.re, i) - get_f(b.re, i));
+    di = abs(get_f(a.im, i) - get_f(b.im, i));
+    d = if dr > di then dr else di;
+    mx' = if d > mx then d else mx;
+  }.mx
+};

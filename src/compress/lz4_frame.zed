@@ -1,0 +1,478 @@
+//! Pure-Zed streaming LZ4 block & frame codec with XXH32 checksum (`libzed.compress.lz4_frame`,
+//! `PortCaps = []`, `RC == 1` in-place ring buffer & hash table).
+//!
+//! Implements the LZ4 Block Format and LZ4 Frame Format (magic `0x184D2204`, header checksum, multi-block
+//! streaming with uncompressed fallback, `EndMark`, and full XXH32 content checksum).
+
+/// Total singleton-key integer configuration map for `lz4_frame`.
+LZ4_CFG = {
+  #u32Mask -> 4294967295,
+  #xxhP1 -> 2654435761,
+  #xxhP2 -> 2246822519,
+  #xxhP3 -> 3266489917,
+  #xxhP4 -> 668265263,
+  #xxhP5 -> 374761393,
+  #hashSize -> 4096,
+  #hashShift -> 20,
+  #minMatch -> 4,
+  #mfLimit -> 12,
+  #lastLiterals -> 5,
+  #maxDist -> 65535,
+  #defaultRingCap -> 65536,
+  #defaultBlockMax -> 65536,
+  #uncompFlag -> 2147483648,
+  #frameMagic -> 407708164,
+};
+
+/// Closed failure union for LZ4 block and frame decoding.
+type Lz4Error = #badMagic
+  | #badHeader
+  | #headerChecksumMismatch
+  | #corruptBlock
+  | #truncated
+  | #checksumMismatch
+  | #outputOverflow;
+
+/// Fixed-capacity power-of-2 `RC == 1` in-place ring buffer for zero-copy streaming history windows.
+struct RingBuf { buf: [int], mask: int, pos: int, filled: int }
+
+/// Masks integer `x` to unsigned 32-bit range `0..=0xFFFFFFFF`.
+u32_wrap(x: int) -> int = bitAnd(x, LZ4_CFG[#u32Mask]);
+
+/// Left-rotates 32-bit unsigned integer `x` by `r` bits (`1 <= r <= 31`).
+local rotl32(x: int, r: int[1..=31]) -> int {
+  u = u32_wrap(x);
+  u32_wrap(bitOr(shl(u, r), shr(u, 32 - r)))
+}
+
+/// Safe byte read from `[int]` defaulting out-of-bounds to `0`.
+get_u8(bs: [int], i: int) -> int = bitAnd(bs[i] else #outOfBounds -> 0, 255);
+
+/// Reads a 16-bit little-endian unsigned integer from `bs` at `off`.
+read_u16_le(bs: [int], off: int) -> int = bitOr(get_u8(bs, off), shl(get_u8(bs, off + 1), 8));
+
+/// Reads a 32-bit little-endian unsigned integer from `bs` at `off`.
+read_u32_le(bs: [int], off: int) -> int = bitOr(
+  bitOr(get_u8(bs, off), shl(get_u8(bs, off + 1), 8)),
+  bitOr(shl(get_u8(bs, off + 2), 16), shl(get_u8(bs, off + 3), 24)),
+);
+
+/// Appends a 16-bit little-endian unsigned integer to `out`.
+push_u16_le(out: [int], v: int) -> [int] = out.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+
+/// Appends a 32-bit little-endian unsigned integer to `out`.
+push_u32_le(out: [int], v: int) -> [int] = out
+  .push(bitAnd(v, 255))
+  .push(bitAnd(shr(v, 8), 255))
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 24), 255));
+
+/// Returns the smallest power-of-2 capacity `>= limit` clamped to `[64, max_cap]`.
+ring_cap_for(limit: int, max_cap: int) -> int = loop {
+  initial .c = 64;
+  while c < limit && c < max_cap;
+  c' = c * 2;
+}.c;
+
+/// Creates a zero-initialized `RingBuf` of power-of-2 capacity `cap_pow2` (minimum `64`).
+ring_new(cap_pow2: int) -> RingBuf {
+  cap = loop {
+    initial .c = 64;
+    while c < cap_pow2 && c < 1048576;
+    c' = c * 2;
+  }.c;
+  buf = loop i {
+    initial .b: [int] = [];
+    while i < cap;
+    b' = b.push(0);
+  }.b;
+  RingBuf(buf:, mask: cap - 1, pos: 0, filled: 0)
+}
+
+/// Pushes one byte into `r` in place (`RC == 1`, zero reallocation).
+ring_push(r: RingBuf, b: int) -> RingBuf {
+  idx = bitAnd(r.pos, r.mask);
+  nb = r.buf.set(idx, bitAnd(b, 255)) else #outOfBounds -> [];
+  cap = r.mask + 1;
+  nf = if r.filled < cap then r.filled + 1 else cap;
+  RingBuf(buf: nb, mask: r.mask, pos: r.pos + 1, filled: nf)
+}
+
+/// Reads the byte `dist` positions behind the ring cursor (`1 <= dist <= r.filled`) in `O(1)`.
+ring_get_back(r: RingBuf, dist: int) -> int | #badOffset = if dist <= 0 || dist > r.filled {
+  #badOffset
+} else {
+  idx = bitAnd(r.pos - dist, r.mask);
+  r.buf[idx] else #outOfBounds -> 0
+};
+
+/// Single XXH32 round on accumulator `acc` with 32-bit lane `lane`.
+local xxh32_round(acc: int, lane: int) -> int {
+  a1 = u32_wrap(acc + u32_wrap(lane * LZ4_CFG[#xxhP2]));
+  u32_wrap(rotl32(a1, 13) * LZ4_CFG[#xxhP1])
+}
+
+/// Computes the exact official 32-bit `XXH32(data, seed)` hash in `O(n)` time.
+xxh32(data: [int], seed: int) -> int {
+  n = data.len;
+  p1 = LZ4_CFG[#xxhP1];
+  p2 = LZ4_CFG[#xxhP2];
+  p3 = LZ4_CFG[#xxhP3];
+  p4 = LZ4_CFG[#xxhP4];
+  p5 = LZ4_CFG[#xxhP5];
+  st = if n >= 16 {
+    l = loop {
+      initial .v1 = u32_wrap(seed + p1 + p2);
+      initial .v2 = u32_wrap(seed + p2);
+      initial .v3 = u32_wrap(seed);
+      initial .v4 = u32_wrap(seed - p1);
+      initial .i = 0;
+      while i + 16 <= n;
+      v1' = xxh32_round(v1, read_u32_le(data, i));
+      v2' = xxh32_round(v2, read_u32_le(data, i + 4));
+      v3' = xxh32_round(v3, read_u32_le(data, i + 8));
+      v4' = xxh32_round(v4, read_u32_le(data, i + 12));
+      i' = i + 16;
+    };
+    h0 = u32_wrap(rotl32(l.v1, 1) + rotl32(l.v2, 7) + rotl32(l.v3, 12) + rotl32(l.v4, 18));
+    (h0, l.i)
+  } else { (u32_wrap(seed + p5), 0) };
+  t4 = loop {
+    initial .h = u32_wrap(st[0] + n);
+    initial .i = st[1];
+    while i + 4 <= n;
+    h1 = u32_wrap(h + u32_wrap(read_u32_le(data, i) * p3));
+    h' = u32_wrap(rotl32(h1, 17) * p4);
+    i' = i + 4;
+  };
+  t1 = loop {
+    initial .h = t4.h;
+    initial .i = t4.i;
+    while i < n;
+    h1 = u32_wrap(h + u32_wrap(get_u8(data, i) * p5));
+    h' = u32_wrap(rotl32(h1, 11) * p1);
+    i' = i + 1;
+  };
+  a1 = u32_wrap(bitXor(t1.h, shr(t1.h, 15)) * p2);
+  a2 = u32_wrap(bitXor(a1, shr(a1, 13)) * p3);
+  u32_wrap(bitXor(a2, shr(a2, 16)))
+}
+
+/// Emits an LZ4 extended length tail (`255` chain) for lengths `>= 15`.
+local emit_ext_len(out: [int], extra: int) -> [int] = loop {
+  initial .buf = out;
+  initial .rem = extra;
+  while rem >= 255;
+  buf' = buf.push(255);
+  rem' = rem - 255;
+}.buf.push(rem_mod(extra));
+
+/// Remainder `extra - 255 * (extra div 255)` for `emit_ext_len`.
+local rem_mod(extra: int) -> int = extra mod 255;
+
+/// Appends slice `src[lo..hi]` into `out`.
+push_slice(out: [int], src: [int], lo: int, hi: int) -> [int] = loop {
+  initial .buf = out;
+  initial .i = lo;
+  while i < hi;
+  buf' = buf.push(get_u8(src, i));
+  i' = i + 1;
+}.buf;
+
+/// Emits one LZ4 sequence (token, literals, 16-bit LE offset, extended match length).
+local emit_lz4_seq(out: [int], src: [int], anchor: int, lit_len: int, offset: int, match_len: int) -> [int] {
+  ml_extra = match_len - LZ4_CFG[#minMatch];
+  tok_lit = min(lit_len, 15);
+  tok_ml = min(ml_extra, 15);
+  o1 = out.push(bitOr(shl(tok_lit, 4), tok_ml));
+  o2 = if lit_len >= 15 { emit_ext_len(o1, lit_len - 15) } else { o1 };
+  o3 = push_slice(o2, src, anchor, anchor + lit_len);
+  o4 = push_u16_le(o3, offset);
+  if ml_extra >= 15 { emit_ext_len(o4, ml_extra - 15) } else { o4 }
+}
+
+/// Emits the trailing last-literals LZ4 sequence (`lit_len >= 0`).
+local emit_lz4_tail(out: [int], src: [int], anchor: int, n: int) -> [int] {
+  lit_len = n - anchor;
+  if lit_len <= 0 { out } else {
+    tok_lit = min(lit_len, 15);
+    o1 = out.push(shl(tok_lit, 4));
+    o2 = if lit_len >= 15 { emit_ext_len(o1, lit_len - 15) } else { o1 };
+    push_slice(o2, src, anchor, n)
+  }
+}
+
+/// Compresses raw bytes `src` into a standard LZ4 block in `O(n)` time (`RC == 1` hash table).
+lz4_compress_block(src: [int]) -> [int] {
+  n = src.len;
+  if n == 0 { [] } else if n < LZ4_CFG[#mfLimit] + 1 { emit_lz4_tail([], src, 0, n) } else {
+    ht_sz = ring_cap_for(n * 2, LZ4_CFG[#hashSize]);
+    ht0 = loop i {
+      initial .t: [int] = [];
+      while i < ht_sz;
+      t' = t.push(-1);
+    }.t;
+    limit = n - LZ4_CFG[#mfLimit];
+    m_lim = n - LZ4_CFG[#lastLiterals];
+    st = loop {
+      initial .ht = ht0;
+      initial .out: [int] = [];
+      initial .ip = 0;
+      initial .anchor = 0;
+      while ip <= limit;
+      v = read_u32_le(src, ip);
+      h = bitAnd(shr(u32_wrap(v * LZ4_CFG[#xxhP1]), LZ4_CFG[#hashShift]), ht_sz - 1);
+      cand = ht[h] else #outOfBounds -> -1;
+      ht' = ht.set(h, ip) else #outOfBounds -> [];
+      dist = ip - cand;
+      if cand >= 0 && dist > 0 && dist <= LZ4_CFG[#maxDist] && read_u32_le(src, cand) == v {
+        ml = loop {
+          initial .k = LZ4_CFG[#minMatch];
+          while ip + k < m_lim && get_u8(src, cand + k) == get_u8(src, ip + k);
+          k' = k + 1;
+        }.k;
+        out' = emit_lz4_seq(out, src, anchor, ip - anchor, dist, ml);
+        ip' = ip + ml;
+        anchor' = ip + ml;
+      } else {
+        ip' = ip + 1;
+      };
+    };
+    emit_lz4_tail(st.out, src, st.anchor, n)
+  }
+}
+
+/// Reads an LZ4 extended length (`255` chain) starting at `pos` when `base == 15`.
+local read_ext_len(src: [int], pos: int, base: int) -> (int, int) | #truncated = if base < 15 {
+  (base, pos)
+} else {
+  st = loop {
+    initial .acc = base;
+    initial .p = pos;
+    initial .cont = true;
+    initial .trunc = false;
+    while cont && !trunc;
+    if p >= src.len {
+      trunc' = true;
+    } else {
+      b = get_u8(src, p);
+      acc' = acc + b;
+      p' = p + 1;
+      cont' = b == 255;
+    };
+  };
+  if st.trunc { #truncated } else { (st.acc, st.p) }
+};
+
+/// Copies `count` literal bytes from `src[pos..pos+count]` into `(out, ring)`.
+copy_literals_ring(out: [int], ring: RingBuf, src: [int], pos: int, count: int) -> ([int], RingBuf) {
+  st = loop k {
+    initial .o = out;
+    initial .r = ring;
+    while k < count;
+    b = get_u8(src, pos + k);
+    o' = o.push(b);
+    r' = ring_push(r, b);
+  };
+  (st.o, st.r)
+}
+
+/// Copies `ml` match bytes from `ring` at distance `dist` into `(out, ring)` (supports overlapping RLE).
+copy_match_ring(out: [int], ring: RingBuf, dist: int, ml: int) -> ([int], RingBuf) | #badOffset {
+  st = loop k {
+    initial .o = out;
+    initial .r = ring;
+    initial .bad = false;
+    while k < ml && !bad;
+    match ring_get_back(r, dist) {
+      #badOffset -> {
+        bad' = true;
+      },
+      b -> {
+        o' = o.push(b);
+        r' = ring_push(r, b);
+      },
+    };
+  };
+  if st.bad { #badOffset } else { (st.o, st.r) }
+}
+
+/// Decompresses one LZ4 block using streaming `RC == 1` `RingBuf`, returning `(bytes, updated_ring)`.
+lz4_decompress_block_stream(src: [int], ring_in: RingBuf, max_out: int) -> ([int], RingBuf) | Lz4Error {
+  n = src.len;
+  st = loop {
+    initial .ip = 0;
+    initial .out: [int] = [];
+    initial .ring = ring_in;
+    initial .done = n == 0;
+    initial .err: Lz4Error | #ok = #ok;
+    while !done && err is #ok;
+    tok = get_u8(src, ip);
+    match read_ext_len(src, ip + 1, shr(tok, 4)) {
+      #truncated -> {
+        err' = #truncated;
+      },
+      (lit_len, p1) -> if p1 + lit_len > n {
+        err' = #truncated;
+      } else if out.len + lit_len > max_out {
+        err' = #outputOverflow;
+      } else {
+        (o1, r1) = copy_literals_ring(out, ring, src, p1, lit_len);
+        p2 = p1 + lit_len;
+        if p2 == n {
+          out' = o1;
+          ring' = r1;
+          ip' = p2;
+          done' = true;
+        } else if p2 + 2 > n {
+          err' = #truncated;
+        } else {
+          dist = read_u16_le(src, p2);
+          match read_ext_len(src, p2 + 2, bitAnd(tok, 15)) {
+            #truncated -> {
+              err' = #truncated;
+            },
+            (ml_raw, p3) -> {
+              ml = ml_raw + LZ4_CFG[#minMatch];
+              if dist <= 0 {
+                err' = #corruptBlock;
+              } else if o1.len + ml > max_out {
+                err' = #outputOverflow;
+              } else {
+                match copy_match_ring(o1, r1, dist, ml) {
+                  (o2, r2) -> {
+                    out' = o2;
+                    ring' = r2;
+                    ip' = p3;
+                    if p3 >= n {
+                      done' = true;
+                    };
+                  },
+                  #badOffset -> {
+                    err' = #corruptBlock;
+                  },
+                };
+              };
+            },
+          };
+        };
+      },
+    };
+  };
+  match st.err { #ok -> (st.out, st.ring), e -> e }
+}
+
+/// Decompresses a standalone LZ4 block into `[int]` with `max_out` fail-closed cap.
+lz4_decompress_block(src: [int], max_out: int) -> [int] | Lz4Error = match lz4_decompress_block_stream(
+  src,
+  ring_new(ring_cap_for(max_out, LZ4_CFG[#defaultRingCap])),
+  max_out,
+) {
+  (out, _) -> out,
+  e -> e,
+};
+
+/// Encodes `src` into an official LZ4 Frame (`0x184D2204`, `FLG=0x64` independent blocks + XXH32 content
+/// checksum, `BD=0x40` 64 KiB max block size, header checksum, `EndMark`, and content XXH32).
+lz4_encode_frame(src: [int]) -> [int] {
+  flg = 100;
+  bd = 64;
+  hc = bitAnd(shr(xxh32([flg, bd], 0), 8), 255);
+  hdr = push_u32_le([], LZ4_CFG[#frameMagic]).push(flg).push(bd).push(hc);
+  bmax = LZ4_CFG[#defaultBlockMax];
+  body = loop {
+    initial .out = hdr;
+    initial .off = 0;
+    while off < src.len;
+    end = min(off + bmax, src.len);
+    chunk = src.slice(off, end);
+    comp = lz4_compress_block(chunk);
+    out' = if comp.len < chunk.len { push_slice(push_u32_le(out, comp.len), comp, 0, comp.len) } else {
+      push_slice(push_u32_le(out, bitOr(chunk.len, LZ4_CFG[#uncompFlag])), chunk, 0, chunk.len)
+    };
+    off' = end;
+  }.out;
+  push_u32_le(push_u32_le(body, 0), xxh32(src, 0))
+}
+
+/// Decodes and validates an official LZ4 Frame (magic, header checksum, streaming blocks, `EndMark`, and
+/// optional block/content XXH32 checksums).
+lz4_decode_frame(frame: [int], max_out: int) -> [int] | Lz4Error = if frame.len < 7 {
+  #truncated
+} else if read_u32_le(frame, 0) != LZ4_CFG[#frameMagic] { #badMagic } else {
+  flg = get_u8(frame, 4);
+  bd = get_u8(frame, 5);
+  ver = bitAnd(shr(flg, 6), 3);
+  has_bchk = bitAnd(flg, 16) != 0;
+  has_csize = bitAnd(flg, 8) != 0;
+  has_cchk = bitAnd(flg, 4) != 0;
+  has_dict = bitAnd(flg, 1) != 0;
+  hdr_end = 6 + (if has_csize then 8 else 0) + (if has_dict then 4 else 0);
+  if ver != 1 || bitAnd(flg, 2) != 0 || bitAnd(bd, 143) != 0 || frame.len < hdr_end + 1 { #badHeader } else {
+    hc_exp = bitAnd(shr(xxh32(frame.slice(4, hdr_end), 0), 8), 255);
+    if get_u8(frame, hdr_end) != hc_exp { #headerChecksumMismatch } else {
+      decode_frame_blocks(frame, hdr_end + 1, has_bchk, has_cchk, max_out)
+    }
+  }
+};
+
+/// Streams LZ4 frame data blocks until `EndMark` (`0x00000000`) and verifies optional XXH32 checksums.
+local decode_frame_blocks(frame: [int], start_pos: int, has_bchk: bool, has_cchk: bool, max_out: int) -> [int]
+  | Lz4Error {
+  st = loop {
+    initial .pos = start_pos;
+    initial .out: [int] = [];
+    initial .ring = ring_new(ring_cap_for(max_out, LZ4_CFG[#defaultRingCap]));
+    initial .done = false;
+    initial .err: Lz4Error | #ok = #ok;
+    while !done && err is #ok;
+    if pos + 4 > frame.len {
+      err' = #truncated;
+    } else {
+      raw_sz = read_u32_le(frame, pos);
+      p_data = pos + 4;
+      if raw_sz == 0 {
+        pos' = p_data;
+        done' = true;
+      } else {
+        is_uncomp = bitAnd(raw_sz, LZ4_CFG[#uncompFlag]) != 0;
+        bsz = bitAnd(raw_sz, LZ4_CFG[#uncompFlag] - 1);
+        b_end = p_data + bsz;
+        chk_end = b_end + (if has_bchk then 4 else 0);
+        if chk_end > frame.len {
+          err' = #truncated;
+        } else if has_bchk && read_u32_le(frame, b_end) != xxh32(frame.slice(p_data, b_end), 0) {
+          err' = #checksumMismatch;
+        } else if is_uncomp {
+          if out.len + bsz > max_out {
+            err' = #outputOverflow;
+          } else {
+            (o1, r1) = copy_literals_ring(out, ring, frame, p_data, bsz);
+            out' = o1;
+            ring' = r1;
+            pos' = chk_end;
+          };
+        } else {
+          match lz4_decompress_block_stream(frame.slice(p_data, b_end), ring, max_out - out.len) {
+            (blk, r1) -> {
+              out' = push_slice(out, blk, 0, blk.len);
+              ring' = r1;
+              pos' = chk_end;
+            },
+            e -> {
+              err' = e;
+            },
+          };
+        };
+      };
+    };
+  };
+  match st.err {
+    #ok -> if has_cchk {
+      if st.pos + 4 > frame.len { #truncated } else if read_u32_le(frame, st.pos) != xxh32(st.out, 0) {
+        #checksumMismatch
+      } else { st.out }
+    } else { st.out },
+    e -> e,
+  }
+}

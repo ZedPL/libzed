@@ -1,0 +1,345 @@
+//! Unit tests, Core-0 PMU scaling benchmarks, and 4-way differential parity driver for
+//! `libzed.compress.lz4_frame` and `libzed.compress.zstd_block` (`PortCaps = []`).
+
+import src.compress.lz4_frame.{
+  get_u8,
+  lz4_compress_block,
+  lz4_decode_frame,
+  lz4_decompress_block,
+  lz4_encode_frame,
+  push_slice,
+  ring_get_back,
+  ring_new,
+  ring_cap_for,
+  ring_push,
+  u32_wrap,
+  xxh32,
+};
+import src.compress.zstd_block.{
+  ZstdSeq,
+  rev_read_bits,
+  rev_reader_init,
+  rev_write_bits,
+  zstd_decode_block_stream,
+  zstd_decode_frame,
+  zstd_encode_compressed_block,
+  zstd_encode_frame,
+  zstd_encode_raw_block,
+  zstd_encode_rle_block,
+  zstd_ll_base,
+  zstd_ll_bits,
+  zstd_ml_base,
+  zstd_ml_bits,
+  zstd_state_new,
+};
+
+/// Compares two byte arrays for exact element-wise equality.
+local bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .eq = true;
+    while i < a.len && eq;
+    if get_u8(a, i) != get_u8(b, i) {
+      eq' = false;
+    };
+  }.eq
+};
+
+/// Generates a repeating pattern payload of length `n` with period `period`.
+local make_pattern(n: int, period: int[1..]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(65 + i mod period);
+}.out;
+
+/// Generates a deterministic pseudo-random (incompressible) payload of length `n`.
+local make_incompressible(n: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  initial .s = 2463534242;
+  while i < n;
+  s1 = bitAnd(s * 1664525 + 1013904223, 0xFFFFFFFF);
+  out' = out.push(bitAnd(shr(s1, 16), 255));
+  s' = s1;
+}.out;
+
+/// Replaces byte at index `idx` in `src` with `val` (for corruption negative controls).
+local corrupt_byte(src: [int], idx: int, val: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < src.len;
+  out' = out.push(if i == idx then bitAnd(val, 255) else get_u8(src, i));
+}.out;
+
+/// Verifies `lz4_encode_frame` -> `lz4_decode_frame` exact round-trip for `src`.
+local check_lz4_rt(src: [int]) -> bool {
+  frame = lz4_encode_frame(src);
+  match lz4_decode_frame(frame, src.len + 1024) {
+    (#badMagic
+    | #badHeader
+    | #headerChecksumMismatch
+    | #corruptBlock
+    | #truncated
+    | #checksumMismatch
+    | #outputOverflow) -> false,
+    out -> bytes_eq(src, out),
+  }
+}
+
+/// Verifies official XXH32 test vector (`xxh32([], 0) == 0x02CC5D05`) and `RC == 1` `RingBuf`.
+test_xxh32_vectors_and_ring_buf() -> bool {
+  h_empty = xxh32([], 0);
+  p16 = make_pattern(32, 7);
+  h1 = xxh32(p16, 0);
+  h2 = xxh32(p16, 1);
+  r_end = loop i {
+    initial .r = ring_new(64);
+    while i < 90;
+    r' = ring_push(r, i mod 251);
+  }.r;
+  ok_back1 = match ring_get_back(r_end, 1) { #badOffset -> false, v -> v == 89 };
+  ok_back64 = match ring_get_back(r_end, 64) { #badOffset -> false, v -> v == 26 };
+  bad_zero = match ring_get_back(r_end, 0) { #badOffset -> true, _ -> false };
+  bad_far = match ring_get_back(r_end, 65) { #badOffset -> true, _ -> false };
+  h_empty == 46947589 && h1 != h2 && ok_back1 && ok_back64 && bad_zero && bad_far
+}
+
+/// Verifies LZ4 block & frame round-trip across empty, boundary, RLE, extended, and random inputs.
+test_lz4_roundtrip_all_payloads() -> bool {
+  p_empty: [int] = [];
+  p_one = [42];
+  p_12 = make_pattern(12, 12);
+  p_13 = make_pattern(13, 13);
+  p_rle1 = make_pattern(400, 1);
+  p_rle3 = make_pattern(420, 3);
+  p_rand = make_incompressible(320);
+  p_ext = push_slice(make_incompressible(300), make_pattern(310, 1), 0, 310);
+  blk_rle = lz4_compress_block(p_rle1);
+  blk_ok = blk_rle.len < p_rle1.len
+    && match lz4_decompress_block(blk_rle, p_rle1.len) {
+      (#badMagic
+      | #badHeader
+      | #headerChecksumMismatch
+      | #corruptBlock
+      | #truncated
+      | #checksumMismatch
+      | #outputOverflow) -> false,
+      out -> bytes_eq(p_rle1, out),
+    };
+  blk_ok
+    && check_lz4_rt(p_empty)
+    && check_lz4_rt(p_one)
+    && check_lz4_rt(p_12)
+    && check_lz4_rt(p_13)
+    && check_lz4_rt(p_rle1)
+    && check_lz4_rt(p_rle3)
+    && check_lz4_rt(p_rand)
+    && check_lz4_rt(p_ext)
+}
+
+/// Verifies Zstd Raw, RLE, Compressed (Raw/RLE literals, overlapping RLE & repeat offsets), and Frame.
+test_zstd_raw_rle_compressed_roundtrip() -> bool {
+  raw_in = make_incompressible(64);
+  b_raw = zstd_encode_raw_block(raw_in, false);
+  b_rle = zstd_encode_rle_block(88, 32, false);
+  lits1 = [65, 66, 67, 68, 69, 70, 71, 72];
+  seqs1 = [
+    ZstdSeq(lit_len: 4, offset_val: 7, match_len: 8),
+    ZstdSeq(lit_len: 4, offset_val: 7, match_len: 8),
+  ];
+  b_cmp1 = zstd_encode_compressed_block(lits1, false, seqs1, false);
+  b_cmp2 = zstd_encode_compressed_block(
+    [90],
+    false,
+    [ZstdSeq(lit_len: 1, offset_val: 1, match_len: 4)],
+    true,
+  );
+  expected_cmp = [
+    65,
+    66,
+    67,
+    68,
+    65,
+    66,
+    67,
+    68,
+    65,
+    66,
+    67,
+    68,
+    69,
+    70,
+    71,
+    72,
+    69,
+    70,
+    71,
+    72,
+    69,
+    70,
+    71,
+    72,
+    90,
+    70,
+    71,
+    72,
+    90,
+  ];
+  exp_rle = loop i {
+    initial .o = raw_in;
+    while i < 32;
+    o' = o.push(88);
+  }.o;
+  exp_full = push_slice(exp_rle, expected_cmp, 0, expected_cmp.len);
+  b12 = push_slice(b_raw, b_rle, 0, b_rle.len);
+  b123 = push_slice(b12, b_cmp1, 0, b_cmp1.len);
+  all_blks = push_slice(b123, b_cmp2, 0, b_cmp2.len);
+  frame = zstd_encode_frame(all_blks, exp_full);
+  frame_ok = match zstd_decode_frame(frame, exp_full.len + 64) {
+    (#badMagic
+    | #badHeader
+    | #corruptBlock
+    | #badLitHeader
+    | #badSequence
+    | #badOffset
+    | #truncated
+    | #checksumMismatch
+    | #outputOverflow) -> false,
+    out -> bytes_eq(exp_full, out),
+  };
+  b_rle_lits = zstd_encode_compressed_block([77, 77, 77, 77, 77], true, [], true);
+  rle_lit_ok = match zstd_decode_block_stream(b_rle_lits, 0, zstd_state_new(64), 32) {
+    (last, out, _, _) -> last && bytes_eq([77, 77, 77, 77, 77], out),
+    _ -> false,
+  };
+  bs_rt = rev_write_bits([5, 13], [4, 5]);
+  bit_ok = match rev_reader_init(bs_rt) {
+    #corruptBlock -> false,
+    br0 -> match rev_read_bits(br0, 5) {
+      (v1, br1) -> match rev_read_bits(br1, 4) { (v2, _) -> v1 == 13 && v2 == 5, _ -> false },
+      _ -> false,
+    },
+  };
+  zstd_ll_base(0) == 0
+    && zstd_ll_base(35) == 65536
+    && zstd_ll_bits(35) == 16
+    && zstd_ml_base(0) == 3
+    && zstd_ml_base(52) == 65539
+    && zstd_ml_bits(52) == 16
+    && frame_ok
+    && rle_lit_ok
+    && bit_ok
+}
+
+/// Verifies fail-closed negative controls for corrupt magic, checksums, truncation, offsets, & overflow.
+test_corrupt_and_checksum_negative_controls() -> bool {
+  src = make_pattern(128, 4);
+  lz_f = lz4_encode_frame(src);
+  lz_bad_magic = match lz4_decode_frame(corrupt_byte(lz_f, 0, 255), 512) { #badMagic -> true, _ -> false };
+  lz_bad_hc = match lz4_decode_frame(corrupt_byte(lz_f, 6, bitXor(get_u8(lz_f, 6), 1)), 512) {
+    #headerChecksumMismatch -> true,
+    _ -> false,
+  };
+  lz_bad_cc = match lz4_decode_frame(
+    corrupt_byte(lz_f, lz_f.len - 1, bitXor(get_u8(lz_f, lz_f.len - 1), 1)),
+    512,
+  ) {
+    #checksumMismatch -> true,
+    _ -> false,
+  };
+  lz_trunc = match lz4_decode_frame(lz_f.slice(0, lz_f.len - 3), 512) { #truncated -> true, _ -> false };
+  lz_zero_off = match lz4_decompress_block([16, 65, 0, 0], 64) { #corruptBlock -> true, _ -> false };
+  lz_over = match lz4_decode_frame(lz_f, 16) { #outputOverflow -> true, _ -> false };
+  zs_blk = zstd_encode_raw_block(src, true);
+  zs_f = zstd_encode_frame(zs_blk, src);
+  zs_bad_magic = match zstd_decode_frame(corrupt_byte(zs_f, 0, 0), 512) { #badMagic -> true, _ -> false };
+  zs_bad_cc = match zstd_decode_frame(
+    corrupt_byte(zs_f, zs_f.len - 1, bitXor(get_u8(zs_f, zs_f.len - 1), 1)),
+    512,
+  ) {
+    #checksumMismatch -> true,
+    _ -> false,
+  };
+  zs_trunc = match zstd_decode_frame(zs_f.slice(0, zs_f.len - 2), 512) { #truncated -> true, _ -> false };
+  zs_res_blk = match zstd_decode_block_stream([7, 0, 0], 0, zstd_state_new(64), 64) {
+    #corruptBlock -> true,
+    _ -> false,
+  };
+  zs_over = match zstd_decode_frame(zs_f, 16) { #outputOverflow -> true, _ -> false };
+  lz_bad_magic
+    && lz_bad_hc
+    && lz_bad_cc
+    && lz_trunc
+    && lz_zero_off
+    && lz_over
+    && zs_bad_magic
+    && zs_bad_cc
+    && zs_trunc
+    && zs_res_blk
+    && zs_over
+}
+
+/// `O(1)` `ExpectZero`: RFC 8878 Zstd LL/ML table lookup arithmetic (0 B heap allocation).
+bench_o1_zstd_ll_ml_tables(n: int) -> int {
+  c_ll = bitAnd(n, 31);
+  c_ml = bitAnd(n, 31);
+  zstd_ll_base(c_ll) + zstd_ll_bits(c_ll) + zstd_ml_base(c_ml) + zstd_ml_bits(c_ml)
+}
+
+/// `O(1)` `ExpectZero`: `u32_wrap` + `ring_cap_for` pure arithmetic (0 B heap allocation).
+bench_o1_lz4_u32_and_ring_cap(n: int) -> int = u32_wrap(n * 2654435761) + ring_cap_for(bitAnd(n, 255), 65536);
+
+/// `O(n)` `MustAllocate`: Streaming LZ4 frame encode + decode round-trip on `n` patterned bytes.
+bench_alloc_lz4_frame_roundtrip(n: int) -> int {
+  cnt = if n >= 64 then n else 64;
+  src = make_pattern(cnt, 16);
+  frame = lz4_encode_frame(src);
+  match lz4_decode_frame(frame, cnt + 256) {
+    (#badMagic
+    | #badHeader
+    | #headerChecksumMismatch
+    | #corruptBlock
+    | #truncated
+    | #checksumMismatch
+    | #outputOverflow) -> -1,
+    out -> out.len + get_u8(out, 0),
+  }
+}
+
+/// `O(n)` `MustAllocate`: Streaming Zstd multi-block frame encode + decode on `n` bytes.
+bench_alloc_zstd_stream_decode(n: int) -> int {
+  cnt = if n >= 64 then n else 64;
+  src = make_pattern(cnt, 8);
+  b_raw = zstd_encode_raw_block(src, true);
+  frame = zstd_encode_frame(b_raw, src);
+  match zstd_decode_frame(frame, cnt + 256) {
+    (#badMagic
+    | #badHeader
+    | #corruptBlock
+    | #badLitHeader
+    | #badSequence
+    | #badOffset
+    | #truncated
+    | #checksumMismatch
+    | #outputOverflow) -> -1,
+    out -> out.len + get_u8(out, 0),
+  }
+}
+
+/// Deterministic 4-way differential parity entrypoint (`--interp == --opt off == --opt release == AOT`).
+main() -> int {
+  src = make_pattern(64, 4);
+  lz_ok = check_lz4_rt(src) && xxh32([], 0) == 46947589;
+  zs_blk = zstd_encode_raw_block(src, true);
+  zs_f = zstd_encode_frame(zs_blk, src);
+  zs_ok = match zstd_decode_frame(zs_f, 128) {
+    (#badMagic
+    | #badHeader
+    | #corruptBlock
+    | #badLitHeader
+    | #badSequence
+    | #badOffset
+    | #truncated
+    | #checksumMismatch
+    | #outputOverflow) -> false,
+    out -> bytes_eq(src, out),
+  };
+  if lz_ok && zs_ok { 0 } else { 1 }
+}

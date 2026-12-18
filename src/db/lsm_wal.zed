@@ -1,0 +1,436 @@
+//! Checksummed WAL & Compacting LSM-Tree Engine (`libzed::db::lsm_wal`, `PortCaps = []`).
+//!
+//! Combines a persistent MVCC B+-Tree memtable, immutable `O(1)` snapshots, chained-CRC write-ahead logging
+//! with fail-closed corruption detection, and `O(n)` sorted-string-table (SSTable) compaction.
+
+import src.db.mvcc_bptree.{
+  KvPair,
+  MvccDb,
+  MvccSnapshot,
+  mvcc_all,
+  mvcc_delete,
+  mvcc_get,
+  mvcc_len,
+  mvcc_new,
+  mvcc_put,
+  mvcc_range,
+  mvcc_snap_get,
+  mvcc_snapshot,
+};
+
+/// Named constants for the checksummed WAL wire format.
+local WAL_CFG = {
+  #magic -> 0x5A454457,
+  #recordInts -> 6,
+  #opPut -> 1,
+  #opDel -> 2,
+  #seedCrc -> 137941391,
+  #mixMul -> 48271,
+  #crcMod -> 2147483647,
+};
+
+/// Named constants for LSM memtable flush and SSTable compaction thresholds.
+local LSM_CFG = {
+  #defaultFlushThreshold -> 32,
+  #defaultCompactTrigger -> 4,
+  #minThreshold -> 2,
+  #tombDead -> 1,
+};
+
+/// WAL record mutation kind.
+type WalOp = #put | #del;
+
+/// Decoded write-ahead log record.
+struct WalRecord { seq: int, op: WalOp, key: int, val: int, crc: int }
+
+/// Fail-closed WAL verification error classification.
+type WalError = #corruptWal | #truncatedWal | #badSeq | #badMagic | #badOp;
+
+/// Result of decoding and verifying a WAL stream.
+type WalDecodeRes = #ok(records: [WalRecord]) | #err(reason: WalError);
+
+/// Immutable sorted-string-table (SSTable) run with fence pointers.
+struct SstRun { keys: [int], vals: [int], tombs: [bool], min_key: int, max_key: int, level: int, seq_hi: int }
+
+/// Result of looking up a key in a single SSTable run.
+local type SstLookup = #found(val: int) | #tombstone | #missing;
+
+/// Result of a point lookup in the LSM engine or snapshot.
+type LsmLookup = #found(val: int) | #missing;
+
+/// Persistent LSM-Tree storage engine with checksummed WAL and SSTable levels.
+struct LsmEngine {
+  mem_vals: MvccDb,
+  mem_tombs: MvccDb,
+  ssts: [SstRun],
+  wal: [int],
+  next_seq: int,
+  prev_crc: int,
+  flush_threshold: int,
+  compact_trigger: int,
+  local _tag: #lsmEngine = #lsmEngine,
+}
+
+/// `O(1)` immutable snapshot sharing the memtable roots and SSTable runs.
+struct LsmSnapshot {
+  mem_vals: MvccSnapshot,
+  mem_tombs: MvccSnapshot,
+  ssts: [SstRun],
+  seq: int,
+  local _tag: #lsmSnap = #lsmSnap,
+}
+
+/// Result of recovering an `LsmEngine` from a raw WAL stream.
+type LsmRecoverRes = #ok(engine: LsmEngine) | #err(reason: WalError);
+
+/// Overflow-safe positive modulo reduction for 64-bit signed integers.
+local crc_fold(x: int) -> int {
+  m = WAL_CFG[#crcMod];
+  r = x mod m;
+  if r < 0 then r + m else r
+}
+
+/// Deterministic single-word mixing step for chained WAL checksums.
+local crc_mix(acc: int, x: int) -> int = (acc * WAL_CFG[#mixMul] + crc_fold(x) + 17) mod WAL_CFG[#crcMod];
+
+/// Computes the chained checksum over `(prev_crc, magic, seq, op_code, key, val)`.
+wal_compute_crc(prev_crc: int, seq: int, op_code: int, key: int, val: int) -> int {
+  c0 = crc_mix(crc_fold(prev_crc), WAL_CFG[#magic]);
+  c1 = crc_mix(c0, seq);
+  c2 = crc_mix(c1, op_code);
+  c3 = crc_mix(c2, key);
+  crc_mix(c3, val)
+}
+
+/// Appends one checksummed WAL record to `wal` and returns `(wal', new_crc)`.
+local wal_append_raw(wal: [int], seq: int, op: WalOp, key: int, val: int, prev_crc: int) -> ([int], int) {
+  code = match op { #put -> WAL_CFG[#opPut], #del -> WAL_CFG[#opDel] };
+  crc = wal_compute_crc(prev_crc, seq, code, key, val);
+  w = wal.push(WAL_CFG[#magic]).push(seq).push(code).push(key).push(val).push(crc);
+  (w, crc)
+}
+
+/// Decodes and verifies a raw WAL stream fail-closed on truncation, magic, sequence, op, or CRC errors.
+wal_decode_and_verify(wal: [int]) -> WalDecodeRes {
+  stride = WAL_CFG[#recordInts];
+  if wal.len mod stride != 0 { #err(#truncatedWal) } else {
+    count = wal.len / stride;
+    res = loop i {
+      initial .records: [WalRecord] = [];
+      initial .prev_crc = WAL_CFG[#seedCrc];
+      initial .err_found = false;
+      initial .err_kind: WalError = #corruptWal;
+      while i < count && !err_found;
+      base = i * stride;
+      magic = wal[base] else #outOfBounds -> 0;
+      seq = wal[base + 1] else #outOfBounds -> 0;
+      code = wal[base + 2] else #outOfBounds -> 0;
+      key = wal[base + 3] else #outOfBounds -> 0;
+      val = wal[base + 4] else #outOfBounds -> 0;
+      crc = wal[base + 5] else #outOfBounds -> 0;
+      bad_magic = magic != WAL_CFG[#magic];
+      bad_seq = seq != i + 1;
+      bad_op = code != WAL_CFG[#opPut] && code != WAL_CFG[#opDel];
+      bad_crc = crc != wal_compute_crc(prev_crc, seq, code, key, val);
+      has_err = bad_magic || bad_seq || bad_op || bad_crc;
+      e_tail: WalError = if bad_op then #badOp else #corruptWal;
+      e_mid: WalError = if bad_seq then #badSeq else e_tail;
+      next_err: WalError = if bad_magic then #badMagic else e_mid;
+      op: WalOp = if code == WAL_CFG[#opPut] then #put else #del;
+      records' = if has_err then records else records.push(WalRecord(seq:, op:, key:, val:, crc:));
+      prev_crc' = if has_err then prev_crc else crc;
+      err_found' = has_err;
+      err_kind' = if has_err then next_err else err_kind;
+    };
+    if res.err_found then #err(res.err_kind) else #ok(res.records)
+  }
+}
+
+/// Binary search returning the smallest index `i` with `keys[i] >= target`, or `keys.len`.
+local sst_lower_bound(keys: [int], target: int) -> int = loop {
+  initial .lo = 0;
+  initial .hi = keys.len;
+  while lo < hi;
+  mid = lo + (hi - lo) / 2;
+  k = keys[mid] else #outOfBounds -> target;
+  lo' = if k < target then mid + 1 else lo;
+  hi' = if k < target then hi else mid;
+}.lo;
+
+/// Point lookup in a single SSTable run with `O(1)` fence-pointer pruning and `O(log n)` binary search.
+local sst_get(run: SstRun, key: int) -> SstLookup {
+  if run.keys.len == 0 || key < run.min_key || key > run.max_key { #missing } else {
+    idx = sst_lower_bound(run.keys, key);
+    if idx < run.keys.len && (run.keys[idx] else #outOfBounds -> key - 1) == key {
+      is_tomb = run.tombs[idx] else #outOfBounds -> false;
+      if is_tomb then #tombstone else #found(run.vals[idx] else #outOfBounds -> 0)
+    } else { #missing }
+  }
+}
+
+/// Builds an SSTable run from sorted key/val/tombstone arrays.
+local sst_build(keys: [int], vals: [int], tombs: [bool], level: int, seq_hi: int) -> SstRun {
+  min_k = if keys.len > 0 then (keys[0] else #outOfBounds -> 0) else 0;
+  max_k = if keys.len > 0 then (keys[keys.len - 1] else #outOfBounds -> 0) else 0;
+  SstRun(keys:, vals:, tombs:, min_key: min_k, max_key: max_k, level:, seq_hi:)
+}
+
+/// `O(n1 + n2)` two-way merge of `newer` over `older`, optionally dropping tombstones at bottom level.
+local sst_merge_two(newer: SstRun, older: SstRun, drop_tombs: bool, level: int) -> SstRun {
+  seq_hi = if newer.seq_hi >= older.seq_hi then newer.seq_hi else older.seq_hi;
+  res = loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .ks: [int] = [];
+    initial .vs: [int] = [];
+    initial .ts: [bool] = [];
+    while i < newer.keys.len || j < older.keys.len;
+    has_i = i < newer.keys.len;
+    has_j = j < older.keys.len;
+    ki = if has_i then (newer.keys[i] else #outOfBounds -> 0) else 0;
+    kj = if has_j then (older.keys[j] else #outOfBounds -> 0) else 0;
+    take_new = has_i && (!has_j || ki <= kj);
+    both_eq = has_i && has_j && ki == kj;
+    k = if take_new then ki else kj;
+    v = if take_new then (newer.vals[i] else #outOfBounds -> 0) else (older.vals[j] else #outOfBounds -> 0);
+    t = if take_new then (newer.tombs[i] else #outOfBounds -> false) else (older.tombs[j]
+      else #outOfBounds -> false);
+    keep = !drop_tombs || !t;
+    ks' = if keep then ks.push(k) else ks;
+    vs' = if keep then vs.push(v) else vs;
+    ts' = if keep then ts.push(t) else ts;
+    i' = if take_new then i + 1 else i;
+    j' = if !take_new || both_eq then j + 1 else j;
+  };
+  sst_build(res.ks, res.vs, res.ts, level, seq_hi)
+}
+
+/// Merges sorted live and tombstone `KvPair` lists into a unified L0 `SstRun` (`O(n1 + n2)`).
+local kv_pairs_to_sst(live_pairs: [KvPair], tomb_pairs: [KvPair], seq_hi: int) -> SstRun {
+  res = loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .ks: [int] = [];
+    initial .vs: [int] = [];
+    initial .ts: [bool] = [];
+    while i < live_pairs.len || j < tomb_pairs.len;
+    has_i = i < live_pairs.len;
+    has_j = j < tomb_pairs.len;
+    pi = if has_i then (live_pairs[i] else #outOfBounds -> KvPair(key: 0, val: 0)) else KvPair(
+      key: 0,
+      val: 0,
+    );
+    pj = if has_j then (tomb_pairs[j] else #outOfBounds -> KvPair(key: 0, val: 0)) else KvPair(
+      key: 0,
+      val: 0,
+    );
+    take_live = has_i && (!has_j || pi.key < pj.key);
+    both_eq = has_i && has_j && pi.key == pj.key;
+    ks' = ks.push(if take_live then pi.key else pj.key);
+    vs' = vs.push(if take_live then pi.val else 0);
+    ts' = ts.push(!take_live);
+    i' = if take_live || both_eq then i + 1 else i;
+    j' = if !take_live then j + 1 else j;
+  };
+  sst_build(res.ks, res.vs, res.ts, 0, seq_hi)
+}
+
+/// Scans SSTables newest-to-oldest for `key`.
+local ssts_get(ssts: [SstRun], key: int) -> LsmLookup {
+  empty_run = sst_build([], [], [], 0, 0);
+  loop {
+    initial .idx = ssts.len - 1;
+    initial .done = false;
+    initial .ans: LsmLookup = #missing;
+    while idx >= 0 && !done;
+    run = ssts[idx] else #outOfBounds -> empty_run;
+    (next_done, next_ans) = match sst_get(run, key) {
+      #found(v) -> (true, #found(v)),
+      #tombstone -> (true, #missing),
+      #missing -> (false, ans),
+    };
+    idx' = idx - 1;
+    done' = next_done;
+    ans' = next_ans;
+  }.ans
+}
+
+/// Extracts a sub-run of `run` covering `[lo, hi]` as an `SstRun` for unified range merging.
+local sst_slice_range(run: SstRun, lo: int, hi: int) -> SstRun {
+  if run.keys.len == 0 || hi < run.min_key || lo > run.max_key {
+    sst_build([], [], [], run.level, run.seq_hi)
+  } else {
+    start = sst_lower_bound(run.keys, lo);
+    res = loop {
+      initial .i = start;
+      initial .ks: [int] = [];
+      initial .vs: [int] = [];
+      initial .ts: [bool] = [];
+      while i < run.keys.len && (run.keys[i] else #outOfBounds -> hi + 1) <= hi;
+      ks' = ks.push(run.keys[i] else #outOfBounds -> 0);
+      vs' = vs.push(run.vals[i] else #outOfBounds -> 0);
+      ts' = ts.push(run.tombs[i] else #outOfBounds -> false);
+      i' = i + 1;
+    };
+    sst_build(res.ks, res.vs, res.ts, run.level, run.seq_hi)
+  }
+}
+
+/// Creates a new LSM engine with configurable memtable flush and SSTable compaction thresholds.
+lsm_new(flush_threshold: int, compact_trigger: int) -> LsmEngine {
+  ft = if flush_threshold < LSM_CFG[#minThreshold] then LSM_CFG[#defaultFlushThreshold] else flush_threshold;
+  ct = if compact_trigger < LSM_CFG[#minThreshold] then LSM_CFG[#defaultCompactTrigger] else compact_trigger;
+  LsmEngine(
+    mem_vals: mvcc_new(),
+    mem_tombs: mvcc_new(),
+    ssts: [],
+    wal: [],
+    next_seq: 1,
+    prev_crc: WAL_CFG[#seedCrc],
+    flush_threshold: ft,
+    compact_trigger: ct,
+  )
+}
+
+/// Returns the number of immutable SSTable runs currently stored in `eng`.
+lsm_sst_count(eng: LsmEngine) -> int = eng.ssts.len;
+
+/// Returns the number of live + tombstone entries currently in the active memtable.
+lsm_mem_len(eng: LsmEngine) -> int = mvcc_len(eng.mem_vals) + mvcc_len(eng.mem_tombs);
+
+/// Returns the raw encoded WAL integer stream of `eng`.
+lsm_wal_bytes(eng: LsmEngine) -> [int] = eng.wal;
+
+/// Takes an `O(1)` immutable snapshot of `eng` sharing memtable roots and SSTable runs.
+lsm_snapshot(eng: LsmEngine) -> LsmSnapshot = LsmSnapshot(
+  mem_vals: mvcc_snapshot(eng.mem_vals),
+  mem_tombs: mvcc_snapshot(eng.mem_tombs),
+  ssts: eng.ssts,
+  seq: eng.next_seq - 1,
+);
+
+/// Compacts all SSTable runs into a single bottom-level SSTable, dropping shadowed keys and tombstones.
+lsm_compact(eng: LsmEngine) -> LsmEngine {
+  if eng.ssts.len <= 1 {
+    if eng.ssts.len == 1 {
+      empty_run = sst_build([], [], [], 1, 0);
+      only = eng.ssts[0] else #outOfBounds -> empty_run;
+      cleaned = sst_merge_two(only, empty_run, true, 1);
+      new_ssts: [SstRun] = if cleaned.keys.len > 0 then [cleaned] else [];
+      eng with { ssts = new_ssts }
+    } else { eng }
+  } else {
+    empty_run = sst_build([], [], [], 0, 0);
+    newest = eng.ssts[eng.ssts.len - 1] else #outOfBounds -> empty_run;
+    merged = loop {
+      initial .idx = eng.ssts.len - 2;
+      initial .acc = newest;
+      while idx >= 0;
+      older = eng.ssts[idx] else #outOfBounds -> empty_run;
+      drop_t = idx == 0;
+      acc' = sst_merge_two(acc, older, drop_t, if drop_t then 1 else 0);
+      idx' = idx - 1;
+    }.acc;
+    new_ssts: [SstRun] = if merged.keys.len > 0 then [merged] else [];
+    eng with { ssts = new_ssts }
+  }
+}
+
+/// Flushes the active memtable into a new L0 SSTable run and compacts if `compact_trigger` is reached.
+lsm_flush(eng: LsmEngine) -> LsmEngine {
+  if lsm_mem_len(eng) == 0 { eng } else {
+    run = kv_pairs_to_sst(mvcc_all(eng.mem_vals), mvcc_all(eng.mem_tombs), eng.next_seq - 1);
+    eng2 = eng with { mem_vals = mvcc_new(), mem_tombs = mvcc_new(), ssts = eng.ssts.push(run) };
+    if eng2.ssts.len >= eng2.compact_trigger then lsm_compact(eng2) else eng2
+  }
+}
+
+/// Inserts or updates `(key, val)`, appending a checksummed WAL record and auto-flushing if needed.
+lsm_put(eng: LsmEngine, key: int, val: int) -> LsmEngine {
+  (wal2, crc2) = wal_append_raw(eng.wal, eng.next_seq, #put, key, val, eng.prev_crc);
+  eng2 = eng with {
+    mem_vals = mvcc_put(eng.mem_vals, key, val),
+    mem_tombs = mvcc_delete(eng.mem_tombs, key),
+    wal = wal2,
+    next_seq = eng.next_seq + 1,
+    prev_crc = crc2,
+  };
+  if lsm_mem_len(eng2) >= eng2.flush_threshold then lsm_flush(eng2) else eng2
+}
+
+/// Records a tombstone deletion for `key`, appending a checksummed WAL record and auto-flushing if needed.
+lsm_delete(eng: LsmEngine, key: int) -> LsmEngine {
+  (wal2, crc2) = wal_append_raw(eng.wal, eng.next_seq, #del, key, 0, eng.prev_crc);
+  eng2 = eng with {
+    mem_vals = mvcc_delete(eng.mem_vals, key),
+    mem_tombs = mvcc_put(eng.mem_tombs, key, LSM_CFG[#tombDead]),
+    wal = wal2,
+    next_seq = eng.next_seq + 1,
+    prev_crc = crc2,
+  };
+  if lsm_mem_len(eng2) >= eng2.flush_threshold then lsm_flush(eng2) else eng2
+}
+
+/// Point lookup on `eng` checking memtable tombstones, memtable values, then newest-to-oldest SSTables.
+lsm_get(eng: LsmEngine, key: int) -> LsmLookup = match mvcc_get(eng.mem_tombs, key) {
+  #found(_) -> #missing,
+  #missing -> match mvcc_get(eng.mem_vals, key) {
+    #found(v) -> #found(v),
+    #missing -> ssts_get(eng.ssts, key),
+  },
+};
+
+/// Point lookup on immutable `LsmSnapshot`.
+lsm_snap_get(snap: LsmSnapshot, key: int) -> LsmLookup = match mvcc_snap_get(snap.mem_tombs, key) {
+  #found(_) -> #missing,
+  #missing -> match mvcc_snap_get(snap.mem_vals, key) {
+    #found(v) -> #found(v),
+    #missing -> ssts_get(snap.ssts, key),
+  },
+};
+
+/// Sorted range scan `[lo, hi]` across memtable and all SSTable runs, honoring tombstones.
+lsm_range(eng: LsmEngine, lo: int, hi: int) -> [KvPair] {
+  if lo > hi { [] } else {
+    init_run = kv_pairs_to_sst(
+      mvcc_range(eng.mem_vals, lo, hi),
+      mvcc_range(eng.mem_tombs, lo, hi),
+      eng.next_seq,
+    );
+    empty_run = sst_build([], [], [], 0, 0);
+    merged = loop {
+      initial .idx = eng.ssts.len - 1;
+      initial .acc = init_run;
+      while idx >= 0;
+      run = eng.ssts[idx] else #outOfBounds -> empty_run;
+      acc' = sst_merge_two(acc, sst_slice_range(run, lo, hi), false, 0);
+      idx' = idx - 1;
+    }.acc;
+    loop i {
+      initial .out: [KvPair] = [];
+      while i < merged.keys.len;
+      is_tomb = merged.tombs[i] else #outOfBounds -> false;
+      k = merged.keys[i] else #outOfBounds -> 0;
+      v = merged.vals[i] else #outOfBounds -> 0;
+      out' = if is_tomb then out else out.push(KvPair(key: k, val: v));
+    }.out
+  }
+}
+
+/// Deterministic crash-replay from a raw WAL stream, failing closed on any corruption or truncation.
+lsm_recover_wal(
+  wal: [int],
+  flush_threshold: int,
+  compact_trigger: int,
+) -> LsmRecoverRes = match wal_decode_and_verify(wal) {
+  #err(reason) -> #err(reason),
+  #ok(records) -> {
+    replayed = loop i {
+      initial .eng = lsm_new(flush_threshold, compact_trigger);
+      while i < records.len;
+      rec = records[i] else #outOfBounds -> WalRecord(seq: 0, op: #del, key: 0, val: 0, crc: 0);
+      eng' = match rec.op { #put -> lsm_put(eng, rec.key, rec.val), #del -> lsm_delete(eng, rec.key) };
+    }.eng;
+    #ok(replayed)
+  },
+};

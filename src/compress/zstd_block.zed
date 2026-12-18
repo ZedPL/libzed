@@ -1,0 +1,492 @@
+//! Pure-Zed streaming Zstd raw, RLE, and compressed literal+sequence block & frame codec
+//! (`libzed.compress.zstd_block`, `PortCaps = []`, `RC == 1` in-place `RingBuf`).
+//!
+//! Implements RFC 8878 block headers (`Raw`, `RLE`, `Compressed`; rejecting reserved type `3`),
+//! `Raw_Literals_Block` & `RLE_Literals_Block`, exact RFC 8878 `O(1)` LL/ML baseline & extra-bit tables,
+//! reverse-bitstream RLE-mode sequence decoding with repeat offsets `[1, 4, 8]`, and streaming multi-block
+//! frames with fail-closed checksum validation.
+
+import src.compress.lz4_frame.{
+  RingBuf,
+  copy_literals_ring,
+  copy_match_ring,
+  get_u8,
+  push_slice,
+  push_u32_le,
+  read_u32_le,
+  ring_cap_for,
+  ring_new,
+  ring_push,
+  xxh32,
+};
+
+/// Total singleton-key integer configuration map for `zstd_block`.
+ZSTD_CFG = {
+  #frameMagic -> 4247762216,
+  #maxBlockSize -> 131072,
+  #defaultRingCap -> 65536,
+  #rep1Init -> 1,
+  #rep2Init -> 4,
+  #rep3Init -> 8,
+  #rleModesByte -> 84,
+};
+
+/// Closed failure union for Zstd block and frame decoding.
+type ZstdError = #badMagic
+  | #badHeader
+  | #corruptBlock
+  | #badLitHeader
+  | #badSequence
+  | #badOffset
+  | #truncated
+  | #checksumMismatch
+  | #outputOverflow;
+
+/// Streaming Zstd decoder state carrying the `RC == 1` history ring and RFC 8878 repeat offsets.
+struct ZstdState { ring: RingBuf, rep1: int, rep2: int, rep3: int }
+
+/// Decoded or encodable Zstd sequence `(lit_len, offset_val, match_len)`.
+struct ZstdSeq { lit_len: int, offset_val: int, match_len: int }
+
+/// Reverse-bitstream reader cursor over a byte slice (`bit_pos` counts remaining bits from bit `0`).
+struct RevBitReader { buf: [int], bit_pos: int }
+
+/// RFC 8878 Literal Length extra-bit count for code `c` (`0..=35`) in `O(1)` zero-alloc arithmetic.
+zstd_ll_bits(c: int) -> int = if c < 16 { 0 } else if c < 20 { 1 } else if c < 22 { 2 } else if c < 24 {
+  3
+} else if c == 24 { 4 } else { max(0, c - 19) };
+
+/// RFC 8878 Literal Length baseline for code `c` (`0..=35`) in `O(1)` zero-alloc arithmetic.
+zstd_ll_base(c: int) -> int = if c < 16 { max(0, c) } else if c < 20 { 16 + (c - 16) * 2 } else if c < 22 {
+  24 + (c - 20) * 4
+} else if c < 24 { 32 + (c - 22) * 8 } else if c == 24 { 48 } else { shl(64, max(0, c - 25)) };
+
+/// RFC 8878 Match Length extra-bit count for code `c` (`0..=52`) in `O(1)` zero-alloc arithmetic.
+zstd_ml_bits(c: int) -> int = if c < 32 { 0 } else if c < 36 { 1 } else if c < 38 { 2 } else if c < 40 {
+  3
+} else if c < 42 { 4 } else if c == 42 { 5 } else { max(0, c - 36) };
+
+/// RFC 8878 Match Length baseline for code `c` (`0..=52`) in `O(1)` zero-alloc arithmetic.
+zstd_ml_base(c: int) -> int = if c < 32 { max(0, c) + 3 } else if c < 36 { 35 + (c - 32) * 2 } else if c
+  < 38 { 43 + (c - 36) * 4 } else if c < 40 { 51 + (c - 38) * 8 } else if c < 42 {
+  67 + (c - 40) * 16
+} else if c == 42 { 99 } else { 3 + shl(128, max(0, c - 43)) };
+
+/// Creates a fresh streaming `ZstdState` with ring capacity `cap_pow2` and repeat offsets `[1, 4, 8]`.
+zstd_state_new(cap_pow2: int) -> ZstdState = ZstdState(
+  ring: ring_new(cap_pow2),
+  rep1: ZSTD_CFG[#rep1Init],
+  rep2: ZSTD_CFG[#rep2Init],
+  rep3: ZSTD_CFG[#rep3Init],
+);
+
+/// Initializes a `RevBitReader` over `bs` by locating the MSB sentinel `1`-bit in the final byte.
+rev_reader_init(bs: [int]) -> RevBitReader | #corruptBlock = if bs.len == 0 { #corruptBlock } else {
+  last = get_u8(bs, bs.len - 1);
+  if last == 0 { #corruptBlock } else {
+    msb = loop {
+      initial .b = 7;
+      while b > 0 && bitAnd(shr(last, b), 1) == 0;
+      b' = b - 1;
+    }.b;
+    RevBitReader(buf: bs, bit_pos: (bs.len - 1) * 8 + msb)
+  }
+};
+
+/// Reads `n_bits` (`0..=31`) from `RevBitReader` from MSB down to LSB.
+rev_read_bits(r: RevBitReader, n_bits: int) -> (int, RevBitReader) | #truncated = if n_bits <= 0 {
+  (0, r)
+} else if n_bits > r.bit_pos { #truncated } else {
+  st = loop k {
+    initial .acc = 0;
+    initial .bp = r.bit_pos;
+    while k < n_bits;
+    nbp = bp - 1;
+    b = bitAnd(shr(get_u8(r.buf, nbp div 8), nbp mod 8), 1);
+    acc' = bitOr(shl(acc, 1), b);
+    bp' = nbp;
+  };
+  (st.acc, RevBitReader(buf: r.buf, bit_pos: st.bp))
+};
+
+/// Encodes `(vals, widths)` into an RFC 8878 reverse bitstream terminated by a sentinel `1`-bit.
+rev_write_bits(vals: [int], widths: [int]) -> [int] {
+  st = loop i {
+    initial .out: [int] = [];
+    initial .cur = 0;
+    initial .nb = 0;
+    while i < vals.len;
+    v = vals[i] else #outOfBounds -> 0;
+    w = widths[i] else #outOfBounds -> 0;
+    inner = loop k {
+      initial .o = out;
+      initial .c = cur;
+      initial .b = nb;
+      while k < w;
+      c1 = bitOr(c, shl(bitAnd(shr(v, k), 1), bitAnd(b, 7)));
+      if b + 1 == 8 {
+        o' = o.push(c1);
+        c' = 0;
+        b' = 0;
+      } else {
+        c' = c1;
+        b' = b + 1;
+      };
+    };
+    out' = inner.o;
+    cur' = inner.c;
+    nb' = inner.b;
+  };
+  st.out.push(bitOr(st.cur, shl(1, bitAnd(st.nb, 7))))
+}
+
+/// Appends a 3-byte RFC 8878 block header `(last, btype, bsize)`.
+local push_block_header(out: [int], last: bool, btype: int, bsize: int) -> [int] {
+  h24 = bitOr(bitOr(if last then 1 else 0, shl(bitAnd(btype, 3), 1)), shl(bsize, 3));
+  out.push(bitAnd(h24, 255)).push(bitAnd(shr(h24, 8), 255)).push(bitAnd(shr(h24, 16), 255))
+}
+
+/// Encodes a Raw Zstd block (`block_type = 0`).
+zstd_encode_raw_block(src: [int], last: bool) -> [int] = push_slice(
+  push_block_header([], last, 0, src.len),
+  src,
+  0,
+  src.len,
+);
+
+/// Encodes an RLE Zstd block (`block_type = 1`) repeating `byte_val` `count` times.
+zstd_encode_rle_block(byte_val: int, count: int, last: bool) -> [int] = push_block_header(
+  [],
+  last,
+  1,
+  count,
+).push(bitAnd(byte_val, 255));
+
+/// Finds the largest LL code (`0..=35`) with `zstd_ll_base(c) <= val`.
+local find_ll_code(val: int) -> int = loop c {
+  initial .best = 0;
+  while c < 36;
+  if zstd_ll_base(c) <= val {
+    best' = c;
+  };
+}.best;
+
+/// Finds the largest ML code (`0..=52`) with `zstd_ml_base(c) <= val`.
+local find_ml_code(val: int) -> int = loop c {
+  initial .best = 0;
+  while c < 53;
+  if zstd_ml_base(c) <= val {
+    best' = c;
+  };
+}.best;
+
+/// Computes `floor(log2(v))` for `v >= 1` (`0..=30`).
+local floor_log2(v: int) -> int = loop {
+  initial .x = v;
+  initial .lg = 0;
+  while x > 1;
+  x' = shr(x, 1);
+  lg' = lg + 1;
+}.lg;
+
+/// Encodes an RFC 8878 Compressed block (`block_type = 2`) using Raw/RLE literals and RLE-mode sequences.
+zstd_encode_compressed_block(lits: [int], rle_lit: bool, seqs: [ZstdSeq], last: bool) -> [int] {
+  b0_base = bitOr(shl(1, 2), shl(bitAnd(lits.len, 15), 4));
+  b1 = bitAnd(shr(lits.len, 4), 255);
+  lit_hdr: [int] = if rle_lit && lits.len > 0 { [bitOr(1, b0_base), b1, get_u8(lits, 0)] } else {
+    push_slice([b0_base, b1], lits, 0, lits.len)
+  };
+  payload = if seqs.len == 0 { lit_hdr.push(0) } else {
+    s0 = seqs[0] else #outOfBounds -> ZstdSeq(lit_len: 0, offset_val: 1, match_len: 3);
+    ll_c = find_ll_code(s0.lit_len);
+    ml_c = find_ml_code(s0.match_len);
+    of_c = max(0, floor_log2(max(1, s0.offset_val)));
+    ll_nb = zstd_ll_bits(ll_c);
+    ml_nb = zstd_ml_bits(ml_c);
+    ll_b = zstd_ll_base(ll_c);
+    ml_b = zstd_ml_base(ml_c);
+    of_b = shl(1, of_c);
+    bw = loop k {
+      initial .vs: [int] = [];
+      initial .ws: [int] = [];
+      while k < seqs.len;
+      si = seqs[seqs.len - 1 - k] else #outOfBounds -> s0;
+      vs' = vs.push(si.lit_len - ll_b).push(si.match_len - ml_b).push(si.offset_val - of_b);
+      ws' = ws.push(ll_nb).push(ml_nb).push(of_c);
+    };
+    bits = rev_write_bits(bw.vs, bw.ws);
+    p1 = lit_hdr.push(seqs.len).push(ZSTD_CFG[#rleModesByte]).push(ll_c).push(of_c).push(ml_c);
+    push_slice(p1, bits, 0, bits.len)
+  };
+  push_slice(push_block_header([], last, 2, payload.len), payload, 0, payload.len)
+}
+
+/// Decodes a `Raw_Literals_Block` (`0`) or `RLE_Literals_Block` (`1`) starting at `pos`.
+local decode_literals_section(src: [int], pos: int, end: int, max_out: int) -> ([int], int)
+  | ZstdError = if pos >= end { #truncated } else {
+  b0 = get_u8(src, pos);
+  ltype = bitAnd(b0, 3);
+  sfmt = bitAnd(shr(b0, 2), 3);
+  if ltype > 1 { #badLitHeader } else {
+    hdr = if sfmt == 0 || sfmt == 2 { (shr(b0, 3), pos + 1) } else if sfmt == 1 {
+      if pos + 2 > end { (-1, pos) } else { (bitOr(shr(b0, 4), shl(get_u8(src, pos + 1), 4)), pos + 2) }
+    } else if pos + 3 > end { (-1, pos) } else {
+      (bitOr(bitOr(shr(b0, 4), shl(get_u8(src, pos + 1), 4)), shl(get_u8(src, pos + 2), 12)), pos + 3)
+    };
+    regen = hdr[0];
+    p1 = hdr[1];
+    if regen < 0 { #truncated } else if regen > max_out { #outputOverflow } else if ltype == 0 {
+      if p1 + regen > end { #truncated } else { (src.slice(p1, p1 + regen), p1 + regen) }
+    } else if p1 + 1 > end { #truncated } else {
+      bv = get_u8(src, p1);
+      lits = loop i {
+        initial .o: [int] = [];
+        while i < regen;
+        o' = o.push(bv);
+      }.o;
+      (lits, p1 + 1)
+    }
+  }
+};
+
+/// Resolves an RFC 8878 `offset_val` against `(rep1, rep2, rep3)` returning `(actual_off, r1, r2, r3)`.
+local resolve_repeat_offset(offset_val: int, lit_len: int, rep1: int, rep2: int, rep3: int) -> (
+  int,
+  int,
+  int,
+  int,
+)
+  | #badOffset = if offset_val > 3 {
+  off = offset_val - 3;
+  (off, off, rep1, rep2)
+} else if lit_len > 0 {
+  if offset_val == 1 { (rep1, rep1, rep2, rep3) } else if offset_val == 2 { (rep2, rep2, rep1, rep3) } else {
+    (rep3, rep3, rep1, rep2)
+  }
+} else if offset_val == 1 { (rep2, rep2, rep1, rep3) } else if offset_val == 2 {
+  (rep3, rep3, rep1, rep2)
+} else if rep1 - 1 <= 0 { #badOffset } else { (rep1 - 1, rep1 - 1, rep1, rep2) };
+
+/// Executes one decoded Zstd sequence `(ll, ov, ml)` directly through `RC == 1` `ZstdState`.
+local exec_sequence(
+  out: [int],
+  st: ZstdState,
+  lits: [int],
+  lit_pos: int,
+  ll: int,
+  ov: int,
+  ml: int,
+  max_out: int,
+) -> ([int], ZstdState, int) | ZstdError = if lit_pos + ll > lits.len { #badSequence } else if out.len
+  + ll
+  + ml
+  > max_out { #outputOverflow } else {
+  (o0, r0) = copy_literals_ring(out, st.ring, lits, lit_pos, ll);
+  match resolve_repeat_offset(ov, ll, st.rep1, st.rep2, st.rep3) {
+    #badOffset -> #badOffset,
+    (off, r1, r2, r3) -> match copy_match_ring(o0, r0, off, ml) {
+      #badOffset -> #badOffset,
+      (o1, r_fin) -> (o1, ZstdState(ring: r_fin, rep1: r1, rep2: r2, rep3: r3), lit_pos + ll),
+    },
+  }
+};
+
+/// Reads one `(of_ex, ml_ex, ll_ex, next_br)` extra-bits triple from the reverse bitstream.
+local read_rle_triple(br: RevBitReader, of_c: int, ml_nb: int, ll_nb: int) -> (int, int, int, RevBitReader)
+  | #truncated = match rev_read_bits(br, of_c) {
+  #truncated -> #truncated,
+  (of_ex, br1) -> match rev_read_bits(br1, ml_nb) {
+    #truncated -> #truncated,
+    (ml_ex, br2) -> match rev_read_bits(br2, ll_nb) {
+      #truncated -> #truncated,
+      (ll_ex, br3) -> (of_ex, ml_ex, ll_ex, br3),
+    },
+  },
+};
+
+/// Streams `n_seq` RLE-mode sequences from `bit_slice` into `(out, ZstdState)` plus trailing literals.
+local run_rle_sequences(
+  bit_slice: [int],
+  n_seq: int,
+  ll_c: int,
+  of_c: int,
+  ml_c: int,
+  lits: [int],
+  state_in: ZstdState,
+  max_out: int,
+) -> ([int], ZstdState) | ZstdError = match rev_reader_init(bit_slice) {
+  #corruptBlock -> #corruptBlock,
+  br0 -> {
+    ll_b = zstd_ll_base(ll_c);
+    ll_nb = zstd_ll_bits(ll_c);
+    ml_b = zstd_ml_base(ml_c);
+    ml_nb = zstd_ml_bits(ml_c);
+    of_b = shl(1, max(0, of_c));
+    st = loop s {
+      initial .br = br0;
+      initial .out: [int] = [];
+      initial .zst = state_in;
+      initial .lp = 0;
+      initial .err: ZstdError | #ok = #ok;
+      while s < n_seq && err is #ok;
+      match read_rle_triple(br, of_c, ml_nb, ll_nb) {
+        #truncated -> {
+          err' = #truncated;
+        },
+        (of_ex, ml_ex, ll_ex, br3) -> match exec_sequence(
+          out,
+          zst,
+          lits,
+          lp,
+          ll_b + ll_ex,
+          of_b + of_ex,
+          ml_b + ml_ex,
+          max_out,
+        ) {
+          (o1, z1, lp1) -> {
+            br' = br3;
+            out' = o1;
+            zst' = z1;
+            lp' = lp1;
+          },
+          e -> {
+            err' = e;
+          },
+        },
+      };
+    };
+    match st.err {
+      #ok -> if st.out.len + (lits.len - st.lp) > max_out { #outputOverflow } else {
+        (o_fin, r_fin) = copy_literals_ring(st.out, st.zst.ring, lits, st.lp, lits.len - st.lp);
+        (o_fin, st.zst with { ring = r_fin })
+      },
+      e -> e,
+    }
+  },
+};
+
+/// Decodes and executes the sequences section of an RFC 8878 Compressed block.
+local decode_sequences_section(
+  src: [int],
+  pos: int,
+  end: int,
+  lits: [int],
+  state_in: ZstdState,
+  max_out: int,
+) -> ([int], ZstdState) | ZstdError = if pos >= end { #truncated } else {
+  b0 = get_u8(src, pos);
+  nh = if b0 < 128 { (b0, pos + 1) } else if b0 < 255 {
+    if pos + 2 > end { (-1, pos) } else { (shl(b0 - 128, 8) + get_u8(src, pos + 1), pos + 2) }
+  } else if pos + 3 > end { (-1, pos) } else {
+    (get_u8(src, pos + 1) + shl(get_u8(src, pos + 2), 8) + 32512, pos + 3)
+  };
+  n_seq = nh[0];
+  p1 = nh[1];
+  if n_seq < 0 { #truncated } else if n_seq == 0 {
+    if lits.len > max_out { #outputOverflow } else {
+      (o1, r1) = copy_literals_ring([], state_in.ring, lits, 0, lits.len);
+      (o1, state_in with { ring = r1 })
+    }
+  } else if p1 + 4 > end { #truncated } else if get_u8(src, p1) != ZSTD_CFG[#rleModesByte] {
+    #badSequence
+  } else {
+    ll_c = get_u8(src, p1 + 1);
+    of_c = get_u8(src, p1 + 2);
+    ml_c = get_u8(src, p1 + 3);
+    if ll_c >= 36 || ml_c >= 53 || of_c > 30 { #badSequence } else {
+      run_rle_sequences(src.slice(p1 + 4, end), n_seq, ll_c, of_c, ml_c, lits, state_in, max_out)
+    }
+  }
+};
+
+/// Decodes one Zstd block (`Raw`, `RLE`, or `Compressed`) from `src` at `pos`, updating `ZstdState`.
+zstd_decode_block_stream(src: [int], pos: int, state_in: ZstdState, max_out: int) -> (
+  bool,
+  [int],
+  ZstdState,
+  int,
+)
+  | ZstdError = if pos + 3 > src.len { #truncated } else {
+  h24 = bitOr(bitOr(get_u8(src, pos), shl(get_u8(src, pos + 1), 8)), shl(get_u8(src, pos + 2), 16));
+  last = bitAnd(h24, 1) == 1;
+  btype = bitAnd(shr(h24, 1), 3);
+  bsz = shr(h24, 3);
+  p_data = pos + 3;
+  if bsz > ZSTD_CFG[#maxBlockSize] || btype == 3 { #corruptBlock } else if btype == 0 {
+    if p_data + bsz > src.len { #truncated } else if bsz > max_out { #outputOverflow } else {
+      (o1, r1) = copy_literals_ring([], state_in.ring, src, p_data, bsz);
+      (last, o1, state_in with { ring = r1 }, p_data + bsz)
+    }
+  } else if btype == 1 {
+    if p_data + 1 > src.len { #truncated } else if bsz > max_out { #outputOverflow } else {
+      bv = get_u8(src, p_data);
+      ls = loop k {
+        initial .o: [int] = [];
+        initial .r = state_in.ring;
+        while k < bsz;
+        o' = o.push(bv);
+        r' = ring_push(r, bv);
+      };
+      (last, ls.o, state_in with { ring = ls.r }, p_data + 1)
+    }
+  } else if p_data + bsz > src.len { #truncated } else {
+    match decode_literals_section(src, p_data, p_data + bsz, max_out) {
+      (lits, p_seq) -> match decode_sequences_section(src, p_seq, p_data + bsz, lits, state_in, max_out) {
+        (out, zst) -> (last, out, zst, p_data + bsz),
+        e -> e,
+      },
+      e -> e,
+    }
+  }
+};
+
+/// Wraps one or more encoded Zstd blocks into a Zstd frame (`0xFD2FB528`, window + XXH32 checksum).
+zstd_encode_frame(blocks: [int], orig_data: [int]) -> [int] = push_u32_le(
+  push_slice(push_u32_le([], ZSTD_CFG[#frameMagic]).push(4).push(32), blocks, 0, blocks.len),
+  xxh32(orig_data, 0),
+);
+
+/// Decodes a multi-block Zstd frame, verifying magic, header, every block, and optional content checksum.
+zstd_decode_frame(frame: [int], max_out: int) -> [int] | ZstdError = if frame.len < 6 {
+  #truncated
+} else if read_u32_le(frame, 0) != ZSTD_CFG[#frameMagic] { #badMagic } else {
+  fhd = get_u8(frame, 4);
+  if bitAnd(fhd, 8) != 0 { #badHeader } else {
+    single_seg = bitAnd(fhd, 32) != 0;
+    has_chk = bitAnd(fhd, 4) != 0;
+    df = bitAnd(fhd, 3);
+    ff = shr(fhd, 6);
+    dsz = if df == 0 then 0 else if df == 1 then 1 else if df == 2 then 2 else 4;
+    fsz = if ff == 0 then if single_seg then 1 else 0 else if ff == 1 then 2 else if ff == 2 then 4 else 8;
+    p0 = 5 + (if single_seg then 0 else 1) + dsz + fsz;
+    if p0 > frame.len { #truncated } else {
+      st = loop {
+        initial .pos = p0;
+        initial .out: [int] = [];
+        initial .zst = zstd_state_new(ring_cap_for(max_out, ZSTD_CFG[#defaultRingCap]));
+        initial .done = false;
+        initial .err: ZstdError | #ok = #ok;
+        while !done && err is #ok;
+        match zstd_decode_block_stream(frame, pos, zst, max_out - out.len) {
+          (last, blk, z1, np) -> {
+            out' = push_slice(out, blk, 0, blk.len);
+            zst' = z1;
+            pos' = np;
+            done' = last;
+          },
+          e -> {
+            err' = e;
+          },
+        };
+      };
+      match st.err {
+        #ok -> if has_chk {
+          if st.pos + 4 > frame.len { #truncated } else if read_u32_le(frame, st.pos) != xxh32(st.out, 0) {
+            #checksumMismatch
+          } else { st.out }
+        } else { st.out },
+        e -> e,
+      }
+    }
+  }
+};

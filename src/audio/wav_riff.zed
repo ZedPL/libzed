@@ -1,0 +1,410 @@
+//! Pure-Zed declarative WAV/RIFF PCM audio encoder and decoder (`libzed.audio.wav_riff`, `PortCaps = []`).
+//!
+//! Supports uncompressed PCM (`wFormatTag = 1`) at 8-bit (unsigned bias 128), 16-bit, 24-bit, and 32-bit
+//! little-endian signed integer depths across 1..=8 interleaved channels. Decoding walks RIFF chunks
+//! declaratively, skips unknown ancillary chunks (e.g., `JUNK`, `LIST`, `fact`) with RIFF even-byte word
+//! alignment, and fails closed on truncated buffers, bad magic, malformed chunk headers, or sample
+//! misalignment.
+
+/// RIFF/WAVE format constants and ASCII four-character codes.
+local WAV_C = {
+  #riffMagic -> 0x46464952,
+  #waveMagic -> 0x45564157,
+  #fmtMagic -> 0x20746D66,
+  #dataMagic -> 0x61746164,
+  #junkMagic -> 0x4B4E554A,
+  #pcmTag -> 1,
+  #minChannels -> 1,
+  #maxChannels -> 8,
+  #minRate -> 1,
+  #maxRate -> 384000,
+  #headerBytes -> 12,
+  #fmtBodyBytes -> 16,
+  #fnvOffset -> 2166136261,
+  #fnvPrime -> 16777619,
+  #u32Mask -> 0xFFFFFFFF,
+};
+
+/// PCM stream format parameters for a WAV/RIFF container.
+struct WavFormat {
+  /// Number of interleaved audio channels (`1..=8`).
+  channels: int,
+  /// Sampling rate in Hz (`1..=384000`).
+  sample_rate: int,
+  /// Bit depth per sample (`8`, `16`, `24`, or `32`).
+  bits_per_sample: int,
+}
+
+/// Parsed WAV/RIFF header metadata locating the PCM `data` payload.
+struct WavHeader {
+  /// Validated PCM stream format from the `fmt ` chunk.
+  format: WavFormat,
+  /// Byte offset of the first PCM sample byte in the input buffer.
+  data_offset: int,
+  /// Declared byte length of the `data` chunk payload.
+  data_bytes: int,
+  /// Total number of multi-channel audio frames (`data_bytes / block_align`).
+  frame_count: int,
+  /// Count of unknown ancillary RIFF chunks skipped before/after `fmt ` and `data`.
+  skipped_chunks: int,
+}
+
+/// Decoded WAV/RIFF PCM audio buffer with interleaved signed integer samples.
+struct WavAudio {
+  /// Validated PCM stream format.
+  format: WavFormat,
+  /// Interleaved signed PCM samples (`samples.len == frame_count * format.channels`).
+  samples: [int],
+  /// Total number of multi-channel audio frames.
+  frame_count: int,
+  /// Count of unknown ancillary RIFF chunks skipped during parsing.
+  skipped_chunks: int,
+}
+
+/// Inclusive signed sample value range for a PCM bit depth.
+struct SampleBounds {
+  /// Minimum representable signed sample value.
+  min_val: int,
+  /// Maximum representable signed sample value.
+  max_val: int,
+}
+
+/// Internal accumulator for declarative RIFF subchunk scanning.
+local struct ChunkScan {
+  pos: int,
+  has_fmt: bool,
+  has_data: bool,
+  fmt: WavFormat,
+  data_off: int,
+  data_sz: int,
+  skipped: int,
+  err: int,
+}
+
+/// Returns inclusive signed sample bounds for `bits_per_sample` (`8`, `16`, `24`, or `32`).
+wav_sample_bounds(bits_per_sample: int) -> SampleBounds | #invalidFormat = match bits_per_sample {
+  8 -> SampleBounds(min_val: -128, max_val: 127),
+  16 -> SampleBounds(min_val: -32768, max_val: 32767),
+  24 -> SampleBounds(min_val: -8388608, max_val: 8388607),
+  32 -> SampleBounds(min_val: -2147483648, max_val: 2147483647),
+  _ -> #invalidFormat,
+};
+
+/// Validates and constructs a `WavFormat`.
+wav_format_new(channels: int, sample_rate: int, bits_per_sample: int) -> WavFormat | #invalidFormat {
+  bounds_ok = match wav_sample_bounds(bits_per_sample) { #invalidFormat -> false, _ -> true };
+  if !bounds_ok
+    || channels < WAV_C[#minChannels]
+    || channels > WAV_C[#maxChannels]
+    || sample_rate < WAV_C[#minRate]
+    || sample_rate > WAV_C[#maxRate] { #invalidFormat } else {
+    WavFormat(channels:, sample_rate:, bits_per_sample:)
+  }
+}
+
+/// Reads one unsigned byte masked to `0..=255` from `bytes` at `idx`.
+local get_u8(bytes: [int], idx: int) -> int = bitAnd(bytes[idx] else #outOfBounds -> 0, 255);
+
+/// Reads a little-endian unsigned 16-bit integer at `off`.
+local read_u16_le(bytes: [int], off: int) -> int = get_u8(bytes, off) + shl(get_u8(bytes, off + 1), 8);
+
+/// Reads a little-endian unsigned 32-bit integer at `off`.
+local read_u32_le(bytes: [int], off: int) -> int = get_u8(bytes, off)
+  + shl(get_u8(bytes, off + 1), 8)
+  + shl(get_u8(bytes, off + 2), 16)
+  + shl(get_u8(bytes, off + 3), 24);
+
+/// Appends a little-endian unsigned 16-bit integer to `buf`.
+local push_u16_le(buf: [int], val: int) -> [int] = buf.push(bitAnd(val, 255)).push(bitAnd(shr(val, 8), 255));
+
+/// Appends a little-endian unsigned 32-bit integer to `buf`.
+local push_u32_le(buf: [int], val: int) -> [int] = buf
+  .push(bitAnd(val, 255))
+  .push(bitAnd(shr(val, 8), 255))
+  .push(bitAnd(shr(val, 16), 255))
+  .push(bitAnd(shr(val, 24), 255));
+
+/// Appends one signed PCM sample encoded at `bits_per_sample` to `buf`.
+local push_pcm_sample(buf: [int], s: int, bits_per_sample: int) -> [int] = match bits_per_sample {
+  8 -> buf.push(bitAnd(s + 128, 255)),
+  16 -> {
+    u = if s < 0 { s + 65536 } else { s };
+    push_u16_le(buf, u)
+  },
+  24 -> {
+    u = if s < 0 { s + 16777216 } else { s };
+    buf.push(bitAnd(u, 255)).push(bitAnd(shr(u, 8), 255)).push(bitAnd(shr(u, 16), 255))
+  },
+  _ -> {
+    u = if s < 0 { s + 4294967296 } else { s };
+    push_u32_le(buf, u)
+  },
+};
+
+/// Decodes one signed PCM sample at byte offset `off` for `bits_per_sample`.
+local read_pcm_sample(bytes: [int], off: int, bits_per_sample: int) -> int = match bits_per_sample {
+  8 -> get_u8(bytes, off) - 128,
+  16 -> {
+    u = read_u16_le(bytes, off);
+    if u >= 32768 { u - 65536 } else { u }
+  },
+  24 -> {
+    u = get_u8(bytes, off) + shl(get_u8(bytes, off + 1), 8) + shl(get_u8(bytes, off + 2), 16);
+    if u >= 8388608 { u - 16777216 } else { u }
+  },
+  _ -> {
+    u = read_u32_le(bytes, off);
+    if u >= 2147483648 { u - 4294967296 } else { u }
+  },
+};
+
+/// Builds the RIFF/WAVE header, `fmt ` chunk, optional `JUNK` chunk, and `data` chunk header.
+local build_wav_prefix(vfmt: WavFormat, data_bytes: int, junk_len: int) -> [int] {
+  bps = vfmt.bits_per_sample;
+  block_align = vfmt.channels * (bps / 8);
+  byte_rate = vfmt.sample_rate * block_align;
+  data_pad = data_bytes mod 2;
+  junk_pad = junk_len mod 2;
+  junk_total = if junk_len > 0 { 8 + junk_len + junk_pad } else { 0 };
+  riff_size = 4 + (8 + WAV_C[#fmtBodyBytes]) + junk_total + (8 + data_bytes + data_pad);
+  h0 = push_u32_le(push_u32_le(push_u32_le([], WAV_C[#riffMagic]), riff_size), WAV_C[#waveMagic]);
+  h1 = push_u32_le(push_u32_le(h0, WAV_C[#fmtMagic]), WAV_C[#fmtBodyBytes]);
+  h2 = push_u16_le(push_u16_le(h1, WAV_C[#pcmTag]), vfmt.channels);
+  h3 = push_u32_le(push_u32_le(h2, vfmt.sample_rate), byte_rate);
+  h4 = push_u16_le(push_u16_le(h3, block_align), bps);
+  h5 = if junk_len > 0 {
+    jhdr = push_u32_le(push_u32_le(h4, WAV_C[#junkMagic]), junk_len);
+    loop j {
+      initial .b = jhdr;
+      while j < junk_len + junk_pad;
+      b' = b.push(bitAnd(j * 17 + 3, 255));
+    }.b
+  } else { h4 };
+  push_u32_le(push_u32_le(h5, WAV_C[#dataMagic]), data_bytes)
+}
+
+/// Encodes interleaved signed PCM `samples` into a standard RIFF/WAVE byte array, optionally inserting a
+/// `JUNK` ancillary chunk of `junk_len` bytes before `data` (set `junk_len = 0` for canonical output).
+wav_encode_with_junk(fmt: WavFormat, samples: [int], junk_len: int) -> [int]
+  | #invalidFormat
+  | #sampleCountMismatch
+  | #sampleOutOfRange {
+  match wav_format_new(fmt.channels, fmt.sample_rate, fmt.bits_per_sample) {
+    #invalidFormat -> #invalidFormat,
+    vfmt -> match wav_sample_bounds(vfmt.bits_per_sample) {
+      #invalidFormat -> #invalidFormat,
+      bounds -> if junk_len < 0 { #invalidFormat } else if samples.len mod vfmt.channels != 0 {
+        #sampleCountMismatch
+      } else {
+        bps = vfmt.bits_per_sample;
+        data_bytes = samples.len * (bps / 8);
+        prefix = build_wav_prefix(vfmt, data_bytes, junk_len);
+        enc = loop i {
+          initial .b = prefix;
+          initial .oob = false;
+          while i < samples.len && !oob;
+          s = samples[i] else #outOfBounds -> 0;
+          oob' = s < bounds.min_val || s > bounds.max_val;
+          b' = if oob' { b } else { push_pcm_sample(b, s, bps) };
+        };
+        if enc.oob { #sampleOutOfRange } else if data_bytes mod 2 == 1 { enc.b.push(0) } else { enc.b }
+      },
+    },
+  }
+}
+
+/// Encodes interleaved signed PCM `samples` into a canonical RIFF/WAVE byte array.
+wav_encode(fmt: WavFormat, samples: [int]) -> [int]
+  | #invalidFormat
+  | #sampleCountMismatch
+  | #sampleOutOfRange = wav_encode_with_junk(fmt, samples, 0);
+
+/// Parses and validates a `fmt ` chunk body starting at `off` with length `sz`.
+local parse_fmt_chunk(bytes: [int], off: int, sz: int) -> WavFormat | #invalidFormat | #badChunk {
+  if sz < WAV_C[#fmtBodyBytes] { #badChunk } else {
+    tag = read_u16_le(bytes, off);
+    ch = read_u16_le(bytes, off + 2);
+    sr = read_u32_le(bytes, off + 4);
+    br = read_u32_le(bytes, off + 8);
+    ba = read_u16_le(bytes, off + 12);
+    bps = read_u16_le(bytes, off + 14);
+    if tag != WAV_C[#pcmTag] { #invalidFormat } else {
+      match wav_format_new(ch, sr, bps) {
+        #invalidFormat -> #invalidFormat,
+        vfmt -> {
+          exp_ba = vfmt.channels * (vfmt.bits_per_sample / 8);
+          exp_br = vfmt.sample_rate * exp_ba;
+          if ba != exp_ba || br != exp_br { #badChunk } else { vfmt }
+        },
+      }
+    }
+  }
+}
+
+/// Tags `ChunkScan` with failure code `code` and terminates scanning at `riff_end`.
+local scan_err(st: ChunkScan, riff_end: int, code: int) -> ChunkScan = ChunkScan(
+  pos: riff_end,
+  has_fmt: st.has_fmt,
+  has_data: st.has_data,
+  fmt: st.fmt,
+  data_off: st.data_off,
+  data_sz: st.data_sz,
+  skipped: st.skipped,
+  err: code,
+);
+
+/// Advances the RIFF subchunk scanner by one chunk within `[st.pos, riff_end)`.
+local step_riff_chunk(bytes: [int], riff_end: int, st: ChunkScan) -> ChunkScan {
+  if st.pos + 8 > riff_end { scan_err(st, riff_end, 1) } else {
+    cid = read_u32_le(bytes, st.pos);
+    csz = read_u32_le(bytes, st.pos + 4);
+    body = st.pos + 8;
+    if body + csz > riff_end { scan_err(st, riff_end, 1) } else {
+      pad = csz mod 2;
+      nxt = if body + csz + pad <= riff_end { body + csz + pad } else { body + csz };
+      if cid == WAV_C[#fmtMagic] {
+        match parse_fmt_chunk(bytes, body, csz) {
+          #invalidFormat -> scan_err(st, riff_end, 2),
+          #badChunk -> scan_err(st, riff_end, 3),
+          parsed -> ChunkScan(
+            pos: nxt,
+            has_fmt: true,
+            has_data: st.has_data,
+            fmt: parsed,
+            data_off: st.data_off,
+            data_sz: st.data_sz,
+            skipped: st.skipped,
+            err: 0,
+          ),
+        }
+      } else if cid == WAV_C[#dataMagic] {
+        ChunkScan(
+          pos: nxt,
+          has_fmt: st.has_fmt,
+          has_data: true,
+          fmt: st.fmt,
+          data_off: body,
+          data_sz: csz,
+          skipped: st.skipped,
+          err: 0,
+        )
+      } else {
+        ChunkScan(
+          pos: nxt,
+          has_fmt: st.has_fmt,
+          has_data: st.has_data,
+          fmt: st.fmt,
+          data_off: st.data_off,
+          data_sz: st.data_sz,
+          skipped: st.skipped + 1,
+          err: 0,
+        )
+      }
+    }
+  }
+}
+
+/// Declaratively parses a WAV/RIFF container header, skipping unknown ancillary chunks and failing closed on
+/// truncation, bad magic, missing `fmt `/`data` chunks, or invalid PCM parameters.
+wav_parse_header(bytes: [int]) -> WavHeader
+  | #truncated
+  | #badMagic
+  | #invalidFormat
+  | #missingFmt
+  | #missingData
+  | #badChunk
+  | #sampleCountMismatch {
+  if bytes.len < WAV_C[#headerBytes] { #truncated } else {
+    riff = read_u32_le(bytes, 0);
+    riff_sz = read_u32_le(bytes, 4);
+    wave = read_u32_le(bytes, 8);
+    if riff != WAV_C[#riffMagic] || wave != WAV_C[#waveMagic] { #badMagic } else if riff_sz < 4 {
+      #badChunk
+    } else {
+      riff_end = 8 + riff_sz;
+      if riff_end > bytes.len { #truncated } else {
+        init = ChunkScan(
+          pos: WAV_C[#headerBytes],
+          has_fmt: false,
+          has_data: false,
+          fmt: WavFormat(channels: 1, sample_rate: 44100, bits_per_sample: 16),
+          data_off: 0,
+          data_sz: 0,
+          skipped: 0,
+          err: 0,
+        );
+        scan = loop {
+          initial .st = init;
+          while st.pos < riff_end && st.err == 0;
+          st' = step_riff_chunk(bytes, riff_end, st);
+        }.st;
+        if scan.err == 1 { #truncated } else if scan.err == 2 { #invalidFormat } else if scan.err == 3 {
+          #badChunk
+        } else if !scan.has_fmt { #missingFmt } else if !scan.has_data { #missingData } else {
+          ba = scan.fmt.channels * (scan.fmt.bits_per_sample / 8);
+          if ba <= 0 { #badChunk } else if scan.data_sz mod ba != 0 { #sampleCountMismatch } else {
+            WavHeader(
+              format: scan.fmt,
+              data_offset: scan.data_off,
+              data_bytes: scan.data_sz,
+              frame_count: scan.data_sz / ba,
+              skipped_chunks: scan.skipped,
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Decodes a WAV/RIFF PCM byte buffer into interleaved signed integer samples.
+wav_decode(bytes: [int]) -> WavAudio
+  | #truncated
+  | #badMagic
+  | #invalidFormat
+  | #missingFmt
+  | #missingData
+  | #badChunk
+  | #sampleCountMismatch {
+  match wav_parse_header(bytes) {
+    #truncated -> #truncated,
+    #badMagic -> #badMagic,
+    #invalidFormat -> #invalidFormat,
+    #missingFmt -> #missingFmt,
+    #missingData -> #missingData,
+    #badChunk -> #badChunk,
+    #sampleCountMismatch -> #sampleCountMismatch,
+    hdr -> {
+      bps = hdr.format.bits_per_sample;
+      stride = bps / 8;
+      total_samples = hdr.frame_count * hdr.format.channels;
+      samples = loop i {
+        initial .out: [int] = [];
+        while i < total_samples;
+        s = read_pcm_sample(bytes, hdr.data_offset + i * stride, bps);
+        out' = out.push(s);
+      }.out;
+      WavAudio(format: hdr.format, samples:, frame_count: hdr.frame_count, skipped_chunks: hdr.skipped_chunks)
+    },
+  }
+}
+
+/// Returns `true` iff two PCM sample buffers are bit-exact equal.
+wav_samples_equal(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .eq = true;
+    while i < a.len && eq;
+    va = a[i] else #outOfBounds -> 0;
+    vb = b[i] else #outOfBounds -> 0;
+    eq' = va == vb;
+  }.eq
+};
+
+/// Computes a deterministic 32-bit FNV-1a digest over signed PCM samples for parity checks.
+wav_pcm_digest(samples: [int]) -> int = loop i {
+  initial .h = WAV_C[#fnvOffset];
+  while i < samples.len;
+  s = samples[i] else #outOfBounds -> 0;
+  v = bitAnd(s, WAV_C[#u32Mask]);
+  h' = bitAnd(bitXor(h, v) * WAV_C[#fnvPrime], WAV_C[#u32Mask]);
+}.h;

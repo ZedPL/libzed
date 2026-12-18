@@ -1,0 +1,428 @@
+//! Read-only DLPack v1.0 tensor descriptor codec, alignment/stride validator, and low-bit packed tensor
+//! bridge (`libzed.tensor.dlpack_v1`, `PortCaps = []`).
+
+import src.tensor.core.{contiguous_strides, get_int};
+import src.tensor.low_bit_quant.{LowBitDtype, PackedTensor, validate_packed_tensor};
+
+/// DLPack v1.0 `DLDeviceType` symbolic union.
+type DLDeviceType = #kDLCPU
+  | #kDLCUDA
+  | #kDLCUDAHost
+  | #kDLOpenCL
+  | #kDLVulkan
+  | #kDLMetal
+  | #kDLVPI
+  | #kDLROCM
+  | #kDLROCMHost
+  | #kDLExtDev
+  | #kDLCUDAManaged
+  | #kDLOneAPI
+  | #kDLWebGPU
+  | #kDLHexagon
+  | #kDLMAIA
+  | #kDLTrn;
+
+/// DLPack v1.0 `DLDataTypeCode` symbolic union (including OCP FP8/FP6/FP4 codes).
+type DLDataTypeCode = #kDLInt
+  | #kDLUInt
+  | #kDLFloat
+  | #kDLOpaqueHandle
+  | #kDLBfloat
+  | #kDLComplex
+  | #kDLBool
+  | #kDLFloat8_e3m4
+  | #kDLFloat8_e4m3
+  | #kDLFloat8_e4m3b11fnuz
+  | #kDLFloat8_e4m3fn
+  | #kDLFloat8_e4m3fnuz
+  | #kDLFloat8_e5m2
+  | #kDLFloat8_e5m2fnuz
+  | #kDLFloat8_e8m0fnu
+  | #kDLFloat6_e2m3fn
+  | #kDLFloat6_e3m2fn
+  | #kDLFloat4_e2m1fn;
+
+/// Closed union of DLPack v1.0 validation and wire-decoding errors.
+type DLPackError = #unsupportedVersion
+  | #notReadOnly
+  | #invalidDevice
+  | #invalidDtype
+  | #invalidNdim
+  | #negativeShape
+  | #strideMismatch
+  | #negativeStride
+  | #misalignedPointer
+  | #negativeByteOffset
+  | #bufferTooSmall
+  | #truncatedDescriptor
+  | #invalidMagic;
+
+/// Total bijective wire-code map `DLDeviceType <-> int` matching DLPack v1.0 `dlpack.h`.
+DL_DEVICE_BIMAP = {
+  #kDLCPU <-> 1,
+  #kDLCUDA <-> 2,
+  #kDLCUDAHost <-> 3,
+  #kDLOpenCL <-> 4,
+  #kDLVulkan <-> 7,
+  #kDLMetal <-> 8,
+  #kDLVPI <-> 9,
+  #kDLROCM <-> 10,
+  #kDLROCMHost <-> 11,
+  #kDLExtDev <-> 12,
+  #kDLCUDAManaged <-> 13,
+  #kDLOneAPI <-> 14,
+  #kDLWebGPU <-> 15,
+  #kDLHexagon <-> 16,
+  #kDLMAIA <-> 17,
+  #kDLTrn <-> 18,
+};
+
+/// Total bijective wire-code map `DLDataTypeCode <-> int` matching DLPack v1.0 `dlpack.h`.
+DL_DTYPE_BIMAP = {
+  #kDLInt <-> 0,
+  #kDLUInt <-> 1,
+  #kDLFloat <-> 2,
+  #kDLOpaqueHandle <-> 3,
+  #kDLBfloat <-> 4,
+  #kDLComplex <-> 5,
+  #kDLBool <-> 6,
+  #kDLFloat8_e3m4 <-> 7,
+  #kDLFloat8_e4m3 <-> 8,
+  #kDLFloat8_e4m3b11fnuz <-> 9,
+  #kDLFloat8_e4m3fn <-> 10,
+  #kDLFloat8_e4m3fnuz <-> 11,
+  #kDLFloat8_e5m2 <-> 12,
+  #kDLFloat8_e5m2fnuz <-> 13,
+  #kDLFloat8_e8m0fnu <-> 14,
+  #kDLFloat6_e2m3fn <-> 15,
+  #kDLFloat6_e3m2fn <-> 16,
+  #kDLFloat4_e2m1fn <-> 17,
+};
+
+/// DLPack v1.0 version, flag, alignment, and binary wire-header constants.
+DLPACK_SPEC = {
+  #major -> 1,
+  #minor -> 0,
+  #flagReadOnly -> 1,
+  #flagIsCopied -> 2,
+  #flagSubbytePadded -> 4,
+  #maxNdim -> 32,
+  #maxAlignBytes -> 8,
+  #byteMask -> 255,
+  #magic0 -> 68,
+  #magic1 -> 76,
+  #magic2 -> 80,
+  #magic3 -> 49,
+  #headerBytes -> 48,
+};
+
+/// DLPack v1.0 version header (`major = 1`, `minor = 0`).
+struct DLPackVersion { major: int, minor: int }
+
+/// DLPack v1.0 device descriptor (`device_type`, `device_id`).
+struct DLDevice { device_type: DLDeviceType, device_id: int }
+
+/// DLPack v1.0 element data type (`code`, `bits`, `lanes`).
+struct DLDataType { code: DLDataTypeCode, bits: int, lanes: int }
+
+/// DLPack v1.0 `DLTensor` metadata descriptor (pure value, read-only address + layout).
+struct DLTensor {
+  data_addr: int,
+  device: DLDevice,
+  ndim: int,
+  dtype: DLDataType,
+  shape: [int],
+  strides: [int],
+  byte_offset: int,
+}
+
+/// DLPack v1.0 `DLManagedTensorVersioned` read-only descriptor.
+struct DLManagedTensorVersioned { version: DLPackVersion, flags: int, dl_tensor: DLTensor }
+
+/// Returns canonical DLPack v1.0 version (`1.0`).
+dlpack_v1_version() -> DLPackVersion = DLPackVersion(major: DLPACK_SPEC[#major], minor: DLPACK_SPEC[#minor]);
+
+/// Validates `DLDataType` bit-width and lane invariants per DLPack v1.0 specification.
+is_valid_dl_dtype(dt: DLDataType) -> bool {
+  if dt.lanes < 1 || dt.bits < 1 || dt.bits > 128 { false } else {
+    match dt.code {
+      #kDLInt -> dt.bits == 4 || dt.bits == 8 || dt.bits == 16 || dt.bits == 32 || dt.bits == 64,
+      #kDLUInt -> dt.bits == 4 || dt.bits == 8 || dt.bits == 16 || dt.bits == 32 || dt.bits == 64,
+      #kDLFloat -> dt.bits == 16 || dt.bits == 32 || dt.bits == 64,
+      #kDLOpaqueHandle -> dt.bits == 64 && dt.lanes == 1,
+      #kDLBfloat -> dt.bits == 16,
+      #kDLComplex -> dt.bits == 64 || dt.bits == 128,
+      #kDLBool -> dt.bits == 8,
+      #kDLFloat8_e3m4 -> dt.bits == 8,
+      #kDLFloat8_e4m3 -> dt.bits == 8,
+      #kDLFloat8_e4m3b11fnuz -> dt.bits == 8,
+      #kDLFloat8_e4m3fn -> dt.bits == 8,
+      #kDLFloat8_e4m3fnuz -> dt.bits == 8,
+      #kDLFloat8_e5m2 -> dt.bits == 8,
+      #kDLFloat8_e5m2fnuz -> dt.bits == 8,
+      #kDLFloat8_e8m0fnu -> dt.bits == 8,
+      #kDLFloat6_e2m3fn -> dt.bits == 6,
+      #kDLFloat6_e3m2fn -> dt.bits == 6,
+      #kDLFloat4_e2m1fn -> dt.bits == 4,
+    }
+  }
+}
+
+/// Computes required byte alignment for element dtype (`1` for sub-byte, capped at `8`).
+dl_elem_alignment(dt: DLDataType) -> int {
+  total_bits = dt.bits * dt.lanes;
+  if total_bits < 8 { 1 } else {
+    bytes = total_bits div 8;
+    if bytes > DLPACK_SPEC[#maxAlignBytes] then DLPACK_SPEC[#maxAlignBytes] else bytes
+  }
+}
+
+/// Returns `true` iff [t] has C-contiguous layout (compact `strides == []` or matching row-major strides).
+is_c_contiguous(t: DLTensor) -> bool {
+  if t.strides.len == 0 { true } else if t.strides.len != t.ndim { false } else {
+    expected = contiguous_strides(t.shape);
+    loop i {
+      initial .ok = true;
+      while i < t.ndim && ok;
+      d = get_int(t.shape, i);
+      if d > 1 && get_int(t.strides, i) != get_int(expected, i) {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Computes minimum backing byte span required from `data_addr` to cover `byte_offset` + strided extent.
+dl_required_span_bytes(t: DLTensor) -> int {
+  total_bits = t.dtype.bits * t.dtype.lanes;
+  empty = loop i {
+    initial .z = false;
+    while i < t.ndim && !z;
+    if get_int(t.shape, i) == 0 {
+      z' = true;
+    };
+  }.z;
+  if empty { t.byte_offset } else if t.strides.len == 0 {
+    numel = loop i {
+      initial .p = 1;
+      while i < t.ndim;
+      p' = p * get_int(t.shape, i);
+    }.p;
+    t.byte_offset + (numel * total_bits + 7) div 8
+  } else {
+    max_elem = loop i {
+      initial .m = 0;
+      while i < t.ndim;
+      d = get_int(t.shape, i);
+      if d > 1 {
+        m' = m + (d - 1) * get_int(t.strides, i);
+      };
+    }.m;
+    t.byte_offset + ((max_elem + 1) * total_bits + 7) div 8
+  }
+}
+
+/// Validates shape, stride, alignment, dtype, device, version, and read-only invariants of DLPack v1.0.
+validate_dlpack_ro(mt: DLManagedTensorVersioned) -> #ok | DLPackError {
+  t = mt.dl_tensor;
+  if mt.version.major != DLPACK_SPEC[#major] || mt.version.minor != DLPACK_SPEC[#minor] {
+    #unsupportedVersion
+  } else if bitAnd(mt.flags, DLPACK_SPEC[#flagReadOnly]) == 0 { #notReadOnly } else if t.device.device_id
+    < 0 { #invalidDevice } else if !is_valid_dl_dtype(t.dtype) { #invalidDtype } else if t.ndim < 0
+    || t.ndim > DLPACK_SPEC[#maxNdim]
+    || t.shape.len != t.ndim { #invalidNdim } else if t.byte_offset < 0 { #negativeByteOffset } else {
+    shape_ok = loop i {
+      initial .ok = true;
+      while i < t.ndim && ok;
+      if get_int(t.shape, i) < 0 {
+        ok' = false;
+      };
+    }.ok;
+    if !shape_ok { #negativeShape } else if t.strides.len != 0 && t.strides.len != t.ndim {
+      #strideMismatch
+    } else {
+      stride_ok = loop i {
+        initial .ok = true;
+        while i < t.strides.len && ok;
+        if get_int(t.strides, i) < 0 {
+          ok' = false;
+        };
+      }.ok;
+      if !stride_ok { #negativeStride } else {
+        align = dl_elem_alignment(t.dtype);
+        eff_addr = t.data_addr + t.byte_offset;
+        if t.data_addr < 0 || eff_addr mod align != 0 { #misalignedPointer } else { #ok }
+      }
+    }
+  }
+}
+
+/// Validates a read-only DLPack v1.0 descriptor against an explicit backing buffer capacity in bytes.
+validate_dlpack_ro_with_backing(mt: DLManagedTensorVersioned, backing_bytes: int) -> #ok | DLPackError {
+  match validate_dlpack_ro(mt) {
+    #ok -> if backing_bytes < dl_required_span_bytes(mt.dl_tensor) { #bufferTooSmall } else { #ok },
+    err -> err,
+  }
+}
+
+/// Bridges a validated `PackedTensor` into a read-only DLPack v1.0 descriptor (scalar/sub-byte dtypes).
+dlpack_from_packed(pt: PackedTensor, data_addr: int, device: DLDevice) -> DLManagedTensorVersioned
+  | DLPackError {
+  if !validate_packed_tensor(pt) { #invalidDtype } else {
+    dt_opt = match pt.dtype {
+      #f4e2m1 -> DLDataType(code: #kDLFloat4_e2m1fn, bits: 4, lanes: 1),
+      #f6e2m3 -> DLDataType(code: #kDLFloat6_e2m3fn, bits: 6, lanes: 1),
+      #f8e4m3 -> DLDataType(code: #kDLFloat8_e4m3fn, bits: 8, lanes: 1),
+      #bf16 -> DLDataType(code: #kDLBfloat, bits: 16, lanes: 1),
+      #i4 -> DLDataType(code: #kDLInt, bits: 4, lanes: 1),
+      #q4K -> DLDataType(code: #kDLUInt, bits: 8, lanes: 1),
+      #q8_0 -> DLDataType(code: #kDLUInt, bits: 8, lanes: 1),
+    };
+    is_block = match pt.dtype { #q4K -> true, #q8_0 -> true, _ -> false };
+    shape = if is_block then [pt.byte_len] else pt.shape;
+    flags = if dt_opt.bits < 8 then bitOr(
+      DLPACK_SPEC[#flagReadOnly],
+      DLPACK_SPEC[#flagSubbytePadded],
+    ) else DLPACK_SPEC[#flagReadOnly];
+    mt = DLManagedTensorVersioned(
+      version: dlpack_v1_version(),
+      flags:,
+      dl_tensor: DLTensor(
+        data_addr:,
+        device:,
+        ndim: shape.len,
+        dtype: dt_opt,
+        shape:,
+        strides: [],
+        byte_offset: 0,
+      ),
+    );
+    match validate_dlpack_ro_with_backing(mt, pt.byte_len) { #ok -> mt, err -> err }
+  }
+}
+
+/// Appends a little-endian unsigned 32-bit integer to [out].
+local push_u32_le(out: [int], v: int) -> [int] {
+  m = DLPACK_SPEC[#byteMask];
+  out.push(bitAnd(v, m)).push(bitAnd(shr(v, 8), m)).push(bitAnd(shr(v, 16), m)).push(bitAnd(shr(v, 24), m))
+}
+
+/// Appends a little-endian unsigned 64-bit integer to [out].
+local push_u64_le(out: [int], v: int) -> [int] {
+  m = DLPACK_SPEC[#byteMask];
+  out
+    .push(bitAnd(v, m))
+    .push(bitAnd(shr(v, 8), m))
+    .push(bitAnd(shr(v, 16), m))
+    .push(bitAnd(shr(v, 24), m))
+    .push(bitAnd(shr(v, 32), m))
+    .push(bitAnd(shr(v, 40), m))
+    .push(bitAnd(shr(v, 48), m))
+    .push(bitAnd(shr(v, 56), m))
+}
+
+/// Reads a little-endian unsigned 32-bit integer from [buf] at [off].
+local read_u32_le(buf: [int], off: int) -> int = bitOr(
+  get_int(buf, off),
+  bitOr(shl(get_int(buf, off + 1), 8), bitOr(shl(get_int(buf, off + 2), 16), shl(get_int(buf, off + 3), 24))),
+);
+
+/// Reads a little-endian unsigned 64-bit integer from [buf] at [off].
+local read_u64_le(buf: [int], off: int) -> int {
+  lo = read_u32_le(buf, off);
+  hi = read_u32_le(buf, off + 4);
+  bitOr(lo, shl(hi, 32))
+}
+
+/// Serializes a validated read-only DLPack v1.0 descriptor into a deterministic little-endian wire buffer.
+encode_dlpack_v1_desc(mt: DLManagedTensorVersioned) -> [int] | DLPackError {
+  match validate_dlpack_ro(mt) {
+    #ok -> {
+      t = mt.dl_tensor;
+      h0 = [DLPACK_SPEC[#magic0], DLPACK_SPEC[#magic1], DLPACK_SPEC[#magic2], DLPACK_SPEC[#magic3]];
+      h1 = push_u32_le(push_u32_le(h0, mt.version.major), mt.version.minor);
+      h2 = push_u32_le(push_u32_le(h1, mt.flags), DL_DEVICE_BIMAP[t.device.device_type]);
+      h3 = push_u32_le(h2, t.device.device_id);
+      h4 = h3
+        .push(DL_DTYPE_BIMAP[t.dtype.code])
+        .push(t.dtype.bits)
+        .push(bitAnd(t.dtype.lanes, DLPACK_SPEC[#byteMask]))
+        .push(if t.strides.len > 0 then 1 else 0);
+      h5 = push_u64_le(push_u64_le(push_u32_le(h4, t.ndim), t.data_addr), t.byte_offset);
+      s1 = loop i {
+        initial .acc = h5;
+        while i < t.ndim;
+        acc' = push_u64_le(acc, get_int(t.shape, i));
+      }.acc;
+      loop i {
+        initial .acc = s1;
+        while i < t.strides.len;
+        acc' = push_u64_le(acc, get_int(t.strides, i));
+      }.acc
+    },
+    err -> err,
+  }
+}
+
+/// Decodes and validates a read-only DLPack v1.0 wire descriptor, failing closed on any violation.
+decode_dlpack_v1_desc(buf: [int]) -> DLManagedTensorVersioned | DLPackError {
+  if buf.len < DLPACK_SPEC[#headerBytes] { #truncatedDescriptor } else if get_int(buf, 0)
+    != DLPACK_SPEC[#magic0]
+    || get_int(buf, 1) != DLPACK_SPEC[#magic1]
+    || get_int(buf, 2) != DLPACK_SPEC[#magic2]
+    || get_int(buf, 3) != DLPACK_SPEC[#magic3] { #invalidMagic } else {
+    major = read_u32_le(buf, 4);
+    minor = read_u32_le(buf, 8);
+    flags = read_u32_le(buf, 12);
+    dev_code = read_u32_le(buf, 16);
+    dev_id = read_u32_le(buf, 20);
+    dt_code_raw = get_int(buf, 24);
+    dt_bits = get_int(buf, 25);
+    dt_lanes = get_int(buf, 26);
+    has_strides = get_int(buf, 27);
+    ndim = read_u32_le(buf, 28);
+    data_addr = read_u64_le(buf, 32);
+    byte_offset = read_u64_le(buf, 40);
+    expected_len = 48 + ndim * 8 + (if has_strides != 0 then ndim * 8 else 0);
+    if ndim < 0 || ndim > DLPACK_SPEC[#maxNdim] { #invalidNdim } else if buf.len != expected_len {
+      #truncatedDescriptor
+    } else {
+      if dt_code_raw < 0 || dt_code_raw > 17 { #invalidDtype } else {
+        dev_res = DL_DEVICE_BIMAP.inv[dev_code] else #notFound -> #invalidDevice;
+        code = DL_DTYPE_BIMAP.inv[dt_code_raw];
+        match dev_res {
+          #invalidDevice -> #invalidDevice,
+          device_type -> {
+            shape = loop i {
+              initial .acc: [int] = [];
+              while i < ndim;
+              acc' = acc.push(read_u64_le(buf, 48 + i * 8));
+            }.acc;
+            strides = if has_strides == 0 { [] } else {
+              sbase = 48 + ndim * 8;
+              loop i {
+                initial .acc: [int] = [];
+                while i < ndim;
+                acc' = acc.push(read_u64_le(buf, sbase + i * 8));
+              }.acc
+            };
+            mt = DLManagedTensorVersioned(
+              version: DLPackVersion(major:, minor:),
+              flags:,
+              dl_tensor: DLTensor(
+                data_addr:,
+                device: DLDevice(device_type:, device_id: dev_id),
+                ndim:,
+                dtype: DLDataType(code:, bits: dt_bits, lanes: dt_lanes),
+                shape:,
+                strides:,
+                byte_offset:,
+              ),
+            );
+            match validate_dlpack_ro(mt) { #ok -> mt, err -> err }
+          },
+        }
+      }
+    }
+  }
+}

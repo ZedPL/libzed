@@ -1,0 +1,435 @@
+//! Pure-Zed forward-only Transformer block with RoPE, GQA, RMSNorm, SwiGLU MLP, and `RC == 1` Paged KV-Cache
+//! (`libzed.ml.transformer_block`, `PortCaps = []`).
+//!
+//! Designed for Zed's built-in compiler AD (`grad`/`vjp`) and UMP deforestation: zero manual Wengert tapes,
+//! zero hand-derived backward passes, and zero runtime finite-difference fallbacks.
+
+import src.ml.paged_kv_cache.{PagedKvCache, paged_kv_append_seq, paged_kv_get_k, paged_kv_get_v};
+
+/// Default numerical stability and RoPE base frequency constants.
+TF_F64 = { #defaultEps -> 1.0e-5, #defaultRopeTheta -> 10000.0 };
+
+/// Closed union of Transformer configuration, shape, and KV-cache failure atoms.
+type TransformerError = #shapeMismatch | #invalidAxis | #cacheFull;
+
+/// Architectural configuration for a pre-RMSNorm GQA Transformer block.
+struct TransformerConfig {
+  d_model: int,
+  n_q_heads: int,
+  n_kv_heads: int,
+  head_dim: int,
+  d_ff: int,
+  eps: f64,
+  rope_theta: f64,
+  causal: bool,
+}
+
+/// Learnable weight matrices for a pre-RMSNorm GQA + SwiGLU Transformer block.
+struct TransformerWeights {
+  norm_attn: [f64],
+  wq: [f64],
+  wk: [f64],
+  wv: [f64],
+  wo: [f64],
+  norm_ffn: [f64],
+  w_gate: [f64],
+  w_up: [f64],
+  w_down: [f64],
+}
+
+/// Output hidden states and updated [PagedKvCache] from one paged forward step.
+struct TransformerStepResult { out: [f64], cache: PagedKvCache }
+
+/// Safe total `f64` flat buffer read defaulting out-of-bounds indices to `0.0`.
+local bget(buf: [f64], idx: int) -> f64 = buf[idx] else #outOfBounds -> 0.0;
+
+/// Perceus `RC == 1`-safe in-place `f64` buffer update (bounds-checked before `.set`).
+local bset(buf: [f64], idx: int, v: f64) -> [f64] = buf.set(idx, v) else #outOfBounds -> buf;
+
+/// Exact AD-safe non-negative integer-to-`f64` conversion (avoids `CastToF64` in reverse-mode VJP).
+local int_to_f64(n: int) -> f64 = loop i {
+  initial .s = 0.0;
+  while i < n;
+  s' = s + 1.0;
+}.s;
+
+/// Allocates a zero-initialized `f64` buffer of length [n].
+local zeros(n: int) -> [f64] = if n <= 0 { [] } else {
+  loop i {
+    initial .out: [f64] = [];
+    while i < n;
+    out' = out.push(0.0);
+  }.out
+};
+
+/// Validates and constructs a [TransformerConfig] enforcing GQA head divisibility and even `head_dim`.
+transformer_config_new(
+  n_q_heads: int,
+  n_kv_heads: int,
+  head_dim: int,
+  d_ff: int,
+  eps: f64,
+  rope_theta: f64,
+  causal: bool,
+) -> TransformerConfig | #invalidAxis = if n_q_heads <= 0
+  || n_kv_heads <= 0
+  || n_q_heads mod n_kv_heads != 0
+  || head_dim <= 0
+  || head_dim mod 2 != 0
+  || d_ff <= 0
+  || eps <= 0.0
+  || rope_theta <= 0.0 { #invalidAxis } else {
+  TransformerConfig(
+    d_model: n_q_heads * head_dim,
+    n_q_heads:,
+    n_kv_heads:,
+    head_dim:,
+    d_ff:,
+    eps:,
+    rope_theta:,
+    causal:,
+  )
+};
+
+/// Validates [TransformerWeights] buffer lengths against [cfg].
+transformer_weights_valid(cfg: TransformerConfig, w: TransformerWeights) -> bool {
+  dm = cfg.d_model;
+  kv_dim = cfg.n_kv_heads * cfg.head_dim;
+  w.norm_attn.len == dm
+    && w.wq.len == dm * dm
+    && w.wk.len == kv_dim * dm
+    && w.wv.len == kv_dim * dm
+    && w.wo.len == dm * dm
+    && w.norm_ffn.len == dm
+    && w.w_gate.len == cfg.d_ff * dm
+    && w.w_up.len == cfg.d_ff * dm
+    && w.w_down.len == dm * cfg.d_ff
+}
+
+/// Smooth SiLU / Swish activation `x / (1 + exp(-x))`.
+silu(x: f64) -> f64 = x / (1.0 + exp(-x));
+
+/// Elementwise residual sum `a + b` over equal-length `f64` buffers.
+vec_add(a: [f64], b: [f64]) -> [f64] = loop i {
+  initial .out: [f64] = [];
+  while i < a.len;
+  out' = out.push(bget(a, i) + bget(b, i));
+}.out;
+
+/// Pure forward-only linear projection `y = x W^T` over `[rows, in_dim] -> [rows, out_dim]` (AD-direct).
+linear_proj(x: [f64], weight: [f64], rows: int, in_dim: int, out_dim: int) -> [f64] = loop r {
+  initial .out = zeros(rows * out_dim);
+  while r < rows;
+  x_base = r * in_dim;
+  y_base = r * out_dim;
+  out' = loop o {
+    initial .cur = out;
+    while o < out_dim;
+    w_base = o * in_dim;
+    acc = loop i {
+      initial .s = 0.0;
+      while i < in_dim;
+      s' = s + bget(x, x_base + i) * bget(weight, w_base + i);
+    }.s;
+    cur' = bset(cur, y_base + o, acc);
+  }.cur;
+}.out;
+
+/// Pure forward-only row-wise RMSNorm over `[rows, dim]` (AD-direct).
+rmsnorm(x: [f64], weight: [f64], rows: int, dim: int, eps: f64) -> [f64] {
+  inv_d = 1.0 / int_to_f64(dim);
+  loop r {
+    initial .out = zeros(rows * dim);
+    while r < rows;
+    base = r * dim;
+    ms = loop i {
+      initial .s = 0.0;
+      while i < dim;
+      v = bget(x, base + i);
+      s' = s + v * v;
+    }.s
+      * inv_d;
+    inv_rms = 1.0 / sqrt(ms + eps);
+    out' = loop i {
+      initial .cur = out;
+      while i < dim;
+      cur' = bset(cur, base + i, bget(x, base + i) * inv_rms * bget(weight, i));
+    }.cur;
+  }.out
+}
+
+/// Pure forward-only Rotary Positional Embedding over `[seq_len, n_heads, head_dim]` (AD-direct).
+rope_rotate(x: [f64], seq_len: int, n_heads: int, head_dim: int, pos_offset: int, theta: f64) -> [f64] {
+  half = head_dim / 2;
+  log_theta = log(theta);
+  inv_hd = 1.0 / int_to_f64(head_dim);
+  loop t {
+    initial .out = zeros(seq_len * n_heads * head_dim);
+    initial .pos = int_to_f64(pos_offset);
+    while t < seq_len;
+    out' = loop h {
+      initial .ch = out;
+      while h < n_heads;
+      base = (t * n_heads + h) * head_dim;
+      ch' = loop j {
+        initial .cj = ch;
+        initial .j2 = 0.0;
+        while j < half;
+        angle = pos * exp(-j2 * inv_hd * log_theta);
+        ca = cos(angle);
+        sa = sin(angle);
+        x0 = bget(x, base + 2 * j);
+        x1 = bget(x, base + 2 * j + 1);
+        cj' = bset(bset(cj, base + 2 * j, x0 * ca - x1 * sa), base + 2 * j + 1, x0 * sa + x1 * ca);
+        j2' = j2 + 2.0;
+      }.cj;
+    }.ch;
+    pos' = pos + 1.0;
+  }.out
+}
+
+/// Pure forward-only SwiGLU MLP `down(silu(gate(x)) * up(x))` over `[rows, d_model]` (AD-direct).
+swiglu_mlp(x: [f64], w_gate: [f64], w_up: [f64], w_down: [f64], rows: int, d_model: int, d_ff: int) -> [f64] {
+  gate = linear_proj(x, w_gate, rows, d_model, d_ff);
+  up = linear_proj(x, w_up, rows, d_model, d_ff);
+  n = rows * d_ff;
+  hidden = loop i {
+    initial .out: [f64] = [];
+    while i < n;
+    out' = out.push(silu(bget(gate, i)) * bget(up, i));
+  }.out;
+  linear_proj(hidden, w_down, rows, d_ff, d_model)
+}
+
+/// Computes attention weights `softmax(scores)` over `[0..k_lim)` in place (`RC == 1`).
+local softmax_scores(scores: [f64], k_lim: int) -> [f64] {
+  rmax = loop tk {
+    initial .m = bget(scores, 0);
+    while tk < k_lim;
+    sv = bget(scores, tk);
+    if sv > m {
+      m' = sv;
+    };
+  }.m;
+  rsum = loop tk {
+    initial .s = 0.0;
+    while tk < k_lim;
+    s' = s + exp(bget(scores, tk) - rmax);
+  }.s;
+  loop tk {
+    initial .w = scores;
+    while tk < k_lim;
+    w' = bset(w, tk, exp(bget(w, tk) - rmax) / rsum);
+  }.w
+}
+
+/// Pure forward-only Grouped-Query Attention (GQA) over contiguous `Q, K, V` buffers (AD-direct).
+gqa_attention(
+  q: [f64],
+  k: [f64],
+  v: [f64],
+  seq_len: int,
+  n_q_heads: int,
+  n_kv_heads: int,
+  head_dim: int,
+  causal: bool,
+) -> [f64] {
+  if n_kv_heads <= 0 || n_q_heads <= 0 || head_dim <= 0 || seq_len <= 0 { [] } else {
+    gqa_group = n_q_heads / n_kv_heads;
+    scale = 1.0 / sqrt(int_to_f64(head_dim));
+    q_stride = n_q_heads * head_dim;
+    kv_stride = n_kv_heads * head_dim;
+    loop qh {
+      initial .out = zeros(seq_len * q_stride);
+      while qh < n_q_heads;
+      kvh = if gqa_group > 0 then qh / gqa_group else 0;
+      qh_off = qh * head_dim;
+      kvh_off = kvh * head_dim;
+      out' = loop tq {
+        initial .ct = out;
+        while tq < seq_len;
+        q_base = tq * q_stride + qh_off;
+        k_lim = if causal then tq + 1 else seq_len;
+        raw_sc = loop tk {
+          initial .sc = zeros(k_lim);
+          while tk < k_lim;
+          k_base = tk * kv_stride + kvh_off;
+          dot = loop d {
+            initial .s = 0.0;
+            while d < head_dim;
+            s' = s + bget(q, q_base + d) * bget(k, k_base + d);
+          }.s;
+          sc' = bset(sc, tk, dot * scale);
+        }.sc;
+        probs = softmax_scores(raw_sc, k_lim);
+        ct' = loop d {
+          initial .cd = ct;
+          while d < head_dim;
+          acc = loop tk {
+            initial .s = 0.0;
+            while tk < k_lim;
+            s' = s + bget(probs, tk) * bget(v, tk * kv_stride + kvh_off + d);
+          }.s;
+          cd' = bset(cd, q_base + d, acc);
+        }.cd;
+      }.ct;
+    }.out
+  }
+}
+
+/// Pure forward-only Grouped-Query Attention reading K/V directly from a [PagedKvCache].
+gqa_paged_attention(
+  q: [f64],
+  cache: PagedKvCache,
+  seq_len: int,
+  q_pos_offset: int,
+  n_q_heads: int,
+  causal: bool,
+) -> [f64] {
+  n_kv = cache.n_kv_heads;
+  hd = cache.head_dim;
+  if n_kv <= 0 || n_q_heads <= 0 || hd <= 0 || seq_len <= 0 || cache.seq_len <= 0 { [] } else {
+    gqa_group = n_q_heads / n_kv;
+    scale = 1.0 / sqrt(int_to_f64(hd));
+    q_stride = n_q_heads * hd;
+    loop qh {
+      initial .out = zeros(seq_len * q_stride);
+      while qh < n_q_heads;
+      kvh = if gqa_group > 0 then qh / gqa_group else 0;
+      qh_off = qh * hd;
+      out' = loop tq {
+        initial .ct = out;
+        while tq < seq_len;
+        q_base = tq * q_stride + qh_off;
+        raw_lim = if causal then q_pos_offset + tq + 1 else cache.seq_len;
+        k_lim = if raw_lim > cache.seq_len then cache.seq_len else raw_lim;
+        raw_sc = loop tk {
+          initial .sc = zeros(k_lim);
+          while tk < k_lim;
+          dot = loop d {
+            initial .s = 0.0;
+            while d < hd;
+            s' = s + bget(q, q_base + d) * paged_kv_get_k(cache, tk, kvh, d);
+          }.s;
+          sc' = bset(sc, tk, dot * scale);
+        }.sc;
+        probs = softmax_scores(raw_sc, k_lim);
+        ct' = loop d {
+          initial .cd = ct;
+          while d < hd;
+          acc = loop tk {
+            initial .s = 0.0;
+            while tk < k_lim;
+            s' = s + bget(probs, tk) * paged_kv_get_v(cache, tk, kvh, d);
+          }.s;
+          cd' = bset(cd, q_base + d, acc);
+        }.cd;
+      }.ct;
+    }.out
+  }
+}
+
+/// Pure forward-only pre-RMSNorm GQA + RoPE + SwiGLU Transformer block (AD-direct).
+transformer_block_forward_raw(
+  x: [f64],
+  cfg: TransformerConfig,
+  w: TransformerWeights,
+  seq_len: int,
+  pos_offset: int,
+) -> [f64] {
+  dm = cfg.d_model;
+  kv_dim = cfg.n_kv_heads * cfg.head_dim;
+  h1 = rmsnorm(x, w.norm_attn, seq_len, dm, cfg.eps);
+  q = rope_rotate(
+    linear_proj(h1, w.wq, seq_len, dm, dm),
+    seq_len,
+    cfg.n_q_heads,
+    cfg.head_dim,
+    pos_offset,
+    cfg.rope_theta,
+  );
+  k = rope_rotate(
+    linear_proj(h1, w.wk, seq_len, dm, kv_dim),
+    seq_len,
+    cfg.n_kv_heads,
+    cfg.head_dim,
+    pos_offset,
+    cfg.rope_theta,
+  );
+  v = linear_proj(h1, w.wv, seq_len, dm, kv_dim);
+  attn = gqa_attention(q, k, v, seq_len, cfg.n_q_heads, cfg.n_kv_heads, cfg.head_dim, cfg.causal);
+  mid = vec_add(x, linear_proj(attn, w.wo, seq_len, dm, dm));
+  h2 = rmsnorm(mid, w.norm_ffn, seq_len, dm, cfg.eps);
+  vec_add(mid, swiglu_mlp(h2, w.w_gate, w.w_up, w.w_down, seq_len, dm, cfg.d_ff))
+}
+
+/// Shape-checked forward pass of the GQA Transformer block over `[seq_len, d_model]`.
+transformer_block_forward(
+  x: [f64],
+  cfg: TransformerConfig,
+  w: TransformerWeights,
+  seq_len: int,
+  pos_offset: int,
+) -> [f64] | #shapeMismatch | #invalidAxis = if cfg.n_q_heads <= 0
+  || cfg.n_kv_heads <= 0
+  || cfg.n_q_heads mod cfg.n_kv_heads != 0
+  || cfg.head_dim <= 0
+  || cfg.head_dim mod 2 != 0
+  || cfg.d_model != cfg.n_q_heads * cfg.head_dim { #invalidAxis } else if seq_len <= 0
+  || x.len != seq_len * cfg.d_model
+  || !transformer_weights_valid(cfg, w) { #shapeMismatch } else {
+  transformer_block_forward_raw(x, cfg, w, seq_len, pos_offset)
+};
+
+/// Shape-checked paged-KV Transformer block step supporting both prefill and incremental decode.
+transformer_block_forward_paged(
+  x: [f64],
+  cfg: TransformerConfig,
+  w: TransformerWeights,
+  cache: PagedKvCache,
+  seq_len: int,
+) -> TransformerStepResult | #shapeMismatch | #invalidAxis | #cacheFull {
+  if cfg.n_q_heads <= 0
+    || cfg.n_kv_heads <= 0
+    || cfg.n_q_heads mod cfg.n_kv_heads != 0
+    || cfg.head_dim <= 0
+    || cfg.head_dim mod 2 != 0
+    || cfg.d_model != cfg.n_q_heads * cfg.head_dim { #invalidAxis } else if seq_len <= 0
+    || x.len != seq_len * cfg.d_model
+    || cache.n_kv_heads != cfg.n_kv_heads
+    || cache.head_dim != cfg.head_dim
+    || !transformer_weights_valid(cfg, w) { #shapeMismatch } else {
+    dm = cfg.d_model;
+    kv_dim = cfg.n_kv_heads * cfg.head_dim;
+    pos_off = cache.seq_len;
+    h1 = rmsnorm(x, w.norm_attn, seq_len, dm, cfg.eps);
+    q = rope_rotate(
+      linear_proj(h1, w.wq, seq_len, dm, dm),
+      seq_len,
+      cfg.n_q_heads,
+      cfg.head_dim,
+      pos_off,
+      cfg.rope_theta,
+    );
+    k = rope_rotate(
+      linear_proj(h1, w.wk, seq_len, dm, kv_dim),
+      seq_len,
+      cfg.n_kv_heads,
+      cfg.head_dim,
+      pos_off,
+      cfg.rope_theta,
+    );
+    v = linear_proj(h1, w.wv, seq_len, dm, kv_dim);
+    match paged_kv_append_seq(cache, k, v, seq_len) {
+      #shapeMismatch -> #shapeMismatch,
+      #cacheFull -> #cacheFull,
+      next_cache -> {
+        attn = gqa_paged_attention(q, next_cache, seq_len, pos_off, cfg.n_q_heads, cfg.causal);
+        mid = vec_add(x, linear_proj(attn, w.wo, seq_len, dm, dm));
+        h2 = rmsnorm(mid, w.norm_ffn, seq_len, dm, cfg.eps);
+        out = vec_add(mid, swiglu_mlp(h2, w.w_gate, w.w_up, w.w_down, seq_len, dm, cfg.d_ff));
+        TransformerStepResult(out:, cache: next_cache)
+      },
+    }
+  }
+}

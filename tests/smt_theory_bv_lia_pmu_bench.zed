@@ -1,0 +1,148 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmarks and fail-closed negative controls for `src.smt.theory_bv_lia`
+//! (`QF_BV` interval/known-bits abstract domain + `QF_LIA` Farkas/Simplex; `PortCaps = []`).
+//!
+//! Run pinned to Core 0:
+//! `ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 zedc bench --require-pmu tests/smt_theory_bv_lia_pmu_bench.zed`
+
+import src.math.num.{Rat, rat_from_int};
+import src.smt.theories.bv_terms.{bv_arena_new, bv_bin, bv_const, bv_var};
+import src.smt.theories.lia_farkas.{FarkasCert, verify_farkas_cert, verify_lia_int_model};
+import src.smt.theory_bv_lia.{LiaConstraint, LiaProblem, LiaVarBound, lia_compile_ineqs};
+import src.smt.theory_bv_lia_dom.{bv_abstract_analyze, bv_dom_scalar_disjoint};
+import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
+
+/// Minimum `O(n)` benchmark size.
+local BENCH_MIN_N: int[1..] = 16;
+
+/// Named constants for SMT theory PMU benchmarks.
+local BENCH_C = { #o1Iters -> 256, #maskLo -> 0x0F, #maskHi -> 0xF0 };
+
+/// Clamps `n` to `int[1..]` with minimum `BENCH_MIN_N`.
+local clamp_n(n: int) -> int[1..] = if n >= BENCH_MIN_N then n else BENCH_MIN_N;
+
+/// `O(1)` `ExpectZero`: zero-allocation 8-bit known-bits + interval disjointness kernel.
+bench_o1_bv_domain_meet(n: int) -> int = loop {
+  initial i = 0;
+  initial .acc = 0;
+  while i < BENCH_C[#o1Iters];
+  lo_a = (n + i) mod 32;
+  hi_a = 128 + (n + i) mod 64;
+  disj = bv_dom_scalar_disjoint(1, 0, lo_a, hi_a, 0, 4, 16, 240, 8);
+  acc' = acc + (if disj then 1 else 2);
+  i' = i + 1;
+}.acc;
+
+/// `O(n)` `MustAllocate`: `n`-node `QF_BV` arena construction + known-bits/interval abstract analysis.
+bench_alloc_bv_domain_analyze(n: int) -> int {
+  cnt = clamp_n(n);
+  a0 = bv_arena_new();
+  (a1, x, _) = bv_var(a0, 8);
+  (a2, c_lo) = bv_const(a1, 8, BENCH_C[#maskLo]);
+  (a3, c_hi) = bv_const(a2, 8, BENCH_C[#maskHi]);
+  built = loop {
+    initial i = 0;
+    initial .ar = a3;
+    initial .cur = x;
+    while i < cnt;
+    (ar1, n1) = bv_bin(ar, #bvAnd, 8, cur, c_lo);
+    (ar2, n2) = bv_bin(ar1, #bvOr, 8, n1, c_hi);
+    ar' = ar2;
+    cur' = n2;
+    i' = i + 1;
+  };
+  (a_fin, c0) = bv_const(built.ar, 8, 0);
+  (a_root, eq0) = bv_bin(a_fin, #bvEq, 1, built.cur, c0);
+  an = bv_abstract_analyze(a_root, eq0, []);
+  an.domains.len + (if an.verdict == #provedUnsat then 1 else 0)
+}
+
+/// `O(n)` `MustAllocate`: `n`-constraint `QF_LIA` compilation + exact Farkas certificate verification.
+bench_alloc_lia_farkas_verify(n: int) -> int {
+  cnt = clamp_n(n);
+  cs = loop {
+    initial i = 0;
+    initial .out: [LiaConstraint] = [
+      LiaConstraint(coeffs: [1], rel: #le, rhs: 0),
+      LiaConstraint(coeffs: [1], rel: #ge, rhs: 1),
+    ];
+    while i < cnt;
+    out' = out.push(LiaConstraint(coeffs: [0], rel: #le, rhs: 1));
+    i' = i + 1;
+  }.out;
+  ws = loop {
+    initial i = 0;
+    initial .out: [Rat] = [rat_from_int(1), rat_from_int(1)];
+    while i < cnt;
+    out' = out.push(rat_from_int(0));
+    i' = i + 1;
+  }.out;
+  prob = LiaProblem(num_vars: 1, constraints: cs, bounds: []);
+  ineqs = lia_compile_ineqs(prob);
+  ok = match verify_farkas_cert(ineqs, 1, FarkasCert(weights: ws)) { #valid -> true, _ -> false };
+  ineqs.len + (if ok then 1 else 0)
+}
+
+/// `O(n)` `MustAllocate`: `n`-constraint `QF_LIA` compilation + exact integer model verification.
+bench_alloc_lia_model_verify(n: int) -> int {
+  cnt = clamp_n(n);
+  cs = loop {
+    initial i = 0;
+    initial .out: [LiaConstraint] = [];
+    while i < cnt;
+    out' = out.push(LiaConstraint(coeffs: [1, 1], rel: #le, rhs: 100 + i));
+    i' = i + 1;
+  }.out;
+  prob = LiaProblem(
+    num_vars: 2,
+    constraints: cs,
+    bounds: [LiaVarBound(var_id: 0, has_lo: true, lo: 0, has_hi: true, hi: 50)],
+  );
+  ineqs = lia_compile_ineqs(prob);
+  ok = verify_lia_int_model(ineqs, [12, 34]);
+  ineqs.len + (if ok then 1 else 0)
+}
+
+/// Fail-closed negative control verifying `bench_eval_scaling` rejects quadratic `64x` work, `O(1)` drift,
+/// unexpected `ExpectZero` heap allocations, and live heap leaks.
+test_smt_theory_bv_lia_pmu_negative_controls() -> bool {
+  ok_lin = bench_eval_scaling(
+    ScalingInput(small_work: 10000, large_work: 81000, small_bytes: 1024, large_bytes: 8192, live_after: 0),
+    #linear,
+    #mustAllocate,
+  );
+  bad_quad = bench_eval_scaling(
+    ScalingInput(small_work: 10000, large_work: 640000, small_bytes: 1024, large_bytes: 8192, live_after: 0),
+    #linear,
+    #mustAllocate,
+  );
+  bad_o1_work = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 2500, small_bytes: 0, large_bytes: 0, live_after: 0),
+    #o1,
+    #expectZero,
+  );
+  bad_o1_alloc = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 64, large_bytes: 64, live_after: 0),
+    #o1,
+    #expectZero,
+  );
+  bad_leak = bench_eval_scaling(
+    ScalingInput(small_work: 10000, large_work: 80000, small_bytes: 1024, large_bytes: 8192, live_after: 1),
+    #linear,
+    #mustAllocate,
+  );
+  bench_verdict_passed(ok_lin)
+    && bad_quad is #failWorkRegression
+    && bad_o1_work is #failWorkRegression
+    && bad_o1_alloc is #failUnexpectedAlloc
+    && bad_leak is #failHeapLeak
+}
+
+/// Deterministic driver exercising all SMT theory benchmarks and negative controls.
+main() -> int {
+  a = bench_o1_bv_domain_meet(17);
+  b = bench_alloc_bv_domain_analyze(64);
+  c = bench_alloc_lia_farkas_verify(64);
+  d = bench_alloc_lia_model_verify(64);
+  neg = if test_smt_theory_bv_lia_pmu_negative_controls() then 1 else 0;
+  a + b + c + d + neg
+}

@@ -1,0 +1,465 @@
+//! Constant-time `@cryptosafe` RFC 7748 `X25519` Montgomery ladder and RFC 8032 `Ed25519` signatures in pure
+//! Zed (`PortCaps = []`).
+//!
+//! Zero secret-dependent branches, loop bounds, or table indexing. Field arithmetic uses 16-limb radix-2^16
+//! arithmetic modulo `2^255 - 19`, delegating FIPS 180-4 `SHA-512` to `src.crypto.hkdf_blake3`.
+
+import src.crypto.aead_chacha_poly.{ct_bytes_eq, ct_select, hex_to_bytes};
+import src.crypto.hkdf_blake3.{sha512};
+
+local M16 = 65535;
+
+local D_HEX = "a3785913ca4deb75abd841414d0a700098e879777940c78c73fe6f2bee6c0352";
+
+local D2_HEX = "59f1b226949bd6eb56b183829a14e00030d1f3eef2808e19e7fcdf56dcd90624";
+
+local I_HEX = "b0a00e4a271beec478e42fad0618432fa7d7fb3d99004d2b0bdfc14f8024832b";
+
+local BX_HEX = "1ad5258f602d56c9b2a7259560c72c695cdcd6fd31e2a4c0fe536ecdd3366921";
+
+local BY_HEX = "5866666666666666666666666666666666666666666666666666666666666666";
+
+local L_HEX = "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010";
+
+/// Extended twisted Edwards point `(X : Y : Z : T)` on Ed25519 with `x = X/Z, y = Y/Z, xy = T/Z`.
+struct EdPt { x: [int], y: [int], z: [int], t: [int] }
+
+@cryptosafe
+local gb(bs: [int], idx: int) -> int = bitAnd(bs[idx] else #outOfBounds -> 0, 255);
+
+@cryptosafe
+local gw(ws: [int], idx: int) -> int = ws[idx] else #outOfBounds -> 0;
+
+@cryptosafe
+local sw(ws: [int], idx: int, v: int) -> [int] = ws.set(idx, v) else #outOfBounds -> ws;
+
+@cryptosafe
+local slice_b(bs: [int], off: int, n: int) -> [int] = loop i {
+  initial .o: [int] = [];
+  while i < n;
+  o' = o.push(gb(bs, off + i));
+}.o;
+
+@cryptosafe
+local concat_b(a: [int], b: [int]) -> [int] = loop i {
+  initial .o = a;
+  while i < b.len;
+  o' = o.push(gb(b, i));
+}.o;
+
+// --- 1. GF(2^255 - 19) Constant-Time 16-Limb Radix-2^16 Field Arithmetic ---
+
+@cryptosafe
+local fe_c(v0: int, v1: int) -> [int] = loop i {
+  initial .o: [int] = [];
+  while i < 16;
+  o' = o.push(if i == 0 { v0 } else if i == 1 { v1 } else { 0 });
+}.o;
+
+@cryptosafe
+local fe_hex(h: Utf8String) -> [int] {
+  bs = hex_to_bytes(h);
+  loop i {
+    initial .o: [int] = [];
+    while i < 16;
+    o' = o.push(gb(bs, shl(i, 1)) + shl(gb(bs, shl(i, 1) + 1), 8));
+  }.o
+}
+
+@cryptosafe
+local fe_add(a: [int], b: [int]) -> [int] = loop i {
+  initial .o: [int] = [];
+  while i < 16;
+  o' = o.push(gw(a, i) + gw(b, i));
+}.o;
+
+@cryptosafe
+local fe_sub(a: [int], b: [int]) -> [int] = loop i {
+  initial .o: [int] = [];
+  while i < 16;
+  o' = o.push(gw(a, i) - gw(b, i));
+}.o;
+
+@cryptosafe
+local fe_car(inp: [int]) -> [int] = loop i {
+  initial .o = inp;
+  while i < 16;
+  v = gw(o, i) + 65536;
+  c = shr(v, 16);
+  o1 = sw(o, i, v - shl(c, 16));
+  nxt = if i < 15 then i + 1 else 0;
+  o' = sw(o1, nxt, gw(o1, nxt) + (if i < 15 then c - 1 else 38 * (c - 1)));
+}.o;
+
+@cryptosafe
+local fe_mul(a: [int], b: [int]) -> [int] {
+  folded = loop k {
+    initial .o: [int] = [];
+    while k < 16;
+    s_lo = loop i {
+      initial .acc = 0;
+      while i <= k;
+      acc' = acc + gw(a, i) * gw(b, k - i);
+    }.acc;
+    s_hi = loop i {
+      initial .acc = 0;
+      while i < 15 - k;
+      j = k + 1 + i;
+      acc' = acc + gw(a, j) * gw(b, k + 16 - j);
+    }.acc;
+    o' = o.push(s_lo + 38 * s_hi);
+  }.o;
+  fe_car(fe_car(folded))
+}
+
+@cryptosafe
+local fe_sel(bit: int, a: [int], b: [int]) -> [int] {
+  m = -bitAnd(bit, 1);
+  loop i {
+    initial .o: [int] = [];
+    while i < 16;
+    o' = o.push(ct_select(m, gw(a, i), gw(b, i)));
+  }.o
+}
+
+@cryptosafe
+local fe_inv(z: [int]) -> [int] = loop s {
+  initial .c = z;
+  while s < 254;
+  idx = 253 - s;
+  sq = fe_mul(c, c);
+  c' = if idx != 2 && idx != 4 then fe_mul(sq, z) else sq;
+}.c;
+
+@cryptosafe
+local fe_pow2523(z: [int]) -> [int] = loop s {
+  initial .c = z;
+  while s < 251;
+  sq = fe_mul(c, c);
+  c' = if 250 - s != 1 then fe_mul(sq, z) else sq;
+}.c;
+
+@cryptosafe
+local fe_unpack(bs: [int]) -> [int] = loop i {
+  initial .o: [int] = [];
+  while i < 16;
+  hi0 = gb(bs, shl(i, 1) + 1);
+  o' = o.push(gb(bs, shl(i, 1)) + shl(if i == 15 then bitAnd(hi0, 127) else hi0, 8));
+}.o;
+
+@cryptosafe
+local fe_pack(n: [int]) -> [int] {
+  t_fin = loop pass {
+    initial .t = fe_car(fe_car(fe_car(n)));
+    while pass < 2;
+    sub = loop i {
+      initial .m: [int] = [];
+      initial .bor = 0;
+      while i < 16;
+      sk = if i == 0 { 65517 } else if i == 15 { 32767 } else { 65535 };
+      diff = gw(t, i) - sk - bor;
+      bor' = bitAnd(shr(diff, 16), 1);
+      m' = m.push(bitAnd(diff, M16));
+    };
+    t' = fe_sel(1 - sub.bor, sub.m, t);
+  }.t;
+  loop i {
+    initial .o: [int] = [];
+    while i < 16;
+    v = gw(t_fin, i);
+    o' = o.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+  }.o
+}
+
+@cryptosafe
+local ct_zero32(bs: [int]) -> bool = loop i {
+  initial .d = 0;
+  while i < 32;
+  d' = bitOr(d, gb(bs, i));
+}.d
+  == 0;
+
+// --- 2. RFC 7748 X25519 Constant-Time Montgomery Ladder ---
+
+/// RFC 7748 `X25519(scalar, u_bytes)` with scalar clamping and fail-closed `#lowOrderPoint` check.
+@cryptosafe
+x25519_scalarmult(scalar: [int], u_bytes: [int]) -> [int] | #invalidKeyLen | #lowOrderPoint {
+  if scalar.len != 32 || u_bytes.len != 32 { #invalidKeyLen } else {
+    e0 = loop i {
+      initial .e: [int] = [];
+      while i < 32;
+      b = gb(scalar, i);
+      e' = e.push(if i == 0 { bitAnd(b, 248) } else if i == 31 { bitOr(bitAnd(b, 127), 64) } else { b });
+    }.e;
+    x1 = fe_unpack(u_bytes);
+    a24 = fe_c(56129, 1);
+    st = loop step {
+      initial .x2 = fe_c(1, 0);
+      initial .z2 = fe_c(0, 0);
+      initial .x3 = x1;
+      initial .z3 = fe_c(1, 0);
+      while step < 255;
+      bi = 254 - step;
+      kt = bitAnd(shr(gb(e0, shr(bi, 3)), bitAnd(bi, 7)), 1);
+      sx2 = fe_sel(kt, x3, x2);
+      sz2 = fe_sel(kt, z3, z2);
+      sx3 = fe_sel(kt, x2, x3);
+      sz3 = fe_sel(kt, z2, z3);
+      aa = fe_add(sx2, sz2);
+      bb = fe_sub(sx2, sz2);
+      da = fe_mul(fe_sub(sx3, sz3), aa);
+      cb = fe_mul(fe_add(sx3, sz3), bb);
+      a_sq = fe_mul(aa, aa);
+      b_sq = fe_mul(bb, bb);
+      ee = fe_sub(a_sq, b_sq);
+      nx2 = fe_mul(a_sq, b_sq);
+      nz2 = fe_mul(ee, fe_add(a_sq, fe_mul(a24, ee)));
+      nx3 = fe_mul(fe_add(da, cb), fe_add(da, cb));
+      nz3 = fe_mul(x1, fe_mul(fe_sub(da, cb), fe_sub(da, cb)));
+      x2' = fe_sel(kt, nx3, nx2);
+      z2' = fe_sel(kt, nz3, nz2);
+      x3' = fe_sel(kt, nx2, nx3);
+      z3' = fe_sel(kt, nz2, nz3);
+    };
+    out = fe_pack(fe_mul(st.x2, fe_inv(st.z2)));
+    if ct_zero32(out) then #lowOrderPoint else out
+  }
+}
+
+/// Derives the 32-byte RFC 7748 X25519 public key for 32-byte private [scalar] (`basepoint u = 9`).
+@cryptosafe
+x25519_public_key(scalar: [int]) -> [int] | #invalidKeyLen {
+  base = loop i {
+    initial .b: [int] = [];
+    while i < 32;
+    b' = b.push(if i == 0 then 9 else 0);
+  }.b;
+  match x25519_scalarmult(scalar, base) { (#invalidKeyLen | #lowOrderPoint) -> #invalidKeyLen, pk -> pk }
+}
+
+// --- 3. RFC 8032 Ed25519 Point Ops, Scalar Reduction & Sign/Verify ---
+
+@cryptosafe
+local ed_base() -> EdPt {
+  bx = fe_hex(BX_HEX);
+  by = fe_hex(BY_HEX);
+  EdPt(x: bx, y: by, z: fe_c(1, 0), t: fe_mul(bx, by))
+}
+
+@cryptosafe
+local ed_add(p: EdPt, q: EdPt) -> EdPt {
+  a = fe_mul(fe_sub(p.y, p.x), fe_sub(q.y, q.x));
+  b = fe_mul(fe_add(p.y, p.x), fe_add(q.y, q.x));
+  c = fe_mul(fe_mul(p.t, q.t), fe_hex(D2_HEX));
+  d = fe_mul(fe_mul(p.z, q.z), fe_c(2, 0));
+  e = fe_sub(b, a);
+  f = fe_sub(d, c);
+  g = fe_add(d, c);
+  h = fe_add(b, a);
+  EdPt(x: fe_mul(e, f), y: fe_mul(g, h), z: fe_mul(f, g), t: fe_mul(e, h))
+}
+
+@cryptosafe
+local ed_mul(p: EdPt, sc: [int]) -> EdPt = loop s {
+  initial .r = EdPt(x: fe_c(0, 0), y: fe_c(1, 0), z: fe_c(1, 0), t: fe_c(0, 0));
+  while s < 256;
+  idx = 255 - s;
+  bit = bitAnd(shr(gb(sc, shr(idx, 3)), bitAnd(idx, 7)), 1);
+  dbl = ed_add(r, r);
+  add = ed_add(dbl, p);
+  r' = EdPt(
+    x: fe_sel(bit, add.x, dbl.x),
+    y: fe_sel(bit, add.y, dbl.y),
+    z: fe_sel(bit, add.z, dbl.z),
+    t: fe_sel(bit, add.t, dbl.t),
+  );
+}.r;
+
+@cryptosafe
+local ed_pack(p: EdPt) -> [int] {
+  zi = fe_inv(p.z);
+  tx = fe_pack(fe_mul(p.x, zi));
+  ty = fe_pack(fe_mul(p.y, zi));
+  sw(ty, 31, bitXor(gb(ty, 31), shl(bitAnd(gb(tx, 0), 1), 7)))
+}
+
+local ed_unpack(bs: [int]) -> EdPt | #invalidPoint {
+  sign = shr(gb(bs, 31), 7);
+  yb = sw(bs, 31, bitAnd(gb(bs, 31), 127));
+  y = fe_unpack(yb);
+  if !ct_bytes_eq(fe_pack(y), yb) { #invalidPoint } else {
+    y2 = fe_mul(y, y);
+    u = fe_sub(y2, fe_c(1, 0));
+    v = fe_add(fe_mul(y2, fe_hex(D_HEX)), fe_c(1, 0));
+    v3 = fe_mul(fe_mul(v, v), v);
+    v7 = fe_mul(fe_mul(v3, v3), v);
+    x0 = fe_mul(fe_mul(u, v3), fe_pow2523(fe_mul(u, v7)));
+    vx2 = fe_mul(fe_mul(x0, x0), v);
+    ok_p = ct_zero32(fe_pack(fe_sub(vx2, u)));
+    ok_n = ct_zero32(fe_pack(fe_add(vx2, u)));
+    if !ok_p && !ok_n { #invalidPoint } else {
+      x1 = if ok_p then x0 else fe_mul(x0, fe_hex(I_HEX));
+      xp = fe_pack(x1);
+      if ct_zero32(xp) && sign == 1 { #invalidPoint } else {
+        x2 = if bitAnd(gb(xp, 0), 1) != sign then fe_sub(fe_c(0, 0), x1) else x1;
+        EdPt(x: x2, y:, z: fe_c(1, 0), t: fe_mul(x2, y))
+      }
+    }
+  }
+}
+
+/// Constant-time reduction of 64-limb little-endian integer array modulo Ed25519 group order `L`.
+@cryptosafe
+local sc_mod_l(x_in: [int]) -> [int] {
+  lv = hex_to_bytes(L_HEX);
+  x1 = loop step {
+    initial .x = x_in;
+    while step < 32;
+    i = 63 - step;
+    xi = gw(x, i);
+    upd = loop j {
+      initial .u = x;
+      initial .car = 0;
+      while j < 16;
+      idx = i - 32 + j;
+      v = gw(u, idx) - 16 * xi * gw(lv, j) + car;
+      c = shr(v + 128, 8);
+      u' = sw(u, idx, v - shl(c, 8));
+      car' = c;
+    };
+    x' = sw(sw(upd.u, i - 16, gw(upd.u, i - 16) + upd.car), i, 0);
+  }.x;
+  x2 = loop i {
+    initial .x = x1;
+    while i < 31;
+    v = gw(x, i);
+    c = shr(v + 128, 8);
+    x' = sw(sw(x, i, v - shl(c, 8)), i + 1, gw(x, i + 1) + c);
+  }.x;
+  ctop = shr(gw(x2, 31), 4);
+  x4 = loop j {
+    initial .x = sw(x2, 31, gw(x2, 31) - shl(ctop, 4));
+    while j < 16;
+    x' = sw(x, j, gw(x, j) - ctop * gw(lv, j));
+  }.x;
+  x5 = loop pass {
+    initial .x = x4;
+    while pass < 2;
+    x' = loop i {
+      initial .u = x;
+      while i < 31;
+      v = gw(u, i);
+      u' = sw(sw(u, i, bitAnd(v, 255)), i + 1, gw(u, i + 1) + shr(v, 8));
+    }.u;
+  }.x;
+  x6 = loop pass {
+    initial .x = x5;
+    while pass < 2;
+    neg = bitAnd(shr(gw(x, 31), 62), 1);
+    x' = loop i {
+      initial .u = x;
+      initial .car = 0;
+      while i < 32;
+      v = gw(u, i) + neg * gw(lv, i) + car;
+      u' = sw(u, i, if i < 31 then bitAnd(v, 255) else v);
+      car' = if i < 31 then shr(v, 8) else 0;
+    }.u;
+  }.x;
+  x7 = loop pass {
+    initial .x = x6;
+    while pass < 2;
+    sub = loop i {
+      initial .s: [int] = [];
+      initial .bor = 0;
+      while i < 32;
+      d = gw(x, i) - gw(lv, i) - bor;
+      bor' = bitAnd(shr(d, 8), 1);
+      s' = s.push(bitAnd(d, 255));
+    };
+    m = -(1 - sub.bor);
+    x' = loop i {
+      initial .o: [int] = [];
+      while i < 32;
+      o' = o.push(ct_select(m, gw(sub.s, i), gw(x, i)));
+    }.o;
+  }.x;
+  slice_b(x7, 0, 32)
+}
+
+@cryptosafe
+local clamp_ed(h: [int]) -> [int] = loop i {
+  initial .s: [int] = [];
+  while i < 32;
+  b = gb(h, i);
+  s' = s.push(if i == 0 { bitAnd(b, 248) } else if i == 31 { bitOr(bitAnd(b, 63), 64) } else { b });
+}.s;
+
+/// Derives the 32-byte RFC 8032 Ed25519 public key from a 32-byte private [seed].
+@cryptosafe
+ed25519_public_key(seed: [int]) -> [int] | #invalidKeyLen = if seed.len != 32 { #invalidKeyLen } else {
+  ed_pack(ed_mul(ed_base(), clamp_ed(sha512(seed))))
+};
+
+/// Produces a deterministic 64-byte RFC 8032 Ed25519 signature `(R || S)` for [msg] under [seed].
+@cryptosafe
+ed25519_sign(seed: [int], msg: [int]) -> [int] | #invalidKeyLen {
+  if seed.len != 32 { #invalidKeyLen } else {
+    h = sha512(seed);
+    a = clamp_ed(h);
+    pub_k = ed_pack(ed_mul(ed_base(), a));
+    r_sc = sc_mod_l(sha512(concat_b(slice_b(h, 32, 32), msg)));
+    r_enc = ed_pack(ed_mul(ed_base(), r_sc));
+    k_sc = sc_mod_l(sha512(concat_b(concat_b(r_enc, pub_k), msg)));
+    s64 = loop i {
+      initial .x: [int] = [];
+      while i < 64;
+      x' = x.push(if i < 32 then gb(r_sc, i) else 0);
+    }.x;
+    s_acc = loop i {
+      initial .x = s64;
+      while i < 32;
+      ki = gb(k_sc, i);
+      x' = loop j {
+        initial .u = x;
+        while j < 32;
+        u' = sw(u, i + j, gw(u, i + j) + ki * gb(a, j));
+      }.u;
+    }.x;
+    concat_b(r_enc, sc_mod_l(s_acc))
+  }
+}
+
+/// Verifies an RFC 8032 Ed25519 signature [sig] on [msg] under [pub_key]; fails closed on any error.
+ed25519_verify(pub_key: [int], msg: [int], sig: [int]) -> bool
+  | #invalidKeyLen
+  | #invalidSigLen
+  | #invalidPoint
+  | #badSignature {
+  if pub_key.len != 32 { #invalidKeyLen } else if sig.len != 64 { #invalidSigLen } else {
+    r_enc = slice_b(sig, 0, 32);
+    s_enc = slice_b(sig, 32, 32);
+    lv = hex_to_bytes(L_HEX);
+    cmp = loop step {
+      initial .res = 0;
+      while step < 32 && res == 0;
+      idx = 31 - step;
+      si = gb(s_enc, idx);
+      li = gw(lv, idx);
+      res' = if si < li { -1 } else if si > li { 1 } else { 0 };
+    }.res;
+    if cmp >= 0 { #badSignature } else {
+      match ed_unpack(pub_key) {
+        #invalidPoint -> #invalidPoint,
+        a_pt -> match ed_unpack(r_enc) {
+          #invalidPoint -> #invalidPoint,
+          r_pt -> {
+            k_sc = sc_mod_l(sha512(concat_b(concat_b(r_enc, pub_key), msg)));
+            lhs = ed_pack(ed_mul(ed_base(), s_enc));
+            rhs = ed_pack(ed_add(r_pt, ed_mul(a_pt, k_sc)));
+            if ct_bytes_eq(lhs, rhs) then true else #badSignature
+          },
+        },
+      }
+    }
+  }
+}

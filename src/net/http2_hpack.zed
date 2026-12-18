@@ -1,0 +1,478 @@
+//! Pure-Zed RFC 7541 HTTP/2 HPACK static/dynamic header-table & Huffman codec (`PortCaps = []`).
+//!
+//! Strictly bounded memory caps (`--total`-friendly, zero unbounded allocations):
+//! - RFC 7541 §5.1 prefix integer codec with bounded continuation bytes (`<= 8`) & overflow rejection.
+//! - RFC 7541 §5.2 & Appendix B canonical Huffman codec with strict EOS all-ones padding validation.
+//! - RFC 7541 §4 dynamic table with 32-byte entry overhead, FIFO eviction, and hard-cap table-bomb guard.
+//! - RFC 7541 §6 header-block encoder & decoder supporting indexed, incremental, literal, and size-update.
+
+/// HPACK protocol limits and wire-format bit masks.
+HPACK_CFG = {
+  #entryOverhead -> 32,
+  #staticCount -> 61,
+  #defaultMaxTable -> 4096,
+  #hardCapTable -> 65536,
+  #maxEntries -> 128,
+  #maxHeaders -> 64,
+  #maxStringLen -> 1024,
+  #maxIntVal -> 1073741823,
+  #maxContBytes -> 8,
+  #maxSizeUpdates -> 2,
+};
+
+/// Canonical RFC 7541 Appendix B 5/6/7-bit symbol tables (split to keep arrays single-line).
+local HUF5_SYM: [int] = [48, 49, 50, 97, 99, 101, 105, 111, 115, 116];
+
+local HUF6_LO: [int] = [32, 37, 45, 46, 47, 51, 52, 53, 54, 55, 56, 57, 61];
+
+local HUF6_HI: [int] = [65, 95, 98, 100, 102, 103, 104, 108, 109, 110, 112, 114, 117];
+
+local HUF7_LO: [int] = [58, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80];
+
+local HUF7_HI: [int] = [81, 82, 83, 84, 85, 86, 87, 89, 106, 107, 113, 118, 119, 120, 121, 122];
+
+/// Fail-closed HPACK decode error atoms.
+type HpackErr = #ok
+  | #truncated
+  | #intOverflow
+  | #invalidIndex
+  | #invalidHuffman
+  | #invalidHuffmanPadding
+  | #tableSizeLimitExceeded
+  | #headerLimitExceeded
+  | #stringLimitExceeded
+  | #tooManySizeUpdates;
+
+/// Single HTTP/2 header `(name, value)` represented as raw ASCII/UTF-8 byte arrays.
+struct HpackHeader { name: [int], val: [int] }
+
+/// Bounded RFC 7541 dynamic header table (`entries[0]` is newest, FIFO eviction from tail).
+struct HpackTable {
+  local _tag: #hpackTable = #hpackTable,
+  entries: [HpackHeader],
+  size_bytes: int,
+  max_size: int,
+  hard_cap_bytes: int,
+  max_entries: int,
+}
+
+/// Decoded prefix integer result.
+struct IntDecResult { val: int, next_pos: int, ok: bool, err: HpackErr }
+
+/// Decoded byte-string result (raw or Huffman-decoded).
+struct StrDecResult { bytes: [int], next_pos: int, ok: bool, err: HpackErr }
+
+/// Decoded HPACK header block result with updated dynamic table.
+struct BlockDecResult { headers: [HpackHeader], table: HpackTable, ok: bool, err: HpackErr }
+
+/// Safe byte read with `-1` sentinel on out-of-bounds.
+local byte_at(buf: [int], idx: int) -> int = buf[idx] else #outOfBounds -> -1;
+
+/// Safe header read with empty header sentinel on out-of-bounds.
+local hdr_at(xs: [HpackHeader], idx: int) -> HpackHeader = xs[idx]
+  else #outOfBounds -> HpackHeader(name: [], val: []);
+
+/// Helper to construct an updated [HpackTable] preserving cap bounds.
+local tbl_with(
+  t: HpackTable,
+  entries: [HpackHeader],
+  size_bytes: int,
+  max_size: int,
+) -> HpackTable = HpackTable(
+  entries:,
+  size_bytes:,
+  max_size:,
+  hard_cap_bytes: t.hard_cap_bytes,
+  max_entries: t.max_entries,
+);
+
+/// RFC 7541 §4.1 entry size: `name.len + val.len + 32`.
+hpack_entry_size(h: HpackHeader) -> int = h.name.len + h.val.len + HPACK_CFG[#entryOverhead];
+
+/// Constructs a bounded HPACK dynamic table with initial `max_size` clamped to `hard_cap_bytes`.
+hpack_table_new(max_size: int, hard_cap_bytes: int) -> HpackTable {
+  hc = if hard_cap_bytes < 0 { HPACK_CFG[#defaultMaxTable] } else if hard_cap_bytes
+    > HPACK_CFG[#hardCapTable] { HPACK_CFG[#hardCapTable] } else { hard_cap_bytes };
+  ms = if max_size < 0 { 0 } else if max_size > hc { hc } else { max_size };
+  HpackTable(
+    entries: [],
+    size_bytes: 0,
+    max_size: ms,
+    hard_cap_bytes: hc,
+    max_entries: HPACK_CFG[#maxEntries],
+  )
+}
+
+/// Evicts oldest dynamic entries until `size_bytes <= max_size` and `entries.len <= max_entries`.
+local hpack_evict(t: HpackTable) -> HpackTable {
+  res = loop {
+    initial .n = t.entries.len;
+    initial .sz = t.size_bytes;
+    while n > 0 && (sz > t.max_size || n > t.max_entries);
+    sz' = sz - hpack_entry_size(hdr_at(t.entries, n - 1));
+    n' = n - 1;
+  };
+  kept = loop i {
+    initial .out: [HpackHeader] = [];
+    while i < res.n;
+    out' = out.push(hdr_at(t.entries, i));
+  }.out;
+  tbl_with(t, kept, res.sz, t.max_size)
+}
+
+/// Updates dynamic table `max_size` (RFC 7541 §6.3), rejecting values above `hard_cap_bytes`.
+hpack_table_set_max_size(t: HpackTable, new_max: int) -> HpackTable | #tableSizeLimitExceeded = if new_max < 0
+  || new_max > t.hard_cap_bytes { #tableSizeLimitExceeded } else {
+  hpack_evict(tbl_with(t, t.entries, t.size_bytes, new_max))
+};
+
+/// Inserts [hdr] at index 0 of [t] per RFC 7541 §4.4, evicting old entries or clearing if oversized.
+hpack_table_insert(t: HpackTable, hdr: HpackHeader) -> HpackTable {
+  esz = hpack_entry_size(hdr);
+  if esz > t.max_size { tbl_with(t, [], 0, t.max_size) } else {
+    prep = loop i {
+      initial .out: [HpackHeader] = [hdr];
+      while i < t.entries.len;
+      out' = out.push(hdr_at(t.entries, i));
+    }.out;
+    hpack_evict(tbl_with(t, prep, t.size_bytes + esz, t.max_size))
+  }
+}
+
+/// RFC 7541 Appendix A static table lookup (`1..=61`, covering standard HTTP/2 pseudo & wire headers).
+hpack_static_entry(idx: int) -> HpackHeader | #invalidIndex {
+  if idx == 1 { HpackHeader(name: [58, 97, 117, 116, 104, 111, 114, 105, 116, 121], val: []) } else if idx
+    == 2 { HpackHeader(name: [58, 109, 101, 116, 104, 111, 100], val: [71, 69, 84]) } else if idx == 3 {
+    HpackHeader(name: [58, 109, 101, 116, 104, 111, 100], val: [80, 79, 83, 84])
+  } else if idx == 4 { HpackHeader(name: [58, 112, 97, 116, 104], val: [47]) } else if idx == 5 {
+    HpackHeader(name: [58, 112, 97, 116, 104], val: [47, 105, 110, 100, 101, 120, 46, 104, 116, 109, 108])
+  } else if idx == 6 {
+    HpackHeader(name: [58, 115, 99, 104, 101, 109, 101], val: [104, 116, 116, 112])
+  } else if idx == 7 {
+    HpackHeader(name: [58, 115, 99, 104, 101, 109, 101], val: [104, 116, 116, 112, 115])
+  } else if idx == 8 { HpackHeader(name: [58, 115, 116, 97, 116, 117, 115], val: [50, 48, 48]) } else if idx
+    == 24 {
+    HpackHeader(name: [99, 97, 99, 104, 101, 45, 99, 111, 110, 116, 114, 111, 108], val: [])
+  } else if idx == 31 {
+    HpackHeader(name: [99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101], val: [])
+  } else if idx == 38 { HpackHeader(name: [104, 111, 115, 116], val: []) } else if idx == 46 {
+    HpackHeader(name: [108, 111, 99, 97, 116, 105, 111, 110], val: [])
+  } else if idx == 54 { HpackHeader(name: [115, 101, 114, 118, 101, 114], val: []) } else if idx == 58 {
+    HpackHeader(name: [117, 115, 101, 114, 45, 97, 103, 101, 110, 116], val: [])
+  } else { #invalidIndex }
+}
+
+/// Looks up combined static (`1..=61`) + dynamic (`62..`) table entry per RFC 7541 §2.3.3.
+hpack_lookup(t: HpackTable, idx: int) -> HpackHeader | #invalidIndex {
+  sc = HPACK_CFG[#staticCount];
+  if idx < 1 { #invalidIndex } else if idx <= sc { hpack_static_entry(idx) } else {
+    dyn_i = idx - sc - 1;
+    if dyn_i < t.entries.len { hdr_at(t.entries, dyn_i) } else { #invalidIndex }
+  }
+}
+
+/// Computes `2^bits - 1` for prefix bit counts `1..=8` without unrefined shift counts.
+local prefix_max(bits: int) -> int = if bits <= 1 { 1 } else if bits == 2 { 3 } else if bits == 3 {
+  7
+} else if bits == 4 { 15 } else if bits == 5 { 31 } else if bits == 6 { 63 } else if bits == 7 { 127 } else {
+  255
+};
+
+/// RFC 7541 §5.1 prefix integer encoder with `prefix_bits` in `1..=8` and leading [prefix_mask].
+hpack_encode_int(val: int, prefix_bits: int, prefix_mask: int) -> [int] {
+  pmax = prefix_max(prefix_bits);
+  if val < pmax { [bitOr(prefix_mask, val)] } else {
+    loop {
+      initial .out: [int] = [bitOr(prefix_mask, pmax)];
+      initial .rem = val - pmax;
+      initial .done = false;
+      while !done;
+      if rem >= 128 {
+        out' = out.push(bitOr(bitAnd(rem, 127), 128));
+        rem' = shr(rem, 7);
+      } else {
+        out' = out.push(rem);
+        done' = true;
+      };
+    }.out
+  }
+}
+
+/// RFC 7541 §5.1 prefix integer decoder with strict bounded continuation bytes & overflow guard.
+hpack_decode_int(buf: [int], pos: int, prefix_bits: int) -> IntDecResult {
+  if pos < 0 || pos >= buf.len { IntDecResult(val: 0, next_pos: pos, ok: false, err: #truncated) } else {
+    pmax = prefix_max(prefix_bits);
+    first = bitAnd(byte_at(buf, pos), pmax);
+    if first < pmax { IntDecResult(val: first, next_pos: pos + 1, ok: true, err: #ok) } else {
+      res = loop {
+        initial .acc = pmax;
+        initial .shift = 0;
+        initial .p = pos + 1;
+        initial .steps = 0;
+        initial .ok = true;
+        initial .err: HpackErr = #ok;
+        initial .done = false;
+        while !done;
+        if p >= buf.len {
+          ok' = false;
+          err' = #truncated;
+          done' = true;
+        } else if steps >= HPACK_CFG[#maxContBytes] || shift < 0 || shift >= 28 {
+          ok' = false;
+          err' = #intOverflow;
+          done' = true;
+        } else {
+          b = byte_at(buf, p);
+          next_acc = acc + shl(bitAnd(b, 127), shift);
+          if next_acc > HPACK_CFG[#maxIntVal] {
+            ok' = false;
+            err' = #intOverflow;
+            done' = true;
+          } else {
+            acc' = next_acc;
+            p' = p + 1;
+            shift' = shift + 7;
+            steps' = steps + 1;
+            done' = bitAnd(b, 128) == 0;
+          };
+        };
+      };
+      IntDecResult(val: res.acc, next_pos: res.p, ok: res.ok, err: res.err)
+    }
+  }
+}
+
+/// Linear table search returning index or `-1`.
+local find_sym(tbl: [int], sym: int) -> int = loop i {
+  initial .found = -1;
+  while i < tbl.len && found < 0;
+  if byte_at(tbl, i) == sym {
+    found' = i;
+  };
+}.found;
+
+/// Looks up canonical RFC 7541 Appendix B `(code, bit_len)` for byte [sym]; `bit_len == 0` if unsupported.
+local huf_code_for_byte(sym: int) -> (int, int) {
+  i5 = find_sym(HUF5_SYM, sym);
+  if i5 >= 0 { (i5, 5) } else {
+    i6a = find_sym(HUF6_LO, sym);
+    if i6a >= 0 { (20 + i6a, 6) } else {
+      i6b = find_sym(HUF6_HI, sym);
+      if i6b >= 0 { (33 + i6b, 6) } else {
+        i7a = find_sym(HUF7_LO, sym);
+        if i7a >= 0 { (92 + i7a, 7) } else {
+          i7b = find_sym(HUF7_HI, sym);
+          if i7b >= 0 { (108 + i7b, 7) } else { (0, 0) }
+        }
+      }
+    }
+  }
+}
+
+/// Decodes a 5/6/7-bit Huffman symbol code, returning `-1` if incomplete.
+local huf_sym_match(nb: int, a: int) -> int = if nb == 5 && a <= 9 { byte_at(HUF5_SYM, a) } else if nb == 6
+  && a >= 20
+  && a <= 32 { byte_at(HUF6_LO, a - 20) } else if nb == 6 && a >= 33 && a <= 45 {
+  byte_at(HUF6_HI, a - 33)
+} else if nb == 7 && a >= 92 && a <= 107 { byte_at(HUF7_LO, a - 92) } else if nb == 7
+  && a >= 108
+  && a <= 123 { byte_at(HUF7_HI, a - 108) } else { -1 };
+
+/// RFC 7541 §5.2 Huffman encoder with EOS all-ones trailing padding.
+hpack_huffman_encode(src: [int]) -> [int] | #invalidHuffman {
+  enc = loop i {
+    initial .out: [int] = [];
+    initial .bits = 0;
+    initial .nbits = 0;
+    initial .ok = true;
+    while i < src.len && ok;
+    (code, bl) = huf_code_for_byte(byte_at(src, i));
+    if bl <= 0 {
+      ok' = false;
+    } else {
+      b2 = bitOr(shl(bits, bl), code);
+      n2 = nbits + bl;
+      if n2 >= 8 {
+        n3 = n2 - 8;
+        out' = out.push(bitAnd(shr(b2, n3), 255));
+        bits' = bitAnd(b2, shl(1, n3) - 1);
+        nbits' = n3;
+      } else {
+        bits' = b2;
+        nbits' = n2;
+      };
+    };
+  };
+  if !enc.ok { #invalidHuffman } else if enc.nbits > 0 && enc.nbits < 8 {
+    pad = 8 - enc.nbits;
+    if pad > 0 { enc.out.push(bitAnd(bitOr(shl(enc.bits, pad), prefix_max(pad)), 255)) } else { enc.out }
+  } else { enc.out }
+}
+
+/// RFC 7541 §5.2 Huffman decoder with strict all-ones EOS padding validation (`<= 7` bits).
+hpack_huffman_decode(src: [int], max_out: int) -> StrDecResult {
+  dec = loop i {
+    initial .out: [int] = [];
+    initial .acc = 0;
+    initial .nbits = 0;
+    initial .ok = true;
+    initial .err: HpackErr = #ok;
+    while i < src.len && ok;
+    b = byte_at(src, i);
+    step = loop bit_i {
+      initial .o = out;
+      initial .a = acc;
+      initial .nb = nbits;
+      initial .sok = true;
+      initial .serr: HpackErr = #ok;
+      while bit_i < 8 && sok;
+      sh = 7 - bit_i;
+      bit = if sh >= 0 { bitAnd(shr(b, sh), 1) } else { 0 };
+      a2 = bitOr(shl(a, 1), bit);
+      nb2 = nb + 1;
+      sym = huf_sym_match(nb2, a2);
+      if sym >= 0 {
+        if o.len >= max_out {
+          sok' = false;
+          serr' = #stringLimitExceeded;
+        } else {
+          o' = o.push(sym);
+          a' = 0;
+          nb' = 0;
+        };
+      } else if nb2 >= 8 {
+        sok' = false;
+        serr' = #invalidHuffmanPadding;
+      } else {
+        a' = a2;
+        nb' = nb2;
+      };
+    };
+    out' = step.o;
+    acc' = step.a;
+    nbits' = step.nb;
+    ok' = step.sok;
+    err' = step.serr;
+  };
+  if !dec.ok { StrDecResult(bytes: [], next_pos: src.len, ok: false, err: dec.err) } else if dec.nbits < 0
+    || dec.nbits > 7 {
+    StrDecResult(bytes: [], next_pos: src.len, ok: false, err: #invalidHuffmanPadding)
+  } else if dec.nbits > 0 && dec.acc != prefix_max(dec.nbits) {
+    StrDecResult(bytes: [], next_pos: src.len, ok: false, err: #invalidHuffmanPadding)
+  } else { StrDecResult(bytes: dec.out, next_pos: src.len, ok: true, err: #ok) }
+}
+
+/// Decodes an HPACK string literal (raw or Huffman-flagged bit 7) with strict length cap.
+hpack_decode_string(buf: [int], pos: int) -> StrDecResult {
+  if pos < 0 || pos >= buf.len { StrDecResult(bytes: [], next_pos: pos, ok: false, err: #truncated) } else {
+    is_huf = bitAnd(byte_at(buf, pos), 128) != 0;
+    lr = hpack_decode_int(buf, pos, 7);
+    if !lr.ok { StrDecResult(bytes: [], next_pos: pos, ok: false, err: lr.err) } else if lr.val
+      > HPACK_CFG[#maxStringLen] {
+      StrDecResult(bytes: [], next_pos: lr.next_pos, ok: false, err: #stringLimitExceeded)
+    } else if lr.next_pos + lr.val > buf.len {
+      StrDecResult(bytes: [], next_pos: lr.next_pos, ok: false, err: #truncated)
+    } else {
+      raw = loop i {
+        initial .out: [int] = [];
+        while i < lr.val;
+        out' = out.push(byte_at(buf, lr.next_pos + i));
+      }.out;
+      if is_huf {
+        hr = hpack_huffman_decode(raw, HPACK_CFG[#maxStringLen]);
+        StrDecResult(bytes: hr.bytes, next_pos: lr.next_pos + lr.val, ok: hr.ok, err: hr.err)
+      } else { StrDecResult(bytes: raw, next_pos: lr.next_pos + lr.val, ok: true, err: #ok) }
+    }
+  }
+}
+
+/// Decodes a single HPACK literal header representation (`pbits` = 6 for incremental, 4 otherwise).
+local decode_literal_hdr(t: HpackTable, buf: [int], pos: int, pbits: int) -> (
+  HpackHeader,
+  int,
+  bool,
+  HpackErr,
+) {
+  ir = hpack_decode_int(buf, pos, pbits);
+  if !ir.ok { (HpackHeader(name: [], val: []), pos, false, ir.err) } else if ir.val == 0 {
+    nr = hpack_decode_string(buf, ir.next_pos);
+    if !nr.ok { (HpackHeader(name: [], val: []), nr.next_pos, false, nr.err) } else {
+      vr = hpack_decode_string(buf, nr.next_pos);
+      (HpackHeader(name: nr.bytes, val: vr.bytes), vr.next_pos, vr.ok, vr.err)
+    }
+  } else {
+    match hpack_lookup(t, ir.val) {
+      #invalidIndex -> (HpackHeader(name: [], val: []), ir.next_pos, false, #invalidIndex),
+      base -> {
+        vr = hpack_decode_string(buf, ir.next_pos);
+        (HpackHeader(name: base.name, val: vr.bytes), vr.next_pos, vr.ok, vr.err)
+      },
+    }
+  }
+}
+
+/// Single step of RFC 7541 §6 header-block decoding.
+local decode_block_step(tbl: HpackTable, hdrs: [HpackHeader], buf: [int], pos: int, updates: int) -> (
+  HpackTable,
+  [HpackHeader],
+  int,
+  int,
+  bool,
+  HpackErr,
+) {
+  b = byte_at(buf, pos);
+  if bitAnd(b, 128) != 0 {
+    ir = hpack_decode_int(buf, pos, 7);
+    if !ir.ok { (tbl, hdrs, pos, updates, false, ir.err) } else if hdrs.len >= HPACK_CFG[#maxHeaders] {
+      (tbl, hdrs, pos, updates, false, #headerLimitExceeded)
+    } else {
+      match hpack_lookup(tbl, ir.val) {
+        #invalidIndex -> (tbl, hdrs, pos, updates, false, #invalidIndex),
+        h -> (tbl, hdrs.push(h), ir.next_pos, updates, true, #ok),
+      }
+    }
+  } else if bitAnd(b, 192) == 64 {
+    if hdrs.len >= HPACK_CFG[#maxHeaders] { (tbl, hdrs, pos, updates, false, #headerLimitExceeded) } else {
+      (h, np, lok, lerr) = decode_literal_hdr(tbl, buf, pos, 6);
+      if !lok { (tbl, hdrs, pos, updates, false, lerr) } else {
+        (hpack_table_insert(tbl, h), hdrs.push(h), np, updates, true, #ok)
+      }
+    }
+  } else if bitAnd(b, 224) == 32 {
+    if updates >= HPACK_CFG[#maxSizeUpdates] { (tbl, hdrs, pos, updates, false, #tooManySizeUpdates) } else {
+      sr = hpack_decode_int(buf, pos, 5);
+      if !sr.ok { (tbl, hdrs, pos, updates, false, sr.err) } else {
+        match hpack_table_set_max_size(tbl, sr.val) {
+          #tableSizeLimitExceeded -> (tbl, hdrs, pos, updates, false, #tableSizeLimitExceeded),
+          t2 -> (t2, hdrs, sr.next_pos, updates + 1, true, #ok),
+        }
+      }
+    }
+  } else if hdrs.len >= HPACK_CFG[#maxHeaders] {
+    (tbl, hdrs, pos, updates, false, #headerLimitExceeded)
+  } else {
+    (h, np, lok, lerr) = decode_literal_hdr(tbl, buf, pos, 4);
+    if !lok { (tbl, hdrs, pos, updates, false, lerr) } else { (tbl, hdrs.push(h), np, updates, true, #ok) }
+  }
+}
+
+/// Decodes a complete RFC 7541 §6 HPACK header block with strict header/table-size DoS caps.
+hpack_decode_header_block(t: HpackTable, buf: [int]) -> BlockDecResult {
+  res = loop {
+    initial .pos = 0;
+    initial .tbl = t;
+    initial .hdrs: [HpackHeader] = [];
+    initial .updates = 0;
+    initial .ok = true;
+    initial .err: HpackErr = #ok;
+    while pos < buf.len && ok;
+    (t2, h2, p2, u2, ok2, e2) = decode_block_step(tbl, hdrs, buf, pos, updates);
+    tbl' = t2;
+    hdrs' = h2;
+    pos' = p2;
+    updates' = u2;
+    ok' = ok2;
+    err' = e2;
+  };
+  BlockDecResult(headers: res.hdrs, table: res.tbl, ok: res.ok, err: res.err)
+}

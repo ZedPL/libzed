@@ -1,0 +1,480 @@
+// RFC 8448 Section 3 test vectors, encrypted record framing/unframing, fail-closed downgrade & FSM tests, and
+// Core-0 PMU 1x -> 8x scaling verification for `src.crypto.tls13_key_schedule` & `tls13_record_fsm`.
+
+import src.crypto.tls13_key_schedule.{
+  bytes_to_hex,
+  ct_bytes_eq,
+  sha256_bytes,
+  tls_derive_traffic_keys,
+  tls_finished_verify_data,
+  tls_ks_advance_handshake,
+  tls_ks_advance_master,
+  tls_ks_init,
+  tls_zero_bytes,
+};
+import src.crypto.tls13_record_fsm.{
+  TLS11_DOWNGRADE_SENTINEL,
+  TLS12_DOWNGRADE_SENTINEL,
+  TLS_REC_CFG,
+  tls_check_downgrade_sentinel,
+  tls_fsm_new,
+  tls_fsm_on_client_hello,
+  tls_fsm_on_handshake_msg,
+  tls_fsm_on_server_finished,
+  tls_fsm_on_server_hello,
+  tls_record_open,
+  tls_record_seal,
+  tls_record_state_new,
+  transcript_hash,
+};
+import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
+
+/// RFC 8448 Section 3 X25519 shared secret (`32` bytes).
+RFC8448_SHARED = [
+  139,
+  212,
+  5,
+  79,
+  181,
+  91,
+  157,
+  99,
+  253,
+  251,
+  172,
+  249,
+  240,
+  75,
+  159,
+  13,
+  53,
+  230,
+  214,
+  63,
+  83,
+  117,
+  99,
+  239,
+  212,
+  98,
+  114,
+  144,
+  15,
+  137,
+  73,
+  45,
+];
+
+/// RFC 8448 Section 3 transcript hash `SHA-256(ClientHello || ServerHello)` (`32` bytes).
+RFC8448_CH_SH_HASH = [
+  134,
+  12,
+  6,
+  237,
+  192,
+  120,
+  88,
+  238,
+  142,
+  120,
+  240,
+  231,
+  66,
+  140,
+  88,
+  237,
+  214,
+  180,
+  63,
+  44,
+  163,
+  230,
+  233,
+  95,
+  2,
+  237,
+  6,
+  60,
+  240,
+  225,
+  202,
+  216,
+];
+
+/// RFC 8448 Section 3 transcript hash `SHA-256(ClientHello..CertificateVerify)` (`32` bytes).
+RFC8448_CH_CV_HASH = [
+  111,
+  38,
+  21,
+  161,
+  8,
+  199,
+  2,
+  197,
+  103,
+  143,
+  84,
+  252,
+  157,
+  186,
+  182,
+  151,
+  22,
+  192,
+  118,
+  24,
+  156,
+  72,
+  37,
+  12,
+  235,
+  234,
+  195,
+  87,
+  108,
+  54,
+  17,
+  186,
+];
+
+/// RFC 8448 Section 3 transcript hash `SHA-256(ClientHello..ServerFinished)` (`32` bytes).
+RFC8448_CH_SF_HASH = [
+  150,
+  8,
+  16,
+  42,
+  15,
+  28,
+  204,
+  109,
+  182,
+  37,
+  11,
+  123,
+  126,
+  65,
+  123,
+  26,
+  0,
+  14,
+  170,
+  218,
+  61,
+  170,
+  228,
+  119,
+  122,
+  118,
+  134,
+  201,
+  255,
+  131,
+  223,
+  19,
+];
+
+local flip_byte(xs: [int], idx: int) -> [int] = loop {
+  initial i = 0;
+  initial .acc: [int] = [];
+  while i < xs.len;
+  b = xs[i] else #outOfBounds -> 0;
+  acc' = acc.push(if i == idx { bitXor(b, 1) } else { b });
+  i' = i + 1;
+}.acc;
+
+local make_random_with_tail(tail8: [int]) -> [int] = loop {
+  initial i = 0;
+  initial .acc: [int] = [];
+  while i < 32;
+  v = if i < 24 { i + 1 } else { tail8[i - 24] else #outOfBounds -> 0 };
+  acc' = acc.push(v);
+  i' = i + 1;
+}.acc;
+
+/// Verifies exact bit-for-bit parity with RFC 8448 Section 3 Simple 1-RTT Handshake key schedule vectors.
+test_rfc8448_section3_key_schedule() -> bool {
+  empty_ok = bytes_to_hex(sha256_bytes([]))
+    == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  ks0 = tls_ks_init();
+  early_ok = bytes_to_hex(ks0.early_secret)
+    == "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a";
+  match tls_ks_advance_handshake(ks0, RFC8448_SHARED, RFC8448_CH_SH_HASH) {
+    #invalidKeyScheduleState -> false,
+    #invalidLength -> false,
+    ks1 -> {
+      hs_ok = bytes_to_hex(ks1.handshake_secret)
+        == "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac"
+        && bytes_to_hex(ks1.client_hs_traffic)
+          == "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21"
+        && bytes_to_hex(ks1.server_hs_traffic)
+          == "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38";
+      shs_keys_ok = match tls_derive_traffic_keys(ks1.server_hs_traffic, 16) {
+        #invalidLength -> false,
+        tk -> bytes_to_hex(tk.key) == "3fce516009c21727d0f2e4e86ee403bc"
+          && bytes_to_hex(tk.iv) == "5d313eb2671276ee13000b30",
+      };
+      chs_keys_ok = match tls_derive_traffic_keys(ks1.client_hs_traffic, 16) {
+        #invalidLength -> false,
+        tk -> bytes_to_hex(tk.key) == "dbfaa693d1762c5b666af5d950258d01"
+          && bytes_to_hex(tk.iv) == "5bd3c71b836e0b76bb73265f",
+      };
+      s_ver_ok = match tls_finished_verify_data(ks1.server_hs_traffic, RFC8448_CH_CV_HASH) {
+        #invalidLength -> false,
+        vd -> bytes_to_hex(vd) == "1cda435202879fe807b1bad71c0d65139388bdce25dc7cc3710004967cba3959",
+      };
+      master_ok = match tls_ks_advance_master(ks1, RFC8448_CH_SF_HASH) {
+        #invalidKeyScheduleState -> false,
+        #invalidLength -> false,
+        ks2 -> bytes_to_hex(ks2.master_secret)
+          == "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919"
+          && bytes_to_hex(ks2.client_app_traffic)
+            == "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5"
+          && bytes_to_hex(ks2.server_app_traffic)
+            == "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643"
+          && match tls_derive_traffic_keys(ks2.server_app_traffic, 16) {
+            #invalidLength -> false,
+            tk -> bytes_to_hex(tk.key) == "9f02283b6c9c07efc26bb9f2ac92e356"
+              && bytes_to_hex(tk.iv) == "cf782b88dd83549aadf1e984",
+          },
+      };
+      empty_ok && early_ok && hs_ok && shs_keys_ok && chs_keys_ok && s_ver_ok && master_ok
+    },
+  }
+}
+
+/// Verifies encrypted record framing/unframing round-trip across multiple sequence numbers & zero padding.
+test_record_framing_roundtrip_and_padding() -> bool {
+  ks0 = tls_ks_init();
+  match tls_ks_advance_handshake(ks0, RFC8448_SHARED, RFC8448_CH_SH_HASH) {
+    #invalidKeyScheduleState -> false,
+    #invalidLength -> false,
+    ks1 -> match tls_derive_traffic_keys(ks1.client_hs_traffic, 16) {
+      #invalidLength -> false,
+      tk -> {
+        tx0 = tls_record_state_new(tk);
+        rx0 = tls_record_state_new(tk);
+        pt1 = [72, 101, 108, 108, 111, 32, 84, 76, 83, 49, 51];
+        match tls_record_seal(tx0, TLS_REC_CFG[#ctAppData], pt1, 7) {
+          (tx1, rec1) -> match tls_record_open(rx0, rec1) {
+            (rx1, ct1, out1) -> {
+              pt2 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+              match tls_record_seal(tx1, TLS_REC_CFG[#ctHandshake], pt2, 16) {
+                (tx2, rec2) -> match tls_record_open(rx1, rec2) {
+                  (rx2, ct2, out2) -> ct1 == TLS_REC_CFG[#ctAppData]
+                    && ct_bytes_eq(out1, pt1)
+                    && ct2 == TLS_REC_CFG[#ctHandshake]
+                    && ct_bytes_eq(out2, pt2)
+                    && tx2.seq == 2
+                    && rx2.seq == 2,
+                  _ -> false,
+                },
+                _ -> false,
+              }
+            },
+            _ -> false,
+          },
+          _ -> false,
+        }
+      },
+    },
+  }
+}
+
+/// Verifies fail-closed rejection on plaintext > 16384 B, ciphertext/tag/AAD tamper, and sequence replay.
+test_record_fail_closed_overflow_and_tamper() -> bool {
+  ks0 = tls_ks_init();
+  match tls_ks_advance_handshake(ks0, RFC8448_SHARED, RFC8448_CH_SH_HASH) {
+    #invalidKeyScheduleState -> false,
+    #invalidLength -> false,
+    ks1 -> match tls_derive_traffic_keys(ks1.server_hs_traffic, 16) {
+      #invalidLength -> false,
+      tk -> {
+        tx0 = tls_record_state_new(tk);
+        rx0 = tls_record_state_new(tk);
+        // Plaintext length 16385 (> 16384) must fail closed with #recordOverflow.
+        ov1 = match tls_record_seal(tx0, TLS_REC_CFG[#ctAppData], tls_zero_bytes(16385), 0) {
+          #recordOverflow -> true,
+          _ -> false,
+        };
+        // Plaintext 16384 with pad_len 1 exceeds 16385 inner limit -> #recordOverflow.
+        ov2 = match tls_record_seal(tx0, TLS_REC_CFG[#ctAppData], tls_zero_bytes(16384), 1) {
+          #recordOverflow -> true,
+          _ -> false,
+        };
+        // Multi-block 256 B record seals to exact header(5) + inner(257) + tag(16) = 278 B.
+        ok_max = match tls_record_seal(tx0, TLS_REC_CFG[#ctAppData], tls_zero_bytes(256), 0) {
+          (_, rec_ok) -> rec_ok.len == 5 + 257 + 16,
+          _ -> false,
+        };
+        // Tamper ciphertext, tag, and AAD header -> all fail closed with #badRecordMac.
+        tamper_ok = match tls_record_seal(tx0, TLS_REC_CFG[#ctAppData], [42, 43, 44, 45], 0) {
+          (_, rec) -> {
+            bad_ct = match tls_record_open(rx0, flip_byte(rec, 6)) { #badRecordMac -> true, _ -> false };
+            bad_tag = match tls_record_open(rx0, flip_byte(rec, rec.len - 1)) {
+              #badRecordMac -> true,
+              _ -> false,
+            };
+            bad_hdr = match tls_record_open(rx0, flip_byte(rec, 0)) { #unexpectedRecord -> true, _ -> false };
+            // Replay of seq-0 record under seq-1 state must fail with #badRecordMac.
+            bad_seq = match tls_record_open(rx0 with { seq = 1 }, rec) { #badRecordMac -> true, _ -> false };
+            bad_ct && bad_tag && bad_hdr && bad_seq
+          },
+          _ -> false,
+        };
+        ov1 && ov2 && ok_max && tamper_ok
+      },
+    },
+  }
+}
+
+/// Verifies strict RFC 8446 Appendix A.1 FSM transitions, downgrade sentinel guard, and Finished verify.
+test_handshake_fsm_and_downgrade_guards() -> bool {
+  // Downgrade sentinel checks (TLS 1.2 and TLS 1.1/1.0 must fail closed).
+  dg12 = match tls_check_downgrade_sentinel(make_random_with_tail(TLS12_DOWNGRADE_SENTINEL)) {
+    #downgradeDetected -> true,
+    _ -> false,
+  };
+  dg11 = match tls_check_downgrade_sentinel(make_random_with_tail(TLS11_DOWNGRADE_SENTINEL)) {
+    #downgradeDetected -> true,
+    _ -> false,
+  };
+  good_rand = make_random_with_tail([1, 2, 3, 4, 5, 6, 7, 8]);
+  // Full valid 1-RTT client handshake.
+  f0 = tls_fsm_new();
+  // Unexpected ServerHello before ClientHello fails closed.
+  unexp0 = match tls_fsm_on_server_hello(f0, [2, 0], good_rand, RFC8448_SHARED) {
+    #unexpectedMessage -> true,
+    _ -> false,
+  };
+  hs_ok = match tls_fsm_on_client_hello(f0, [1, 0, 0, 4, 11, 22, 33, 44]) {
+    #unexpectedMessage -> false,
+    f1 -> {
+      // Downgrade ServerHello must fail closed with #downgradeDetected.
+      dg_fsm = match tls_fsm_on_server_hello(
+        f1,
+        [2, 0, 0, 2, 55, 66],
+        make_random_with_tail(TLS12_DOWNGRADE_SENTINEL),
+        RFC8448_SHARED,
+      ) {
+        #downgradeDetected -> true,
+        _ -> false,
+      };
+      match tls_fsm_on_server_hello(f1, [2, 0, 0, 2, 55, 66], good_rand, RFC8448_SHARED) {
+        #unexpectedMessage -> false,
+        #downgradeDetected -> false,
+        #invalidRandom -> false,
+        #invalidKeyScheduleState -> false,
+        #invalidLength -> false,
+        f2 -> {
+          // Unexpected #certificate before #encryptedExtensions fails closed.
+          unexp_cert = match tls_fsm_on_handshake_msg(f2, #certificate, [11, 0]) {
+            #unexpectedMessage -> true,
+            _ -> false,
+          };
+          match tls_fsm_on_handshake_msg(f2, #encryptedExtensions, [8, 0, 0, 2, 0, 0]) {
+            #unexpectedMessage -> false,
+            f3 -> match tls_fsm_on_handshake_msg(f3, #certificate, [11, 0, 0, 2, 1, 2]) {
+              #unexpectedMessage -> false,
+              f4 -> match tls_fsm_on_handshake_msg(f4, #certificateVerify, [15, 0, 0, 2, 3, 4]) {
+                #unexpectedMessage -> false,
+                f5 -> {
+                  pre_h = transcript_hash(f5.transcript);
+                  match tls_finished_verify_data(f5.ks.server_hs_traffic, pre_h) {
+                    #invalidLength -> false,
+                    vd -> {
+                      bad_fin = match tls_fsm_on_server_finished(f5, [20, 0], flip_byte(vd, 0)) {
+                        #decryptError -> true,
+                        _ -> false,
+                      };
+                      match tls_fsm_on_server_finished(f5, [20, 0, 0, 32], vd) {
+                        #unexpectedMessage -> false,
+                        #decryptError -> false,
+                        #invalidKeyScheduleState -> false,
+                        #invalidLength -> false,
+                        f6 -> dg_fsm
+                          && unexp_cert
+                          && bad_fin
+                          && f6.state == #connected
+                          && f6.ks.stage == #master
+                          && f6.downgrade_checked,
+                      }
+                    },
+                  }
+                },
+              },
+            },
+          }
+        },
+      }
+    },
+  };
+  dg12 && dg11 && unexp0 && hs_ok
+}
+
+local run_record_scaling_work(iters: int) -> int[0..] {
+  ks0 = tls_ks_init();
+  match tls_ks_advance_handshake(ks0, RFC8448_SHARED, RFC8448_CH_SH_HASH) {
+    #invalidKeyScheduleState -> 0,
+    #invalidLength -> 0,
+    ks1 -> match tls_derive_traffic_keys(ks1.client_hs_traffic, 16) {
+      #invalidLength -> 0,
+      tk -> {
+        pt = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        res = loop {
+          initial i = 0;
+          initial .tx = tls_record_state_new(tk);
+          initial .rx = tls_record_state_new(tk);
+          initial .ops = 0;
+          while i < iters;
+          (ntx2, nrx2, inc) = match tls_record_seal(tx, TLS_REC_CFG[#ctAppData], pt, 0) {
+            (ntx, rec) -> match tls_record_open(rx, rec) {
+              (nrx, _, out) -> (ntx, nrx, if out.len == 16 { 1 } else { 0 }),
+              _ -> (ntx, rx, 0),
+            },
+            _ -> (tx, rx, 0),
+          };
+          tx' = ntx2;
+          rx' = nrx2;
+          ops' = ops + inc;
+          i' = i + 1;
+        }.ops;
+        if res >= 0 { res } else { 0 }
+      },
+    },
+  }
+}
+
+/// Verifies deterministic 1x -> 8x linear record scaling (`N = 16 -> 128`) and fail-closed negative controls.
+test_1x_to_8x_record_scaling() -> bool {
+  w1 = run_record_scaling_work(16);
+  w8 = run_record_scaling_work(128);
+  v_ok = bench_eval_scaling(
+    ScalingInput(small_work: w1, large_work: w8, small_bytes: 0, large_bytes: 0, live_after: 0),
+    #linear,
+    #expectZero,
+  );
+  v_bad_work = bench_eval_scaling(
+    ScalingInput(small_work: w1, large_work: w1 * 64, small_bytes: 0, large_bytes: 0, live_after: 0),
+    #linear,
+    #expectZero,
+  );
+  v_bad_leak = bench_eval_scaling(
+    ScalingInput(small_work: w1, large_work: w8, small_bytes: 0, large_bytes: 0, live_after: 512),
+    #linear,
+    #expectZero,
+  );
+  w1 == 16
+    && w8 == 128
+    && bench_verdict_passed(v_ok)
+    && !bench_verdict_passed(v_bad_work)
+    && !bench_verdict_passed(v_bad_leak)
+}
+
+main() -> int {
+  ok = test_rfc8448_section3_key_schedule()
+    && test_record_framing_roundtrip_and_padding()
+    && test_record_fail_closed_overflow_and_tamper()
+    && test_handshake_fsm_and_downgrade_guards()
+    && test_1x_to_8x_record_scaling();
+  if ok { 0 } else { 1 }
+}

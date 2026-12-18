@@ -1,0 +1,312 @@
+// Core 3D geometry types, camera projection (`#orthographic` & `#perspective`), and normalized
+// wireframe/surface grid builders (`libzed.charting.scene3d_geom`, `PortCaps = []`).
+
+import src.math.num.{f64_is_inf, f64_is_nan, int_to_f64};
+import src.charting.metrics.{fmax, fmin};
+import src.charting.scale.{f64_floor_int};
+import src.charting.theme.{viridis_hex};
+
+/// 3D point in normalized or world Cartesian coordinates `(x, y, z)`.
+struct Point3D { x: f64, y: f64, z: f64 }
+
+/// Undirected 3D wireframe edge referencing vertex indices `a` and `b`.
+struct Edge3D { a: int, b: int }
+
+/// 3D surface polygon face (triangle when `i3 < 0`, quad when `i3 >= 0`) with fill color.
+struct Face3D { i0: int, i1: int, i2: int, i3: int, color: Utf8String }
+
+/// Supported 3D-to-2D camera projection modes.
+type ProjectionKind = #orthographic | #perspective;
+
+/// Camera pose and projection parameters for `Scene3D` rendering.
+struct Camera3D { yaw_deg: f64, pitch_deg: f64, distance: f64, fov_deg: f64, projection: ProjectionKind }
+
+/// Projected 2D screen point with camera-space depth and near-plane visibility flag.
+struct ProjectedPoint { x: f64, y: f64, depth: f64, visible: bool }
+
+/// Renderer-agnostic 3D wireframe and surface scene specification.
+struct Scene3D {
+  vertices: [Point3D],
+  edges: [Edge3D],
+  faces: [Face3D],
+  x_label: Utf8String,
+  y_label: Utf8String,
+  z_label: Utf8String,
+  show_wireframe: bool,
+  show_axes: bool,
+}
+
+/// Mathematical constant `pi`.
+local PI: f64 = 3.141592653589793;
+
+/// Near-plane distance floor for perspective projection.
+local NEAR_PLANE: f64 = 0.20;
+
+/// Constructs a default orthographic `Camera3D` at `(yaw_deg, pitch_deg)`.
+camera_ortho(yaw_deg: f64 = 38.0, pitch_deg: f64 = 24.0) -> Camera3D = Camera3D(
+  yaw_deg:,
+  pitch_deg:,
+  distance: 4.2,
+  fov_deg: 42.0,
+  projection: #orthographic,
+);
+
+/// Constructs a default perspective `Camera3D` at `(yaw_deg, pitch_deg, distance, fov_deg)`.
+camera_perspective(
+  yaw_deg: f64 = 38.0,
+  pitch_deg: f64 = 24.0,
+  distance: f64 = 4.2,
+  fov_deg: f64 = 42.0,
+) -> Camera3D = Camera3D(yaw_deg:, pitch_deg:, distance:, fov_deg:, projection: #perspective);
+
+/// Returns `true` when `x` is a finite `f64` (neither NaN nor infinite).
+local is_finite(x: f64) -> bool = !f64_is_nan(x) && !f64_is_inf(x);
+
+/// Fail-closed camera validation ensuring finite angles, safe distance, and valid field of view.
+camera_valid(cam: Camera3D) -> bool {
+  base_ok = is_finite(cam.yaw_deg) && is_finite(cam.pitch_deg);
+  match cam.projection {
+    #orthographic -> base_ok,
+    #perspective -> base_ok
+      && is_finite(cam.distance)
+      && is_finite(cam.fov_deg)
+      && cam.distance > 1.0
+      && cam.fov_deg >= 10.0
+      && cam.fov_deg <= 150.0,
+  }
+}
+
+/// Computes `cos(deg)` deterministically with zero heap allocation via range reduction + Taylor series.
+local deg_cos(deg: f64) -> f64 {
+  turns = int_to_f64(f64_floor_int((deg + 180.0) / 360.0));
+  rad = (deg - turns * 360.0) * PI / 180.0;
+  r = if rad > PI * 0.5 { PI - rad } else if rad < -PI * 0.5 { -PI - rad } else { rad };
+  flip = if rad > PI * 0.5 || rad < -PI * 0.5 { -1.0 } else { 1.0 };
+  r2 = r * r;
+  r4 = r2 * r2;
+  r6 = r4 * r2;
+  r8 = r4 * r4;
+  (1.0 - r2 / 2.0 + r4 / 24.0 - r6 / 720.0 + r8 / 40320.0) * flip
+}
+
+/// Computes `sin(deg)` deterministically with zero heap allocation via range reduction + Taylor series.
+local deg_sin(deg: f64) -> f64 {
+  turns = int_to_f64(f64_floor_int((deg + 180.0) / 360.0));
+  rad = (deg - turns * 360.0) * PI / 180.0;
+  r = if rad > PI * 0.5 { PI - rad } else if rad < -PI * 0.5 { -PI - rad } else { rad };
+  r2 = r * r;
+  r3 = r2 * r;
+  r5 = r3 * r2;
+  r7 = r5 * r2;
+  r9 = r7 * r2;
+  r - r3 / 6.0 + r5 / 120.0 - r7 / 5040.0 + r9 / 362880.0
+}
+
+/// Computes camera-space depth of `(x, y, z)` at `(yaw_deg, pitch_deg)` with zero heap allocation (`O(1)`).
+project_depth_3d(x: f64, y: f64, z: f64, yaw_deg: f64, pitch_deg: f64) -> f64 {
+  cyaw = deg_cos(yaw_deg);
+  syaw = deg_sin(yaw_deg);
+  cpit = deg_cos(pitch_deg);
+  spit = deg_sin(pitch_deg);
+  y1 = x * syaw + y * cyaw;
+  y1 * cpit - z * spit
+}
+
+/// Projects a single 3D point using `cam` onto screen coordinates centered at `(cx, cy)` with `scale`.
+project_point_3d(p: Point3D, cam: Camera3D, cx: f64, cy: f64, scale: f64) -> ProjectedPoint {
+  if !is_finite(p.x) || !is_finite(p.y) || !is_finite(p.z) || !camera_valid(cam) {
+    ProjectedPoint(x: cx, y: cy, depth: 0.0, visible: false)
+  } else {
+    cyaw = deg_cos(cam.yaw_deg);
+    syaw = deg_sin(cam.yaw_deg);
+    cpit = deg_cos(cam.pitch_deg);
+    spit = deg_sin(cam.pitch_deg);
+    x1 = p.x * cyaw - p.y * syaw;
+    y1 = p.x * syaw + p.y * cyaw;
+    z1 = p.z;
+    y2 = y1 * cpit - z1 * spit;
+    z2 = y1 * spit + z1 * cpit;
+    match cam.projection {
+      #orthographic -> ProjectedPoint(x: cx + x1 * scale, y: cy - z2 * scale, depth: y2, visible: true),
+      #perspective -> {
+        d_cam = cam.distance + y2;
+        if d_cam <= NEAR_PLANE { ProjectedPoint(x: cx, y: cy, depth: d_cam, visible: false) } else {
+          cf = deg_cos(cam.fov_deg * 0.5);
+          sf = deg_sin(cam.fov_deg * 0.5);
+          tan_half = if cf > 0.0001 { sf / cf } else { 1.0 };
+          focal = cam.distance * 0.42 / fmax(0.05, tan_half);
+          k = focal / d_cam * scale;
+          ProjectedPoint(x: cx + x1 * k, y: cy - z2 * k, depth: d_cam, visible: true)
+        }
+      },
+    }
+  }
+}
+
+/// Computes `(min, max)` over finite entries of a 1D float array.
+local finite_min_max(xs: [f64]) -> (f64, f64) {
+  st = loop {
+    initial i = 0;
+    initial .lo = 0.0;
+    initial .hi = 1.0;
+    initial .has = false;
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0.0;
+    if is_finite(v) {
+      if !has {
+        lo' = v;
+        hi' = v;
+        has' = true;
+      } else {
+        lo' = fmin(lo, v);
+        hi' = fmax(hi, v);
+      };
+    };
+    i' = i + 1;
+  };
+  (st.lo, st.hi)
+}
+
+/// Computes `(min, max)` over finite entries of a 2D `z_grid`.
+local zgrid_min_max(z_grid: [[f64]]) -> (f64, f64) {
+  st = loop {
+    initial r = 0;
+    initial .lo = 0.0;
+    initial .hi = 1.0;
+    initial .has = false;
+    while r < z_grid.len;
+    row: [f64] = z_grid[r] else #outOfBounds -> [];
+    inner = loop {
+      initial c = 0;
+      initial .ilo = lo;
+      initial .ihi = hi;
+      initial .ihas = has;
+      while c < row.len;
+      v = row[c] else #outOfBounds -> 0.0;
+      if is_finite(v) {
+        if !ihas {
+          ilo' = v;
+          ihi' = v;
+          ihas' = true;
+        } else {
+          ilo' = fmin(ilo, v);
+          ihi' = fmax(ihi, v);
+        };
+      };
+      c' = c + 1;
+    };
+    lo' = inner.ilo;
+    hi' = inner.ihi;
+    has' = inner.ihas;
+    r' = r + 1;
+  };
+  (st.lo, st.hi)
+}
+
+/// Normalizes a scalar `v` in `[lo, hi]` into `[-1.0, 1.0]`.
+local norm_sym(v: f64, lo: f64, hi: f64) -> f64 {
+  span = hi - lo;
+  if !is_finite(v) || span <= 0.000000001 { 0.0 } else { (v - lo) / span * 2.0 - 1.0 }
+}
+
+/// Builds normalized `[-1, 1]^3` grid vertices from `xs`, `ys`, and `z_grid`.
+local build_grid_verts(xs: [f64], ys: [f64], z_grid: [[f64]], nx: int, ny: int) -> [Point3D] {
+  (x_lo, x_hi) = finite_min_max(xs);
+  (y_lo, y_hi) = finite_min_max(ys);
+  (z_lo, z_hi) = zgrid_min_max(z_grid);
+  loop {
+    initial r = 0;
+    initial .acc: [Point3D] = [];
+    while r < ny;
+    yv = norm_sym(ys[r] else #outOfBounds -> 0.0, y_lo, y_hi);
+    row: [f64] = z_grid[r] else #outOfBounds -> [];
+    acc' = loop {
+      initial c = 0;
+      initial .in_v = acc;
+      while c < nx;
+      xv = norm_sym(xs[c] else #outOfBounds -> 0.0, x_lo, x_hi);
+      zv = norm_sym(row[c] else #outOfBounds -> z_lo, z_lo, z_hi);
+      in_v' = in_v.push(Point3D(x: xv, y: yv, z: zv));
+      c' = c + 1;
+    }.in_v;
+    r' = r + 1;
+  }.acc
+}
+
+/// Builds wireframe edges and Viridis-shaded quad faces over normalized `verts`.
+local build_grid_mesh(verts: [Point3D], nx: int, ny: int, fill_faces: bool) -> ([Edge3D], [Face3D]) {
+  zero = Point3D(x: 0.0, y: 0.0, z: 0.0);
+  res = loop {
+    initial r = 0;
+    initial .es: [Edge3D] = [];
+    initial .fs: [Face3D] = [];
+    while r < ny;
+    row_st = loop {
+      initial c = 0;
+      initial .ies = es;
+      initial .ifs = fs;
+      while c < nx;
+      idx = r * nx + c;
+      ies1: [Edge3D] = if c + 1 < nx { ies.push(Edge3D(a: idx, b: idx + 1)) } else { ies };
+      ies' = if r + 1 < ny { ies1.push(Edge3D(a: idx, b: idx + nx)) } else { ies1 };
+      if fill_faces && r + 1 < ny && c + 1 < nx {
+        i0 = idx;
+        i1 = idx + 1;
+        i2 = idx + nx + 1;
+        i3 = idx + nx;
+        p0 = verts[i0] else #outOfBounds -> zero;
+        p1 = verts[i1] else #outOfBounds -> zero;
+        p2 = verts[i2] else #outOfBounds -> zero;
+        p3 = verts[i3] else #outOfBounds -> zero;
+        t = clamp(((p0.z + p1.z + p2.z + p3.z) * 0.25 + 1.0) * 0.5, 0.0, 1.0);
+        ifs' = ifs.push(Face3D(i0:, i1:, i2:, i3:, color: viridis_hex(t)));
+      };
+      c' = c + 1;
+    };
+    es' = row_st.ies;
+    fs' = row_st.ifs;
+    r' = r + 1;
+  };
+  (res.es, res.fs)
+}
+
+/// Builds a normalized `[-1, 1]^3` surface/wireframe `Scene3D` from `xs`, `ys`, and `z_grid[r][c]`.
+surface_grid_scene3d(
+  xs: [f64],
+  ys: [f64],
+  z_grid: [[f64]],
+  x_label: Utf8String = "X",
+  y_label: Utf8String = "Y",
+  z_label: Utf8String = "Z",
+  show_wireframe: bool = true,
+  fill_faces: bool = true,
+) -> Scene3D {
+  nx = xs.len;
+  ny = min(ys.len, z_grid.len);
+  if nx < 2 || ny < 2 {
+    Scene3D(
+      vertices: [],
+      edges: [],
+      faces: [],
+      x_label:,
+      y_label:,
+      z_label:,
+      show_wireframe:,
+      show_axes: true,
+    )
+  } else {
+    verts = build_grid_verts(xs, ys, z_grid, nx, ny);
+    (edges, faces) = build_grid_mesh(verts, nx, ny, fill_faces);
+    Scene3D(vertices: verts, edges:, faces:, x_label:, y_label:, z_label:, show_wireframe:, show_axes: true)
+  }
+}
+
+/// Builds a 3D wireframe-only `Scene3D` grid from `xs`, `ys`, and `z_grid`.
+wireframe_grid_scene3d(
+  xs: [f64],
+  ys: [f64],
+  z_grid: [[f64]],
+  x_label: Utf8String = "X",
+  y_label: Utf8String = "Y",
+  z_label: Utf8String = "Z",
+) -> Scene3D = surface_grid_scene3d(xs, ys, z_grid, x_label, y_label, z_label, true, false);

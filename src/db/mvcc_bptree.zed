@@ -1,0 +1,322 @@
+//! Persistent MVCC B+-Tree (`libzed::db::mvcc_bptree`, `PortCaps = []`).
+//!
+//! Exploits Zed's persistent structural sharing for `O(1)` MVCC snapshots, `O(log n)` point and range
+//! queries, and Perceus `RC == 1` in-place leaf/branch updates when unshared.
+
+/// Named configuration constants for the persistent B+-Tree.
+local BP_CFG = { #maxKeys -> 32, #splitMid -> 16, #firstTx -> 0 };
+
+/// Persistent B+-Tree node: sorted leaf entries or internal routing branch.
+type BpNode = #leaf(keys: [int], vals: [int]) | #branch(keys: [int], children: [BpNode]);
+
+/// Shared empty leaf sentinel avoiding per-descent allocation.
+local EMPTY_LEAF: BpNode = #leaf([], []);
+
+/// Result of a point lookup in the B+-Tree.
+type BpLookup = #found(val: int) | #missing;
+
+/// Ordered key-value pair returned by range and full scans.
+struct KvPair { key: int, val: int }
+
+/// Internal insertion result carrying optional node split propagation.
+local type BpInsertRes = #same(node: BpNode, inserted: bool)
+  | #split(left: BpNode, sep: int, right: BpNode, inserted: bool);
+
+/// Internal deletion result carrying updated subtree and deletion flag.
+local struct BpDeleteRes { node: BpNode, deleted: bool }
+
+/// Atomic batch write operation for MVCC transactions.
+type MvccWriteOp = #put(key: int, val: int) | #del(key: int);
+
+/// Persistent MVCC B+-Tree database handle.
+struct MvccDb { root: BpNode, tx_id: int, len: int, local _tag: #mvccDb = #mvccDb }
+
+/// `O(1)` zero-copy immutable MVCC snapshot sharing the underlying tree root.
+struct MvccSnapshot { root: BpNode, tx_id: int, len: int, local _tag: #mvccSnap = #mvccSnap }
+
+/// Binary search returning the smallest index `i` with `keys[i] >= target`, or `keys.len`.
+local bp_lower_bound(keys: [int], target: int) -> int = loop {
+  initial .lo = 0;
+  initial .hi = keys.len;
+  while lo < hi;
+  mid = lo + (hi - lo) / 2;
+  k = keys[mid] else #outOfBounds -> target;
+  lo' = if k < target then mid + 1 else lo;
+  hi' = if k < target then hi else mid;
+}.lo;
+
+/// Binary search returning the child slot index for `target` in an internal branch node.
+local bp_child_idx(keys: [int], target: int) -> int = loop {
+  initial .lo = 0;
+  initial .hi = keys.len;
+  while lo < hi;
+  mid = lo + (hi - lo) / 2;
+  k = keys[mid] else #outOfBounds -> target + 1;
+  lo' = if k <= target then mid + 1 else lo;
+  hi' = if k <= target then hi else mid;
+}.lo;
+
+/// Inserts `v` into `xs` at `idx` (`0 <= idx <= xs.len`), mutating in place when `RC == 1`.
+local arr_int_insert(xs: [int], idx: int, v: int) -> [int] {
+  n = xs.len;
+  shifted = loop {
+    initial .i = n;
+    initial .arr = xs.push(v);
+    while i > idx;
+    prev = arr[i - 1] else #outOfBounds -> 0;
+    arr' = arr.set(i, prev) else #outOfBounds -> [];
+    i' = i - 1;
+  }.arr;
+  shifted.set(idx, v) else #outOfBounds -> []
+}
+
+/// Removes element at `idx` from `xs`.
+local arr_int_remove(xs: [int], idx: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < xs.len;
+  out' = if i == idx then out else out.push(xs[i] else #outOfBounds -> 0);
+}.out;
+
+/// Slices `xs[lo..hi)`.
+local arr_int_slice(xs: [int], lo: int, hi: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < hi - lo;
+  out' = out.push(xs[lo + i] else #outOfBounds -> 0);
+}.out;
+
+/// Inserts `v` into node array `xs` at `idx`, mutating in place when `RC == 1`.
+local arr_node_insert(xs: [BpNode], idx: int, v: BpNode) -> [BpNode] {
+  n = xs.len;
+  shifted = loop {
+    initial .i = n;
+    initial .arr = xs.push(v);
+    while i > idx;
+    prev = arr[i - 1] else #outOfBounds -> EMPTY_LEAF;
+    arr' = arr.set(i, prev) else #outOfBounds -> [];
+    i' = i - 1;
+  }.arr;
+  shifted.set(idx, v) else #outOfBounds -> []
+}
+
+/// Slices `xs[lo..hi)` from a node array.
+local arr_node_slice(xs: [BpNode], lo: int, hi: int) -> [BpNode] = loop i {
+  initial .out: [BpNode] = [];
+  while i < hi - lo;
+  out' = out.push(xs[lo + i] else #outOfBounds -> EMPTY_LEAF);
+}.out;
+
+/// Recursive `O(log n)` zero-allocation point lookup on a `BpNode`.
+local bp_node_get(node: BpNode, key: int) -> BpLookup = match node {
+  #leaf(keys, vals) -> {
+    idx = bp_lower_bound(keys, key);
+    if idx < keys.len && (keys[idx] else #outOfBounds -> key - 1) == key then #found(
+      vals[idx] else #outOfBounds -> 0,
+    ) else #missing
+  },
+  #branch(keys, children) -> {
+    cidx = bp_child_idx(keys, key);
+    match children[cidx] { #outOfBounds -> #missing, child -> bp_node_get(child, key) }
+  },
+};
+
+/// Recursive `O(log n + k)` pruned range scan collecting sorted pairs with `lo <= key <= hi`.
+local bp_node_range(node: BpNode, lo: int, hi: int, acc: [KvPair]) -> [KvPair] = match node {
+  #leaf(keys, vals) -> {
+    start = bp_lower_bound(keys, lo);
+    loop {
+      initial .i = start;
+      initial .out = acc;
+      while i < keys.len && (keys[i] else #outOfBounds -> hi + 1) <= hi;
+      k = keys[i] else #outOfBounds -> 0;
+      v = vals[i] else #outOfBounds -> 0;
+      i' = i + 1;
+      out' = out.push(KvPair(key: k, val: v));
+    }.out
+  },
+  #branch(keys, children) -> {
+    start_c = bp_child_idx(keys, lo);
+    end_c = bp_child_idx(keys, hi);
+    loop {
+      initial .c = start_c;
+      initial .out = acc;
+      while c <= end_c && c < children.len;
+      out' = match children[c] { #outOfBounds -> out, child -> bp_node_range(child, lo, hi, out) };
+      c' = c + 1;
+    }.out
+  },
+};
+
+/// Recursive `O(n)` in-order traversal collecting all entries in sorted key order.
+local bp_node_all(node: BpNode, acc: [KvPair]) -> [KvPair] = match node {
+  #leaf(keys, vals) -> loop i {
+    initial .out = acc;
+    while i < keys.len;
+    k = keys[i] else #outOfBounds -> 0;
+    v = vals[i] else #outOfBounds -> 0;
+    out' = out.push(KvPair(key: k, val: v));
+  }.out,
+  #branch(_, children) -> loop i {
+    initial .out = acc;
+    while i < children.len;
+    out' = match children[i] { #outOfBounds -> out, child -> bp_node_all(child, out) };
+  }.out,
+};
+
+/// Recursive `O(log n)` insert/update preserving `RC == 1` uniqueness along unshared descent paths.
+local bp_node_put(node: BpNode, key: int, val: int) -> BpInsertRes = match node {
+  #leaf(keys, vals) -> {
+    idx = bp_lower_bound(keys, key);
+    if idx < keys.len && (keys[idx] else #outOfBounds -> key - 1) == key {
+      new_vals = vals.set(idx, val) else #outOfBounds -> [];
+      #same(#leaf(keys, new_vals), false)
+    } else {
+      new_keys = arr_int_insert(keys, idx, key);
+      new_vals = arr_int_insert(vals, idx, val);
+      if new_keys.len <= BP_CFG[#maxKeys] { #same(#leaf(new_keys, new_vals), true) } else {
+        mid = BP_CFG[#splitMid];
+        lk = arr_int_slice(new_keys, 0, mid);
+        lv = arr_int_slice(new_vals, 0, mid);
+        rk = arr_int_slice(new_keys, mid, new_keys.len);
+        rv = arr_int_slice(new_vals, mid, new_vals.len);
+        sep = rk[0] else #outOfBounds -> key;
+        #split(#leaf(lk, lv), sep, #leaf(rk, rv), true)
+      }
+    }
+  },
+  #branch(keys, children) -> {
+    cidx = bp_child_idx(keys, key);
+    child = children[cidx] else #outOfBounds -> EMPTY_LEAF;
+    c_slot: [BpNode] = children.set(cidx, EMPTY_LEAF) else #outOfBounds -> [];
+    match bp_node_put(child, key, val) {
+      #same(child2, ins) -> {
+        c2 = c_slot.set(cidx, child2) else #outOfBounds -> [];
+        #same(#branch(keys, c2), ins)
+      },
+      #split(left, sep, right, ins) -> {
+        c_left = c_slot.set(cidx, left) else #outOfBounds -> [];
+        new_keys = arr_int_insert(keys, cidx, sep);
+        new_children = arr_node_insert(c_left, cidx + 1, right);
+        if new_keys.len <= BP_CFG[#maxKeys] { #same(#branch(new_keys, new_children), ins) } else {
+          mid = BP_CFG[#splitMid];
+          up_sep = new_keys[mid] else #outOfBounds -> sep;
+          lk = arr_int_slice(new_keys, 0, mid);
+          lc = arr_node_slice(new_children, 0, mid + 1);
+          rk = arr_int_slice(new_keys, mid + 1, new_keys.len);
+          rc = arr_node_slice(new_children, mid + 1, new_children.len);
+          #split(#branch(lk, lc), up_sep, #branch(rk, rc), ins)
+        }
+      },
+    }
+  },
+};
+
+/// Recursive `O(log n)` key removal preserving `RC == 1` uniqueness along unshared descent paths.
+local bp_node_delete(node: BpNode, key: int) -> BpDeleteRes = match node {
+  #leaf(keys, vals) -> {
+    idx = bp_lower_bound(keys, key);
+    if idx < keys.len && (keys[idx] else #outOfBounds -> key - 1) == key {
+      k2 = arr_int_remove(keys, idx);
+      v2 = arr_int_remove(vals, idx);
+      BpDeleteRes(node: #leaf(k2, v2), deleted: true)
+    } else { BpDeleteRes(node: #leaf(keys, vals), deleted: false) }
+  },
+  #branch(keys, children) -> {
+    cidx = bp_child_idx(keys, key);
+    child = children[cidx] else #outOfBounds -> EMPTY_LEAF;
+    c_slot: [BpNode] = children.set(cidx, EMPTY_LEAF) else #outOfBounds -> [];
+    res = bp_node_delete(child, key);
+    c2 = c_slot.set(cidx, res.node) else #outOfBounds -> [];
+    BpDeleteRes(node: #branch(keys, c2), deleted: res.deleted)
+  },
+};
+
+/// Computes the height of a `BpNode` (`1` for a leaf).
+local bp_node_height(node: BpNode) -> int = match node {
+  #leaf(_, _) -> 1,
+  #branch(_, children) -> match children[0] { #outOfBounds -> 1, first -> 1 + bp_node_height(first) },
+};
+
+/// Creates a new empty persistent MVCC B+-Tree database.
+mvcc_new() -> MvccDb = MvccDb(root: EMPTY_LEAF, tx_id: BP_CFG[#firstTx], len: 0);
+
+/// Returns the number of live keys in `db`.
+mvcc_len(db: MvccDb) -> int = db.len;
+
+/// Returns the current transaction ID of `db`.
+mvcc_tx_id(db: MvccDb) -> int = db.tx_id;
+
+/// Returns the current tree height of `db` (`1` for a single leaf).
+mvcc_height(db: MvccDb) -> int = bp_node_height(db.root);
+
+/// Takes an `O(1)` zero-copy immutable MVCC snapshot of `db`.
+mvcc_snapshot(db: MvccDb) -> MvccSnapshot = MvccSnapshot(root: db.root, tx_id: db.tx_id, len: db.len);
+
+/// Returns the number of live keys visible in `snap`.
+mvcc_snap_len(snap: MvccSnapshot) -> int = snap.len;
+
+/// Returns the transaction ID of `snap`.
+mvcc_snap_tx_id(snap: MvccSnapshot) -> int = snap.tx_id;
+
+/// Performs an `O(log n)` point lookup on `db`.
+mvcc_get(db: MvccDb, key: int) -> BpLookup = bp_node_get(db.root, key);
+
+/// Performs an `O(log n)` point lookup on immutable snapshot `snap`.
+mvcc_snap_get(snap: MvccSnapshot, key: int) -> BpLookup = bp_node_get(snap.root, key);
+
+/// Returns all entries with `lo <= key <= hi` in sorted key order (`O(log n + k)`).
+mvcc_range(db: MvccDb, lo: int, hi: int) -> [KvPair] = if lo > hi then [] else bp_node_range(
+  db.root,
+  lo,
+  hi,
+  [],
+);
+
+/// Returns all snapshot entries with `lo <= key <= hi` in sorted key order (`O(log n + k)`).
+mvcc_snap_range(snap: MvccSnapshot, lo: int, hi: int) -> [KvPair] = if lo > hi then [] else bp_node_range(
+  snap.root,
+  lo,
+  hi,
+  [],
+);
+
+/// Returns all entries in `db` in sorted key order (`O(n)`).
+mvcc_all(db: MvccDb) -> [KvPair] = bp_node_all(db.root, []);
+
+/// Inserts or updates `(key, val)` in `db`, advancing `tx_id` by 1.
+mvcc_put(db: MvccDb, key: int, val: int) -> MvccDb {
+  root = db.root;
+  tx = db.tx_id;
+  n = db.len;
+  match bp_node_put(root, key, val) {
+    #same(new_root, ins) -> MvccDb(root: new_root, tx_id: tx + 1, len: if ins then n + 1 else n),
+    #split(left, sep, right, ins) -> {
+      new_root: BpNode = #branch([sep], [left, right]);
+      MvccDb(root: new_root, tx_id: tx + 1, len: if ins then n + 1 else n)
+    },
+  }
+}
+
+/// Deletes `key` from `db`, advancing `tx_id` by 1 if present.
+mvcc_delete(db: MvccDb, key: int) -> MvccDb {
+  root = db.root;
+  tx = db.tx_id;
+  n = db.len;
+  res = bp_node_delete(root, key);
+  if res.deleted then MvccDb(root: res.node, tx_id: tx + 1, len: n - 1) else MvccDb(
+    root: res.node,
+    tx_id: tx,
+    len: n,
+  )
+}
+
+/// Applies a batch of write operations atomically, advancing `tx_id` by 1 for the whole transaction.
+mvcc_commit_batch(db: MvccDb, ops: [MvccWriteOp]) -> MvccDb {
+  base_tx = db.tx_id;
+  applied = loop i {
+    initial .cur = db;
+    while i < ops.len;
+    op = ops[i] else #outOfBounds -> #del(0);
+    cur' = match op { #put(k, v) -> mvcc_put(cur, k, v), #del(k) -> mvcc_delete(cur, k) };
+  }.cur;
+  applied with { tx_id = base_tx + 1 }
+}
