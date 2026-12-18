@@ -1,0 +1,282 @@
+//! Pure functional optimizers, LR schedules, and smooth losses for `libzed.ml` (`libzed.ml.nn_layers.optim`,
+//! `PortCaps = []`).
+//!
+//! Provides `AdamW`, `SGD` (momentum, Nesterov, weight decay), `CosineLR` (linear warmup + cosine annealing),
+//! gradient norm clipping, and smooth AD-ready scalar losses (`mse_loss`, `cross_entropy_loss`).
+
+/// Total singleton-key floating-point constants for optimizers and LR schedules.
+OPTIM_F64 = {
+  #pi -> 3.141592653589793,
+  #defaultBeta1 -> 0.9,
+  #defaultBeta2 -> 0.999,
+  #defaultEps -> 1.0e-8,
+  #defaultWeightDecay -> 0.01,
+};
+
+/// Closed union of optimizer and schedule validation failure atoms.
+type OptimError = #shapeMismatch | #invalidParam;
+
+/// Cosine annealing learning-rate schedule with optional linear warmup.
+///
+/// ## Fields
+/// - [base_lr]: Peak learning rate reached at [warmup_steps].
+/// - [min_lr]: Minimum learning rate floor at and beyond [total_steps].
+/// - [warmup_steps]: Number of linear warmup steps (`>= 0`).
+/// - [total_steps]: Total schedule horizon (`>= warmup_steps`, `> 0`).
+struct CosineLR { base_lr: f64, min_lr: f64, warmup_steps: int, total_steps: int }
+
+/// Configuration for Stochastic Gradient Descent with optional momentum, Nesterov, and weight decay.
+///
+/// ## Fields
+/// - [lr]: Step size (`> 0`).
+/// - [momentum]: Momentum factor in `[0, 1)`.
+/// - [weight_decay]: L2 weight decay coefficient (`>= 0`).
+/// - [nesterov]: Enables Nesterov accelerated gradient update when `true`.
+struct SgdConfig { lr: f64, momentum: f64, weight_decay: f64, nesterov: bool }
+
+/// Persistent momentum state for [sgd_step].
+///
+/// ## Fields
+/// - [velocity]: Momentum velocity buffer matching parameter length.
+/// - [step]: Completed step count.
+struct SgdState { velocity: [f64], step: int }
+
+/// Result of one [sgd_step] update.
+///
+/// ## Fields
+/// - [params]: Updated parameter vector.
+/// - [state]: Updated [SgdState].
+struct SgdStepResult { params: [f64], state: SgdState }
+
+/// Configuration for decoupled weight-decay Adam (`AdamW`).
+///
+/// ## Fields
+/// - [lr]: Step size (`> 0`).
+/// - [beta1]: First-moment exponential decay in `[0, 1)`.
+/// - [beta2]: Second-moment exponential decay in `[0, 1)`.
+/// - [eps]: Denominator stability floor (`> 0`).
+/// - [weight_decay]: Decoupled weight decay coefficient (`>= 0`).
+struct AdamWConfig { lr: f64, beta1: f64, beta2: f64, eps: f64, weight_decay: f64 }
+
+/// Persistent moment buffers for [adamw_step].
+///
+/// ## Fields
+/// - [m]: Exponential moving average of gradients.
+/// - [v]: Exponential moving average of squared gradients.
+/// - [step]: Completed step count.
+struct AdamWState { m: [f64], v: [f64], step: int }
+
+/// Result of one [adamw_step] update.
+///
+/// ## Fields
+/// - [params]: Updated parameter vector.
+/// - [state]: Updated [AdamWState].
+struct AdamWStepResult { params: [f64], state: AdamWState }
+
+/// Safe total `f64` flat buffer read defaulting out-of-bounds indices to `0.0`.
+local bget(buf: [f64], idx: int) -> f64 = buf[idx] else #outOfBounds -> 0.0;
+
+/// Safe `RC=1` in-place `f64` flat buffer write.
+local bset(buf: [f64], idx: int, v: f64) -> [f64] = buf.set(idx, v) else #outOfBounds -> buf;
+
+/// Exact AD-safe non-negative integer-to-`f64` conversion (avoids `CastToF64` in reverse-mode VJP).
+local int_to_f64(n: int) -> f64 = loop i {
+  initial .s = 0.0;
+  while i < n;
+  s' = s + 1.0;
+}.s;
+
+/// Allocates a zero-initialized `f64` buffer of length [n].
+local zeros(n: int) -> [f64] = if n <= 0 { [] } else {
+  loop i {
+    initial .out: [f64] = [];
+    while i < n;
+    out' = out.push(0.0);
+  }.out
+};
+
+/// Computes `base^exp` for integer exponent `exp >= 0` by iterative squaring.
+local pow_int(base: f64, exp: int) -> f64 = loop k {
+  initial .acc = 1.0;
+  initial .b = base;
+  initial .e = exp;
+  while e > 0;
+  if e mod 2 == 1 {
+    acc' = acc * b;
+  };
+  b' = b * b;
+  e' = e / 2;
+}.acc;
+
+/// Validates and constructs a [CosineLR] schedule.
+cosine_lr_new(base_lr: f64, min_lr: f64, warmup_steps: int, total_steps: int) -> CosineLR | #invalidParam {
+  if base_lr <= 0.0
+    || min_lr < 0.0
+    || min_lr > base_lr
+    || warmup_steps < 0
+    || total_steps <= 0
+    || warmup_steps > total_steps { #invalidParam } else {
+    CosineLR(base_lr:, min_lr:, warmup_steps:, total_steps:)
+  }
+}
+
+/// Evaluates the [CosineLR] learning rate at non-negative integer [step].
+cosine_lr_at(cfg: CosineLR, step: int) -> f64 {
+  s = if step < 0 then 0 else step;
+  if cfg.warmup_steps > 0 && s < cfg.warmup_steps { cfg.base_lr * f64(s) / f64(cfg.warmup_steps) } else if s
+    >= cfg.total_steps { cfg.min_lr } else {
+    decay_steps = cfg.total_steps - cfg.warmup_steps;
+    if decay_steps <= 0 { cfg.min_lr } else {
+      progress = f64(s - cfg.warmup_steps) / f64(decay_steps);
+      coeff = 0.5 * (1.0 + cos(OPTIM_F64[#pi] * progress));
+      cfg.min_lr + (cfg.base_lr - cfg.min_lr) * coeff
+    }
+  }
+}
+
+/// Validates and constructs an [SgdConfig].
+sgd_config_new(lr: f64, momentum: f64, weight_decay: f64, nesterov: bool) -> SgdConfig | #invalidParam {
+  if lr <= 0.0 || momentum < 0.0 || momentum >= 1.0 || weight_decay < 0.0 { #invalidParam } else {
+    SgdConfig(lr:, momentum:, weight_decay:, nesterov:)
+  }
+}
+
+/// Initializes a zero-velocity [SgdState] for [n_params] parameters.
+sgd_init(n_params: int) -> SgdState = SgdState(velocity: zeros(n_params), step: 0);
+
+/// Executes one deterministic [SGD] update step over [params] and [grads].
+sgd_step(params: [f64], grads: [f64], state: SgdState, cfg: SgdConfig) -> SgdStepResult | #shapeMismatch {
+  n = params.len;
+  if grads.len != n || state.velocity.len != n { #shapeMismatch } else {
+    res = loop i {
+      initial .p = params;
+      initial .vel = state.velocity;
+      while i < n;
+      pi = bget(p, i);
+      gi = bget(grads, i) + cfg.weight_decay * pi;
+      vi = if cfg.momentum > 0.0 { if state.step == 0 then gi else cfg.momentum * bget(vel, i) + gi } else {
+        0.0
+      };
+      upd = if cfg.momentum > 0.0 { if cfg.nesterov then gi + cfg.momentum * vi else vi } else { gi };
+      p' = bset(p, i, pi - cfg.lr * upd);
+      vel' = bset(vel, i, vi);
+    };
+    SgdStepResult(params: res.p, state: SgdState(velocity: res.vel, step: state.step + 1))
+  }
+}
+
+/// Validates and constructs an [AdamWConfig].
+adamw_config_new(lr: f64, beta1: f64, beta2: f64, eps: f64, weight_decay: f64) -> AdamWConfig
+  | #invalidParam {
+  if lr <= 0.0
+    || beta1 < 0.0
+    || beta1 >= 1.0
+    || beta2 < 0.0
+    || beta2 >= 1.0
+    || eps <= 0.0
+    || weight_decay < 0.0 { #invalidParam } else { AdamWConfig(lr:, beta1:, beta2:, eps:, weight_decay:) }
+}
+
+/// Constructs an [AdamWConfig] with standard defaults (`beta1=0.9`, `beta2=0.999`, `eps=1e-8`).
+adamw_default_config(lr: f64) -> AdamWConfig = AdamWConfig(
+  lr:,
+  beta1: OPTIM_F64[#defaultBeta1],
+  beta2: OPTIM_F64[#defaultBeta2],
+  eps: OPTIM_F64[#defaultEps],
+  weight_decay: OPTIM_F64[#defaultWeightDecay],
+);
+
+/// Initializes a zero-moment [AdamWState] for [n_params] parameters.
+adamw_init(n_params: int) -> AdamWState = AdamWState(m: zeros(n_params), v: zeros(n_params), step: 0);
+
+/// Executes one deterministic decoupled-weight-decay [AdamW] step over [params] and [grads].
+adamw_step(params: [f64], grads: [f64], state: AdamWState, cfg: AdamWConfig) -> AdamWStepResult
+  | #shapeMismatch {
+  n = params.len;
+  if grads.len != n || state.m.len != n || state.v.len != n { #shapeMismatch } else {
+    t = state.step + 1;
+    bc1 = 1.0 - pow_int(cfg.beta1, t);
+    bc2 = 1.0 - pow_int(cfg.beta2, t);
+    decay = 1.0 - cfg.lr * cfg.weight_decay;
+    res = loop i {
+      initial .p = params;
+      initial .m_buf = state.m;
+      initial .v_buf = state.v;
+      while i < n;
+      pi = bget(p, i);
+      gi = bget(grads, i);
+      mi = cfg.beta1 * bget(m_buf, i) + (1.0 - cfg.beta1) * gi;
+      vi = cfg.beta2 * bget(v_buf, i) + (1.0 - cfg.beta2) * gi * gi;
+      m_hat = mi / bc1;
+      v_hat = vi / bc2;
+      p' = bset(p, i, pi * decay - cfg.lr * m_hat / (sqrt(v_hat) + cfg.eps));
+      m_buf' = bset(m_buf, i, mi);
+      v_buf' = bset(v_buf, i, vi);
+    };
+    AdamWStepResult(params: res.p, state: AdamWState(m: res.m_buf, v: res.v_buf, step: t))
+  }
+}
+
+/// Computes the global L2 norm `sqrt(sum_i g_i^2)` of [grads].
+grad_global_norm(grads: [f64]) -> f64 {
+  n = grads.len;
+  sq = loop i {
+    initial .s = 0.0;
+    while i < n;
+    g = bget(grads, i);
+    s' = s + g * g;
+  }.s;
+  sqrt(sq)
+}
+
+/// Clips [grads] to global L2 norm `<= max_norm` (no-op when norm is within budget).
+clip_grad_norm(grads: [f64], max_norm: f64) -> [f64] {
+  norm = grad_global_norm(grads);
+  if max_norm <= 0.0 || norm <= max_norm { grads } else {
+    scale = max_norm / norm;
+    n = grads.len;
+    loop i {
+      initial .out = grads;
+      while i < n;
+      out' = bset(out, i, bget(out, i) * scale);
+    }.out
+  }
+}
+
+/// Smooth mean squared error loss `mean((pred - target)^2)` ready for built-in compiler AD.
+mse_loss(pred: [f64], target: [f64]) -> f64 {
+  n = pred.len;
+  if n <= 0 { 0.0 } else {
+    total = loop i {
+      initial .s = 0.0;
+      while i < n;
+      d = bget(pred, i) - bget(target, i);
+      s' = s + d * d;
+    }.s;
+    total / int_to_f64(n)
+  }
+}
+
+/// Smooth numerically stable cross-entropy loss `-log softmax(logits)[target_idx]` for compiler AD.
+cross_entropy_loss(logits: [f64], target_idx: int) -> f64 {
+  n = logits.len;
+  if n <= 0 { 0.0 } else {
+    rmax = loop i {
+      initial .m = bget(logits, 0);
+      while i < n;
+      v = bget(logits, i);
+      if v > m {
+        m' = v;
+      };
+    }.m;
+    lse = rmax
+      + log(
+        loop i {
+          initial .s = 0.0;
+          while i < n;
+          s' = s + exp(bget(logits, i) - rmax);
+        }.s,
+      );
+    lse - bget(logits, target_idx)
+  }
+}
