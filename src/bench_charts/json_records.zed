@@ -1,0 +1,344 @@
+//! Direct zero-DataFrame JSON-records parser for `libzed.bench_charts` (`PortCaps = []`).
+//!
+//! Parses a JSON array of benchmark record objects `[{...}, ...]` in a single linear byte pass with
+//! fail-closed validation (exact `#malformedRow`, `#missingMetric`, `#nonPositiveTiming` atoms).
+
+import src.dataframe.format.{df_parse_f64, df_parse_int};
+
+/// Raw parsed benchmark row returned by `parse_bench_json_records`.
+struct JsonBenchRow {
+  benchmark: Utf8String = "",
+  language: Utf8String = "",
+  wall_ms: f64 = 0.0,
+  retired_instructions: int = 0,
+  peak_rss_kb: int = 0,
+  stripped_elf_bytes: int = 0,
+  core_count: int = 1,
+}
+
+/// Closed error union matching `loader.LoadError`.
+type JsonLoadError = #malformedRow | #missingMetric | #nonPositiveTiming;
+
+/// Parsed JSON object outcome: `err` (`0`=ok, `1`=malformed, `2`=missing, `3`=non-positive) + next `pos`.
+local struct ObjResult { row: JsonBenchRow, err: int = 0, pos: int = 0 }
+
+/// Slices [s] over byte range `[lo, hi)` (O(1) direct slice for ASCII; exact UTF-8 fallback otherwise).
+local slice_b(s: Utf8String, lo: int, hi: int) -> Utf8String {
+  if s.len == s.byte_len { s.slice(lo, hi) } else {
+    st = loop {
+      initial bi = 0;
+      initial ci = 0;
+      initial .c_lo = 0;
+      initial .c_hi = 0;
+      initial .done = false;
+      while bi <= hi && !done;
+      if bi == lo {
+        c_lo' = ci;
+      };
+      if bi == hi {
+        c_hi' = ci;
+        done' = true;
+      } else {
+        b = s.byte_at(bi) else #outOfBounds -> 0;
+        if b < 128 {
+          bi' = bi + 1;
+          ci' = ci + 1;
+        } else if b < 192 {
+          bi' = bi + 1;
+        } else if b < 224 {
+          bi' = bi + 2;
+          ci' = ci + 1;
+        } else if b < 240 {
+          bi' = bi + 3;
+          ci' = ci + 1;
+        } else {
+          bi' = bi + 4;
+          ci' = ci + 1;
+        };
+      };
+    };
+    s.slice(st.c_lo, st.c_hi)
+  }
+}
+
+/// Advances [pos] past ASCII JSON whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`).
+local skip_ws(s: Utf8String, pos: int, n: int) -> int = loop {
+  initial .i = pos;
+  while i < n;
+  b = s.byte_at(i) else #outOfBounds -> 0;
+  if b == 32 || b == 9 || b == 10 || b == 13 {
+    i' = i + 1;
+  } else {
+    break;
+  };
+}.i;
+
+/// Decodes a JSON string with backslash escapes spanning bytes `[start, end)`.
+local decode_escaped_str(s: Utf8String, start: int, end: int) -> (Utf8String, bool) {
+  dec = loop {
+    initial .bi = start;
+    initial .seg = start;
+    initial .parts: [Utf8String] = [];
+    initial .bad = false;
+    while bi < end && !bad;
+    b = s.byte_at(bi) else #outOfBounds -> 0;
+    if b == 92 {
+      nxt = s.byte_at(bi + 1) else #outOfBounds -> 0;
+      esc = if nxt == 34 { "\"" } else if nxt == 92 { "\\" } else if nxt == 47 { "/" } else if nxt == 110 {
+        "\n"
+      } else if nxt == 114 { "\r" } else if nxt == 116 { "\t" } else if nxt == 98 { "\u{8}" } else if nxt
+        == 102 { "\u{C}" } else { "" };
+      if esc.byte_len == 0 {
+        bad' = true;
+      } else {
+        p1 = if bi > seg { parts.push(slice_b(s, seg, bi)) } else { parts };
+        parts' = p1.push(esc);
+        seg' = bi + 2;
+        bi' = bi + 2;
+      };
+    } else {
+      bi' = bi + 1;
+    };
+  };
+  if dec.bad { ("", false) } else {
+    fin = if dec.seg < end { dec.parts.push(slice_b(s, dec.seg, end)) } else { dec.parts };
+    (fin.concat(""), true)
+  }
+}
+
+/// Scans a JSON string starting at opening `"` at [pos], returning `(decoded, next_pos, ok)`.
+local parse_json_str(s: Utf8String, pos: int, n: int) -> (Utf8String, int, bool) {
+  if pos >= n || (s.byte_at(pos) else #outOfBounds -> 0) != 34 { ("", pos, false) } else {
+    st = loop {
+      initial .bi = pos + 1;
+      initial .has_esc = false;
+      initial .ok = false;
+      initial .bad = false;
+      while bi < n && !ok && !bad;
+      b = s.byte_at(bi) else #outOfBounds -> 0;
+      if b == 34 {
+        ok' = true;
+      } else if b == 92 {
+        has_esc' = true;
+        bi' = bi + 2;
+      } else if b < 32 {
+        bad' = true;
+      } else {
+        bi' = bi + 1;
+      };
+    };
+    if !st.ok { ("", pos, false) } else if !st.has_esc {
+      (slice_b(s, pos + 1, st.bi), st.bi + 1, true)
+    } else {
+      (out, dok) = decode_escaped_str(s, pos + 1, st.bi);
+      if dok { (out, st.bi + 1, true) } else { ("", pos, false) }
+    }
+  }
+}
+
+/// Scans a JSON number token starting at [pos], returning `(raw_slice, next_pos, ok)`.
+local scan_json_num(s: Utf8String, pos: int, n: int) -> (Utf8String, int, bool) {
+  end = loop {
+    initial .i = pos;
+    while i < n;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    is_num = b >= 48 && b <= 57 || b == 45 || b == 43 || b == 46 || b == 101 || b == 69;
+    if is_num {
+      i' = i + 1;
+    } else {
+      break;
+    };
+  }.i;
+  if end == pos { ("", pos, false) } else { (slice_b(s, pos, end), end, true) }
+}
+
+/// Skips a JSON primitive value (string, number, bool, null) starting at [pos], returning `(next_pos, ok)`.
+local skip_json_val(s: Utf8String, pos: int, n: int) -> (int, bool) {
+  if pos >= n { (pos, false) } else {
+    b = s.byte_at(pos) else #outOfBounds -> 0;
+    if b == 34 {
+      (_, nxt, ok) = parse_json_str(s, pos, n);
+      (nxt, ok)
+    } else if b == 116 && pos + 4 <= n && slice_b(s, pos, pos + 4) == "true" { (pos + 4, true) } else if b
+      == 102
+      && pos + 5 <= n
+      && slice_b(s, pos, pos + 5) == "false" { (pos + 5, true) } else if b == 110
+      && pos + 4 <= n
+      && slice_b(s, pos, pos + 4) == "null" { (pos + 4, true) } else {
+      (_, nxt, ok) = scan_json_num(s, pos, n);
+      (nxt, ok)
+    }
+  }
+}
+
+/// Parses an integer JSON value at [pos], returning `(val, next_pos, err)` (`0`=ok, `1`=malformed,
+/// `2`=missing).
+local parse_json_int_field(s: Utf8String, pos: int, n: int) -> (int, int, int) {
+  (raw, nxt, ok) = scan_json_num(s, pos, n);
+  if !ok { (0, nxt, 2) } else { match df_parse_int(raw) { #parseError -> (0, nxt, 1), iv -> (iv, nxt, 0) } }
+}
+
+/// Parses a float JSON value at [pos], returning `(val, next_pos, err)` (`0`=ok, `1`=malformed, `2`=missing).
+local parse_json_f64_field(s: Utf8String, pos: int, n: int) -> (f64, int, int) {
+  (raw, nxt, ok) = scan_json_num(s, pos, n);
+  if !ok { (0.0, nxt, 2) } else {
+    match df_parse_f64(raw) { #parseError -> (0.0, nxt, 1), fv -> (fv, nxt, 0) }
+  }
+}
+
+/// Applies one JSON `"key": value` field to `row`, returning `(updated_row, added_seen, next_pos, err)`.
+local apply_json_field(s: Utf8String, n: int, k: Utf8String, vp: int, row: JsonBenchRow) -> (
+  JsonBenchRow,
+  int,
+  int,
+  int,
+) {
+  if k == "benchmark" || k == "language" {
+    (sv, np, ok) = parse_json_str(s, vp, n);
+    if !ok { (row, 0, np, 2) } else {
+      nr = JsonBenchRow(
+        benchmark: if k == "benchmark" { sv } else { row.benchmark },
+        language: if k == "language" { sv } else { row.language },
+        wall_ms: row.wall_ms,
+        retired_instructions: row.retired_instructions,
+        peak_rss_kb: row.peak_rss_kb,
+        stripped_elf_bytes: row.stripped_elf_bytes,
+        core_count: row.core_count,
+      );
+      (nr, 1, np, 0)
+    }
+  } else if k == "wall_ms" {
+    (fv, np, e) = parse_json_f64_field(s, vp, n);
+    if e == 0 {
+      (
+        JsonBenchRow(
+          benchmark: row.benchmark,
+          language: row.language,
+          wall_ms: fv,
+          retired_instructions: row.retired_instructions,
+          peak_rss_kb: row.peak_rss_kb,
+          stripped_elf_bytes: row.stripped_elf_bytes,
+          core_count: row.core_count,
+        ),
+        1,
+        np,
+        0,
+      )
+    } else { (row, 0, np, e) }
+  } else if k == "retired_instructions"
+    || k == "peak_rss_kb"
+    || k == "stripped_elf_bytes"
+    || k == "core_count" {
+    (iv, np, e) = parse_json_int_field(s, vp, n);
+    if e != 0 { (row, 0, np, e) } else {
+      nr = JsonBenchRow(
+        benchmark: row.benchmark,
+        language: row.language,
+        wall_ms: row.wall_ms,
+        retired_instructions: if k == "retired_instructions" { iv } else { row.retired_instructions },
+        peak_rss_kb: if k == "peak_rss_kb" { iv } else { row.peak_rss_kb },
+        stripped_elf_bytes: if k == "stripped_elf_bytes" { iv } else { row.stripped_elf_bytes },
+        core_count: if k == "core_count" { iv } else { row.core_count },
+      );
+      (nr, 1, np, 0)
+    }
+  } else {
+    (np, ok) = skip_json_val(s, vp, n);
+    (row, 0, np, if ok { 0 } else { 1 })
+  }
+}
+
+/// Parses one `{...}` JSON benchmark record starting at [pos], returning validated `ObjResult`.
+local parse_json_obj(s: Utf8String, pos: int, n: int) -> ObjResult {
+  if pos >= n || (s.byte_at(pos) else #outOfBounds -> 0) != 123 {
+    ObjResult(row: JsonBenchRow(), err: 1, pos:)
+  } else {
+    p0 = skip_ws(s, pos + 1, n);
+    if p0 < n && (s.byte_at(p0) else #outOfBounds -> 0) == 125 {
+      ObjResult(row: JsonBenchRow(), err: 2, pos: p0 + 1)
+    } else {
+      st = loop {
+        initial .p = p0;
+        initial .row = JsonBenchRow();
+        initial .seen = 0;
+        initial .err = 0;
+        initial .done = false;
+        while err == 0 && !done;
+        (k, kp, kok) = parse_json_str(s, p, n);
+        cp = if kok { skip_ws(s, kp, n) } else { n };
+        if !kok || cp >= n || (s.byte_at(cp) else #outOfBounds -> 0) != 58 {
+          err' = 1;
+        } else {
+          vp = skip_ws(s, cp + 1, n);
+          (nr, ds, nxt_p, f_err) = apply_json_field(s, n, k, vp, row);
+          if f_err != 0 {
+            err' = f_err;
+          } else {
+            row' = nr;
+            seen' = seen + ds;
+            sp = skip_ws(s, nxt_p, n);
+            b = if sp < n { s.byte_at(sp) else #outOfBounds -> 0 } else { 0 };
+            if b == 44 {
+              p' = skip_ws(s, sp + 1, n);
+            } else if b == 125 {
+              p' = sp + 1;
+              done' = true;
+            } else {
+              err' = 1;
+            };
+          };
+        };
+      };
+      r = st.row;
+      val_err = if st.err != 0 { st.err } else if st.seen < 7 { 2 } else if !(r.wall_ms > 0.0
+        && r.wall_ms - r.wall_ms == 0.0)
+        || r.retired_instructions <= 0 { 3 } else if r.benchmark.byte_len == 0
+        || r.language.byte_len == 0
+        || r.peak_rss_kb < 0
+        || r.stripped_elf_bytes < 0
+        || r.core_count < 1 { 1 } else { 0 };
+      ObjResult(row: r, err: val_err, pos: st.p)
+    }
+  }
+}
+
+/// Parses a JSON array of benchmark record objects `[{...}, ...]` directly into `[JsonBenchRow]`.
+parse_bench_json_records(json_text: Utf8String) -> [JsonBenchRow] | JsonLoadError {
+  n = json_text.byte_len;
+  p0 = skip_ws(json_text, 0, n);
+  if p0 >= n || (json_text.byte_at(p0) else #outOfBounds -> 0) != 91 { #malformedRow } else {
+    p1 = skip_ws(json_text, p0 + 1, n);
+    if p1 >= n || (json_text.byte_at(p1) else #outOfBounds -> 0) == 93 { #malformedRow } else {
+      st = loop {
+        initial .pos = p1;
+        initial .acc: [JsonBenchRow] = [];
+        initial .err = 0;
+        initial .done = false;
+        while err == 0 && !done;
+        res = parse_json_obj(json_text, pos, n);
+        if res.err != 0 {
+          err' = res.err;
+        } else {
+          acc' = acc.push(res.row);
+          sp = skip_ws(json_text, res.pos, n);
+          b = if sp < n { json_text.byte_at(sp) else #outOfBounds -> 0 } else { 0 };
+          if b == 44 {
+            pos' = skip_ws(json_text, sp + 1, n);
+          } else if b == 93 {
+            ep = skip_ws(json_text, sp + 1, n);
+            if ep != n {
+              err' = 1;
+            } else {
+              done' = true;
+            };
+          } else {
+            err' = 1;
+          };
+        };
+      };
+      if st.err == 2 { #missingMetric } else if st.err == 3 { #nonPositiveTiming } else if st.err != 0 {
+        #malformedRow
+      } else { st.acc }
+    }
+  }
+}

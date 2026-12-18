@@ -125,9 +125,17 @@ struct VfsWalkFrame {
   depth: int,
 }
 
+/// Typed walk status replacing integer error codes inside iterative container DFS loops.
+local type VfsWalkStatus = #ok | #limitExceeded | #unsafeArchivePath | #corruptChecksum | #badContainer;
+
+/// Single-word boxed result of probing one candidate child container.
+local struct VfsProbeStep { stk: [VfsWalkFrame], st: VfsState, status: VfsWalkStatus }
+
+/// Single-word boxed result of walking one mounted container frame.
+local struct VfsFrameStep { out: [VfsWalkItem], stk: [VfsWalkFrame], st: VfsState, status: VfsWalkStatus }
+
 /// Probes a single non-directory entry `rec` as a potential nested container when `depth < eff_max` and
-/// `vfs_should_probe_nested(rec)` holds. Returns `(next_stack, next_state, err_code)` where `err_code` is `0`
-/// on normal/skipped probe or `1..=3` on hard budget/security/checksum failure.
+/// `vfs_should_probe_nested(rec)` holds.
 local vfs_walk_probe_child(
   m: VfsMount,
   rec: VfsEntryRec,
@@ -136,23 +144,21 @@ local vfs_walk_probe_child(
   eff_max: int,
   stk: [VfsWalkFrame],
   st: VfsState,
-) -> ([VfsWalkFrame], VfsState, int[0..=3]) = if !rec.is_dir
-  && depth < eff_max
-  && vfs_should_probe_nested(rec) {
+) -> VfsProbeStep = if !rec.is_dir && depth < eff_max && vfs_should_probe_nested(rec) {
   match vfs_open_child_for_walk(m, rec.path, st) {
-    #limitExceeded -> (stk, st, 1),
-    #unsafeArchivePath -> (stk, st, 2),
-    #corruptChecksum -> (stk, st, 3),
-    #skipNested -> (stk, st, 0),
+    #limitExceeded -> VfsProbeStep(stk:, st:, status: #limitExceeded),
+    #unsafeArchivePath -> VfsProbeStep(stk:, st:, status: #unsafeArchivePath),
+    #corruptChecksum -> VfsProbeStep(stk:, st:, status: #corruptChecksum),
+    #skipNested -> VfsProbeStep(stk:, st:, status: #ok),
     ch -> {
       // Enqueue child onto the explicit DFS stack only when its magic matches a container.
       ns = if vfs_sniff_slice(ch[0]) != VFS_FMT_UNKNOWN() {
         stk.push(VfsWalkFrame(slice: ch[0], prefix: vp, depth: depth + 1))
       } else { stk };
-      (ns, ch[1], 0)
+      VfsProbeStep(stk: ns, st: ch[1], status: #ok)
     },
   }
-} else { (stk, st, 0) };
+} else { VfsProbeStep(stk:, st:, status: #ok) };
 
 /// Emits every entry of mounted container `m` into `out0`, probing candidate child containers up to `eff_max`
 /// depth and pushing sniffed nested containers onto the explicit DFS stack `stk0`.
@@ -163,18 +169,18 @@ local vfs_walk_frame(
   out0: [VfsWalkItem],
   stk0: [VfsWalkFrame],
   st0: VfsState,
-) -> ([VfsWalkItem], [VfsWalkFrame], VfsState, int[0..=3]) {
+) -> VfsFrameStep {
   inner = loop {
     initial i = 0;
     initial .acc_o = out0;
     initial .acc_s = stk0;
     initial .acc_st = st0;
-    initial .e: int[0..=3] = 0;
-    while i < m.entries.len && e == 0;
+    initial .e: VfsWalkStatus = #ok;
+    while i < m.entries.len && e is #ok;
     if acc_st.allowance.cfg.max_entries_per_container < 0
       || acc_o.len >= acc_st.allowance.cfg.max_entries_per_container {
       // Enforce cumulative entry cap across nested container walks to block nested fanout bombs.
-      e' = 1;
+      e' = #limitExceeded;
     } else {
       rec = m.entries[i] else #outOfBounds -> vfs_empty_entry_rec();
       vp = vfs_join_vpath(fr.prefix, rec.path);
@@ -190,13 +196,13 @@ local vfs_walk_frame(
       );
       // Probe candidate nested containers and thread updated stack, state, and error status.
       pr = vfs_walk_probe_child(m, rec, vp, fr.depth, eff_max, acc_s, acc_st);
-      acc_s' = pr[0];
-      acc_st' = pr[1];
-      e' = pr[2];
+      acc_s' = pr.stk;
+      acc_st' = pr.st;
+      e' = pr.status;
     };
     i' = i + 1;
   };
-  (inner.acc_o, inner.acc_s, inner.acc_st, inner.e)
+  VfsFrameStep(out: inner.acc_o, stk: inner.acc_s, st: inner.acc_st, status: inner.e)
 }
 
 /// Strictly iterative DFS walk across nested containers up to `min(max_depth, budget_depth)`. Never recurses
@@ -217,9 +223,9 @@ vfs_walk_recursive(root_slice: VfsSlice, max_depth: int, st0: VfsState) -> ([Vfs
       initial stk = init_stk;
       initial .out = empty_w;
       initial .cur_st = st0;
-      initial .err: int[0..=4] = 0;
-      while stk.len > 0 && err == 0;
-      // Strictly O(1) stack pop via `.pop()` (avoids `O(N^2)` stack-copying via `.slice`).
+      initial .err: VfsWalkStatus = #ok;
+      while stk.len > 0 && err is #ok;
+      // Strictly O(1) RC=1 stack pop via `.pop()` (never capture `stk` in `#empty`).
       popped = match stk.pop() {
         #empty -> ([], VfsWalkFrame(slice: root_slice, prefix: codec_empty(), depth: 0)),
         p -> p,
@@ -228,38 +234,37 @@ vfs_walk_recursive(root_slice: VfsSlice, max_depth: int, st0: VfsState) -> ([Vfs
       fr = popped[1];
       match vfs_open_for_walk(fr.slice, cur_st) {
         #limitExceeded -> {
-          err' = 1;
+          err' = #limitExceeded;
           stk' = stk0;
         },
         #unsafeArchivePath -> {
-          err' = 2;
+          err' = #unsafeArchivePath;
           stk' = stk0;
         },
         #corruptChecksum -> {
-          err' = 3;
+          err' = #corruptChecksum;
           stk' = stk0;
         },
         #badContainer -> {
-          err' = 4;
+          err' = #badContainer;
           stk' = stk0;
         },
         om -> {
           // Enumerate mounted frame entries and enqueue any sniffed child containers.
           r = vfs_walk_frame(om[0], fr, eff_max, out, stk0, om[1]);
-          out' = r[0];
-          stk' = r[1];
-          cur_st' = r[2];
-          err' = r[3];
+          out' = r.out;
+          stk' = r.stk;
+          cur_st' = r.st;
+          err' = r.status;
         },
       }
     };
-    // Exhaustive dispatch over bounded walk status `0..=4`.
     match fin.err {
-      0 -> (fin.out, fin.cur_st),
-      1 -> #limitExceeded,
-      2 -> #unsafeArchivePath,
-      3 -> #corruptChecksum,
-      4 -> #badContainer,
+      #ok -> (fin.out, fin.cur_st),
+      #limitExceeded -> #limitExceeded,
+      #unsafeArchivePath -> #unsafeArchivePath,
+      #corruptChecksum -> #corruptChecksum,
+      #badContainer -> #badContainer,
     }
   }
 }

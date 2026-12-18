@@ -3,26 +3,65 @@
 //
 // Imported by the public `src.proto.json_rpc` facade. Enforces single `Content-Length` headers, anti-OOM
 // `max_frame_bytes` caps during decimal parsing, exact CRLF framing, and single-line NDJSON framing with zero
-// module cycles.
+// module cycles, supporting both `[int]` and `1 B/byte` `Bytes`/`SmallBytes` + zero-`memmove`
+// `RevBytesWriter` framing.
 
+import src.codec.base.rev_writer.{rev_finish_bytes, rev_push_bytes, rev_push_raw_u8};
+import src.codec.crc.{codec_bytes_get_u8};
 import src.proto.json_rpc.json_parser.{jr_get};
-import src.text.text.{ascii_to_lower, is_ascii_digit};
+import src.text.text.{ascii_to_lower, int_to_dec, is_ascii_digit};
 
-// --- `Content-Length` Header Scanner & Anti-OOM Value Parser ---
+/// Wire ASCII framing constants for `Content-Length` / CRLF / NDJSON parsing.
+local FRAMING_C = { #cr -> 13, #lf -> 10, #colon -> 58, #zero -> 48, #clLen -> 15 };
+
+/// Hoisted `1 B/byte` `Bytes` constant for lowercase `"content-length:"` (15 bytes).
+local CL_HDR_LOWER: Bytes = "content-length:".bytes();
+
+/// Hoisted `1 B/byte` `Bytes` constant for canonical `"Content-Length: "` prefix (16 bytes).
+local CL_HDR_PREFIX: Bytes = "Content-Length: ".bytes();
+
+/// Hoisted inline `SmallBytes` (`4 B <= 14 B`, `0 B` heap) constant for `"\r\n\r\n"`.
+local HDR_SEP_BYTES: Bytes = Bytes(13, 10, 13, 10);
+
+// --- `Content-Length` Header Scanner & Anti-OOM Value Parser (`[int]` and `Bytes`) ---
 
 /// Scans `raw` for the mandatory `\r\n\r\n` header/body separator, returning its starting byte offset or
 /// `#notFound` if no complete header block is present.
 rpc_find_header_sep(raw: [int]) -> int | #notFound {
-  // Linear 4-byte window matching CR (`13`), LF (`10`), CR (`13`), LF (`10`).
+  cr = FRAMING_C[#cr];
+  lf = FRAMING_C[#lf];
   st = loop {
     initial i = 0;
     initial .found = false;
     initial .pos = 0;
     while i + 3 < raw.len && !found;
-    hit = jr_get(raw, i, 0) == 13
-      && jr_get(raw, i + 1, 0) == 10
-      && jr_get(raw, i + 2, 0) == 13
-      && jr_get(raw, i + 3, 0) == 10;
+    hit = jr_get(raw, i, 0) == cr
+      && jr_get(raw, i + 1, 0) == lf
+      && jr_get(raw, i + 2, 0) == cr
+      && jr_get(raw, i + 3, 0) == lf;
+    if hit {
+      found' = true;
+      pos' = i;
+    } else {
+      i' = i + 1;
+    }
+  };
+  if st.found { st.pos } else { #notFound }
+}
+
+/// Scans `1 B/byte` `Bytes` buffer `raw` for the mandatory `\r\n\r\n` header/body separator.
+rpc_find_header_sep_b(raw: Bytes) -> int | #notFound {
+  cr = FRAMING_C[#cr];
+  lf = FRAMING_C[#lf];
+  st = loop {
+    initial i = 0;
+    initial .found = false;
+    initial .pos = 0;
+    while i + 3 < raw.len && !found;
+    hit = codec_bytes_get_u8(raw, i) == cr
+      && codec_bytes_get_u8(raw, i + 1) == lf
+      && codec_bytes_get_u8(raw, i + 2) == cr
+      && codec_bytes_get_u8(raw, i + 3) == lf;
     if hit {
       found' = true;
       pos' = i;
@@ -38,8 +77,7 @@ local jr_find_line_end(raw: [int], ls: int, sep: int) -> int = loop {
   initial .k = ls;
   initial stop = false;
   while k < sep && !stop;
-  // Stop right before the `\r\n` pair so `[ls, k)` is the clean header line slice.
-  crlf = k + 1 < sep && jr_get(raw, k, 0) == 13 && jr_get(raw, k + 1, 0) == 10;
+  crlf = k + 1 < sep && jr_get(raw, k, 0) == FRAMING_C[#cr] && jr_get(raw, k + 1, 0) == FRAMING_C[#lf];
   if crlf {
     stop' = true;
   } else {
@@ -47,20 +85,15 @@ local jr_find_line_end(raw: [int], ls: int, sep: int) -> int = loop {
   }
 }.k;
 
-/// Case-insensitive prefix check for the 15-byte header name `"content-length:"`.
-local jr_is_cl_header(raw: [int], ls: int, le: int) -> bool {
-  // Lowercase ASCII bytes for `"content-length:"` (15 bytes).
-  want = [99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104, 58];
-  le - ls >= 15
-    && loop {
-      initial i = 0;
-      initial .ok = true;
-      while i < 15 && ok;
-      // Fold incoming header name bytes to lowercase before comparing.
-      ok' = ascii_to_lower(jr_get(raw, ls + i, 0)) == jr_get(want, i, 0);
-      i' = i + 1;
-    }.ok
-}
+/// Case-insensitive prefix check for `"content-length:"` against hoisted `1 B/byte` `CL_HDR_LOWER`.
+local jr_is_cl_header(raw: [int], ls: int, le: int) -> bool = le - ls >= FRAMING_C[#clLen]
+  && loop {
+    initial i = 0;
+    initial .ok = true;
+    while i < FRAMING_C[#clLen] && ok;
+    ok' = ascii_to_lower(jr_get(raw, ls + i, 0)) == codec_bytes_get_u8(CL_HDR_LOWER, i);
+    i' = i + 1;
+  }.ok;
 
 /// Parses the decimal value after `"Content-Length:"` within `raw[start..le]`, allowing optional
 /// leading/trailing `SP`/`TAB`, rejecting empty or non-digit values with `#malformedHeader`, and saturating
@@ -68,7 +101,6 @@ local jr_is_cl_header(raw: [int], ls: int, le: int) -> bool {
 local jr_parse_cl_value(raw: [int], start: int, le: int, max_frame_bytes: int) -> int
   | #malformedHeader
   | #frameTooLarge {
-  // Phase `0`: leading OWS, `1`: reading digits, `2`: trailing OWS after digits.
   dig = loop {
     initial p = start;
     initial .phase: int[0..=2] = 0;
@@ -81,8 +113,7 @@ local jr_parse_cl_value(raw: [int], start: int, le: int, max_frame_bytes: int) -
     if phase == 0 && is_ows {
       p' = p + 1;
     } else if phase is int[0..=1] && is_ascii_digit(b) {
-      // Pre-multiply cap check avoids `val * 10 + d` and `max_frame_bytes + 1` signed overflow.
-      d = b - 48;
+      d = b - FRAMING_C[#zero];
       ov = over || max_frame_bytes < d || val > (max_frame_bytes - d) div 10;
       p' = p + 1;
       phase' = 1;
@@ -97,7 +128,6 @@ local jr_parse_cl_value(raw: [int], start: int, le: int, max_frame_bytes: int) -
       err' = true;
     }
   };
-  // Reject malformed values or missing digits (`phase == 0`) before checking size cap.
   if dig.err || dig.phase == 0 { #malformedHeader } else if dig.over || dig.val > max_frame_bytes {
     #frameTooLarge
   } else { dig.val }
@@ -111,7 +141,6 @@ local jr_is_header_tchar(
 /// Validates that header line `raw[ls..le)` has a non-empty RFC 7230 token name immediately followed by `:`
 /// and contains zero bare CR/LF/NUL/control bytes (blocks header smuggling).
 local jr_valid_header_line(raw: [int], ls: int, le: int) -> bool {
-  // Phase 0: scan token characters before `:`; Phase 1: scan value bytes after `:`.
   st = loop {
     initial p = ls;
     initial .seen_colon = false;
@@ -120,7 +149,7 @@ local jr_valid_header_line(raw: [int], ls: int, le: int) -> bool {
     while p < le && !bad;
     b = jr_get(raw, p, 0);
     if !seen_colon {
-      if b == 58 {
+      if b == FRAMING_C[#colon] {
         seen_colon' = true;
         bad' = name_len == 0;
       } else if jr_is_header_tchar(b) {
@@ -131,7 +160,6 @@ local jr_valid_header_line(raw: [int], ls: int, le: int) -> bool {
     } else if b is int[9, 32..=126, 128..=255] {
       bad' = false;
     } else {
-      // Reject bare CR (13), LF (10), NUL (0), DEL (127), and other C0 control bytes.
       bad' = true;
     };
     p' = p + 1;
@@ -145,7 +173,6 @@ type HdrScanErr = #ok | #malformedHeader | #frameTooLarge;
 /// Parses all CRLF-separated header lines in `raw[0..sep]`, requiring exactly one valid `Content-Length`
 /// header not exceeding `max_frame_bytes`.
 rpc_parse_headers(raw: [int], sep: int, max_frame_bytes: int) -> int | #malformedHeader | #frameTooLarge {
-  // Walk header lines `[ls, le)` separated by `\r\n`, counting `Content-Length` occurrences.
   hdr = loop {
     initial ls = 0;
     initial .cl_cnt = 0;
@@ -156,11 +183,9 @@ rpc_parse_headers(raw: [int], sep: int, max_frame_bytes: int) -> int | #malforme
     next_ls = if le < sep { le + 2 } else { sep };
     if jr_is_cl_header(raw, ls, le) {
       if cl_cnt > 0 {
-        // Duplicate `Content-Length` headers are rejected to prevent request smuggling.
         err' = #malformedHeader;
       } else {
-        // Parse the decimal payload length immediately following `"Content-Length:"`.
-        match jr_parse_cl_value(raw, ls + 15, le, max_frame_bytes) {
+        match jr_parse_cl_value(raw, ls + FRAMING_C[#clLen], le, max_frame_bytes) {
           #malformedHeader -> {
             err' = #malformedHeader;
           },
@@ -175,14 +200,11 @@ rpc_parse_headers(raw: [int], sep: int, max_frame_bytes: int) -> int | #malforme
         };
       }
     } else if !jr_valid_header_line(raw, ls, le) {
-      // Reject bare CR/LF smuggling, missing `:`, space before `:`, or control bytes.
       err' = #malformedHeader;
     } else {
-      // Well-formed non-`Content-Length` headers (e.g. `Content-Type`) are skipped cleanly.
       ls' = next_ls;
     }
   };
-  // Exactly one `Content-Length` header is mandatory (`cl_cnt == 1`).
   match hdr.err {
     #malformedHeader -> #malformedHeader,
     #frameTooLarge -> #frameTooLarge,
@@ -190,35 +212,24 @@ rpc_parse_headers(raw: [int], sep: int, max_frame_bytes: int) -> int | #malforme
   }
 }
 
-// --- Frame Encoder & NDJSON Single-Line Guard ---
+// --- Frame Encoders (`RevBytesWriter` & `1 B/byte` `Bytes`) & NDJSON Single-Line Guards ---
 
-/// Encodes UTF-8 JSON `body` bytes with a strict `Content-Length: <len>\r\n\r\n` header.
+/// Encodes UTF-8 JSON `body` bytes with a strict `Content-Length: <len>\r\n\r\n` header in a single
+/// zero-`memmove` `RevBytesWriter` pass.
 rpc_encode_frame_bytes(body: [int]) -> [int] {
-  // ASCII prefix `"Content-Length: "`.
-  pfx = [67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32];
-  n = body.len;
-  // Collect base-10 length digits least-significant-first.
-  rev_digs = if n == 0 { [48] } else {
-    loop {
-      initial cur = n;
-      initial .out: [int] = [];
-      while cur > 0;
-      out' = out.push(48 + cur mod 10);
-      cur' = cur div 10;
-    }.out
-  };
-  // Emit length digits most-significant-first onto the header prefix.
-  with_len = loop {
-    initial i = rev_digs.len - 1;
-    initial .acc = pfx;
-    while i >= 0;
-    acc' = acc.push(jr_get(rev_digs, i, 48));
-    i' = i - 1;
-  }.acc;
-  // Append `\r\n\r\n` separator followed by the body payload.
-  with_sep = with_len.push(13).push(10).push(13).push(10);
-  with_sep.concat(body)
+  len_b = int_to_dec(body.len).bytes();
+  r1 = rev_push_raw_u8([], body);
+  r2 = rev_push_bytes(r1, HDR_SEP_BYTES);
+  r3 = rev_push_bytes(r2, len_b);
+  r4 = rev_push_bytes(r3, CL_HDR_PREFIX);
+  rev_finish_bytes(r4)
 }
+
+/// Encodes `1 B/byte` `Bytes` JSON `body` directly into a `Content-Length: <len>\r\n\r\n` `Bytes` frame.
+rpc_encode_frame_b_impl(body: Bytes) -> Bytes = CL_HDR_PREFIX
+  ++ int_to_dec(body.len).bytes()
+  ++ HDR_SEP_BYTES
+  ++ body;
 
 /// Returns `true` iff `line` contains zero embedded LF (`10`) or CR (`13`) bytes.
 rpc_is_single_line(line: [int]) -> bool = loop {
@@ -226,6 +237,16 @@ rpc_is_single_line(line: [int]) -> bool = loop {
   initial .ok = true;
   while i < line.len && ok;
   b = jr_get(line, i, 0);
-  ok' = b != 10 && b != 13;
+  ok' = b != FRAMING_C[#lf] && b != FRAMING_C[#cr];
+  i' = i + 1;
+}.ok;
+
+/// Returns `true` iff `1 B/byte` `Bytes` buffer `line` contains zero embedded LF (`10`) or CR (`13`) bytes.
+rpc_is_single_line_b(line: Bytes) -> bool = loop {
+  initial i = 0;
+  initial .ok = true;
+  while i < line.len && ok;
+  b = codec_bytes_get_u8(line, i);
+  ok' = b != FRAMING_C[#lf] && b != FRAMING_C[#cr];
   i' = i + 1;
 }.ok;

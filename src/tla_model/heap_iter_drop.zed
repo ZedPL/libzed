@@ -77,194 +77,248 @@ struct DropState { live_mask: int, stack_mask: int, stack_depth: int, freed_mask
 /// Look up integer action ID for a symbolic `HeapAct` tag.
 local heap_act(tag: HeapAct) -> int = HEAP_ACT_IDS[tag];
 
-/// Append a `Transition` onto `acc` when `cond` holds.
-local add_tr(acc: [Transition], cond: bool, tag: HeapAct, next_state: int) -> [Transition] = if cond {
-  acc.push(Transition(action_id: heap_act(tag), next_state:))
-} else { acc };
+/// Append a `Transition` onto `acc` with typed `[Transition]` return.
+local push_tr(acc: [Transition], tag: HeapAct, next_state: int) -> [Transition] = acc.push(
+  Transition(action_id: heap_act(tag), next_state:),
+);
+
+/// Pack scalar `heap_atomic` fields bijectively into a non-negative integer key without heap allocation.
+local heap_pack_raw(
+  rc: int,
+  global_epoch: int,
+  obj_state: int,
+  retire_epoch: int,
+  reader_state: int,
+  reader_epoch: int,
+  reused_once: int,
+  reader_holds_ptr: int,
+) -> int = bitOr(
+  bitOr(
+    bitOr(bitAnd(rc, 3), shl(bitAnd(global_epoch, 3), 2)),
+    bitOr(shl(bitAnd(obj_state, 3), 4), shl(bitAnd(retire_epoch, 3), 6)),
+  ),
+  bitOr(
+    bitOr(shl(bitAnd(reader_state, 3), 8), shl(bitAnd(reader_epoch, 3), 10)),
+    bitOr(shl(bitAnd(reused_once, 1), 12), shl(bitAnd(reader_holds_ptr, 1), 13)),
+  ),
+);
 
 /// Pack `HeapState` bijectively into a non-negative integer key.
-heap_pack(s: HeapState) -> int = bitOr(
-  bitOr(
-    bitOr(bitAnd(s.rc, HEAP_MASK[#b2]), shl(bitAnd(s.global_epoch, HEAP_MASK[#b2]), 2)),
-    bitOr(shl(bitAnd(s.obj_state, HEAP_MASK[#b2]), 4), shl(bitAnd(s.retire_epoch, HEAP_MASK[#b2]), 6)),
-  ),
-  bitOr(
-    bitOr(shl(bitAnd(s.reader_state, HEAP_MASK[#b2]), 8), shl(bitAnd(s.reader_epoch, HEAP_MASK[#b2]), 10)),
-    bitOr(
-      shl(bitAnd(s.reused_once, HEAP_MASK[#b1]), 12),
-      shl(bitAnd(s.reader_holds_ptr, HEAP_MASK[#b1]), 13),
-    ),
-  ),
+heap_pack(s: HeapState) -> int = heap_pack_raw(
+  s.rc,
+  s.global_epoch,
+  s.obj_state,
+  s.retire_epoch,
+  s.reader_state,
+  s.reader_epoch,
+  s.reused_once,
+  s.reader_holds_ptr,
 );
 
 /// Unpack `HeapState` from its integer key.
 heap_unpack(code: int) -> HeapState = HeapState(
-  rc: bitAnd(code, HEAP_MASK[#b2]),
-  global_epoch: bitAnd(shr(code, 2), HEAP_MASK[#b2]),
-  obj_state: bitAnd(shr(code, 4), HEAP_MASK[#b2]),
-  retire_epoch: bitAnd(shr(code, 6), HEAP_MASK[#b2]),
-  reader_state: bitAnd(shr(code, 8), HEAP_MASK[#b2]),
-  reader_epoch: bitAnd(shr(code, 10), HEAP_MASK[#b2]),
-  reused_once: bitAnd(shr(code, 12), HEAP_MASK[#b1]),
-  reader_holds_ptr: bitAnd(shr(code, 13), HEAP_MASK[#b1]),
+  rc: bitAnd(code, 3),
+  global_epoch: bitAnd(shr(code, 2), 3),
+  obj_state: bitAnd(shr(code, 4), 3),
+  retire_epoch: bitAnd(shr(code, 6), 3),
+  reader_state: bitAnd(shr(code, 8), 3),
+  reader_epoch: bitAnd(shr(code, 10), 3),
+  reused_once: bitAnd(shr(code, 12), 1),
+  reader_holds_ptr: bitAnd(shr(code, 13), 1),
 );
 
 /// Initial state of `heap_atomic` (live object `rc=1`, epoch 0, parked `INACTIVE` reader).
-heap_init() -> int = heap_pack(
-  HeapState(
-    rc: 1,
-    global_epoch: 0,
-    obj_state: 0,
-    retire_epoch: 0,
-    reader_state: 0,
-    reader_epoch: 0,
-    reused_once: 0,
-    reader_holds_ptr: 0,
-  ),
-);
+heap_init() -> int = heap_pack_raw(1, 0, 0, 0, 0, 0, 0, 0);
 
 /// Safety invariant for `heap_atomic`: zero UAF (`reader_state != 2`), zero resurrection
-/// (`obj_state > 0 => rc == 0`), and no parked reader holding a pointer.
+/// (`obj_state > 0 => rc == 0`), and no parked reader holding a pointer (zero-alloc scalar).
 heap_invariant(code: int) -> bool {
-  s = heap_unpack(code);
-  no_uaf = s.reader_state != READER_STATE[#uaf];
-  no_resurrect = s.obj_state == 0 || s.rc == 0;
-  ptr_only_active = s.reader_holds_ptr == 0 || s.reader_state != 0;
-  no_uaf && no_resurrect && ptr_only_active
+  rc = bitAnd(code, 3);
+  obj_state = bitAnd(shr(code, 4), 3);
+  reader_state = bitAnd(shr(code, 8), 3);
+  reader_holds_ptr = bitAnd(shr(code, 13), 1);
+  reader_state != 2 && (obj_state == 0 || rc == 0) && (reader_holds_ptr == 0 || reader_state != 0)
 }
 
 /// Terminal predicate for `heap_atomic` (object cleanly reclaimed, reader parked, epoch complete).
 heap_is_terminal(code: int) -> bool {
-  s = heap_unpack(code);
-  s.obj_state == OBJ_STATE[#freed]
-    && s.rc == 0
-    && s.reader_state == READER_STATE[#inactive]
-    && s.global_epoch == HEAP_MODEL_CFG[#maxEpoch]
+  rc = bitAnd(code, 3);
+  global_epoch = bitAnd(shr(code, 2), 3);
+  obj_state = bitAnd(shr(code, 4), 3);
+  reader_state = bitAnd(shr(code, 8), 3);
+  obj_state == 2 && rc == 0 && reader_state == 0 && global_epoch == 2
 }
 
-/// Append RC and unique-reuse transitions from `HeapState`.
-local heap_rc_steps(s: HeapState) -> [Transition] {
+/// Compute the live-object RC transitions lazily from unpacked scalar `heap_atomic` fields.
+local heap_rc_steps_raw(
+  rc: int,
+  global_epoch: int,
+  obj_state: int,
+  retire_epoch: int,
+  reader_state: int,
+  reader_epoch: int,
+  reused_once: int,
+  reader_holds_ptr: int,
+) -> [Transition] {
   t0: [Transition] = [];
-  inc_st = HeapState(
-    rc: s.rc + 1,
-    global_epoch: s.global_epoch,
-    obj_state: 0,
-    retire_epoch: s.retire_epoch,
-    reader_state: s.reader_state,
-    reader_epoch: s.reader_epoch,
-    reused_once: s.reused_once,
-    reader_holds_ptr: s.reader_holds_ptr,
-  );
-  next_rc = if s.rc > 0 { s.rc - 1 } else { 0 };
-  dec_st = HeapState(
-    rc: next_rc,
-    global_epoch: s.global_epoch,
-    obj_state: if next_rc == 0 { 1 } else { 0 },
-    retire_epoch: if next_rc == 0 { s.global_epoch } else { s.retire_epoch },
-    reader_state: s.reader_state,
-    reader_epoch: s.reader_epoch,
-    reused_once: s.reused_once,
-    reader_holds_ptr: s.reader_holds_ptr,
-  );
-  reuse_st = HeapState(
-    rc: 1,
-    global_epoch: s.global_epoch,
-    obj_state: 0,
-    retire_epoch: s.retire_epoch,
-    reader_state: 0,
-    reader_epoch: s.reader_epoch,
-    reused_once: 1,
-    reader_holds_ptr: 0,
-  );
-  t1 = add_tr(
-    t0,
-    s.obj_state == 0 && s.rc >= 1 && s.rc < HEAP_MODEL_CFG[#maxRc],
-    #atomicInc,
-    heap_pack(inc_st),
-  );
-  t2 = add_tr(t1, s.obj_state == 0 && s.rc >= 1, #atomicDec, heap_pack(dec_st));
-  add_tr(
-    t2,
-    s.obj_state == 0 && s.rc == 1 && s.reader_state == READER_STATE[#inactive] && s.reused_once == 0,
-    #uniqueReuse,
-    heap_pack(reuse_st),
-  )
+  if obj_state != 0 || rc <= 0 { t0 } else {
+    t1: [Transition] = if rc < 2 {
+      push_tr(
+        t0,
+        #atomicInc,
+        heap_pack_raw(
+          rc + 1,
+          global_epoch,
+          0,
+          retire_epoch,
+          reader_state,
+          reader_epoch,
+          reused_once,
+          reader_holds_ptr,
+        ),
+      )
+    } else { t0 };
+    next_rc = rc - 1;
+    t2: [Transition] = push_tr(
+      t1,
+      #atomicDec,
+      heap_pack_raw(
+        next_rc,
+        global_epoch,
+        if next_rc == 0 { 1 } else { 0 },
+        if next_rc == 0 { global_epoch } else { retire_epoch },
+        reader_state,
+        reader_epoch,
+        reused_once,
+        reader_holds_ptr,
+      ),
+    );
+    if rc == 1 && reader_state == 0 && reused_once == 0 {
+      push_tr(t2, #uniqueReuse, heap_pack_raw(1, global_epoch, 0, retire_epoch, 0, reader_epoch, 1, 0))
+    } else { t2 }
+  }
+}
+
+/// Compute reader-side transitions lazily from unpacked scalar `heap_atomic` fields.
+local heap_reader_steps_raw(
+  rc: int,
+  global_epoch: int,
+  obj_state: int,
+  retire_epoch: int,
+  reader_state: int,
+  reader_epoch: int,
+  reused_once: int,
+  reader_holds_ptr: int,
+  acc: [Transition],
+) -> [Transition] {
+  t2: [Transition] = if reader_state == 0 && obj_state <= 1 {
+    push_tr(
+      acc,
+      #readerEnter,
+      heap_pack_raw(
+        rc,
+        global_epoch,
+        obj_state,
+        retire_epoch,
+        1,
+        global_epoch,
+        reused_once,
+        if obj_state == 0 { 1 } else { 0 },
+      ),
+    )
+  } else { acc };
+  t3: [Transition] = if reader_state == 1 && reader_holds_ptr == 1 && obj_state == 2 {
+    push_tr(
+      t2,
+      #readerDeref,
+      heap_pack_raw(
+        rc,
+        global_epoch,
+        obj_state,
+        retire_epoch,
+        2,
+        reader_epoch,
+        reused_once,
+        reader_holds_ptr,
+      ),
+    )
+  } else { t2 };
+  if reader_state == 1 {
+    push_tr(
+      t3,
+      #readerPark,
+      heap_pack_raw(rc, global_epoch, obj_state, retire_epoch, 0, reader_epoch, reused_once, 0),
+    )
+  } else { t3 }
 }
 
 /// Enumerate all enabled atomic interleaving transitions for `heap_atomic` under `bug`.
 heap_step(code: int, bug: HeapBug) -> [Transition] {
-  s = heap_unpack(code);
-  t1 = heap_rc_steps(s);
-  enter_st = HeapState(
-    rc: s.rc,
-    global_epoch: s.global_epoch,
-    obj_state: s.obj_state,
-    retire_epoch: s.retire_epoch,
-    reader_state: 1,
-    reader_epoch: s.global_epoch,
-    reused_once: s.reused_once,
-    reader_holds_ptr: if s.obj_state == 0 { 1 } else { 0 },
+  rc = bitAnd(code, 3);
+  global_epoch = bitAnd(shr(code, 2), 3);
+  obj_state = bitAnd(shr(code, 4), 3);
+  retire_epoch = bitAnd(shr(code, 6), 3);
+  reader_state = bitAnd(shr(code, 8), 3);
+  reader_epoch = bitAnd(shr(code, 10), 3);
+  reused_once = bitAnd(shr(code, 12), 1);
+  reader_holds_ptr = bitAnd(shr(code, 13), 1);
+  t1: [Transition] = heap_rc_steps_raw(
+    rc,
+    global_epoch,
+    obj_state,
+    retire_epoch,
+    reader_state,
+    reader_epoch,
+    reused_once,
+    reader_holds_ptr,
   );
-  deref_st = HeapState(
-    rc: s.rc,
-    global_epoch: s.global_epoch,
-    obj_state: s.obj_state,
-    retire_epoch: s.retire_epoch,
-    reader_state: 2,
-    reader_epoch: s.reader_epoch,
-    reused_once: s.reused_once,
-    reader_holds_ptr: s.reader_holds_ptr,
-  );
-  park_st = HeapState(
-    rc: s.rc,
-    global_epoch: s.global_epoch,
-    obj_state: s.obj_state,
-    retire_epoch: s.retire_epoch,
-    reader_state: 0,
-    reader_epoch: s.reader_epoch,
-    reused_once: s.reused_once,
-    reader_holds_ptr: 0,
-  );
-  adv_st = HeapState(
-    rc: s.rc,
-    global_epoch: s.global_epoch + 1,
-    obj_state: s.obj_state,
-    retire_epoch: s.retire_epoch,
-    reader_state: s.reader_state,
-    reader_epoch: s.reader_epoch,
-    reused_once: s.reused_once,
-    reader_holds_ptr: s.reader_holds_ptr,
-  );
-  recl_st = HeapState(
-    rc: s.rc,
-    global_epoch: s.global_epoch,
-    obj_state: 2,
-    retire_epoch: s.retire_epoch,
-    reader_state: s.reader_state,
-    reader_epoch: s.reader_epoch,
-    reused_once: s.reused_once,
-    reader_holds_ptr: s.reader_holds_ptr,
-  );
-  can_reclaim = if s.obj_state != 1 { false } else if bug == #bugPrematureReclaim { true } else if bug
-    == #bugSkipInactiveFlag { s.global_epoch > s.retire_epoch } else {
-    s.reader_state == READER_STATE[#inactive]
-      || s.global_epoch > s.retire_epoch && s.reader_epoch > s.retire_epoch
-  };
-  t2 = add_tr(
+  t4: [Transition] = heap_reader_steps_raw(
+    rc,
+    global_epoch,
+    obj_state,
+    retire_epoch,
+    reader_state,
+    reader_epoch,
+    reused_once,
+    reader_holds_ptr,
     t1,
-    s.reader_state == READER_STATE[#inactive] && s.obj_state <= 1,
-    #readerEnter,
-    heap_pack(enter_st),
   );
-  t3 = add_tr(
-    t2,
-    s.reader_state == READER_STATE[#active] && s.reader_holds_ptr == 1 && s.obj_state == OBJ_STATE[#freed],
-    #readerDeref,
-    heap_pack(deref_st),
-  );
-  t4 = add_tr(t3, s.reader_state == READER_STATE[#active], #readerPark, heap_pack(park_st));
-  t5 = add_tr(t4, s.global_epoch < HEAP_MODEL_CFG[#maxEpoch], #epochAdvance, heap_pack(adv_st));
-  add_tr(t5, can_reclaim, #qsbrReclaim, heap_pack(recl_st))
+  t5: [Transition] = if global_epoch < 2 {
+    push_tr(
+      t4,
+      #epochAdvance,
+      heap_pack_raw(
+        rc,
+        global_epoch + 1,
+        obj_state,
+        retire_epoch,
+        reader_state,
+        reader_epoch,
+        reused_once,
+        reader_holds_ptr,
+      ),
+    )
+  } else { t4 };
+  can_reclaim = if obj_state != 1 { false } else if bug == #bugPrematureReclaim { true } else if bug
+    == #bugSkipInactiveFlag { global_epoch > retire_epoch } else {
+    reader_state == 0 || global_epoch > retire_epoch && reader_epoch > retire_epoch
+  };
+  if can_reclaim {
+    push_tr(
+      t5,
+      #qsbrReclaim,
+      heap_pack_raw(
+        rc,
+        global_epoch,
+        2,
+        retire_epoch,
+        reader_state,
+        reader_epoch,
+        reused_once,
+        reader_holds_ptr,
+      ),
+    )
+  } else { t5 }
 }
 
 /// Model-check `heap_atomic` under `bug` (returns `CheckReport` on `#none`, or shortest UAF trace).
@@ -286,47 +340,63 @@ verify_heap_atomic_deadlock_free() -> CheckReport
   heap_is_terminal,
 );
 
-/// Pack `DropState` bijectively into a non-negative integer key (3-bit `stack_depth` prevents wrap).
-drop_pack(s: DropState) -> int = bitOr(
+/// Pack scalar `iter_drop` fields bijectively into a non-negative integer key without heap allocation.
+local drop_pack_raw(
+  live_mask: int,
+  stack_mask: int,
+  stack_depth: int,
+  freed_mask: int,
+  double_free: int,
+) -> int = bitOr(
   bitOr(
-    bitOr(bitAnd(s.live_mask, HEAP_MASK[#b3]), shl(bitAnd(s.stack_mask, HEAP_MASK[#b3]), 3)),
-    bitOr(shl(bitAnd(s.stack_depth, HEAP_MASK[#b3]), 6), shl(bitAnd(s.freed_mask, HEAP_MASK[#b3]), 9)),
+    bitOr(bitAnd(live_mask, 7), shl(bitAnd(stack_mask, 7), 3)),
+    bitOr(shl(bitAnd(stack_depth, 7), 6), shl(bitAnd(freed_mask, 7), 9)),
   ),
-  shl(bitAnd(s.double_free, HEAP_MASK[#b1]), 12),
+  shl(bitAnd(double_free, 1), 12),
+);
+
+/// Pack `DropState` bijectively into a non-negative integer key (3-bit `stack_depth` prevents wrap).
+drop_pack(s: DropState) -> int = drop_pack_raw(
+  s.live_mask,
+  s.stack_mask,
+  s.stack_depth,
+  s.freed_mask,
+  s.double_free,
 );
 
 /// Unpack `DropState` from its integer key.
 drop_unpack(code: int) -> DropState = DropState(
-  live_mask: bitAnd(code, HEAP_MASK[#b3]),
-  stack_mask: bitAnd(shr(code, 3), HEAP_MASK[#b3]),
-  stack_depth: bitAnd(shr(code, 6), HEAP_MASK[#b3]),
-  freed_mask: bitAnd(shr(code, 9), HEAP_MASK[#b3]),
-  double_free: bitAnd(shr(code, 12), HEAP_MASK[#b1]),
+  live_mask: bitAnd(code, 7),
+  stack_mask: bitAnd(shr(code, 3), 7),
+  stack_depth: bitAnd(shr(code, 6), 7),
+  freed_mask: bitAnd(shr(code, 9), 7),
+  double_free: bitAnd(shr(code, 12), 1),
 );
 
 /// Initial state of `iter_drop` (3 live nodes `0b111` in binary tree `0 -> {1, 2}`, empty stack, 0 freed).
-drop_init() -> int = drop_pack(
-  DropState(live_mask: HEAP_MASK[#b3], stack_mask: 0, stack_depth: 0, freed_mask: 0, double_free: 0),
-);
+drop_init() -> int = drop_pack_raw(7, 0, 0, 0, 0);
 
 /// Safety invariant for `iter_drop`: zero double-free, bounded stack depth `<= 2`, disjoint live/freed sets,
-/// exact node conservation (`live | freed == 0b111`), and `live_mask == 0` upon completion.
+/// exact node conservation (`live | freed == 0b111`), and `live_mask == 0` upon completion (zero-alloc).
 drop_invariant(code: int) -> bool {
-  s = drop_unpack(code);
-  disjoint = bitAnd(s.live_mask, s.freed_mask) == 0;
-  conserved = bitOr(s.live_mask, s.freed_mask) == HEAP_MASK[#b3];
-  done_no_leak = s.stack_mask != 0 || s.freed_mask == 0 || s.live_mask == 0;
-  s.double_free == 0
-    && s.stack_depth <= HEAP_MODEL_CFG[#dropStackBound]
-    && disjoint
-    && conserved
-    && done_no_leak
+  live_mask = bitAnd(code, 7);
+  stack_mask = bitAnd(shr(code, 3), 7);
+  stack_depth = bitAnd(shr(code, 6), 7);
+  freed_mask = bitAnd(shr(code, 9), 7);
+  double_free = bitAnd(shr(code, 12), 1);
+  double_free == 0
+    && stack_depth <= 2
+    && bitAnd(live_mask, freed_mask) == 0
+    && bitOr(live_mask, freed_mask) == 7
+    && (stack_mask != 0 || freed_mask == 0 || live_mask == 0)
 }
 
 /// Terminal predicate for `iter_drop` (all 3 nodes freed, stack empty).
 drop_is_terminal(code: int) -> bool {
-  s = drop_unpack(code);
-  s.live_mask == 0 && s.stack_mask == 0 && s.freed_mask == HEAP_MASK[#b3]
+  live_mask = bitAnd(code, 7);
+  stack_mask = bitAnd(shr(code, 3), 7);
+  freed_mask = bitAnd(shr(code, 9), 7);
+  live_mask == 0 && stack_mask == 0 && freed_mask == 7
 }
 
 /// Return lowest set node index (`0`, `1`, or `2`) in `mask`, or `-1` if `mask == 0`.
@@ -336,40 +406,48 @@ local lowest_node(mask: int) -> int = if bitAnd(mask, 1) != 0 { 0 } else if bitA
 
 /// Enumerate all enabled transitions for `iter_drop` over binary tree `0 -> {1, 2}` under `bug`.
 drop_step(code: int, bug: HeapBug) -> [Transition] {
-  s = drop_unpack(code);
+  live_mask = bitAnd(code, 7);
+  stack_mask = bitAnd(shr(code, 3), 7);
+  stack_depth = bitAnd(shr(code, 6), 7);
+  freed_mask = bitAnd(shr(code, 9), 7);
   t0: [Transition] = [];
-  if s.stack_mask == 0 && s.live_mask == HEAP_MASK[#b3] && s.freed_mask == 0 {
-    ns = DropState(live_mask: HEAP_MASK[#b3], stack_mask: 1, stack_depth: 1, freed_mask: 0, double_free: 0);
-    t0.push(Transition(action_id: heap_act(#dropStart), next_state: drop_pack(ns)))
-  } else if s.stack_mask != 0 {
-    nd = lowest_node(s.stack_mask);
+  if stack_mask == 0 && live_mask == 7 && freed_mask == 0 {
+    t0.push(Transition(action_id: heap_act(#dropStart), next_state: drop_pack_raw(7, 1, 1, 0, 0)))
+  } else if stack_mask != 0 {
+    nd = lowest_node(stack_mask);
     bit = if nd == 0 { 1 } else if nd == 1 { 2 } else { 4 };
-    if bitAnd(s.freed_mask, bit) != 0 {
-      ns = DropState(
-        live_mask: s.live_mask,
-        stack_mask: bitXor(s.stack_mask, bit),
-        stack_depth: if s.stack_depth > 0 { s.stack_depth - 1 } else { 0 },
-        freed_mask: s.freed_mask,
-        double_free: 1,
-      );
-      t0.push(Transition(action_id: heap_act(#dropStep), next_state: drop_pack(ns)))
+    if bitAnd(freed_mask, bit) != 0 {
+      t0.push(
+        Transition(
+          action_id: heap_act(#dropStep),
+          next_state: drop_pack_raw(
+            live_mask,
+            bitXor(stack_mask, bit),
+            if stack_depth > 0 { stack_depth - 1 } else { 0 },
+            freed_mask,
+            1,
+          ),
+        ),
+      )
     } else {
-      child_mask = if nd == 0 { HEAP_MODEL_CFG[#rootChildrenMask] } else { 0 };
-      child_cnt = if nd == 0 { HEAP_MODEL_CFG[#rootChildrenCount] } else { 0 };
-      popped_stack = if bug == #bugDoubleFreeDrop && nd == 0 { s.stack_mask } else {
-        bitXor(s.stack_mask, bit)
-      };
-      popped_depth = if bug == #bugDoubleFreeDrop && nd == 0 { s.stack_depth } else if s.stack_depth > 0 {
-        s.stack_depth - 1
+      child_mask = if nd == 0 { 6 } else { 0 };
+      child_cnt = if nd == 0 { 2 } else { 0 };
+      popped_stack = if bug == #bugDoubleFreeDrop && nd == 0 { stack_mask } else { bitXor(stack_mask, bit) };
+      popped_depth = if bug == #bugDoubleFreeDrop && nd == 0 { stack_depth } else if stack_depth > 0 {
+        stack_depth - 1
       } else { 0 };
-      ns = DropState(
-        live_mask: bitAnd(s.live_mask, bitXor(HEAP_MASK[#b3], bit)),
-        stack_mask: bitOr(popped_stack, child_mask),
-        stack_depth: popped_depth + child_cnt,
-        freed_mask: bitOr(s.freed_mask, bit),
-        double_free: 0,
-      );
-      t0.push(Transition(action_id: heap_act(#dropStep), next_state: drop_pack(ns)))
+      t0.push(
+        Transition(
+          action_id: heap_act(#dropStep),
+          next_state: drop_pack_raw(
+            bitAnd(live_mask, bitXor(7, bit)),
+            bitOr(popped_stack, child_mask),
+            popped_depth + child_cnt,
+            bitOr(freed_mask, bit),
+            0,
+          ),
+        ),
+      )
     }
   } else { t0 }
 }

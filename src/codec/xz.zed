@@ -21,16 +21,29 @@ import src.codec.lzma2.stream.{lzma2_encode_chunks_raw};
 import src.codec.xz.block.{xz_decode_block, xz_verify_index_and_footer};
 import src.codec.xz.vli_check.{xz_check_size, xz_push_vli, xz_push_zero_pad};
 
-/// XZ stream header magic bytes (`0xFD, '7', 'z', 'X', 'Z'`).
-local XZ_HDR_MAGIC = { #b0 -> 253, #b1 -> 55, #b2 -> 122, #b3 -> 88, #b4 -> 90 };
+/// XZ stream header magic bytes (`0xFD, '7', 'z', 'X', 'Z'`), footer magic (`'Y', 'Z'`), and defaults.
+local XZ_CONST = {
+  #b0 -> 253,
+  #b1 -> 55,
+  #b2 -> 122,
+  #b3 -> 88,
+  #b4 -> 90,
+  #ftrY -> 89,
+  #ftrZ -> 90,
+  #checkCrc64 -> 4,
+  #lzma2Filter -> 33,
+  #minStreamBytes -> 32,
+  #defaultMaxOut -> 67108864,
+  #defaultMaxRatio -> 100,
+};
 
 /// Validates the 6-byte `.xz` stream magic (`FD 37 7A 58 5A 00`) plus zero first flag byte.
 local xz_has_stream_header(data: [int], pos: int) -> bool = pos + 12 <= data.len
-  && codec_get_u8(data, pos) == XZ_HDR_MAGIC[#b0]
-  && codec_get_u8(data, pos + 1) == XZ_HDR_MAGIC[#b1]
-  && codec_get_u8(data, pos + 2) == XZ_HDR_MAGIC[#b2]
-  && codec_get_u8(data, pos + 3) == XZ_HDR_MAGIC[#b3]
-  && codec_get_u8(data, pos + 4) == XZ_HDR_MAGIC[#b4]
+  && codec_get_u8(data, pos) == XZ_CONST[#b0]
+  && codec_get_u8(data, pos + 1) == XZ_CONST[#b1]
+  && codec_get_u8(data, pos + 2) == XZ_CONST[#b2]
+  && codec_get_u8(data, pos + 3) == XZ_CONST[#b3]
+  && codec_get_u8(data, pos + 4) == XZ_CONST[#b4]
   && codec_get_u8(data, pos + 5) == 0
   && codec_get_u8(data, pos + 6) == 0;
 
@@ -134,7 +147,7 @@ local xz_decode_one_stream(data: [int], pos: int[0..], out: [int], eff_max: int,
 xz_decode_limited(data: [int], max_out: int, max_ratio: int) -> [int]
   | #badXz
   | #corruptChecksum
-  | #limitExceeded = if data.len < 32 || max_out < 0 {
+  | #limitExceeded = if data.len < XZ_CONST[#minStreamBytes] || max_out < 0 {
   // Minimum valid `.xz` stream is 12-B header + 8-B empty index + 12-B footer = 32 bytes.
   #badXz
 } else {
@@ -169,21 +182,31 @@ xz_decode_limited(data: [int], max_out: int, max_ratio: int) -> [int]
 /// Default-budget `.xz` decode (64 MiB max output, 100x max compression ratio).
 xz_decode(data: [int]) -> [int] | #badXz | #corruptChecksum | #limitExceeded = xz_decode_limited(
   data,
-  67108864,
-  100,
+  XZ_CONST[#defaultMaxOut],
+  XZ_CONST[#defaultMaxRatio],
 );
 
 /// Encodes `data` into a canonical `.xz` v1.0.4 stream (CRC64-ECMA + LZMA2 chunks + index/footer).
 xz_encode(data: [int]) -> [int] {
   // 12-byte stream header: 6-byte magic + flags `[0x00, 0x04]` (CRC64-ECMA) + header CRC-32.
-  flags = [0, 4];
-  shdr = codec_push_u32_le([253, 55, 122, 88, 90, 0, 0, 4], crc32_ieee(flags));
+  flags = [0, XZ_CONST[#checkCrc64]];
+  hdr_prefix = [
+    XZ_CONST[#b0],
+    XZ_CONST[#b1],
+    XZ_CONST[#b2],
+    XZ_CONST[#b3],
+    XZ_CONST[#b4],
+    0,
+    0,
+    XZ_CONST[#checkCrc64],
+  ];
+  shdr = codec_push_u32_le(hdr_prefix, crc32_ieee(flags));
   body_and_idx = if data.len == 0 {
     // Empty input emits zero blocks and a 4-byte padded empty index (`[0, 0, 0, 0]`).
     (shdr, [0, 0, 0, 0])
   } else {
     // 12-byte block header: size=12 (code 2), 1 filter, LZMA2 (0x21), prop_size=1, dict=4 KiB.
-    bh_body = [2, 0, 33, 1, 0, 0, 0, 0];
+    bh_body = [2, 0, XZ_CONST[#lzma2Filter], 1, 0, 0, 0, 0];
     bhdr = codec_push_u32_le(bh_body, crc32_ieee(bh_body));
     lz = lzma2_encode_chunks_raw(data);
     // Zero-pad LZMA2 payload to a 4-byte multiple, then append 8-byte LE CRC64-ECMA check.
@@ -200,7 +223,9 @@ xz_encode(data: [int]) -> [int] {
   // Finalize index with trailing CRC-32 and append the 12-byte stream footer (`CRC + bsize + flags + "YZ"`).
   idx_full = codec_push_u32_le(body_and_idx[1], crc32_ieee(body_and_idx[1]));
   bsize_field = idx_full.len div 4 - 1;
-  tail6 = codec_push_u32_le(codec_empty(), bsize_field).push(0).push(4);
-  footer = codec_append(codec_push_u32_le(codec_empty(), crc32_ieee(tail6)), tail6).push(89).push(90);
+  tail6 = codec_push_u32_le(codec_empty(), bsize_field).push(0).push(XZ_CONST[#checkCrc64]);
+  footer = codec_append(codec_push_u32_le(codec_empty(), crc32_ieee(tail6)), tail6)
+    .push(XZ_CONST[#ftrY])
+    .push(XZ_CONST[#ftrZ]);
   codec_append(codec_append(body_and_idx[0], idx_full), footer)
 }

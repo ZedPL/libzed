@@ -299,6 +299,22 @@ local valid_header_name(name: Utf8String) -> bool {
   }
 }
 
+/// Canonical bijective map between HTTP/1.1 status codes and standard reason phrases.
+HTTP_STATUS_REASON = {
+  200 -> "OK",
+  201 -> "Created",
+  204 -> "No Content",
+  304 -> "Not Modified",
+  400 -> "Bad Request",
+  404 -> "Not Found",
+  405 -> "Method Not Allowed",
+  408 -> "Request Timeout",
+  413 -> "Payload Too Large",
+  429 -> "Too Many Requests",
+  431 -> "Request Header Fields Too Large",
+  503 -> "Service Unavailable",
+};
+
 /// Parses HTTP/1.1 headers starting at [pos0] in [raw], enforcing [max_line] and [max_headers].
 local parse_headers_block(raw: Utf8String, pos0: int, max_line: int, max_headers: int) -> ([HttpHeader], int)
   | ConnError {
@@ -306,27 +322,27 @@ local parse_headers_block(raw: Utf8String, pos0: int, max_line: int, max_headers
     initial .pos = pos0;
     initial .hdrs: [HttpHeader] = [];
     initial .done = false;
-    initial .err = 0;
-    while !done && err == 0;
+    initial .err: ConnError | #ok = #ok;
+    while !done && err is #ok;
     eol = find_crlf(raw, pos);
     if eol < 0 {
-      err' = 3;
+      err' = #malformedRequest;
     } else if eol == pos {
       pos' = eol + 2;
       done' = true;
     } else if eol - pos > max_line {
-      err' = 1;
+      err' = #headerTooLarge;
     } else if hdrs.len >= max_headers {
-      err' = 2;
+      err' = #tooManyHeaders;
     } else {
       col = find_byte(raw, pos, eol, HTTP_ASCII[#colon]);
       if col <= pos {
-        err' = 3;
+        err' = #malformedRequest;
       } else {
         k = raw.slice(pos, col);
         v = trim_spaces(raw.slice(col + 1, eol));
         if !valid_header_name(k) {
-          err' = 3;
+          err' = #malformedRequest;
         } else {
           hdrs' = hdrs.push(HttpHeader(name: k, value: v));
           pos' = eol + 2;
@@ -334,22 +350,22 @@ local parse_headers_block(raw: Utf8String, pos0: int, max_line: int, max_headers
       };
     };
   };
-  if res.err == 1 { #headerTooLarge } else if res.err == 2 { #tooManyHeaders } else if res.err != 0 {
-    #malformedRequest
-  } else { (res.hdrs, res.pos) }
+  match res.err { #ok -> (res.hdrs, res.pos), e -> e }
 }
 
-/// Parses one complete HTTP/1.1 request from [raw] starting at byte 0 with strict DoS and RFC 9112
-/// anti-smuggling bounds (rejecting CL+TE conflicts, duplicate `Content-Length`, and unknown
-/// `Transfer-Encoding`), returning `(HttpRequest, consumed_bytes)` for pipelined framing.
-parse_http1_request(raw: Utf8String, max_line: int, max_headers: int, max_body: int) -> (HttpRequest, int)
+/// Parses one complete HTTP/1.1 request from [raw] starting at byte [start] with strict DoS and RFC 9112
+/// anti-smuggling bounds, returning `(HttpRequest, end_pos)` in `O(len)` without slicing the remainder.
+local parse_http1_request_at(raw: Utf8String, start: int, max_line: int, max_headers: int, max_body: int) -> (
+  HttpRequest,
+  int,
+)
   | ConnError {
-  eol0 = find_crlf(raw, 0);
-  if eol0 < 0 { #malformedRequest } else if eol0 > max_line { #headerTooLarge } else {
-    sp1 = find_byte(raw, 0, eol0, HTTP_ASCII[#space]);
-    sp2 = if sp1 > 0 { find_byte(raw, sp1 + 1, eol0, HTTP_ASCII[#space]) } else { -1 };
-    if sp1 <= 0 || sp2 <= sp1 + 1 { #malformedRequest } else {
-      method = raw.slice(0, sp1);
+  eol0 = find_crlf(raw, start);
+  if eol0 < 0 { #malformedRequest } else if eol0 - start > max_line { #headerTooLarge } else {
+    sp1 = find_byte(raw, start, eol0, HTTP_ASCII[#space]);
+    sp2 = if sp1 > start { find_byte(raw, sp1 + 1, eol0, HTTP_ASCII[#space]) } else { -1 };
+    if sp1 <= start || sp2 <= sp1 + 1 { #malformedRequest } else {
+      method = raw.slice(start, sp1);
       path = raw.slice(sp1 + 1, sp2);
       ver = raw.slice(sp2 + 1, eol0);
       if ver != "HTTP/1.1" && ver != "HTTP/1.0" { #malformedRequest } else {
@@ -394,73 +410,58 @@ parse_http1_request(raw: Utf8String, max_line: int, max_headers: int, max_body: 
   }
 }
 
-/// Drains all complete pipelined HTTP/1.1 requests from `c.rx_buf`, enforcing the receive buffer DoS cap and
-/// returning `(updated_conn, parsed_requests)`.
+/// Parses one complete HTTP/1.1 request from [raw] starting at byte 0 with strict DoS and RFC 9112
+/// anti-smuggling bounds (rejecting CL+TE conflicts, duplicate `Content-Length`, and unknown
+/// `Transfer-Encoding`), returning `(HttpRequest, consumed_bytes)` for pipelined framing.
+parse_http1_request(raw: Utf8String, max_line: int, max_headers: int, max_body: int) -> (HttpRequest, int)
+  | ConnError = parse_http1_request_at(raw, 0, max_line, max_headers, max_body);
+
+/// Drains all complete pipelined HTTP/1.1 requests from `c.rx_buf` in `O(n)` using a byte cursor (slicing any
+/// unconsumed tail at most once), enforcing the receive buffer DoS cap.
 conn_parse_pipeline(c: ConnFsm) -> (ConnFsm, [HttpRequest]) | ConnError {
   if c.rx_buf.byte_len > CONN_LIMITS[#maxRxBufBytes] { #bodyTooLarge } else {
     ml = CONN_LIMITS[#maxHeaderLine];
     mh = CONN_LIMITS[#maxHeaders];
     mb = CONN_LIMITS[#maxBodyBytes];
+    buf = c.rx_buf;
+    blen = buf.byte_len;
     res = loop {
-      initial .rem = c.rx_buf;
+      initial .pos = 0;
       initial .reqs: [HttpRequest] = [];
       initial .ka = c.keep_alive;
-      initial .err = 0;
-      while rem.byte_len > 0 && err == 0 && ka;
-      match parse_http1_request(rem, ml, mh, mb) {
-        (req, consumed) -> {
+      initial .err: ConnError | #ok = #ok;
+      while pos < blen && err is #ok && ka;
+      match parse_http1_request_at(buf, pos, ml, mh, mb) {
+        (req, end_pos) -> {
           reqs' = reqs.push(req);
           ka' = req.keep_alive;
-          rem' = rem.slice(consumed, rem.byte_len);
+          pos' = end_pos;
         },
         e -> {
-          err' = match e {
-            #headerTooLarge -> 1,
-            #tooManyHeaders -> 2,
-            #bodyTooLarge -> 3,
-            #requestTimeout -> 4,
-            #malformedRequest -> 5,
-          };
+          err' = e;
         },
       };
     };
     match res.err {
-      1 -> #headerTooLarge,
-      2 -> #tooManyHeaders,
-      3 -> #bodyTooLarge,
-      4 -> #requestTimeout,
-      5 -> #malformedRequest,
-      _ -> {
+      #ok -> {
+        rem_buf = if res.pos < blen { buf.slice(res.pos, blen) } else { "" };
         next_st = if !res.ka { #closing } else if res.reqs.len > 0 { #dispatching } else { c.state };
         next_c = c with {
           state = next_st,
           ticks_elapsed = 0,
           requests_served = c.requests_served + res.reqs.len,
           keep_alive = res.ka,
-          rx_buf = res.rem,
+          rx_buf = rem_buf,
         };
         (next_c, res.reqs)
       },
+      e -> e,
     }
   }
 }
 
 /// Returns the canonical HTTP/1.1 reason phrase for status [code].
-status_reason(code: int) -> Utf8String = match code {
-  200 -> "OK",
-  201 -> "Created",
-  204 -> "No Content",
-  304 -> "Not Modified",
-  400 -> "Bad Request",
-  404 -> "Not Found",
-  405 -> "Method Not Allowed",
-  408 -> "Request Timeout",
-  413 -> "Payload Too Large",
-  429 -> "Too Many Requests",
-  431 -> "Request Header Fields Too Large",
-  503 -> "Service Unavailable",
-  _ -> "Internal Server Error",
-};
+status_reason(code: int) -> Utf8String = HTTP_STATUS_REASON[code] else #notFound -> "Internal Server Error";
 
 /// Zero-allocation scalar HTTP status class lookup (`2`..`5`, or `0` if invalid).
 status_class_scalar(code: int) -> int = if code < CONN_CFG[#scalarStatusMin]

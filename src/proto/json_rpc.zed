@@ -1,13 +1,17 @@
 // Strict RFC 8259 iterative JSON validator/serializer and `Content-Length` / NDJSON JSON-RPC 2.0 frame codec
 // (`libzed::proto::json_rpc`, `PortCaps = []`).
 //
-// Public facade defining `JsonParseSummary` and `RpcFrame`, standard JSON-RPC 2.0 error codes, and delegating
-// strict parsing and wire framing to `src.proto.json_rpc.{json_parser,framing}`. Pure, zero compiler
-// dependencies, strictly iterative with explicit nesting-depth and frame-size anti-OOM caps.
+// Public facade defining `JsonParseSummary` and `RpcFrame`, standard JSON-RPC 2.0 error codes via total
+// constant map, and delegating strict parsing and wire framing (`[int]` and `1 B/byte` `Bytes`) to
+// `src.proto.json_rpc.{json_parser,framing}`. Pure, zero compiler dependencies, strictly iterative with
+// explicit nesting-depth and frame-size anti-OOM caps.
 
+import src.codec.crc.{codec_bytes_to_u8};
 import src.proto.json_rpc.framing.{
+  rpc_encode_frame_b_impl,
   rpc_encode_frame_bytes,
   rpc_find_header_sep,
+  rpc_find_header_sep_b,
   rpc_is_single_line,
   rpc_parse_headers,
 };
@@ -15,31 +19,39 @@ import src.proto.json_rpc.json_parser.{json_parse_strict_core};
 
 // --- Standard JSON-RPC 2.0 Error Codes & O(1) Classifier ---
 
+/// Total singleton-key constant map of JSON-RPC 2.0 wire error codes and server-error range bounds.
+local RPC_ERR_CODE = {
+  #parse -> -32700,
+  #invalidRequest -> -32600,
+  #methodNotFound -> -32601,
+  #invalidParams -> -32602,
+  #internal -> -32603,
+  #serverMin -> -32099,
+  #serverMax -> -32000,
+};
+
 /// JSON-RPC 2.0 standard Parse Error code (`-32700`).
-rpc_err_parse() -> int = -32700;
+rpc_err_parse() -> int = RPC_ERR_CODE[#parse];
 
 /// JSON-RPC 2.0 standard Invalid Request code (`-32600`).
-rpc_err_invalid_request() -> int = -32600;
+rpc_err_invalid_request() -> int = RPC_ERR_CODE[#invalidRequest];
 
 /// JSON-RPC 2.0 standard Method Not Found code (`-32601`).
-rpc_err_method_not_found() -> int = -32601;
+rpc_err_method_not_found() -> int = RPC_ERR_CODE[#methodNotFound];
 
 /// JSON-RPC 2.0 standard Invalid Params code (`-32602`).
-rpc_err_invalid_params() -> int = -32602;
+rpc_err_invalid_params() -> int = RPC_ERR_CODE[#invalidParams];
 
 /// JSON-RPC 2.0 standard Internal Error code (`-32603`).
-rpc_err_internal() -> int = -32603;
+rpc_err_internal() -> int = RPC_ERR_CODE[#internal];
 
 /// Constant-time `O(1)` zero-allocation JSON-RPC 2.0 error code classifier (`ExpectZero`): `1..5` standard
 /// codes, `6` server-defined `-32099..=-32000`, `7` application/custom.
-rpc_err_code_lookup_o1(code: int) -> int[1..=7] = match code {
-  -32700 -> 1,
-  -32600 -> 2,
-  -32601 -> 3,
-  -32602 -> 4,
-  -32603 -> 5,
-  _ -> if code is int[-32099..=-32000] { 6 } else { 7 },
-};
+rpc_err_code_lookup_o1(code: int) -> int[1..=7] = if code == RPC_ERR_CODE[#parse] { 1 } else if code
+  == RPC_ERR_CODE[#invalidRequest] { 2 } else if code == RPC_ERR_CODE[#methodNotFound] { 3 } else if code
+  == RPC_ERR_CODE[#invalidParams] { 4 } else if code == RPC_ERR_CODE[#internal] { 5 } else if code
+  >= RPC_ERR_CODE[#serverMin]
+  && code <= RPC_ERR_CODE[#serverMax] { 6 } else { 7 };
 
 // --- Public Structural Summary & Framed Envelope Types ---
 
@@ -90,7 +102,6 @@ rpc_decode_frame(raw: [int], max_frame_bytes: int, max_depth: int) -> RpcFrame
         b_start = sep + 4;
         if cl_val > raw.len - b_start { #truncatedFrame } else {
           b_end = b_start + cl_val;
-          // Slice body directly in `O(cl_val)` and validate RFC 8259 JSON.
           body = raw.slice(b_start, b_end);
           match json_parse_strict(body, max_depth) {
             #invalidJson -> #invalidJson,
@@ -103,8 +114,43 @@ rpc_decode_frame(raw: [int], max_frame_bytes: int, max_depth: int) -> RpcFrame
   }
 };
 
+/// Parses a `Content-Length: <n>\r\n\r\n` JSON-RPC frame directly from `1 B/byte` `Bytes` using `O(1)`
+/// `BytesSlice` for header and body projection.
+rpc_decode_frame_b(raw: Bytes, max_frame_bytes: int, max_depth: int) -> RpcFrame
+  | #malformedHeader
+  | #frameTooLarge
+  | #truncatedFrame
+  | #invalidJson
+  | #nestingTooDeep = if max_frame_bytes < 0 { #frameTooLarge } else {
+  match rpc_find_header_sep_b(raw) {
+    #notFound -> #malformedHeader,
+    sep -> {
+      hdr_u8 = codec_bytes_to_u8(raw.slice(0, sep));
+      match rpc_parse_headers(hdr_u8, sep, max_frame_bytes) {
+        #malformedHeader -> #malformedHeader,
+        #frameTooLarge -> #frameTooLarge,
+        cl_val -> {
+          b_start = sep + 4;
+          if cl_val > raw.len - b_start { #truncatedFrame } else {
+            b_end = b_start + cl_val;
+            body = codec_bytes_to_u8(raw.slice(b_start, b_end));
+            match json_parse_strict(body, max_depth) {
+              #invalidJson -> #invalidJson,
+              #nestingTooDeep -> #nestingTooDeep,
+              summary -> RpcFrame(content_length: cl_val, body_start: b_start, body_end: b_end, summary:),
+            }
+          }
+        },
+      }
+    },
+  }
+};
+
 /// Encodes UTF-8 JSON body bytes with strict `Content-Length: <len>\r\n\r\n` LSP header.
 rpc_encode_frame(body: [int]) -> [int] = rpc_encode_frame_bytes(body);
+
+/// Encodes `1 B/byte` `Bytes` JSON body with strict `Content-Length: <len>\r\n\r\n` LSP header.
+rpc_encode_frame_b(body: Bytes) -> Bytes = rpc_encode_frame_b_impl(body);
 
 /// Validates a single NDJSON line (forbids embedded `\r`/`\n`, enforces `max_frame_bytes` and `max_depth`).
 rpc_decode_ndjson_line(line: [int], max_frame_bytes: int, max_depth: int) -> JsonParseSummary

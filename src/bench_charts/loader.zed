@@ -6,9 +6,9 @@
 //! metrics, malformed rows, `NaN`, `+/-Inf`, and non-positive timings) and compute relative-to-C ratios,
 //! geometric means, median/IQR/p95 summaries, and `1..16`-core scaling curves.
 
+import src.bench_charts.json_records.{JsonBenchRow, parse_bench_json_records};
 import src.charting.stats.{quantile_sorted, sort_f64};
 import src.dataframe.codec_csv.{df_from_csv};
-import src.dataframe.codec_json.{df_from_json_records};
 import src.dataframe.types.{Column, DataFrame, col_get_int, col_get_num, col_get_str, df_col, df_nrows};
 import src.math.num.{int_to_f64};
 
@@ -129,10 +129,14 @@ load_bench_dataframe(df: DataFrame) -> [BenchRecord] | LoadError {
     match resolve_bench_cols(df) {
       #missingMetric -> #missingMetric,
       cols -> {
+        c_ok = LOAD_C[#codeOk];
+        c_miss = LOAD_C[#codeMissing];
+        c_nonpos = LOAD_C[#codeNonPos];
+        c_mal = LOAD_C[#codeMalformed];
         st = loop i {
           initial .acc: [BenchRecord] = [];
-          initial .err = LOAD_C[#codeOk];
-          while i < n && err == LOAD_C[#codeOk];
+          initial .err = c_ok;
+          while i < n && err == c_ok;
           (bm, bm_ok) = col_req_str(cols.bm, i);
           (lang, lang_ok) = col_req_str(cols.lang, i);
           (wall, wall_ok) = col_req_num(cols.wall, i);
@@ -140,29 +144,27 @@ load_bench_dataframe(df: DataFrame) -> [BenchRecord] | LoadError {
           (rss, rss_ok) = col_req_int(cols.rss, i);
           (elf_b, elf_ok) = col_req_int(cols.elf, i);
           (cores, core_ok) = col_req_int(cols.cores, i);
-          all_present = bm_ok && lang_ok && wall_ok && ins_ok && rss_ok && elf_ok && core_ok;
-          bad_timing = all_present && (!is_pos_finite(wall) || instrs <= 0);
-          bad_row = all_present
-            && !bad_timing
-            && (bm.len == 0 || lang.len == 0 || rss < 0 || elf_b < 0 || cores < 1);
-          step_err = if !all_present { LOAD_C[#codeMissing] } else {
-            if bad_timing { LOAD_C[#codeNonPos] } else {
-              if bad_row { LOAD_C[#codeMalformed] } else { LOAD_C[#codeOk] }
-            }
+          if !(bm_ok && lang_ok && wall_ok && ins_ok && rss_ok && elf_ok && core_ok) {
+            err' = c_miss;
+          } else if !is_pos_finite(wall) || instrs <= 0 {
+            err' = c_nonpos;
+          } else if bm.byte_len == 0 || lang.byte_len == 0 || rss < 0 || elf_b < 0 || cores < 1 {
+            err' = c_mal;
+          } else {
+            acc' = acc.push(
+              BenchRecord(
+                benchmark: bm,
+                language: lang,
+                wall_ms: wall,
+                retired_instructions: instrs,
+                peak_rss_kb: rss,
+                stripped_elf_bytes: elf_b,
+                core_count: cores,
+              ),
+            );
           };
-          rec = BenchRecord(
-            benchmark: bm,
-            language: lang,
-            wall_ms: wall,
-            retired_instructions: instrs,
-            peak_rss_kb: rss,
-            stripped_elf_bytes: elf_b,
-            core_count: cores,
-          );
-          acc' = if step_err == LOAD_C[#codeOk] { acc.push(rec) } else { acc };
-          err' = step_err;
         };
-        if st.err != LOAD_C[#codeOk] { code_to_load_err(st.err) } else { st.acc }
+        if st.err != c_ok { code_to_load_err(st.err) } else { st.acc }
       },
     }
   }
@@ -176,11 +178,28 @@ load_bench_csv(csv_text: Utf8String) -> [BenchRecord] | LoadError {
   }
 }
 
-/// Parses a benchmark JSON-records string via `libzed.dataframe.codec_json` with fail-closed validation.
+/// Parses a benchmark JSON-records string directly in one linear pass with fail-closed validation.
 load_bench_json(json_text: Utf8String) -> [BenchRecord] | LoadError {
-  match df_from_json_records(json_text) {
-    (#malformedJson | #duplicateColumn | #lengthMismatch) -> #malformedRow,
-    df -> load_bench_dataframe(df),
+  match parse_bench_json_records(json_text) {
+    #malformedRow -> #malformedRow,
+    #missingMetric -> #missingMetric,
+    #nonPositiveTiming -> #nonPositiveTiming,
+    rows -> loop i {
+      initial .acc: [BenchRecord] = [];
+      while i < rows.len;
+      r = rows[i] else #outOfBounds -> JsonBenchRow();
+      acc' = acc.push(
+        BenchRecord(
+          benchmark: r.benchmark,
+          language: r.language,
+          wall_ms: r.wall_ms,
+          retired_instructions: r.retired_instructions,
+          peak_rss_kb: r.peak_rss_kb,
+          stripped_elf_bytes: r.stripped_elf_bytes,
+          core_count: r.core_count,
+        ),
+      );
+    }.acc,
   }
 }
 
@@ -268,22 +287,24 @@ compute_scaling_curve(records: [BenchRecord], benchmark: Utf8String, language: U
     t1' = if is_base { r.wall_ms } else { t1 };
   };
   if !is_pos_finite(t1_res.t1) { #missingMetric } else {
+    max_c = LOAD_C[#maxCores];
+    t1 = t1_res.t1;
     loop i {
       initial .pts: [ScalingPoint] = [];
       while i < n;
       r = records[i] else #outOfBounds -> BenchRecord();
-      matches = r.benchmark == benchmark
+      if r.benchmark == benchmark
         && r.language == language
         && r.core_count >= 1
-        && r.core_count <= LOAD_C[#maxCores]
-        && is_pos_finite(r.wall_ms);
-      c_raw = r.core_count;
-      c_pos = if c_raw >= 1 then c_raw else 1;
-      sp = if matches { t1_res.t1 / r.wall_ms } else { 0.0 };
-      eff = if matches { sp / int_to_f64(c_pos) } else { 0.0 };
-      ok_pt = matches && is_pos_finite(sp) && is_pos_finite(eff);
-      pt = ScalingPoint(cores: c_pos, wall_ms: r.wall_ms, speedup: sp, efficiency: eff);
-      pts' = if ok_pt { pts.push(pt) } else { pts };
+        && r.core_count <= max_c
+        && is_pos_finite(r.wall_ms) {
+        c_pos = r.core_count;
+        sp = t1 / r.wall_ms;
+        eff = sp / int_to_f64(c_pos);
+        if is_pos_finite(sp) && is_pos_finite(eff) {
+          pts' = pts.push(ScalingPoint(cores: c_pos, wall_ms: r.wall_ms, speedup: sp, efficiency: eff));
+        };
+      };
     }.pts
   }
 }

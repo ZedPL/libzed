@@ -4,7 +4,7 @@
 // Written in natural iterative loops so `zedc`'s `quant_gemm_fuse` pass recognizes and fuses
 // dequant-in-register dot products automatically.
 
-import src.math.num.{f64_is_inf, f64_is_nan, int_to_f64};
+import src.math.num.{f64_is_nan, int_to_f64};
 
 /// Standard 32-element `Q4_0` block: scale `d` + 16 packed bytes (low/high 4-bit nibbles, bias 8).
 struct Q4Block { local _tag: #q4Block = #q4Block, scale: f64, qs: [int] }
@@ -12,18 +12,31 @@ struct Q4Block { local _tag: #q4Block = #q4Block, scale: f64, qs: [int] }
 /// Standard 32-element `Q8_0` block: scale `d` + 32 signed 8-bit integers in `[-127..=127]`.
 struct Q8Block { local _tag: #q8Block = #q8Block, scale: f64, qs: [int] }
 
+/// Quantized block geometry and nibble-packing constants for `Q4_0` and `Q8_0`.
+local LLAMA_QUANT = {
+  #blockElems -> 32,
+  #q4Bytes -> 16,
+  #q8Bytes -> 32,
+  #nibbleMask -> 15,
+  #q4Bias -> 8,
+  #q4Max -> 7,
+  #q8Max -> 127,
+  #nibbleShift -> 4,
+};
+
 /// Returns `true` iff scalar `v` is finite (not NaN, not +/-Inf).
-is_finite_f64(v: f64) -> bool = !f64_is_nan(v) && !f64_is_inf(v);
+is_finite_f64(v: f64) -> bool = v - v == 0.0;
 
 /// Returns `true` iff every element of `xs` is finite (not NaN, not +/-Inf).
-all_finite_f64(xs: [f64]) -> bool = loop {
-  initial i = 0;
-  initial .ok = true;
-  while i < xs.len && ok;
-  v = xs[i] else #outOfBounds -> 0.0;
-  ok' = is_finite_f64(v);
-  i' = i + 1;
-}.ok;
+all_finite_f64(xs: [f64]) -> bool {
+  n = xs.len;
+  loop i {
+    initial .ok = true;
+    while i < n && ok;
+    v = xs[i] else #outOfBounds -> 0.0;
+    ok' = v - v == 0.0;
+  }.ok
+}
 
 /// Exact binary-search rounding of `x` to nearest integer in `[lo..=hi]` (half away from zero).
 local quant_round_clamp(x: f64, lo: int, hi: int) -> int = if f64_is_nan(x) { 0 } else {
@@ -50,116 +63,130 @@ local quant_round_clamp(x: f64, lo: int, hi: int) -> int = if f64_is_nan(x) { 0 
 };
 
 /// Computes `max(|xs[base..base+32]|)` for one 32-element quantization block.
-local block_absmax32(xs: [f64], base: int) -> f64 = loop {
-  initial j = 0;
-  initial .m = 0.0;
-  while j < 32;
-  a = fabs(xs[base + j] else #outOfBounds -> 0.0);
-  m' = if a > m { a } else { m };
-  j' = j + 1;
-}.m;
+local block_absmax32(xs: [f64], base: int) -> f64 {
+  elems = LLAMA_QUANT[#blockElems];
+  loop {
+    initial j = 0;
+    initial .m = 0.0;
+    while j < elems;
+    a = fabs(xs[base + j] else #outOfBounds -> 0.0);
+    m' = if a > m { a } else { m };
+    j' = j + 1;
+  }.m
+}
 
 /// Quantizes a row whose length is a positive multiple of 32 into `Q4_0` blocks.
-q4_quantize_row(xs: [f64]) -> [Q4Block] | #badShape | #nonFinite = if xs.len == 0 || xs.len mod 32 != 0 {
-  #badShape
-} else if !all_finite_f64(xs) { #nonFinite } else {
-  nb = xs.len div 32;
-  loop {
-    initial b = 0;
-    initial .out = [];
-    while b < nb;
-    base = b * 32;
-    scale = block_absmax32(xs, base) / 7.0;
-    qs = loop {
-      initial j = 0;
-      initial .bytes = [];
-      while j < 16;
-      v_lo = if scale == 0.0 { 0.0 } else { (xs[base + j] else #outOfBounds -> 0.0) / scale };
-      v_hi = if scale == 0.0 { 0.0 } else { (xs[base + 16 + j] else #outOfBounds -> 0.0) / scale };
-      q_lo = quant_round_clamp(v_lo, -8, 7) + 8;
-      q_hi = quant_round_clamp(v_hi, -8, 7) + 8;
-      bytes' = bytes.push(bitOr(bitAnd(q_lo, 15), shl(bitAnd(q_hi, 15), 4)));
-      j' = j + 1;
-    }.bytes;
-    out' = out.push(Q4Block(scale:, qs:));
-    b' = b + 1;
-  }.out
-};
+q4_quantize_row(xs: [f64]) -> [Q4Block] | #badShape | #nonFinite {
+  elems = LLAMA_QUANT[#blockElems];
+  q4_bytes = LLAMA_QUANT[#q4Bytes];
+  mask = LLAMA_QUANT[#nibbleMask];
+  bias = LLAMA_QUANT[#q4Bias];
+  qmax = LLAMA_QUANT[#q4Max];
+  shift = LLAMA_QUANT[#nibbleShift];
+  if xs.len == 0 || xs.len mod elems != 0 { #badShape } else if !all_finite_f64(xs) { #nonFinite } else {
+    nb = xs.len div elems;
+    loop {
+      initial b = 0;
+      initial .out = [];
+      while b < nb;
+      base = b * elems;
+      scale = block_absmax32(xs, base) / int_to_f64(qmax);
+      qs = loop {
+        initial j = 0;
+        initial .bytes = [];
+        while j < q4_bytes;
+        v_lo = if scale == 0.0 { 0.0 } else { (xs[base + j] else #outOfBounds -> 0.0) / scale };
+        v_hi = if scale == 0.0 { 0.0 } else { (xs[base + q4_bytes + j] else #outOfBounds -> 0.0) / scale };
+        q_lo = quant_round_clamp(v_lo, -bias, qmax) + bias;
+        q_hi = quant_round_clamp(v_hi, -bias, qmax) + bias;
+        bytes' = bytes.push(bitOr(bitAnd(q_lo, mask), shl(bitAnd(q_hi, mask), shift)));
+        j' = j + 1;
+      }.bytes;
+      out' = out.push(Q4Block(scale:, qs:));
+      b' = b + 1;
+    }.out
+  }
+}
 
 /// Dequantizes a slice of `Q4_0` blocks back into dense `f64` values (`32 * blocks.len`).
-q4_dequantize_row(blocks: [Q4Block]) -> [f64] = loop {
-  initial b = 0;
-  initial .out = [];
-  while b < blocks.len;
-  blk: Q4Block = blocks[b] else #outOfBounds -> Q4Block(scale: 0.0, qs: []);
-  lo_pass = loop {
-    initial j = 0;
-    initial .acc = out;
-    while j < 16;
-    byte = blk.qs[j] else #outOfBounds -> 0;
-    acc' = acc.push(int_to_f64(bitAnd(byte, 15) - 8) * blk.scale);
-    j' = j + 1;
-  }.acc;
-  out' = loop {
-    initial j = 0;
-    initial .acc = lo_pass;
-    while j < 16;
-    byte = blk.qs[j] else #outOfBounds -> 0;
-    acc' = acc.push(int_to_f64(bitAnd(shr(byte, 4), 15) - 8) * blk.scale);
-    j' = j + 1;
-  }.acc;
-  b' = b + 1;
-}.out;
-
-/// Quantizes a row whose length is a positive multiple of 32 into `Q8_0` blocks.
-q8_quantize_row(xs: [f64]) -> [Q8Block] | #badShape | #nonFinite = if xs.len == 0 || xs.len mod 32 != 0 {
-  #badShape
-} else if !all_finite_f64(xs) { #nonFinite } else {
-  nb = xs.len div 32;
+q4_dequantize_row(blocks: [Q4Block]) -> [f64] {
+  q4_bytes = LLAMA_QUANT[#q4Bytes];
+  mask = LLAMA_QUANT[#nibbleMask];
+  bias = LLAMA_QUANT[#q4Bias];
+  shift = LLAMA_QUANT[#nibbleShift];
   loop {
     initial b = 0;
     initial .out = [];
-    while b < nb;
-    base = b * 32;
-    scale = block_absmax32(xs, base) / 127.0;
-    qs = loop {
+    while b < blocks.len;
+    blk: Q4Block = blocks[b] else #outOfBounds -> Q4Block(scale: 0.0, qs: []);
+    bqs = blk.qs;
+    bscale = blk.scale;
+    lo_pass = loop {
       initial j = 0;
-      initial .vals = [];
-      while j < 32;
-      v = if scale == 0.0 { 0.0 } else { (xs[base + j] else #outOfBounds -> 0.0) / scale };
-      vals' = vals.push(quant_round_clamp(v, -127, 127));
+      initial .acc = out;
+      while j < q4_bytes;
+      byte = bqs[j] else #outOfBounds -> 0;
+      acc' = acc.push(int_to_f64(bitAnd(byte, mask) - bias) * bscale);
       j' = j + 1;
-    }.vals;
-    out' = out.push(Q8Block(scale:, qs:));
+    }.acc;
+    out' = loop {
+      initial j = 0;
+      initial .acc = lo_pass;
+      while j < q4_bytes;
+      byte = bqs[j] else #outOfBounds -> 0;
+      acc' = acc.push(int_to_f64(bitAnd(shr(byte, shift), mask) - bias) * bscale);
+      j' = j + 1;
+    }.acc;
     b' = b + 1;
   }.out
-};
+}
+
+/// Quantizes a row whose length is a positive multiple of 32 into `Q8_0` blocks.
+q8_quantize_row(xs: [f64]) -> [Q8Block] | #badShape | #nonFinite {
+  elems = LLAMA_QUANT[#blockElems];
+  q8_max = LLAMA_QUANT[#q8Max];
+  if xs.len == 0 || xs.len mod elems != 0 { #badShape } else if !all_finite_f64(xs) { #nonFinite } else {
+    nb = xs.len div elems;
+    loop {
+      initial b = 0;
+      initial .out = [];
+      while b < nb;
+      base = b * elems;
+      scale = block_absmax32(xs, base) / int_to_f64(q8_max);
+      qs = loop {
+        initial j = 0;
+        initial .vals = [];
+        while j < elems;
+        v = if scale == 0.0 { 0.0 } else { (xs[base + j] else #outOfBounds -> 0.0) / scale };
+        vals' = vals.push(quant_round_clamp(v, -q8_max, q8_max));
+        j' = j + 1;
+      }.vals;
+      out' = out.push(Q8Block(scale:, qs:));
+      b' = b + 1;
+    }.out
+  }
+}
 
 /// Dequantizes a slice of `Q8_0` blocks back into dense `f64` values (`32 * blocks.len`).
-q8_dequantize_row(blocks: [Q8Block]) -> [f64] = loop {
-  initial b = 0;
-  initial .out = [];
-  while b < blocks.len;
-  blk: Q8Block = blocks[b] else #outOfBounds -> Q8Block(scale: 0.0, qs: []);
-  out' = loop {
-    initial j = 0;
-    initial .acc = out;
-    while j < 32;
-    acc' = acc.push(int_to_f64(blk.qs[j] else #outOfBounds -> 0) * blk.scale);
-    j' = j + 1;
-  }.acc;
-  b' = b + 1;
-}.out;
-
-/// Quantized block geometry and nibble-packing constants for `Q4_0` and `Q8_0`.
-local LLAMA_QUANT = {
-  #blockElems -> 32,
-  #q4Bytes -> 16,
-  #q8Bytes -> 32,
-  #nibbleMask -> 15,
-  #q4Bias -> 8,
-  #nibbleShift -> 4,
-};
+q8_dequantize_row(blocks: [Q8Block]) -> [f64] {
+  q8_bytes = LLAMA_QUANT[#q8Bytes];
+  loop {
+    initial b = 0;
+    initial .out = [];
+    while b < blocks.len;
+    blk: Q8Block = blocks[b] else #outOfBounds -> Q8Block(scale: 0.0, qs: []);
+    bqs = blk.qs;
+    bscale = blk.scale;
+    out' = loop {
+      initial j = 0;
+      initial .acc = out;
+      while j < q8_bytes;
+      acc' = acc.push(int_to_f64(bqs[j] else #outOfBounds -> 0) * bscale);
+      j' = j + 1;
+    }.acc;
+    b' = b + 1;
+  }.out
+}
 
 /// Computes one validated `Q4_0` row dot product, returning `(sum, status)`.
 local q4_dot_row(row: [Q4Block], x: [f64], nb: int) -> (f64, #ok | #badShape | #nonFinite) {

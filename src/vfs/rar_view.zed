@@ -125,51 +125,74 @@ if bitAnd(hflags, 24) != 0 { #unsupportedRarMethod } else {
   }
 };
 
-/// Parses and CRC-checks one RAR5 header block at relative offset `p`, updating
-/// `(next_p, recs, done, err_code)` where `err_code` is in `0..=6` (`0 = ok`, `1 = #badRar`,
-/// `2 = #encryptedArchive`, `3 = #unsupportedRarMethod`, `4 = #unsafeArchivePath`, `5 = #corruptChecksum`,
-/// `6 = #limitExceeded`).
-local vr_step_block(s: VfsSlice, p: int, recs: [VfsEntryRec], max_entries: int) -> (
-  int,
-  [VfsEntryRec],
-  bool,
-  int[0..=6],
-) = if p < 0 || 7 > s.len - p { (p, recs, false, 1) } else {
+/// Typed RAR5 block-scan status eliminating integer error codes.
+local type RarScanStatus = #ok
+  | #badRar
+  | #encryptedArchive
+  | #unsupportedRarMethod
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #limitExceeded;
+
+/// Bijective map of RAR5 wire header type codes (`1..=5`).
+local RAR5_HDR_BY_CODE = { 1 -> #main, 2 -> #file, 3 -> #service, 4 -> #crypt, 5 -> #eoa };
+
+/// Single-word boxed result of parsing one RAR5 header block.
+local struct RarBlockStep { next_p: int, recs: [VfsEntryRec], done: bool, status: RarScanStatus }
+
+/// Parses and CRC-checks one RAR5 header block at relative offset `p`.
+local vr_step_block(s: VfsSlice, p: int, recs: [VfsEntryRec], max_entries: int) -> RarBlockStep = if p < 0
+  || 7 > s.len - p { RarBlockStep(next_p: p, recs:, done: false, status: #badRar) } else {
   abs = s.offset + p;
   want_crc = codec_u32_le(s.data, abs);
   match vr_read_vint(s.data, abs + 4, s.offset + s.len) {
-    #badRar -> (p, recs, false, 1),
-    hs -> if hs[1] <= 0 || hs[1] > s.offset + s.len - hs[0] { (p, recs, false, 1) } else {
+    #badRar -> RarBlockStep(next_p: p, recs:, done: false, status: #badRar),
+    hs -> if hs[1] <= 0 || hs[1] > s.offset + s.len - hs[0] {
+      RarBlockStep(next_p: p, recs:, done: false, status: #badRar)
+    } else {
       hend = hs[0] - s.offset + hs[1];
       // Verify header CRC-32 over `[header_size_vint .. hend)` before trusting any header field.
       if crc32_ieee_slice(s.data, abs + 4, s.offset + hend - (abs + 4)) != want_crc {
-        (p, recs, false, 5)
+        RarBlockStep(next_p: p, recs:, done: false, status: #corruptChecksum)
       } else {
         match vr_read_vint(s.data, hs[0], s.offset + hend) {
-          #badRar -> (p, recs, false, 1),
+          #badRar -> RarBlockStep(next_p: p, recs:, done: false, status: #badRar),
           ht -> match vr_read_vint(s.data, ht[0], s.offset + hend) {
-            #badRar -> (p, recs, false, 1),
-            hf -> match ht[1] {
-              // Type 4: Archive Encryption header -> fail closed.
-              4 -> (p, recs, false, 2),
-              // Type 5: End-of-Archive (EOA) marker -> terminate cleanly.
-              5 -> (hend, recs, true, 0),
-              // Type 2: File Header -> enforce entry cap and append normalized `VfsEntryRec`.
-              2 -> if recs.len >= max_entries { (p, recs, false, 6) } else {
+            #badRar -> RarBlockStep(next_p: p, recs:, done: false, status: #badRar),
+            hf -> match RAR5_HDR_BY_CODE[ht[1]] {
+              #crypt -> RarBlockStep(next_p: p, recs:, done: false, status: #encryptedArchive),
+              #eoa -> RarBlockStep(next_p: hend, recs:, done: true, status: #ok),
+              #file -> if recs.len >= max_entries {
+                RarBlockStep(next_p: p, recs:, done: false, status: #limitExceeded)
+              } else {
                 match vr_parse_file(s, hf[0], hf[1], hend) {
-                  #badRar -> (p, recs, false, 1),
-                  #encryptedArchive -> (p, recs, false, 2),
-                  #unsupportedRarMethod -> (p, recs, false, 3),
-                  #unsafeArchivePath -> (p, recs, false, 4),
-                  fe -> (fe[1], recs.push(fe[0]), false, 0),
+                  #badRar -> RarBlockStep(next_p: p, recs:, done: false, status: #badRar),
+                  #encryptedArchive -> RarBlockStep(next_p: p, recs:, done: false, status: #encryptedArchive),
+                  #unsupportedRarMethod -> RarBlockStep(
+                    next_p: p,
+                    recs:,
+                    done: false,
+                    status: #unsupportedRarMethod,
+                  ),
+                  #unsafeArchivePath -> RarBlockStep(
+                    next_p: p,
+                    recs:,
+                    done: false,
+                    status: #unsafeArchivePath,
+                  ),
+                  fe -> RarBlockStep(next_p: fe[1], recs: recs.push(fe[0]), done: false, status: #ok),
                 }
               },
-              // All other header types (Main `1`, Service `3`, etc.) are validated and skipped.
               _ -> match vr_skip_block(s, ht[1], hf[0], hf[1], hend) {
-                #badRar -> (p, recs, false, 1),
-                #encryptedArchive -> (p, recs, false, 2),
-                #unsupportedRarMethod -> (p, recs, false, 3),
-                np -> (np, recs, false, 0),
+                #badRar -> RarBlockStep(next_p: p, recs:, done: false, status: #badRar),
+                #encryptedArchive -> RarBlockStep(next_p: p, recs:, done: false, status: #encryptedArchive),
+                #unsupportedRarMethod -> RarBlockStep(
+                  next_p: p,
+                  recs:,
+                  done: false,
+                  status: #unsupportedRarMethod,
+                ),
+                np -> RarBlockStep(next_p: np, recs:, done: false, status: #ok),
               },
             },
           },
@@ -193,24 +216,23 @@ vfs_mount_rar5(s: VfsSlice, max_entries: int) -> VfsMount
   st = loop {
     initial p = 8;
     initial .recs = empty_r;
-    initial .err: int[0..=6] = 0;
+    initial .err: RarScanStatus = #ok;
     initial .done = false;
-    while p < s.len && !done && err == 0;
+    while p < s.len && !done && err is #ok;
     step = vr_step_block(s, p, recs, max_entries);
-    p' = step[0];
-    recs' = step[1];
-    done' = step[2];
-    err' = step[3];
+    p' = step.next_p;
+    recs' = step.recs;
+    done' = step.done;
+    err' = step.status;
   };
-  // Exhaustive dispatch over bounded error code `0..=6`; require EOA (`st.done == true`).
   match st.err {
-    1 -> #badRar,
-    2 -> #encryptedArchive,
-    3 -> #unsupportedRarMethod,
-    4 -> #unsafeArchivePath,
-    5 -> #corruptChecksum,
-    6 -> #limitExceeded,
-    0 -> if !st.done { #badRar } else {
+    #badRar -> #badRar,
+    #encryptedArchive -> #encryptedArchive,
+    #unsupportedRarMethod -> #unsupportedRarMethod,
+    #unsafeArchivePath -> #unsafeArchivePath,
+    #corruptChecksum -> #corruptChecksum,
+    #limitExceeded -> #limitExceeded,
+    #ok -> if !st.done { #badRar } else {
       match vfs_build_mount(VFS_FMT_RAR5(), s, st.recs) { #duplicatePath -> #badRar, m -> m }
     },
   }
