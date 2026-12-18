@@ -1,0 +1,286 @@
+// Pure-Zed clause vivification (level-0 inprocessing strengthening) with exact LRAT RUP proof emission
+// (`libzed::smt::cdcl::vivify`, `PortCaps = []`).
+//
+// For each active clause `C = (l_0 | ... | l_{k-1})` at decision level 0, temporarily hides `C` and assumes
+// `~l_0, ~l_1, ...` while running 2-watched-literal BCP:
+// - Falsified literal `l_j` -> redundant (dropped; `orig_id` closes RUP if scan finishes).
+// - Implied true literal `l_j` -> clause truncated to `kept ++ [l_j]` (RUP closed at `reason(l_j)`).
+// - BCP conflict on `conflict_cid` -> clause truncated to `kept` (RUP closed at `conflict_cid`).
+
+import src.smt.cdcl.analyze.{build_empty_clause_hints};
+import src.smt.cdcl.propagate.{bcp_propagate, enqueue_lit, watch_attach_clause};
+import src.smt.cdcl.types.{
+  ASSIGN_CODE,
+  CdclState,
+  LratProof,
+  LratStep,
+  NONE_IDX,
+  cdcl_decision_level,
+  clause_arena_add,
+  clause_arena_empty,
+  get_bool,
+  get_int,
+  lit_eval,
+  lit_not,
+  lit_var,
+  set_bool,
+  set_int,
+};
+
+/// Result of attempting to vivify a single clause `cid` at decision level 0.
+type VivifyClauseResult = #unchanged(state: CdclState)
+  | #strengthened(state: CdclState, new_lits: [int], new_cid: int)
+  | #unsat(cert: LratProof);
+
+/// Result of a bounded level-0 vivification pass across active clauses.
+type VivifyRoundResult = #ok(state: CdclState, strengthened: int[0..]) | #unsat(cert: LratProof);
+
+/// Extracts the literals of clause `cid` from `st.arena` into a fresh flat `[int]` slice.
+local extract_clause_lits(st: CdclState, cid: int) -> [int] {
+  off = get_int(st.arena.offsets, cid, 0);
+  clen = get_int(st.arena.lens, cid, 0);
+  loop {
+    initial i = 0;
+    initial .out: [int] = [];
+    while i < clen;
+    out' = out.push(get_int(st.arena.lits, off + i, 0));
+    i' = i + 1;
+  }.out
+}
+
+/// Collects ascending-trail LRAT RUP hints from all propagated trail literals in `st`.
+local collect_trail_hints(st: CdclState) -> [int] = loop {
+  initial ti = 0;
+  initial .hs: [int] = [];
+  while ti < st.trail.len;
+  tv = lit_var(max(0, get_int(st.trail, ti, 0)));
+  rcid = get_int(st.reason, tv, NONE_IDX);
+  if rcid != NONE_IDX {
+    hs' = hs.push(get_int(st.arena.lrat_ids, rcid, 0));
+  };
+  ti' = ti + 1;
+}.hs;
+
+/// Collects ascending-trail LRAT RUP hints up to and including the reason for `target_var`.
+local collect_trail_hints_until(st: CdclState, target_var: int[0..]) -> [int] = loop {
+  initial ti = 0;
+  initial .hs: [int] = [];
+  initial done = false;
+  while ti < st.trail.len && !done;
+  tv = lit_var(max(0, get_int(st.trail, ti, 0)));
+  rcid = get_int(st.reason, tv, NONE_IDX);
+  if rcid != NONE_IDX {
+    hs' = hs.push(get_int(st.arena.lrat_ids, rcid, 0));
+  };
+  if tv == target_var {
+    done' = true;
+  };
+  ti' = ti + 1;
+}.hs;
+
+/// Sets `st.arena.active[cid] = val` in-place via Perceus `RC=1` detachment.
+local set_clause_active(st: CdclState, cid: int, val: bool) -> CdclState {
+  ar0 = st.arena;
+  st_clr = st with { arena = clause_arena_empty() };
+  act0 = ar0.active;
+  ar_clr = ar0 with { active = [] };
+  st_clr with { arena = ar_clr with { active = set_bool(act0, cid, val) } }
+}
+
+/// Finalizes a level-0 UNSAT proof certificate with the derived empty-clause `hints`.
+local vivify_unsat_proof(st: CdclState, hints: [int]) -> LratProof {
+  steps = st.lrat_steps.push(LratStep(kind: #add, clause_id: st.next_lrat_id, lits: [], hints:));
+  LratProof(orig_clauses: st.orig_clauses, orig_ids: st.orig_ids, steps:)
+}
+
+/// Scans literals of hidden clause `cid` under temporary assumptions to detect strengthening.
+local scan_vivify_lits(st_hidden: CdclState, cl_lits: [int]) -> (
+  CdclState,
+  [int],
+  [int],
+  #none | #dropped | #impliedTrue | #conflict | #exhausted,
+) {
+  res = loop {
+    initial j = 0;
+    initial .s = st_hidden;
+    initial .kept: [int] = [];
+    initial .hints: [int] = [];
+    initial .status: #none | #dropped | #impliedTrue | #conflict | #exhausted = #none;
+    while j < cl_lits.len && (status is #none || status is #dropped);
+    lit = max(0, get_int(cl_lits, j, 0));
+    ev = lit_eval(s.assigns, lit);
+    if ev == #valFalse {
+      status' = #dropped;
+    } else if ev == #valTrue {
+      tv = lit_var(lit);
+      if get_int(s.reason, tv, NONE_IDX) == NONE_IDX {
+        status' = #exhausted;
+      } else {
+        kept' = kept.push(lit);
+        hints' = collect_trail_hints_until(s, tv);
+        status' = #impliedTrue;
+      };
+    } else if s.fuel_left == 0 {
+      status' = #exhausted;
+    } else {
+      kept' = kept.push(lit);
+      s_assump = enqueue_lit(
+        s with { trail_lim = s.trail_lim.push(s.trail.len), fuel_left = max(0, s.fuel_left - 1) },
+        lit_not(lit),
+        NONE_IDX,
+      );
+      match bcp_propagate(s_assump) {
+        #budgetExhausted -> {
+          s' = s_assump;
+          status' = #exhausted;
+        },
+        #conflict(state: sc, clause_idx:) -> {
+          s' = sc;
+          hints' = build_empty_clause_hints(sc, clause_idx);
+          status' = #conflict;
+        },
+        #ok(state: sp) -> {
+          s' = sp;
+        },
+      };
+    };
+    j' = j + 1;
+  };
+  (res.s, res.kept, res.hints, res.status)
+}
+
+/// Commits a strictly strengthened clause `kept` with RUP `hints`, replacing `orig_cid`.
+local commit_strengthened(
+  st0: CdclState,
+  orig_cid: int,
+  kept: [int],
+  hints: [int],
+  emit_lrat: bool,
+) -> VivifyClauseResult {
+  orig_lid = get_int(st0.arena.lrat_ids, orig_cid, 0);
+  if kept.len == 0 { #unsat(cert: vivify_unsat_proof(st0, hints)) } else {
+    lid = st0.next_lrat_id;
+    orig_learned = get_bool(st0.arena.is_learned, orig_cid, false);
+    ar0 = st0.arena;
+    steps0 = st0.lrat_steps;
+    st_det = st0 with { arena = clause_arena_empty(), lrat_steps = [] };
+    steps1 = if emit_lrat {
+      steps0
+        .push(LratStep(kind: #add, clause_id: lid, lits: kept, hints:))
+        .push(LratStep(kind: #del, clause_id: orig_lid, lits: [], hints: []))
+    } else { steps0 };
+    (ar1, new_cid) = clause_arena_add(ar0, kept, lid, max(1, kept.len), orig_learned);
+    s2 = st_det with { arena = ar1, next_lrat_id = lid + 1, lrat_steps = steps1 };
+    if kept.len == 1 {
+      u = max(0, get_int(kept, 0, 0));
+      ev = lit_eval(s2.assigns, u);
+      if ev == #valFalse {
+        #unsat(cert: vivify_unsat_proof(s2, build_empty_clause_hints(s2, new_cid)))
+      } else {
+        s3 = if ev == #unassigned { enqueue_lit(s2, u, new_cid) } else { s2 };
+        #strengthened(state: s3, new_lits: kept, new_cid:)
+      }
+    } else { #strengthened(state: watch_attach_clause(s2, new_cid), new_lits: kept, new_cid:) }
+  }
+}
+
+/// Unwinds temporary vivification assumptions back to level-0 trail length `base_len` in `O(delta)`.
+local vivify_unwind(st: CdclState, base_len: int[0..]) -> CdclState {
+  if st.trail_lim.len == 0 { st } else {
+    asg0 = st.assigns;
+    rsn0 = st.reason;
+    tr0 = st.trail;
+    st_det = st with { assigns = [], reason = [], trail = [], trail_lim = [] };
+    unwound = loop {
+      initial ti = tr0.len - 1;
+      initial .assigns = asg0;
+      initial .reason = rsn0;
+      while ti >= base_len;
+      v = lit_var(max(0, get_int(tr0, ti, 0)));
+      assigns' = set_int(assigns, v, ASSIGN_CODE[#unassigned]);
+      reason' = set_int(reason, v, NONE_IDX);
+      ti' = ti - 1;
+    };
+    st_det with {
+      assigns = unwound.assigns,
+      reason = unwound.reason,
+      trail = tr0.slice(0, base_len),
+      qhead = base_len,
+    }
+  }
+}
+
+/// Returns `true` if `cid` is currently recorded as a level-0 propagation reason on `st.trail`.
+local is_level0_reason(st: CdclState, cid: int) -> bool = loop {
+  initial ti = 0;
+  initial .used = false;
+  while ti < st.trail.len && !used;
+  tv = lit_var(max(0, get_int(st.trail, ti, 0)));
+  if get_int(st.reason, tv, NONE_IDX) == cid {
+    used' = true;
+  };
+  ti' = ti + 1;
+}.used;
+
+/// Attempts to vivify active clause `cid` at decision level 0, returning strengthened state or `#unsat`.
+vivify_clause(st: CdclState, cid: int, emit_lrat: bool) -> VivifyClauseResult {
+  clen = get_int(st.arena.lens, cid, 0);
+  if cdcl_decision_level(st) != 0
+    || clen < 2
+    || !get_bool(st.arena.active, cid, false)
+    || is_level0_reason(st, cid) { #unchanged(state: st) } else {
+    base_len = st.trail.len;
+    cl_lits = extract_clause_lits(st, cid);
+    st_hidden = set_clause_active(st, cid, false);
+    (s_scan, kept, raw_hints, status) = scan_vivify_lits(st_hidden, cl_lits);
+    orig_lid = get_int(s_scan.arena.lrat_ids, cid, 0);
+    final_hints = match status { #dropped -> collect_trail_hints(s_scan).push(orig_lid), _ -> raw_hints };
+    s_l0 = vivify_unwind(s_scan, base_len);
+    did_shrink = kept.len < cl_lits.len && !(status is #none) && !(status is #exhausted);
+    if !did_shrink { #unchanged(state: watch_attach_clause(set_clause_active(s_l0, cid, true), cid)) } else {
+      commit_strengthened(s_l0, cid, kept, final_hints, emit_lrat)
+    }
+  }
+}
+
+/// Runs a bounded level-0 vivification pass over up to `max_clauses` active clauses of length `>= 2`.
+vivify_round(st: CdclState, max_clauses: int[0..], emit_lrat: bool) -> VivifyRoundResult {
+  if cdcl_decision_level(st) != 0 || max_clauses == 0 { #ok(state: st, strengthened: 0) } else {
+    n_orig = st.arena.offsets.len;
+    res = loop {
+      initial cid = 0;
+      initial tried = 0;
+      initial .s = st;
+      initial .count: int[0..] = 0;
+      initial .unsat_cert: #none | LratProof = #none;
+      while cid < n_orig && tried < max_clauses && unsat_cert is #none && s.fuel_left > 0;
+      if get_bool(s.arena.active, cid, false) && get_int(s.arena.lens, cid, 0) >= 2 {
+        tried' = tried + 1;
+        match vivify_clause(s, cid, emit_lrat) {
+          #unchanged(state: sn) -> {
+            s' = sn;
+          },
+          #unsat(cert:) -> {
+            unsat_cert' = cert;
+          },
+          #strengthened(state: sn, new_lits: _, new_cid: _) -> {
+            count' = count + 1;
+            match bcp_propagate(sn) {
+              #ok(state: sp) -> {
+                s' = sp;
+              },
+              #conflict(state: sc, clause_idx:) -> {
+                unsat_cert' = vivify_unsat_proof(sc, build_empty_clause_hints(sc, clause_idx));
+              },
+              #budgetExhausted -> {
+                s' = sn;
+              },
+            };
+          },
+        };
+      };
+      cid' = cid + 1;
+    };
+    match res.unsat_cert { #none -> #ok(state: res.s, strengthened: res.count), cert -> #unsat(cert:) }
+  }
+}
