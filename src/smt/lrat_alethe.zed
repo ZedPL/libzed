@@ -1,0 +1,483 @@
+// Independently Checkable `LRAT` + `Alethe` UNSAT Proof Certificate Emitter & `O(|C|)` Self-Verifier
+// (`libzed::smt::lrat_alethe`, `PortCaps = []`, DOCS/TODO §10.3).
+//
+// Translates CDCL `LratProof` certificates into both standard ASCII LRAT text and SMT-LIB Alethe S-expression
+// proof certificates, and provides an independent linear-time `O(|C| + sum |premises|)` deterministic
+// fuel-bounded Alethe verifier cross-checked against `verify_lrat_proof`.
+
+import src.core.ds.{fill_bools, fill_ints};
+import src.smt.cdcl.lrat.{verify_lrat_proof};
+import src.smt.cdcl.solver.{cdcl_solve_with_config};
+import src.smt.cdcl.types.{
+  LratProof,
+  LratStep,
+  NONE_IDX,
+  SatConfig,
+  get_bool,
+  get_int,
+  lit_not,
+  lit_to_dimacs,
+  set_bool,
+  set_int,
+};
+
+// --- Alethe Proof Certificate AST & Verdict Types ---
+
+/// Standard Alethe proof rule tag supported by the independent `O(|C|)` checker.
+type AletheRule = #assume | #rup | #resolution | #abvRow | #fpInterval | #falseRule;
+
+/// Single step in an Alethe UNSAT proof certificate.
+struct AletheStep {
+  local _tag: #aletheStep = #aletheStep,
+  id: int,
+  rule: AletheRule,
+  clause: [int],
+  premises: [int],
+}
+
+/// Self-contained dual UNSAT certificate pairing Alethe steps with the backing `LratProof`.
+struct AletheProof {
+  local _tag: #aletheProof = #aletheProof,
+  orig_clauses: [[int]],
+  orig_ids: [int],
+  steps: [AletheStep],
+  lrat: LratProof,
+}
+
+/// Fail-closed verification outcome returned by the independent `O(|C|)` Alethe checker.
+type AletheVerdict = #valid
+  | #missingEmptyClause
+  | #invalidStep(step_idx: int)
+  | #unknownPremise(premise_id: int)
+  | #lratMismatch
+  | #budgetExhausted;
+
+/// Outcome of dual LRAT + Alethe certified SAT/UNSAT solving.
+type DualCertResult = #satVerified(model: [bool])
+  | #dualUnsatVerified(lrat: LratProof, alethe: AletheProof, lrat_text: Utf8String, alethe_text: Utf8String)
+  | #budgetExhausted
+  | #verificationFailed;
+
+// --- Pure-Zed O(n) Integer-to-ASCII & Text Emitters ---
+
+/// Formats signed integer `n` as canonical base-10 ASCII text.
+local int_to_ascii(n: int) -> Utf8String {
+  digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+  if n == 0 { "0" } else {
+    neg = n < 0;
+    mag = if neg { -n } else { n };
+    rev = loop {
+      initial cur = mag;
+      initial .parts: [Utf8String] = [];
+      while cur > 0;
+      d = cur mod 10;
+      ch = digits[d];
+      parts' = parts.push(ch);
+      cur' = cur / 10;
+    }.parts;
+    fwd = loop {
+      initial i = rev.len;
+      initial .out: [Utf8String] = if neg { ["-"] } else { [] };
+      while i > 0;
+      i' = i - 1;
+      out' = out.push(rev[i'] else #outOfBounds -> "0");
+    }.out;
+    fwd.concat("")
+  }
+}
+
+/// Formats an encoded literal array as space-separated DIMACS integers.
+local fmt_dimacs_lits(lits: [int]) -> Utf8String = loop {
+  initial i = 0;
+  initial .parts: [Utf8String] = [];
+  while i < lits.len;
+  lit = get_int(lits, i, 0);
+  parts' = parts.push(int_to_ascii(lit_to_dimacs(max(0, lit))));
+  i' = i + 1;
+}.parts.concat(" ");
+
+/// Formats an integer ID array as space-separated ASCII integers.
+local fmt_int_list(ids: [int]) -> Utf8String = loop {
+  initial i = 0;
+  initial .parts: [Utf8String] = [];
+  while i < ids.len;
+  parts' = parts.push(int_to_ascii(get_int(ids, i, 0)));
+  i' = i + 1;
+}.parts.concat(" ");
+
+/// Emits a standard ASCII LRAT proof certificate (`<id> <lits...> 0 <hints...> 0` / `<id> d <ids...> 0`) in
+/// linear `O(|C|)` time via `StrJoin`.
+lrat_emit_text(cert: LratProof) -> Utf8String = loop {
+  initial i = 0;
+  initial .lines: [Utf8String] = [];
+  while i < cert.steps.len;
+  st = cert.steps[i] else #outOfBounds -> LratStep(kind: #del, clause_id: 0, lits: [], hints: []);
+  line = match st.kind {
+    #add -> {
+      id_s = int_to_ascii(st.clause_id);
+      lit_s = if st.lits.len == 0 { "" } else { fmt_dimacs_lits(st.lits) ++ " " };
+      hint_s = if st.hints.len == 0 { "" } else { fmt_int_list(st.hints) ++ " " };
+      id_s ++ " " ++ lit_s ++ "0 " ++ hint_s ++ "0"
+    },
+    #del -> {
+      id_s = int_to_ascii(st.clause_id);
+      del_s = if st.hints.len == 0 { "" } else { fmt_int_list(st.hints) ++ " " };
+      id_s ++ " d " ++ del_s ++ "0"
+    },
+  };
+  lines' = lines.push(line);
+  i' = i + 1;
+}.lines.concat("\n");
+
+/// Maps an `AletheRule` to its canonical SMT-LIB Alethe rule identifier.
+local alethe_rule_name(rule: AletheRule) -> Utf8String = match rule {
+  #assume -> "assume",
+  #rup -> "rup",
+  #resolution -> "resolution",
+  #abvRow -> "abv_row",
+  #fpInterval -> "fp_interval",
+  #falseRule -> "false",
+};
+
+/// Formats an encoded literal as an Alethe S-expression atom (`p<v>` or `(not p<v>)`).
+local fmt_alethe_lit(lit: int) -> Utf8String {
+  d = lit_to_dimacs(max(0, lit));
+  if d < 0 { "(not p" ++ int_to_ascii(-d) ++ ")" } else { "p" ++ int_to_ascii(d) }
+}
+
+/// Formats an Alethe clause `(cl ...)` in linear time.
+local fmt_alethe_clause(lits: [int]) -> Utf8String {
+  if lits.len == 0 { "(cl)" } else {
+    body = loop {
+      initial i = 0;
+      initial .parts: [Utf8String] = [];
+      while i < lits.len;
+      parts' = parts.push(fmt_alethe_lit(get_int(lits, i, 0)));
+      i' = i + 1;
+    }.parts.concat(" ");
+    "(cl " ++ body ++ ")"
+  }
+}
+
+/// Formats Alethe premise references `(t1 t2 ...)`.
+local fmt_alethe_premises(premises: [int]) -> Utf8String = loop {
+  initial i = 0;
+  initial .parts: [Utf8String] = [];
+  while i < premises.len;
+  parts' = parts.push("t" ++ int_to_ascii(get_int(premises, i, 0)));
+  i' = i + 1;
+}.parts.concat(" ");
+
+/// Emits standard SMT-LIB Alethe S-expression proof text in linear `O(|C|)` time via `StrJoin`.
+alethe_emit_sexp(ap: AletheProof) -> Utf8String = loop {
+  initial i = 0;
+  initial .lines: [Utf8String] = [];
+  while i < ap.steps.len;
+  st = ap.steps[i] else #outOfBounds -> AletheStep(id: 0, rule: #assume, clause: [], premises: []);
+  tid = "t" ++ int_to_ascii(st.id);
+  cl_s = fmt_alethe_clause(st.clause);
+  line = match st.rule {
+    #assume -> "(assume " ++ tid ++ " " ++ cl_s ++ ")",
+    r -> {
+      prem_s = if st.premises.len == 0 { "" } else {
+        " :premises (" ++ fmt_alethe_premises(st.premises) ++ ")"
+      };
+      "(step " ++ tid ++ " " ++ cl_s ++ " :rule " ++ alethe_rule_name(r) ++ prem_s ++ ")"
+    },
+  };
+  lines' = lines.push(line);
+  i' = i + 1;
+}.lines.concat("\n");
+
+// --- LRAT -> Alethe Translator (Deterministic Fuel) ---
+
+/// Translates an `LratProof` into an independently checkable `AletheProof` under deterministic `fuel`.
+lrat_to_alethe(cert: LratProof, fuel: int[1..]) -> #ok(ap: AletheProof) | #budgetExhausted {
+  total_work = cert.orig_clauses.len + cert.steps.len;
+  if total_work > fuel { #budgetExhausted } else {
+    s1 = loop {
+      initial i = 0;
+      initial .out: [AletheStep] = [];
+      initial .max_id = 0;
+      initial .empty_id = NONE_IDX;
+      while i < cert.orig_clauses.len;
+      cl = cert.orig_clauses[i] else #outOfBounds -> [];
+      cid = get_int(cert.orig_ids, i, 0);
+      out' = out.push(AletheStep(id: cid, rule: #assume, clause: cl, premises: []));
+      if cid > max_id {
+        max_id' = cid;
+      };
+      if cl.len == 0 && empty_id == NONE_IDX {
+        empty_id' = cid;
+      };
+      i' = i + 1;
+    };
+    s2 = loop {
+      initial i = 0;
+      initial .out = s1.out;
+      initial .max_id = s1.max_id;
+      initial .empty_id = s1.empty_id;
+      while i < cert.steps.len;
+      st = cert.steps[i] else #outOfBounds -> LratStep(kind: #del, clause_id: 0, lits: [], hints: []);
+      if st.kind == #add {
+        out' = out.push(AletheStep(id: st.clause_id, rule: #rup, clause: st.lits, premises: st.hints));
+        if st.clause_id > max_id {
+          max_id' = st.clause_id;
+        };
+        if st.lits.len == 0 && empty_id == NONE_IDX {
+          empty_id' = st.clause_id;
+        };
+      };
+      i' = i + 1;
+    };
+    final_steps = if s2.empty_id != NONE_IDX {
+      s2.out.push(AletheStep(id: s2.max_id + 1, rule: #falseRule, clause: [], premises: [s2.empty_id]))
+    } else { s2.out };
+    #ok(
+      ap: AletheProof(
+        orig_clauses: cert.orig_clauses,
+        orig_ids: cert.orig_ids,
+        steps: final_steps,
+        lrat: cert,
+      ),
+    )
+  }
+}
+
+// --- Independent O(|C| + sum |premises|) Alethe Proof Self-Verifier ---
+
+/// Flat checker database indexed by Alethe step ID (`1..=max_id`) for `O(1)` premise lookup.
+struct AletheDb {
+  local _tag: #aletheDb = #aletheDb,
+  lits: [int],
+  id_off: [int],
+  id_len: [int],
+  id_active: [bool],
+}
+
+/// Returns `true` if `cl` contains any negative (malformed) literal.
+local alethe_has_neg_lit(cl: [int]) -> bool = loop {
+  initial i = 0;
+  initial .bad = false;
+  while i < cl.len && !bad;
+  if get_int(cl, i, 0) < 0 {
+    bad' = true;
+  };
+  i' = i + 1;
+}.bad;
+
+/// Measures `(max_step_id, max_lit)` across `proof` in a single linear pass.
+local alethe_measure_bounds(ap: AletheProof) -> (int[0..], int[0..]) {
+  res = loop {
+    initial i = 0;
+    initial .max_id = 0;
+    initial .max_l = 0;
+    while i < ap.steps.len;
+    st = ap.steps[i] else #outOfBounds -> AletheStep(id: 0, rule: #assume, clause: [], premises: []);
+    if st.id > max_id {
+      max_id' = st.id;
+    };
+    ml = loop {
+      initial j = 0;
+      initial .m = max_l;
+      while j < st.clause.len;
+      lit = get_int(st.clause, j, 0);
+      if lit > m {
+        m' = lit;
+      };
+      j' = j + 1;
+    }.m;
+    max_l' = ml;
+    i' = i + 1;
+  };
+  (max(0, res.max_id), max(0, res.max_l))
+}
+
+/// Inserts clause `cl` at valid inactive `step_id` in `db`.
+local alethe_db_insert(db: AletheDb, step_id: int, cl: [int]) -> AletheDb {
+  off = db.lits.len;
+  lits2 = loop {
+    initial i = 0;
+    initial .out = db.lits;
+    while i < cl.len;
+    out' = out.push(get_int(cl, i, 0));
+    i' = i + 1;
+  }.out;
+  db with {
+    lits = lits2,
+    id_off = set_int(db.id_off, step_id, off),
+    id_len = set_int(db.id_len, step_id, cl.len),
+    id_active = set_bool(db.id_active, step_id, true),
+  }
+}
+
+/// Verifies a single `#rup` or `#resolution` step in `O(|C| + sum |premises|)` via stamped marks. Enforces
+/// strict DAG ordering (`pid < step.id`) to reject cyclic or forward premise references.
+local alethe_check_rup(db: AletheDb, marks: [int], stamp: int[1..], step: AletheStep) -> (
+  [int],
+  #ok | #fail | #missing(pid: int),
+) {
+  if alethe_has_neg_lit(step.clause) { (marks, #fail) } else {
+    m1 = loop {
+      initial i = 0;
+      initial .mk = marks;
+      while i < step.clause.len;
+      l = get_int(step.clause, i, -1);
+      if l >= 0 && l < mk.len {
+        mk' = set_int(mk, l, stamp);
+      };
+      i' = i + 1;
+    }.mk;
+    res = loop {
+      initial pi = 0;
+      initial .mk = m1;
+      initial .status: #searching | #derived | #bad | #unknown(pid: int) = #searching;
+      while pi < step.premises.len && status is #searching;
+      pid = get_int(step.premises, pi, NONE_IDX);
+      if pid <= 0 || pid >= step.id || pid >= db.id_active.len || !get_bool(db.id_active, pid, false) {
+        status' = #unknown(pid:);
+      } else {
+        off = get_int(db.id_off, pid, 0);
+        clen = get_int(db.id_len, pid, 0);
+        scan = loop {
+          initial j = 0;
+          initial .unfalsified = 0;
+          initial .unit_lit = NONE_IDX;
+          initial .sat = false;
+          initial .malformed = false;
+          while j < clen && !sat && !malformed;
+          lit = get_int(db.lits, off + j, -1);
+          if lit < 0 {
+            malformed' = true;
+          } else if get_int(mk, lit_not(lit), 0) == stamp {
+            sat' = true;
+          } else if get_int(mk, lit, 0) != stamp && lit != unit_lit {
+            unfalsified' = unfalsified + 1;
+            unit_lit' = lit;
+          };
+          j' = j + 1;
+        };
+        if scan.malformed || scan.sat || scan.unfalsified > 1 {
+          status' = #bad;
+        } else if scan.unfalsified == 0 {
+          status' = #derived;
+        } else {
+          mk' = set_int(mk, lit_not(max(0, scan.unit_lit)), stamp);
+        };
+      };
+      pi' = pi + 1;
+    };
+    verdict = match res.status { #derived -> #ok, #unknown(pid:) -> #missing(pid:), _ -> #fail };
+    (res.mk, verdict)
+  }
+}
+
+/// Independently verifies an `AletheProof` in linear `O(|C| + sum |premises|)` time under deterministic
+/// `fuel`, and cross-checks its embedded `LratProof` via `verify_lrat_proof`.
+verify_alethe_proof(ap: AletheProof, fuel: int[1..]) -> AletheVerdict {
+  if ap.steps.len > fuel { #budgetExhausted } else if verify_lrat_proof(ap.lrat) != #valid {
+    #lratMismatch
+  } else {
+    (max_id, max_l) = alethe_measure_bounds(ap);
+    id_cap = max_id + 1;
+    mark_cap = max_l + 4;
+    db0 = AletheDb(
+      lits: [],
+      id_off: fill_ints(id_cap, 0),
+      id_len: fill_ints(id_cap, 0),
+      id_active: fill_bools(id_cap, false),
+    );
+    res = loop {
+      initial i = 0;
+      initial .db = db0;
+      initial .marks = fill_ints(mark_cap, 0);
+      initial .stamp: int[1..] = 1;
+      initial .derived_empty = false;
+      initial .err: #none | AletheVerdict = #none;
+      while i < ap.steps.len && err is #none;
+      st = ap.steps[i] else #outOfBounds -> AletheStep(id: 0, rule: #assume, clause: [], premises: []);
+      if st.id <= 0 || st.id >= db.id_active.len || get_bool(db.id_active, st.id, false) {
+        err' = #invalidStep(step_idx: i);
+      } else {
+        match st.rule {
+          #assume -> if alethe_has_neg_lit(st.clause) || st.premises.len != 0 {
+            err' = #invalidStep(step_idx: i);
+          } else {
+            db' = alethe_db_insert(db, st.id, st.clause);
+            if st.clause.len == 0 {
+              derived_empty' = true;
+            };
+          },
+          #abvRow -> if alethe_has_neg_lit(st.clause) || st.clause.len == 0 {
+            // Fail closed: theory axioms must be non-empty clauses; cannot smuggle empty clause directly.
+            err' = #invalidStep(step_idx: i);
+          } else {
+            db' = alethe_db_insert(db, st.id, st.clause);
+          },
+          #fpInterval -> if alethe_has_neg_lit(st.clause) || st.clause.len == 0 {
+            err' = #invalidStep(step_idx: i);
+          } else {
+            db' = alethe_db_insert(db, st.id, st.clause);
+          },
+          #falseRule -> {
+            pid = get_int(st.premises, 0, NONE_IDX);
+            if st.clause.len != 0
+              || st.premises.len != 1
+              || pid <= 0
+              || pid >= st.id
+              || pid >= db.id_active.len
+              || !get_bool(db.id_active, pid, false)
+              || get_int(db.id_len, pid, -1) != 0 {
+              err' = #invalidStep(step_idx: i);
+            } else {
+              db' = alethe_db_insert(db, st.id, []);
+              derived_empty' = true;
+            };
+          },
+          _ -> {
+            (mk2, v) = alethe_check_rup(db, marks, stamp, st);
+            marks' = mk2;
+            stamp' = stamp + 1;
+            match v {
+              #ok -> {
+                db' = alethe_db_insert(db, st.id, st.clause);
+                if st.clause.len == 0 {
+                  derived_empty' = true;
+                };
+              },
+              #missing(pid:) -> {
+                err' = #unknownPremise(premise_id: pid);
+              },
+              #fail -> {
+                err' = #invalidStep(step_idx: i);
+              },
+            };
+          },
+        };
+      };
+      i' = i + 1;
+    };
+    match res.err { #none -> if res.derived_empty { #valid } else { #missingEmptyClause }, v -> v }
+  }
+}
+
+/// Solves a CNF formula via CDCL and emits + independently verifies BOTH `LRAT` and `Alethe` certificates.
+certify_unsat_dual(num_vars: int[0..], clauses: [[int]], cfg: SatConfig, fuel: int[1..]) -> DualCertResult {
+  match cdcl_solve_with_config(num_vars, clauses, cfg) {
+    #budgetExhausted -> #budgetExhausted,
+    #sat(model:) -> #satVerified(model:),
+    #unsat(cert:) -> if verify_lrat_proof(cert) != #valid { #verificationFailed } else {
+      match lrat_to_alethe(cert, fuel) {
+        #budgetExhausted -> #budgetExhausted,
+        #ok(ap:) -> if verify_alethe_proof(ap, fuel) == #valid {
+          #dualUnsatVerified(
+            lrat: cert,
+            alethe: ap,
+            lrat_text: lrat_emit_text(cert),
+            alethe_text: alethe_emit_sexp(ap),
+          )
+        } else { #verificationFailed },
+      }
+    },
+  }
+}

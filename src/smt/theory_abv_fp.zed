@@ -1,0 +1,475 @@
+// `QF_ABV` Array Read-Over-Write + Extensionality & `QF_FP` Floating-Point Interval/Rounding Theories
+// (`libzed::smt::theory_abv_fp`, `PortCaps = []`, DOCS/TODO §10.3).
+//
+// Provides explicit `QF_ABV` McCarthy read-over-write (`ROW-1`, `ROW-2`), congruence, and Skolem
+// extensionality axiom builders with fuel-bounded certified solving, plus `QF_FP` IEEE-754 interval
+// arithmetic across all 5 rounding modes (`RNE`, `RNA`, `RTP`, `RTN`, `RTZ`) and fuel-bounded ICP.
+
+import src.smt.cdcl.lrat.{verify_lrat_proof};
+import src.smt.cdcl.types.{LratProof, NONE_IDX, sat_config_default};
+import src.smt.theories.abv.{AbvProblem, ArrNode, abv_select, abv_solve, abv_verify_root};
+import src.smt.theories.bv_terms.{bv_bin, bv_un, bv_var};
+
+// --- Part 1: QF_ABV Array Read-Over-Write & Extensionality Axioms ---
+
+/// Kind of McCarthy `QF_ABV` array axiom instantiated on an `AbvProblem`.
+type AbvAxiomKind = #rowSame | #rowDiff | #congruence | #extensionality;
+
+/// Structured witness describing an instantiated `QF_ABV` theory axiom.
+struct AbvAxiomLemma {
+  local _tag: #abvAxiomLemma = #abvAxiomLemma,
+  kind: AbvAxiomKind,
+  arr_id: int,
+  other_arr_id: int,
+  idx_a: int,
+  idx_b: int,
+  res_bv: int,
+}
+
+/// Certified `QF_ABV` solve outcome under explicit round and SAT fuel budgets.
+type AbvCertifiedResult = #satVerified(bv_model: [int], lemmas_added: int[0..])
+  | #unsatVerified(cert: LratProof, lemmas_added: int[0..])
+  | #budgetExhausted
+  | #verificationFailed;
+
+local mk_lemma(k: AbvAxiomKind, a: int, b: int, i1: int, i2: int, r: int) -> AbvAxiomLemma = AbvAxiomLemma(
+  kind: k,
+  arr_id: a,
+  other_arr_id: b,
+  idx_a: i1,
+  idx_b: i2,
+  res_bv: r,
+);
+
+local arr_node_at(prob: AbvProblem, aid: int) -> ArrNode = prob.arrays[aid]
+  else #outOfBounds -> ArrNode(kind: #arrBase, base_arr: NONE_IDX, idx_bv: NONE_IDX, val_bv: NONE_IDX);
+
+/// Conjoins implication `(ant => cons)` onto `prob.root_pred` (or sets `root_pred` when unset).
+local abv_conjoin_imp(prob: AbvProblem, ant: int, cons: int) -> AbvProblem {
+  (b1, not_ant) = bv_un(prob.bv, #bvBoolNot, 1, ant);
+  (b2, imp) = bv_bin(b1, #bvBoolOr, 1, not_ant, cons);
+  if prob.root_pred == NONE_IDX { prob with { bv = b2, root_pred = imp } } else {
+    (b3, conj) = bv_bin(b2, #bvBoolAnd, 1, prob.root_pred, imp);
+    prob with { bv = b3, root_pred = conj }
+  }
+}
+
+/// Instantiates McCarthy ROW-1 (`i == j => select(store(a, i, v), j) == v`) for `store_arr`.
+abv_assert_row_same(prob: AbvProblem, store_arr: int, read_idx: int, res_bv: int) -> (
+  AbvProblem,
+  AbvAxiomLemma,
+) {
+  nd = arr_node_at(prob, store_arr);
+  if nd.kind != #arrStore {
+    (prob, mk_lemma(#rowSame, store_arr, NONE_IDX, read_idx, read_idx, res_bv))
+  } else {
+    (b1, eq_idx) = bv_bin(prob.bv, #bvEq, 1, nd.idx_bv, read_idx);
+    (b2, eq_val) = bv_bin(b1, #bvEq, 1, res_bv, nd.val_bv);
+    p1 = abv_conjoin_imp(prob with { bv = b2 }, eq_idx, eq_val);
+    (p1, mk_lemma(#rowSame, store_arr, nd.base_arr, nd.idx_bv, read_idx, res_bv))
+  }
+}
+
+/// Instantiates McCarthy ROW-2 (`i != j => select(store(a, i, v), j) == select(a, j)`) for `store_arr`.
+abv_assert_row_diff(prob: AbvProblem, store_arr: int, read_idx: int, res_bv: int, val_width: int[1..=64]) -> (
+  AbvProblem,
+  AbvAxiomLemma,
+) {
+  nd = arr_node_at(prob, store_arr);
+  if nd.kind != #arrStore {
+    (prob, mk_lemma(#rowDiff, store_arr, NONE_IDX, read_idx, read_idx, res_bv))
+  } else {
+    (p1, base_res) = abv_select(prob, nd.base_arr, read_idx, val_width);
+    (b1, eq_idx) = bv_bin(p1.bv, #bvEq, 1, nd.idx_bv, read_idx);
+    (b2, neq_idx) = bv_un(b1, #bvBoolNot, 1, eq_idx);
+    (b3, eq_val) = bv_bin(b2, #bvEq, 1, res_bv, base_res);
+    p2 = abv_conjoin_imp(p1 with { bv = b3 }, neq_idx, eq_val);
+    (p2, mk_lemma(#rowDiff, store_arr, nd.base_arr, nd.idx_bv, read_idx, base_res))
+  }
+}
+
+/// Instantiates array extensionality disequality witness: introduces a fresh Skolem index `k` of width
+/// `idx_width` and asserts `select(arr_a, k) != select(arr_b, k)` (encoding `arr_a != arr_b`).
+abv_assert_extensionality_neq(
+  prob: AbvProblem,
+  arr_a: int,
+  arr_b: int,
+  idx_width: int[1..=64],
+  val_width: int[1..=64],
+) -> (AbvProblem, AbvAxiomLemma) {
+  (b1, skolem_k, _) = bv_var(prob.bv, idx_width);
+  (p1, sel_a) = abv_select(prob with { bv = b1 }, arr_a, skolem_k, val_width);
+  (p2, sel_b) = abv_select(p1, arr_b, skolem_k, val_width);
+  (b2, eq_ab) = bv_bin(p2.bv, #bvEq, 1, sel_a, sel_b);
+  (b3, neq_ab) = bv_un(b2, #bvBoolNot, 1, eq_ab);
+  p3 = if p2.root_pred == NONE_IDX { p2 with { bv = b3, root_pred = neq_ab } } else {
+    (b4, conj) = bv_bin(b3, #bvBoolAnd, 1, p2.root_pred, neq_ab);
+    p2 with { bv = b4, root_pred = conj }
+  };
+  (p3, mk_lemma(#extensionality, arr_a, arr_b, skolem_k, skolem_k, neq_ab))
+}
+
+/// Solves a `QF_ABV` problem under deterministic round and SAT fuel budgets and independently verifies either
+/// the array/BV model or the LRAT UNSAT proof certificate.
+abv_solve_certified_fuel(prob: AbvProblem, max_rounds: int[1..], sat_fuel: int[1..]) -> AbvCertifiedResult {
+  cfg = sat_config_default() with { fuel = sat_fuel };
+  match abv_solve(prob, max_rounds, cfg) {
+    #budgetExhausted -> #budgetExhausted,
+    #sat(bv_model:, lemmas_added:) -> if abv_verify_root(prob, bv_model) {
+      #satVerified(bv_model:, lemmas_added:)
+    } else { #verificationFailed },
+    #unsat(cert:, lemmas_added:) -> if verify_lrat_proof(cert) == #valid {
+      #unsatVerified(cert:, lemmas_added:)
+    } else { #verificationFailed },
+  }
+}
+
+// --- Part 2: QF_FP IEEE-754 Rounding Modes & Interval Constraint Theory ---
+
+/// All 5 IEEE-754 floating-point rounding modes (`SMT-LIB QF_FP`).
+type FpRoundingMode = #rne | #rna | #rtp | #rtn | #rtz;
+
+/// Sound IEEE-754 floating-point interval with explicit `NaN`, `Inf`, and empty-domain tracking.
+struct FpInterval {
+  local _tag: #fpInterval = #fpInterval,
+  lo: f64,
+  hi: f64,
+  may_be_nan: bool,
+  may_be_inf: bool,
+  is_empty: bool,
+}
+
+local FP_ULP_SLACK: f64 = 8.881784197001252e-16;
+
+local FP_MIN_SUBNORMAL_SLACK: f64 = 1.0e-300;
+
+local FP_ZERO_TOL: f64 = 1.0e-12;
+
+local mk_iv(lo: f64, hi: f64, nan: bool, inf: bool) -> FpInterval = FpInterval(
+  lo:,
+  hi:,
+  may_be_nan: nan,
+  may_be_inf: inf,
+  is_empty: false,
+);
+
+/// Returns `true` iff `x` is IEEE-754 `NaN`.
+fp_is_nan(x: f64) -> bool = x != x;
+
+/// Returns `true` iff `x` is finite (neither `NaN` nor `+/-Inf`).
+fp_is_finite(x: f64) -> bool = x - x == 0.0;
+
+local fp_widen_lo(rm: FpRoundingMode, x: f64) -> f64 {
+  if !fp_is_finite(x) { x } else {
+    eps = (if x < 0.0 then -x else x) * FP_ULP_SLACK + FP_MIN_SUBNORMAL_SLACK;
+    match rm { #rtp -> x, #rtz -> if x >= 0.0 { x - eps } else { x }, _ -> x - eps }
+  }
+}
+
+local fp_widen_hi(rm: FpRoundingMode, x: f64) -> f64 {
+  if !fp_is_finite(x) { x } else {
+    eps = (if x < 0.0 then -x else x) * FP_ULP_SLACK + FP_MIN_SUBNORMAL_SLACK;
+    match rm { #rtn -> x, #rtz -> if x <= 0.0 { x + eps } else { x }, _ -> x + eps }
+  }
+}
+
+/// Constructs an empty (unsatisfiable) `FpInterval`.
+fp_iv_empty() -> FpInterval = FpInterval(
+  lo: 1.0,
+  hi: 0.0,
+  may_be_nan: false,
+  may_be_inf: false,
+  is_empty: true,
+);
+
+/// Constructs a singleton `FpInterval` for concrete value `v` (handling `NaN` and `+/-Inf`).
+fp_iv_const(v: f64) -> FpInterval {
+  if fp_is_nan(v) { mk_iv(0.0, 0.0, true, false) } else if !fp_is_finite(v) {
+    mk_iv(v, v, false, true)
+  } else { mk_iv(v, v, false, false) }
+}
+
+/// Constructs a finite closed interval `[lo, hi]` (returns empty when `lo > hi` or either bound is `NaN`).
+fp_iv_range(lo: f64, hi: f64) -> FpInterval {
+  if fp_is_nan(lo) || fp_is_nan(hi) || lo > hi { fp_iv_empty() } else {
+    mk_iv(lo, hi, false, !fp_is_finite(lo) || !fp_is_finite(hi))
+  }
+}
+
+/// Constructs an interval representing `NaN` only.
+fp_iv_nan() -> FpInterval = mk_iv(0.0, 0.0, true, false);
+
+/// Returns `true` iff concrete `x` is contained in `iv`.
+fp_iv_contains(iv: FpInterval, x: f64) -> bool {
+  if iv.is_empty { false } else if fp_is_nan(x) { iv.may_be_nan } else if !fp_is_finite(x) {
+    iv.may_be_inf
+  } else { x >= iv.lo - FP_ZERO_TOL && x <= iv.hi + FP_ZERO_TOL }
+}
+
+/// Computes the sound intersection of `a` and `b`.
+fp_iv_intersect(a: FpInterval, b: FpInterval) -> FpInterval {
+  if a.is_empty || b.is_empty { fp_iv_empty() } else {
+    lo = if a.lo > b.lo { a.lo } else { b.lo };
+    hi = if a.hi < b.hi { a.hi } else { b.hi };
+    nan = a.may_be_nan && b.may_be_nan;
+    inf = a.may_be_inf && b.may_be_inf;
+    if lo > hi && !nan && !inf { fp_iv_empty() } else { mk_iv(lo, hi, nan, inf) }
+  }
+}
+
+/// Sound interval addition `a +_rm b` under IEEE-754 rounding mode `rm`.
+fp_iv_add(rm: FpRoundingMode, a: FpInterval, b: FpInterval) -> FpInterval {
+  if a.is_empty || b.is_empty { fp_iv_empty() } else {
+    lo = fp_widen_lo(rm, a.lo + b.lo);
+    hi = fp_widen_hi(rm, a.hi + b.hi);
+    nan = a.may_be_nan || b.may_be_nan || a.may_be_inf && b.may_be_inf;
+    inf = a.may_be_inf || b.may_be_inf || !fp_is_finite(lo) || !fp_is_finite(hi);
+    mk_iv(lo, hi, nan, inf)
+  }
+}
+
+/// Sound interval negation `-a`.
+fp_iv_neg(a: FpInterval) -> FpInterval = if a.is_empty { fp_iv_empty() } else {
+  mk_iv(-a.hi, -a.lo, a.may_be_nan, a.may_be_inf)
+};
+
+/// Sound interval subtraction `a -_rm b` under IEEE-754 rounding mode `rm`.
+fp_iv_sub(rm: FpRoundingMode, a: FpInterval, b: FpInterval) -> FpInterval = fp_iv_add(rm, a, fp_iv_neg(b));
+
+/// Sound interval multiplication `a *_rm b` under IEEE-754 rounding mode `rm`.
+fp_iv_mul(rm: FpRoundingMode, a: FpInterval, b: FpInterval) -> FpInterval {
+  if a.is_empty || b.is_empty { fp_iv_empty() } else {
+    p1 = a.lo * b.lo;
+    p2 = a.lo * b.hi;
+    p3 = a.hi * b.lo;
+    p4 = a.hi * b.hi;
+    m1 = if p1 < p2 { p1 } else { p2 };
+    m2 = if p3 < p4 { p3 } else { p4 };
+    x1 = if p1 > p2 { p1 } else { p2 };
+    x2 = if p3 > p4 { p3 } else { p4 };
+    lo = fp_widen_lo(rm, if m1 < m2 { m1 } else { m2 });
+    hi = fp_widen_hi(rm, if x1 > x2 { x1 } else { x2 });
+    za = a.lo <= 0.0 && a.hi >= 0.0;
+    zb = b.lo <= 0.0 && b.hi >= 0.0;
+    nan = a.may_be_nan || b.may_be_nan || a.may_be_inf && zb || b.may_be_inf && za;
+    inf = a.may_be_inf || b.may_be_inf || !fp_is_finite(lo) || !fp_is_finite(hi);
+    mk_iv(lo, hi, nan, inf)
+  }
+}
+
+/// Sound interval absolute value `|a|`.
+fp_iv_abs(a: FpInterval) -> FpInterval {
+  if a.is_empty { fp_iv_empty() } else if a.lo >= 0.0 { a } else if a.hi <= 0.0 { fp_iv_neg(a) } else {
+    mk_iv(0.0, if -a.lo > a.hi { -a.lo } else { a.hi }, a.may_be_nan, a.may_be_inf)
+  }
+}
+
+// --- QF_FP Interval Constraint Propagation (ICP) Solver ---
+
+/// Constraint over indexed `QF_FP` variables (`0..domains.len`).
+type FpConstraint = #fpEq(lhs: int[0..], rhs: int[0..])
+  | #fpLe(lhs: int[0..], rhs: int[0..])
+  | #fpLt(lhs: int[0..], rhs: int[0..])
+  | #fpAddEq(rm: FpRoundingMode, a: int[0..], b: int[0..], dst: int[0..])
+  | #fpSubEq(rm: FpRoundingMode, a: int[0..], b: int[0..], dst: int[0..])
+  | #fpMulEq(rm: FpRoundingMode, a: int[0..], b: int[0..], dst: int[0..])
+  | #fpNotNan(v: int[0..])
+  | #fpIsFinite(v: int[0..]);
+
+/// Self-contained `QF_FP` constraint system with initial interval domains.
+struct FpProblem { local _tag: #fpProblem = #fpProblem, domains: [FpInterval], constraints: [FpConstraint] }
+
+/// Outcome of fuel-bounded `QF_FP` interval constraint propagation.
+type FpSolveResult = #sat(witness: [f64], refined: [FpInterval], steps: int[0..])
+  | #unsat(conflict_idx: int[0..], steps: int[0..])
+  | #unknown(refined: [FpInterval], steps: int[0..])
+  | #budgetExhausted;
+
+local get_iv(ds: [FpInterval], idx: int) -> FpInterval = ds[idx] else #outOfBounds -> fp_iv_empty();
+
+local get_f64(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> 0.0;
+
+local fp_approx_eq(a: f64, b: f64) -> bool = fp_is_finite(a)
+  && fp_is_finite(b)
+  && (if a > b then a - b else b - a) <= FP_ZERO_TOL;
+
+local tighten_iv(ds: [FpInterval], idx: int, iv: FpInterval) -> ([FpInterval], bool, bool) {
+  cur = get_iv(ds, idx);
+  nxt = fp_iv_intersect(cur, iv);
+  ch = nxt.is_empty != cur.is_empty
+    || nxt.lo > cur.lo + FP_ZERO_TOL
+    || nxt.hi < cur.hi - FP_ZERO_TOL
+    || nxt.may_be_nan != cur.may_be_nan
+    || nxt.may_be_inf != cur.may_be_inf;
+  if !ch { (ds, false, nxt.is_empty) } else { (ds.set(idx, nxt) else #outOfBounds -> ds, true, nxt.is_empty) }
+}
+
+local tighten_two(ds: [FpInterval], i1: int, iv1: FpInterval, i2: int, iv2: FpInterval) -> (
+  [FpInterval],
+  bool,
+  bool,
+) {
+  (d1, ch1, c1) = tighten_iv(ds, i1, iv1);
+  if c1 { (d1, true, true) } else {
+    (d2, ch2, c2) = tighten_iv(d1, i2, iv2);
+    (d2, ch1 || ch2, c2)
+  }
+}
+
+local propagate_order(ds: [FpInterval], lhs: int, rhs: int, strict: bool) -> ([FpInterval], bool, bool) {
+  a = get_iv(ds, lhs);
+  b = get_iv(ds, rhs);
+  if a.lo > b.hi || strict && a.lo >= b.hi { (ds, true, true) } else {
+    tighten_two(
+      ds,
+      lhs,
+      a with { hi = b.hi, may_be_nan = false },
+      rhs,
+      b with { lo = a.lo, may_be_nan = false },
+    )
+  }
+}
+
+local propagate_fp_constraint(ds: [FpInterval], c: FpConstraint) -> ([FpInterval], bool, bool) = match c {
+  #fpNotNan(v:) -> {
+    nxt = get_iv(ds, v) with { may_be_nan = false };
+    tighten_iv(ds, v, if nxt.lo > nxt.hi && !nxt.may_be_inf { fp_iv_empty() } else { nxt })
+  },
+  #fpIsFinite(v:) -> {
+    cur = get_iv(ds, v);
+    if !fp_is_finite(cur.lo) || !fp_is_finite(cur.hi) || cur.lo > cur.hi {
+      tighten_iv(ds, v, fp_iv_empty())
+    } else { tighten_iv(ds, v, cur with { may_be_nan = false, may_be_inf = false }) }
+  },
+  #fpEq(lhs:, rhs:) -> {
+    iv = fp_iv_intersect(get_iv(ds, lhs), get_iv(ds, rhs));
+    tighten_two(ds, lhs, iv, rhs, iv)
+  },
+  #fpLe(lhs:, rhs:) -> propagate_order(ds, lhs, rhs, false),
+  #fpLt(lhs:, rhs:) -> propagate_order(ds, lhs, rhs, true),
+  #fpAddEq(rm:, a:, b:, dst:) -> {
+    (d1, ch1, c1) = tighten_iv(ds, dst, fp_iv_add(rm, get_iv(ds, a), get_iv(ds, b)));
+    if c1 { (d1, true, true) } else {
+      ivd = get_iv(d1, dst);
+      (d2, ch2, c2) = tighten_two(
+        d1,
+        a,
+        fp_iv_sub(rm, ivd, get_iv(d1, b)),
+        b,
+        fp_iv_sub(rm, ivd, get_iv(d1, a)),
+      );
+      (d2, ch1 || ch2, c2)
+    }
+  },
+  #fpSubEq(rm:, a:, b:, dst:) -> {
+    (d1, ch1, c1) = tighten_iv(ds, dst, fp_iv_sub(rm, get_iv(ds, a), get_iv(ds, b)));
+    if c1 { (d1, true, true) } else {
+      ivd = get_iv(d1, dst);
+      (d2, ch2, c2) = tighten_two(
+        d1,
+        a,
+        fp_iv_add(rm, ivd, get_iv(d1, b)),
+        b,
+        fp_iv_sub(rm, get_iv(d1, a), ivd),
+      );
+      (d2, ch1 || ch2, c2)
+    }
+  },
+  #fpMulEq(rm:, a:, b:, dst:) -> tighten_iv(ds, dst, fp_iv_mul(rm, get_iv(ds, a), get_iv(ds, b))),
+};
+
+/// Independently verifies that concrete assignment `vals` satisfies all domains and constraints in `prob`.
+fp_verify_model(prob: FpProblem, vals: [f64]) -> bool {
+  if vals.len != prob.domains.len { false } else {
+    dom_ok = loop {
+      initial i = 0;
+      initial .ok = true;
+      while i < prob.domains.len && ok;
+      if !fp_iv_contains(get_iv(prob.domains, i), get_f64(vals, i)) {
+        ok' = false;
+      };
+      i' = i + 1;
+    }.ok;
+    if !dom_ok { false } else {
+      loop {
+        initial i = 0;
+        initial .ok = true;
+        while i < prob.constraints.len && ok;
+        c = prob.constraints[i] else #outOfBounds -> #fpNotNan(v: 0);
+        sat = match c {
+          #fpNotNan(v:) -> !fp_is_nan(get_f64(vals, v)),
+          #fpIsFinite(v:) -> fp_is_finite(get_f64(vals, v)),
+          #fpEq(lhs:, rhs:) -> fp_approx_eq(get_f64(vals, lhs), get_f64(vals, rhs)),
+          #fpLe(lhs:, rhs:) -> get_f64(vals, lhs) <= get_f64(vals, rhs) + FP_ZERO_TOL,
+          #fpLt(lhs:, rhs:) -> get_f64(vals, lhs) < get_f64(vals, rhs),
+          #fpAddEq(rm: _, a:, b:, dst:) -> fp_approx_eq(
+            get_f64(vals, a) + get_f64(vals, b),
+            get_f64(vals, dst),
+          ),
+          #fpSubEq(rm: _, a:, b:, dst:) -> fp_approx_eq(
+            get_f64(vals, a) - get_f64(vals, b),
+            get_f64(vals, dst),
+          ),
+          #fpMulEq(rm: _, a:, b:, dst:) -> fp_approx_eq(
+            get_f64(vals, a) * get_f64(vals, b),
+            get_f64(vals, dst),
+          ),
+        };
+        if !sat {
+          ok' = false;
+        };
+        i' = i + 1;
+      }.ok
+    }
+  }
+}
+
+/// Solves a `QF_FP` interval constraint problem via deterministic fuel-bounded ICP propagation.
+fp_solve_icp(prob: FpProblem, fuel: int[1..]) -> FpSolveResult {
+  res = loop {
+    initial .ds = prob.domains;
+    initial .steps: int[0..] = 0;
+    initial .conflict = NONE_IDX;
+    initial .converged = false;
+    while steps < fuel && conflict == NONE_IDX && !converged;
+    pass = loop {
+      initial ci = 0;
+      initial .cur_ds = ds;
+      initial .any_ch = false;
+      initial .hit = NONE_IDX;
+      while ci < prob.constraints.len && hit == NONE_IDX;
+      c = prob.constraints[ci] else #outOfBounds -> #fpNotNan(v: 0);
+      (d1, ch, bad) = propagate_fp_constraint(cur_ds, c);
+      cur_ds' = d1;
+      if ch {
+        any_ch' = true;
+      };
+      if bad {
+        hit' = ci;
+      };
+      ci' = ci + 1;
+    };
+    ds' = pass.cur_ds;
+    steps' = steps + 1;
+    if pass.hit != NONE_IDX {
+      conflict' = pass.hit;
+    } else if !pass.any_ch {
+      converged' = true;
+    };
+  };
+  if res.conflict != NONE_IDX {
+    #unsat(conflict_idx: max(0, res.conflict), steps: res.steps)
+  } else if !res.converged { #budgetExhausted } else {
+    w = loop {
+      initial i = 0;
+      initial .out: [f64] = [];
+      while i < res.ds.len;
+      iv = get_iv(res.ds, i);
+      out' = out.push((iv.lo + iv.hi) * 0.5);
+      i' = i + 1;
+    }.out;
+    if fp_verify_model(prob, w) { #sat(witness: w, refined: res.ds, steps: res.steps) } else {
+      #unknown(refined: res.ds, steps: res.steps)
+    }
+  }
+}
