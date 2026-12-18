@@ -18,6 +18,14 @@ import src.codec.base.bin_ops.{
   bin_push_u64,
   bin_push_uleb128,
 };
+import src.codec.base.rev_writer.{
+  rev_finish_bytes,
+  rev_push_raw_u8,
+  rev_push_u16,
+  rev_push_u32,
+  rev_push_u64,
+  rev_push_uleb128,
+};
 import src.codec.base.text_enc.{
   base64_decode_bytes,
   base64_encode_bytes,
@@ -227,21 +235,21 @@ json_escape_str(s: Utf8String) -> Utf8String = json_escape_str_impl(s);
 
 // --- 4. Streaming Deterministic JSON Writer ---
 
-/// Streaming deterministic JSON serializer tracking per-container comma state on `need_comma`.
+/// Streaming deterministic `O(N)` JSON serializer accumulating token chunks in `parts` for single-pass join.
 struct JsonWriter {
   /// Nominal tag identifying JSON writers.
   local _tag: #jsonWriter = #jsonWriter,
-  /// Accumulated JSON UTF-8 output rope.
-  out: Utf8String,
+  /// Accumulated JSON UTF-8 token slices joined once in `json_finish` (`O(N)` via `StrJoin`).
+  parts: [Utf8String],
   /// Stack of per-container booleans indicating whether the next element requires a leading `,`.
   need_comma: [bool],
 }
 
 /// Creates a fresh empty `JsonWriter`.
-json_new() -> JsonWriter = JsonWriter(out: "", need_comma: []);
+json_new() -> JsonWriter = JsonWriter(parts: [], need_comma: []);
 
-/// Extracts the serialized JSON string from `w`.
-json_finish(w: JsonWriter) -> Utf8String = w.out;
+/// Materializes the serialized JSON string from `w` in a single `O(N)` pass.
+json_finish(w: JsonWriter) -> Utf8String = w.parts.concat("");
 
 /// Emits a leading `,` when required by the innermost open container and marks subsequent items as needing a
 /// comma. Uses `else #outOfBounds -> []` to preserve Perceus `RC == 1` in-place update.
@@ -250,31 +258,31 @@ local json_emit_comma(w: JsonWriter) -> JsonWriter = if w.need_comma.len == 0 { 
   need = w.need_comma[top_i] else #outOfBounds -> false;
   // Empty error branch drops no extra reference so `need_comma` updates in place.
   flags = w.need_comma.set(top_i, true) else #outOfBounds -> [];
-  w with { out = if need { w.out ++ "," } else { w.out }, need_comma = flags }
+  w with { parts = if need { w.parts.push(",") } else { w.parts }, need_comma = flags }
 };
 
 /// Opens a JSON object (`{`) and pushes a fresh comma-state frame.
 json_begin_obj(w: JsonWriter) -> JsonWriter {
   w1 = json_emit_comma(w);
-  w1 with { out = w1.out ++ "{", need_comma = w1.need_comma.push(false) }
+  w1 with { parts = w1.parts.push("{"), need_comma = w1.need_comma.push(false) }
 }
 
 /// Closes the innermost JSON object (`}`) and pops its comma-state frame.
 json_end_obj(w: JsonWriter) -> JsonWriter {
   next_flags = match w.need_comma.pop() { #empty -> [], p -> p[0] };
-  w with { out = w.out ++ "}", need_comma = next_flags }
+  w with { parts = w.parts.push("}"), need_comma = next_flags }
 }
 
 /// Opens a JSON array (`[`) and pushes a fresh comma-state frame.
 json_begin_arr(w: JsonWriter) -> JsonWriter {
   w1 = json_emit_comma(w);
-  w1 with { out = w1.out ++ "[", need_comma = w1.need_comma.push(false) }
+  w1 with { parts = w1.parts.push("["), need_comma = w1.need_comma.push(false) }
 }
 
 /// Closes the innermost JSON array (`]`) and pops its comma-state frame.
 json_end_arr(w: JsonWriter) -> JsonWriter {
   next_flags = match w.need_comma.pop() { #empty -> [], p -> p[0] };
-  w with { out = w.out ++ "]", need_comma = next_flags }
+  w with { parts = w.parts.push("]"), need_comma = next_flags }
 }
 
 /// Emits a JSON object member key (`"key":`) and clears the comma flag for its upcoming value.
@@ -285,31 +293,31 @@ json_field_key(w: JsonWriter, key: Utf8String) -> JsonWriter {
     // Empty error branch preserves Perceus `RC == 1` in-place slot update.
     w1.need_comma.set(top_i, false) else #outOfBounds -> []
   } else { w1.need_comma };
-  w1 with { out = w1.out ++ "\"" ++ key ++ "\":", need_comma = flags }
+  w1 with { parts = w1.parts.push("\"").push(key).push("\":"), need_comma = flags }
 }
 
 /// Emits a pre-escaped JSON string literal value (`"val"`).
 json_val_str(w: JsonWriter, val: Utf8String) -> JsonWriter {
   w1 = json_emit_comma(w);
-  w1 with { out = w1.out ++ "\"" ++ val ++ "\"" }
+  w1 with { parts = w1.parts.push("\"").push(val).push("\"") }
 }
 
 /// Emits a signed base-10 JSON integer value using prelude `int_to_dec`.
 json_val_int(w: JsonWriter, val: int) -> JsonWriter {
   w1 = json_emit_comma(w);
-  w1 with { out = w1.out ++ int_to_dec(val) }
+  w1 with { parts = w1.parts.push(int_to_dec(val)) }
 }
 
 /// Emits a JSON boolean literal (`true` or `false`).
 json_val_bool(w: JsonWriter, val: bool) -> JsonWriter {
   w1 = json_emit_comma(w);
-  w1 with { out = w1.out ++ if val { "true" } else { "false" } }
+  w1 with { parts = w1.parts.push(if val { "true" } else { "false" }) }
 }
 
 /// Emits a JSON `null` literal.
 json_val_null(w: JsonWriter) -> JsonWriter {
   w1 = json_emit_comma(w);
-  w1 with { out = w1.out ++ "null" }
+  w1 with { parts = w1.parts.push("null") }
 }
 
 /// Emits a JSON object string member (`"key":"val"`).
@@ -348,3 +356,54 @@ csv_encode_row_u8(fields: [[int]], sep: int, quote: int) -> Utf8String = csv_enc
   sep,
   quote,
 ) test { ([[97, 44, 98], [99, 34, 100]], 44, 34) -> "\"a,b\",\"c\"\"d\"" }
+
+// --- 6. Single-Pass Reverse Binary Writer (`RevBytesWriter`) ---
+
+/// Single-pass zero-realloc reverse byte accumulator for `O(1)` framed/length-prefixed binary encoding.
+struct RevBytesWriter {
+  /// Nominal tag identifying reverse binary writers.
+  local _tag: #revBytesWriter = #revBytesWriter,
+  /// Reversed unsigned byte buffer finalized via `O(N/2)` in-place swap in `rev_writer_finish`.
+  rev: [int],
+}
+
+/// Creates an empty `RevBytesWriter`.
+rev_writer_new() -> RevBytesWriter = RevBytesWriter(rev: []);
+
+/// Returns the number of bytes written to `w` so far.
+rev_writer_len(w: RevBytesWriter) -> int = w.rev.len;
+
+/// Prepends one unsigned byte (`v & 0xFF`) in reverse order.
+rev_write_u8(w: RevBytesWriter, v: int) -> RevBytesWriter = w with { rev = w.rev.push(bitAnd(v, 255)) };
+
+/// Prepends a 16-bit unsigned integer in `endian` order.
+rev_write_u16(w: RevBytesWriter, v: int, endian: Endian) -> RevBytesWriter = w with {
+  rev = rev_push_u16(w.rev, v, bin_is_big_endian(endian)),
+};
+
+/// Prepends a 32-bit unsigned integer in `endian` order.
+rev_write_u32(w: RevBytesWriter, v: int, endian: Endian) -> RevBytesWriter = w with {
+  rev = rev_push_u32(w.rev, v, bin_is_big_endian(endian)),
+};
+
+/// Prepends a 64-bit unsigned integer in `endian` order.
+rev_write_u64(w: RevBytesWriter, v: int, endian: Endian) -> RevBytesWriter = w with {
+  rev = rev_push_u64(w.rev, v, bin_is_big_endian(endian)),
+};
+
+/// Prepends an unsigned LEB128 varint in reverse order.
+rev_write_uleb128(w: RevBytesWriter, u: int) -> RevBytesWriter = w with { rev = rev_push_uleb128(w.rev, u) };
+
+/// Prepends all bytes of `data` masked to `0..=255` in reverse order.
+rev_write_raw_u8(w: RevBytesWriter, data: [int]) -> RevBytesWriter = w with {
+  rev = rev_push_raw_u8(w.rev, data),
+};
+
+/// Prepends `data` followed by its ULEB128 byte length in a single reverse pass.
+rev_write_len_prefixed(w: RevBytesWriter, data: [int]) -> RevBytesWriter = rev_write_uleb128(
+  rev_write_raw_u8(w, data),
+  data.len,
+);
+
+/// Finalizes `w` into canonical forward wire order via `O(N/2)` in-place Perceus unique swaps.
+rev_writer_finish(w: RevBytesWriter) -> [int] = rev_finish_bytes(w.rev);
