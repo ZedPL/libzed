@@ -1,0 +1,328 @@
+//! Evaluation metrics (confusion matrix, precision, recall, F1, ROC-AUC, MSE, R^2) and deterministic
+//! `seededRandom` stratified k-fold cross-validation on flat arrays (`RC == 1`, `PortCaps = []`).
+
+import src.ml.sklearn.flat.{
+  EPS_TINY,
+  FlatMatrix,
+  SeededRng,
+  SklearnError,
+  all_finite_f,
+  argsort_desc_f64,
+  get_f,
+  get_i,
+  rng_next_int,
+  seeded_random,
+  set_f,
+  set_i,
+  zeros_f,
+  zeros_i,
+};
+
+/// Binary classification confusion matrix (`y in {0, 1}`).
+struct ConfusionMatrix { tp: int, fp: int, fn_count: int, tn: int }
+
+/// Stratified k-fold assignment mapping each sample `i` to its test fold `fold_of[i] in [0, k)`.
+struct StratifiedFolds { fold_of: [int], k: int }
+
+/// Computes binary confusion matrix (`TP`, `FP`, `FN`, `TN`) for labels in `{0, 1}`.
+confusion_matrix_binary(y_true: [int], y_pred: [int]) -> ConfusionMatrix | SklearnError = if y_true.len == 0 {
+  #emptyInput
+} else if y_true.len != y_pred.len { #badShape } else {
+  st = loop i {
+    initial .tp = 0;
+    initial .fp = 0;
+    initial .fn_c = 0;
+    initial .tn = 0;
+    initial .ok = true;
+    while i < y_true.len && ok;
+    yt = get_i(y_true, i);
+    yp = get_i(y_pred, i);
+    if yt != 0 && yt != 1 || yp != 0 && yp != 1 {
+      ok' = false;
+    } else if yt == 1 && yp == 1 {
+      tp' = tp + 1;
+    } else if yt == 0 && yp == 1 {
+      fp' = fp + 1;
+    } else if yt == 1 && yp == 0 {
+      fn_c' = fn_c + 1;
+    } else {
+      tn' = tn + 1;
+    };
+  };
+  if !st.ok { #badParam } else { ConfusionMatrix(tp: st.tp, fp: st.fp, fn_count: st.fn_c, tn: st.tn) }
+};
+
+/// Computes flat row-major `n_classes x n_classes` confusion matrix (`row = true`, `col = pred`).
+confusion_matrix_multiclass(y_true: [int], y_pred: [int], n_classes: int) -> [int]
+  | SklearnError = if y_true.len == 0 { #emptyInput } else if y_true.len != y_pred.len {
+  #badShape
+} else if n_classes <= 0 { #badParam } else {
+  st = loop i {
+    initial .mat = zeros_i(n_classes * n_classes);
+    initial .ok = true;
+    while i < y_true.len && ok;
+    yt = get_i(y_true, i);
+    yp = get_i(y_pred, i);
+    if yt < 0 || yt >= n_classes || yp < 0 || yp >= n_classes {
+      ok' = false;
+    } else {
+      idx = yt * n_classes + yp;
+      mat' = set_i(mat, idx, get_i(mat, idx) + 1);
+    };
+  };
+  if !st.ok { #badParam } else { st.mat }
+};
+
+/// Precision `TP / (TP + FP)` (returns `0.0` when `TP + FP == 0`).
+precision_score(cm: ConfusionMatrix) -> f64 {
+  denom = cm.tp + cm.fp;
+  if denom == 0 then 0.0 else f64(cm.tp) / f64(denom)
+}
+
+/// Recall `TP / (TP + FN)` (returns `0.0` when `TP + FN == 0`).
+recall_score(cm: ConfusionMatrix) -> f64 {
+  denom = cm.tp + cm.fn_count;
+  if denom == 0 then 0.0 else f64(cm.tp) / f64(denom)
+}
+
+/// Binary F1 score `2 * TP / (2 * TP + FP + FN)` (returns `0.0` if no positives/predictions).
+f1_score(y_true: [int], y_pred: [int]) -> f64 | SklearnError = match confusion_matrix_binary(y_true, y_pred) {
+  #emptyInput -> #emptyInput,
+  #badShape -> #badShape,
+  #badParam -> #badParam,
+  #singular -> #singular,
+  #nonFinite -> #nonFinite,
+  cm -> {
+    denom = 2 * cm.tp + cm.fp + cm.fn_count;
+    if denom == 0 then 0.0 else f64(2 * cm.tp) / f64(denom)
+  },
+};
+
+/// Classification accuracy over integer labels.
+accuracy_score(y_true: [int], y_pred: [int]) -> f64 | SklearnError = if y_true.len == 0 {
+  #emptyInput
+} else if y_true.len != y_pred.len { #badShape } else {
+  hits = loop i {
+    initial acc = 0;
+    while i < y_true.len;
+    acc' = if get_i(y_true, i) == get_i(y_pred, i) then acc + 1 else acc;
+    acc'
+  };
+  f64(hits) / f64(y_true.len)
+};
+
+/// Computes exact binary ROC-AUC in `O(n log n)` via descending score sort & tie-aware trapezoidal rule.
+roc_auc_score(y_true: [int], y_score: [f64]) -> f64 | SklearnError = if y_true.len == 0 {
+  #emptyInput
+} else if y_true.len != y_score.len { #badShape } else if !all_finite_f(y_score) { #nonFinite } else {
+  cnt_st = loop i {
+    initial .pos = 0;
+    initial .neg = 0;
+    initial .ok = true;
+    while i < y_true.len && ok;
+    yt = get_i(y_true, i);
+    if yt == 1 {
+      pos' = pos + 1;
+    } else if yt == 0 {
+      neg' = neg + 1;
+    } else {
+      ok' = false;
+    };
+  };
+  if !cnt_st.ok || cnt_st.pos == 0 || cnt_st.neg == 0 { #badParam } else {
+    order = argsort_desc_f64(y_score);
+    n = order.len;
+    inv_pos = 1.0 / f64(cnt_st.pos);
+    inv_neg = 1.0 / f64(cnt_st.neg);
+    auc_st = loop {
+      initial .i = 0;
+      initial .tp = 0;
+      initial .fp = 0;
+      initial .prev_tpr = 0.0;
+      initial .prev_fpr = 0.0;
+      initial .area = 0.0;
+      while i < n;
+      sc = get_f(y_score, get_i(order, i));
+      blk = loop {
+        initial .j = i;
+        initial .btp = 0;
+        initial .bfp = 0;
+        while j < n && get_f(y_score, get_i(order, j)) == sc;
+        if get_i(y_true, get_i(order, j)) == 1 {
+          btp' = btp + 1;
+        } else {
+          bfp' = bfp + 1;
+        };
+        j' = j + 1;
+      };
+      new_tp = tp + blk.btp;
+      new_fp = fp + blk.bfp;
+      tpr = f64(new_tp) * inv_pos;
+      fpr = f64(new_fp) * inv_neg;
+      area' = area + (fpr - prev_fpr) * (tpr + prev_tpr) * 0.5;
+      tp' = new_tp;
+      fp' = new_fp;
+      prev_tpr' = tpr;
+      prev_fpr' = fpr;
+      i' = blk.j;
+    };
+    auc_st.area
+  }
+};
+
+/// Mean squared error `mean((y_true - y_pred)^2)`.
+mse_score(y_true: [f64], y_pred: [f64]) -> f64 | SklearnError = if y_true.len == 0 {
+  #emptyInput
+} else if y_true.len != y_pred.len { #badShape } else if !all_finite_f(y_true) || !all_finite_f(y_pred) {
+  #nonFinite
+} else {
+  sse = loop i {
+    initial s = 0.0;
+    while i < y_true.len;
+    d = get_f(y_true, i) - get_f(y_pred, i);
+    s' = s + d * d;
+    s'
+  };
+  sse / f64(y_true.len)
+};
+
+/// Coefficient of determination `R^2 = 1 - SSE / SST`.
+r2_score(y_true: [f64], y_pred: [f64]) -> f64 | SklearnError = if y_true.len == 0 {
+  #emptyInput
+} else if y_true.len != y_pred.len { #badShape } else if !all_finite_f(y_true) || !all_finite_f(y_pred) {
+  #nonFinite
+} else {
+  n = y_true.len;
+  mean_y = loop i {
+    initial s = 0.0;
+    while i < n;
+    s' = s + get_f(y_true, i);
+    s'
+  }
+    / f64(n);
+  st = loop i {
+    initial .sse = 0.0;
+    initial .sst = 0.0;
+    while i < n;
+    yt = get_f(y_true, i);
+    dr = yt - get_f(y_pred, i);
+    dt = yt - mean_y;
+    sse' = sse + dr * dr;
+    sst' = sst + dt * dt;
+  };
+  if st.sst <= EPS_TINY then if st.sse <= EPS_TINY then 1.0 else 0.0 else 1.0 - st.sse / st.sst
+};
+
+/// Deterministically shuffles an `int` index array in-place (`RC == 1`) using Fisher-Yates.
+local shuffle_ints(arr: [int], rng0: SeededRng) -> ([int], SeededRng) {
+  n = arr.len;
+  st = loop step {
+    initial .a = arr;
+    initial .rng = rng0;
+    while step < n - 1;
+    i = n - 1 - step;
+    (j, r2) = rng_next_int(rng, i + 1);
+    vi = get_i(a, i);
+    vj = get_i(a, j);
+    a1 = set_i(a, i, vj);
+    a' = set_i(a1, j, vi);
+    rng' = r2;
+  };
+  (st.a, st.rng)
+}
+
+/// Builds deterministic `seededRandom` stratified k-fold split preserving class proportions across folds.
+stratified_kfold_split(y: [int], k: int, seed: int) -> StratifiedFolds | SklearnError = if y.len == 0 {
+  #emptyInput
+} else if k < 2 || k > y.len { #badParam } else {
+  n = y.len;
+  rng0 = seeded_random(seed);
+  max_st = loop i {
+    initial .mn = get_i(y, 0);
+    initial .mx = get_i(y, 0);
+    while i < n;
+    v = get_i(y, i);
+    if v < mn {
+      mn' = v;
+    };
+    if v > mx {
+      mx' = v;
+    };
+  };
+  if max_st.mn < 0 { #badParam } else {
+    n_classes = max_st.mx + 1;
+    st = loop cls {
+      initial .fold_of = zeros_i(n);
+      initial .rng = rng0;
+      initial .cursor = 0;
+      while cls < n_classes;
+      cls_idxs = loop i {
+        initial .out: [int] = [];
+        while i < n;
+        if get_i(y, i) == cls {
+          out' = out.push(i);
+        };
+      }.out;
+      if cls_idxs.len > 0 {
+        (shuf, r2) = shuffle_ints(cls_idxs, rng);
+        f2 = loop j {
+          initial .fo = fold_of;
+          while j < shuf.len;
+          fo' = set_i(fo, get_i(shuf, j), (cursor + j) mod k);
+        }.fo;
+        fold_of' = f2;
+        rng' = r2;
+        cursor' = (cursor + shuf.len) mod k;
+      };
+    };
+    StratifiedFolds(fold_of: st.fold_of, k:)
+  }
+};
+
+/// Extracts `(train_indices, test_indices)` for fold `test_fold in [0, folds.k)`.
+fold_train_test_indices(folds: StratifiedFolds, test_fold: int) -> ([int], [int]) {
+  st = loop i {
+    initial .tr: [int] = [];
+    initial .te: [int] = [];
+    while i < folds.fold_of.len;
+    if get_i(folds.fold_of, i) == test_fold {
+      te' = te.push(i);
+    } else {
+      tr' = tr.push(i);
+    };
+  };
+  (st.tr, st.te)
+}
+
+/// Slices rows `indices` from flat `FlatMatrix` into a new flat `FlatMatrix` (`RC == 1`).
+slice_rows(x: FlatMatrix, indices: [int]) -> FlatMatrix {
+  m = indices.len;
+  d = x.cols;
+  out_data = loop i {
+    initial .buf = zeros_f(m * d);
+    while i < m;
+    src = get_i(indices, i);
+    base_s = src * d;
+    base_d = i * d;
+    buf' = loop j {
+      initial .b = buf;
+      while j < d;
+      b' = set_f(b, base_d + j, get_f(x.data, base_s + j));
+    }.b;
+  }.buf;
+  FlatMatrix(rows: m, cols: d, data: out_data)
+}
+
+/// Slices integer elements at `indices`.
+slice_ints(y: [int], indices: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < indices.len;
+  out' = out.push(get_i(y, get_i(indices, i)));
+}.out;
+
+/// Slices `f64` elements at `indices`.
+slice_f64s(y: [f64], indices: [int]) -> [f64] = loop i {
+  initial .out: [f64] = [];
+  while i < indices.len;
+  out' = out.push(get_f(y, get_i(indices, i)));
+}.out;

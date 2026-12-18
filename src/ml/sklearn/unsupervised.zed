@@ -1,0 +1,475 @@
+//! Unsupervised learning on flat unboxed arrays (`RC == 1` mutation, `PortCaps = []`): PCA (deflated power
+//! iteration with canonical sign), `seededRandom` k-Means++, and DBSCAN.
+
+import src.ml.sklearn.flat.{
+  EPS_TINY,
+  FlatMatrix,
+  SeededRng,
+  SklearnError,
+  fill_i,
+  get_f,
+  get_i,
+  is_finite_f,
+  rng_next_f64,
+  rng_next_int,
+  row_center_dist_sq,
+  row_dist_sq,
+  seeded_random,
+  set_f,
+  set_i,
+  validate_matrix,
+  zeros_f,
+  zeros_i,
+};
+
+/// Fitted Principal Component Analysis model (`components` is `k x d` flat row-major).
+struct PcaModel { mean: [f64], components: FlatMatrix, explained_variance: [f64] }
+
+/// Fitted k-Means++ model (`centroids` is `k x d` flat row-major).
+struct KMeansModel { centroids: FlatMatrix, labels: [int], inertia: f64 }
+
+/// Fitted DBSCAN clustering result (`-1` denotes noise points).
+struct DbscanResult { labels: [int], n_clusters: int }
+
+/// Accumulates row `r` of `x` into flat length-`d` column sum buffer `acc` (`RC == 1`).
+local add_row_to_sums(acc: [f64], x: FlatMatrix, r: int) -> [f64] {
+  base = r * x.cols;
+  loop j {
+    initial .a = acc;
+    while j < x.cols;
+    a' = set_f(a, j, get_f(a, j) + get_f(x.data, base + j));
+  }.a
+}
+
+/// Computes column means of `x` into a flat length-`cols` array.
+local col_means(x: FlatMatrix) -> [f64] {
+  inv_n = 1.0 / f64(x.rows);
+  sums = loop i {
+    initial .acc = zeros_f(x.cols);
+    while i < x.rows;
+    acc' = add_row_to_sums(acc, x, i);
+  }.acc;
+  loop j {
+    initial .out = sums;
+    while j < x.cols;
+    out' = set_f(out, j, get_f(out, j) * inv_n);
+  }.out
+}
+
+/// Computes sample covariance entry `(a, b)` of `x` centered by `mu`.
+local cov_entry(x: FlatMatrix, mu: [f64], a: int, b: int, inv_denom: f64) -> f64 {
+  d = x.cols;
+  ma = get_f(mu, a);
+  mb = get_f(mu, b);
+  s = loop i {
+    initial acc = 0.0;
+    while i < x.rows;
+    base = i * d;
+    acc' = acc + (get_f(x.data, base + a) - ma) * (get_f(x.data, base + b) - mb);
+    acc'
+  };
+  s * inv_denom
+}
+
+/// Computes flat `(d, d)` sample covariance matrix of `x` centered by `mu`.
+local centered_cov(x: FlatMatrix, mu: [f64]) -> [f64] {
+  d = x.cols;
+  inv_denom = 1.0 / f64(max(1, x.rows - 1));
+  loop a {
+    initial .c = zeros_f(d * d);
+    while a < d;
+    c' = loop b {
+      initial .cb = c;
+      while b < d;
+      cb' = set_f(cb, a * d + b, cov_entry(x, mu, a, b, inv_denom));
+    }.cb;
+  }.c
+}
+
+/// Multiplies flat `(d, d)` matrix `m` by length-`d` vector `v`.
+local matvec_sq(m: [f64], d: int, v: [f64]) -> [f64] = loop r {
+  initial .out = zeros_f(d);
+  while r < d;
+  base = r * d;
+  s = loop c {
+    initial acc = 0.0;
+    while c < d;
+    acc' = acc + get_f(m, base + c) * get_f(v, c);
+    acc'
+  };
+  out' = set_f(out, r, s);
+}.out;
+
+/// Normalizes vector `v` and flips sign so its first significant entry is positive.
+local normalize_canonical(v: [f64]) -> ([f64], f64) {
+  n = v.len;
+  nrm = sqrt(
+    loop i {
+      initial s = 0.0;
+      while i < n;
+      vi = get_f(v, i);
+      s' = s + vi * vi;
+      s'
+    },
+  );
+  if nrm <= EPS_TINY { (zeros_f(n), 0.0) } else {
+    sign_st = loop i {
+      initial .sgn = 1.0;
+      initial .found = false;
+      while i < n && !found;
+      vi = get_f(v, i);
+      if abs(vi) > EPS_TINY {
+        sgn' = if vi < 0.0 then -1.0 else 1.0;
+        found' = true;
+      };
+    };
+    scale = sign_st.sgn / nrm;
+    unit = loop i {
+      initial .out = zeros_f(n);
+      while i < n;
+      out' = set_f(out, i, get_f(v, i) * scale);
+    }.out;
+    (unit, nrm)
+  }
+}
+
+/// Runs power iteration on flat `(d, d)` symmetric matrix `cov` to extract `(eigvec, eigval)`.
+local power_iteration(cov: [f64], d: int, comp_idx: int, max_iter: int) -> ([f64], f64) {
+  v0_raw = loop j {
+    initial .out = zeros_f(d);
+    while j < d;
+    out' = set_f(out, j, if j == (comp_idx mod d else #divByZero -> 0) then 1.0 else 0.1 / f64(j + 1));
+  }.out;
+  (v0, _) = normalize_canonical(v0_raw);
+  vec = loop it {
+    initial .cur = v0;
+    while it < max_iter;
+    mv = matvec_sq(cov, d, cur);
+    (nxt, _) = normalize_canonical(mv);
+    cur' = nxt;
+  }.cur;
+  mv_end = matvec_sq(cov, d, vec);
+  eigval = loop j {
+    initial acc = 0.0;
+    while j < d;
+    acc' = acc + get_f(vec, j) * get_f(mv_end, j);
+    acc'
+  };
+  (vec, if eigval > 0.0 then eigval else 0.0)
+}
+
+/// Deflates `cov <- cov - eigval * v * v^T` in-place (`RC == 1`).
+local deflate_cov(cov: [f64], d: int, v: [f64], eigval: f64) -> [f64] = loop a {
+  initial .c = cov;
+  while a < d;
+  va = get_f(v, a);
+  c' = loop b {
+    initial .cb = c;
+    while b < d;
+    idx = a * d + b;
+    cb' = set_f(cb, idx, get_f(cb, idx) - eigval * va * get_f(v, b));
+  }.cb;
+}.c;
+
+/// Fits PCA with `n_components` via flat covariance and deflated power iteration.
+pca_fit(x: FlatMatrix, n_components: int, max_iter: int) -> PcaModel | SklearnError = if !validate_matrix(x) {
+  #badShape
+} else if n_components <= 0 || n_components > x.cols || max_iter <= 0 { #badParam } else {
+  d = x.cols;
+  mu = col_means(x);
+  cov0 = centered_cov(x, mu);
+  st = loop k {
+    initial .cov = cov0;
+    initial .comp_data = zeros_f(n_components * d);
+    initial .vars = zeros_f(n_components);
+    while k < n_components;
+    (vec, ev) = power_iteration(cov, d, k, max_iter);
+    comp_data' = loop j {
+      initial .cd = comp_data;
+      while j < d;
+      cd' = set_f(cd, k * d + j, get_f(vec, j));
+    }.cd;
+    vars' = set_f(vars, k, ev);
+    cov' = deflate_cov(cov, d, vec, ev);
+  };
+  PcaModel(
+    mean: mu,
+    components: FlatMatrix(rows: n_components, cols: d, data: st.comp_data),
+    explained_variance: st.vars,
+  )
+};
+
+/// Projects row `r` of centered `x` onto component `c` of `m`.
+local pca_proj_cell(m: PcaModel, x: FlatMatrix, r: int, c: int) -> f64 {
+  d = x.cols;
+  base_x = r * d;
+  base_c = c * d;
+  loop j {
+    initial acc = 0.0;
+    while j < d;
+    acc' = acc + (get_f(x.data, base_x + j) - get_f(m.mean, j)) * get_f(m.components.data, base_c + j);
+    acc'
+  }
+}
+
+/// Projects `x` onto fitted PCA components, returning a flat `(x.rows, k)` `FlatMatrix`.
+pca_transform(m: PcaModel, x: FlatMatrix) -> FlatMatrix {
+  n = x.rows;
+  k = m.components.rows;
+  out_data = loop i {
+    initial .arr = zeros_f(n * k);
+    while i < n;
+    arr' = loop c {
+      initial .ac = arr;
+      while c < k;
+      ac' = set_f(ac, i * k + c, pca_proj_cell(m, x, i, c));
+    }.ac;
+  }.arr;
+  FlatMatrix(rows: n, cols: k, data: out_data)
+}
+
+/// Copies row `src_row` of `x` into row `dst_row` of flat centroid buffer `buf` (`RC == 1`).
+local copy_row_into(buf: [f64], x: FlatMatrix, src_row: int, dst_row: int) -> [f64] {
+  d = x.cols;
+  loop j {
+    initial .out = buf;
+    while j < d;
+    out' = set_f(out, dst_row * d + j, get_f(x.data, src_row * d + j));
+  }.out
+}
+
+/// Finds nearest centroid `(best_idx, best_dist_sq)` for row `r` of `x` among `cur_k` centers.
+local nearest_center(x: FlatMatrix, r: int, centers: FlatMatrix, cur_k: int) -> (int, f64) {
+  best = loop c {
+    initial .bi = 0;
+    initial .bd = row_center_dist_sq(x, r, centers, 0);
+    while c < cur_k;
+    if c > 0 {
+      dc = row_center_dist_sq(x, r, centers, c);
+      if dc < bd {
+        bi' = c;
+        bd' = dc;
+      };
+    };
+  };
+  (best.bi, best.bd)
+}
+
+/// Samples next k-Means++ centroid index proportional to `D(x)^2`.
+local sample_d2_index(dists: [f64], total: f64, u: f64, fallback: int) -> int = if total <= EPS_TINY {
+  fallback
+} else {
+  target = u * total;
+  pick = loop i {
+    initial .cum = 0.0;
+    initial .idx = dists.len - 1;
+    initial .found = false;
+    while i < dists.len && !found;
+    cum2 = cum + get_f(dists, i);
+    cum' = cum2;
+    if cum2 >= target {
+      idx' = i;
+      found' = true;
+    };
+  };
+  pick.idx
+};
+
+/// Deterministic `seededRandom` k-Means++ centroid seeding on flat `FlatMatrix`.
+local kmeans_pp_seed(x: FlatMatrix, k: int, seed: int) -> FlatMatrix {
+  n = x.rows;
+  d = x.cols;
+  rng0 = seeded_random(seed);
+  (first_idx, rng1) = rng_next_int(rng0, n);
+  c0 = copy_row_into(zeros_f(k * d), x, first_idx, 0);
+  st = loop c {
+    initial .centers = c0;
+    initial .rng = rng1;
+    while c < k;
+    if c > 0 {
+      cur_mat = FlatMatrix(rows: c, cols: d, data: centers);
+      d_st = loop i {
+        initial .dists = zeros_f(n);
+        initial .total = 0.0;
+        while i < n;
+        (_, bd) = nearest_center(x, i, cur_mat, c);
+        dists' = set_f(dists, i, bd);
+        total' = total + bd;
+      };
+      (u, rng_next) = rng_next_f64(rng);
+      chosen = sample_d2_index(d_st.dists, d_st.total, u, c mod n else #divByZero -> 0);
+      centers' = copy_row_into(centers, x, chosen, c);
+      rng' = rng_next;
+    };
+  };
+  FlatMatrix(rows: k, cols: d, data: st.centers)
+}
+
+/// Assigns each row of `x` to its nearest centroid, returning `(labels, inertia)`.
+local kmeans_assign(x: FlatMatrix, centroids: FlatMatrix) -> ([int], f64) {
+  n = x.rows;
+  k = centroids.rows;
+  st = loop i {
+    initial .labels = zeros_i(n);
+    initial .inertia = 0.0;
+    while i < n;
+    (bi, bd) = nearest_center(x, i, centroids, k);
+    labels' = set_i(labels, i, bi);
+    inertia' = inertia + bd;
+  };
+  (st.labels, st.inertia)
+}
+
+/// Adds row `r` of `x` into flat centroid sum row `c` (`RC == 1`).
+local add_row_to_centroid(sums: [f64], x: FlatMatrix, r: int, c: int) -> [f64] {
+  d = x.cols;
+  base_x = r * d;
+  base_c = c * d;
+  loop j {
+    initial .s = sums;
+    while j < d;
+    idx = base_c + j;
+    s' = set_f(s, idx, get_f(s, idx) + get_f(x.data, base_x + j));
+  }.s
+}
+
+/// Recomputes flat centroids from `labels` in-place (`RC == 1`), keeping previous centroid for empty
+/// clusters.
+local kmeans_update(x: FlatMatrix, prev: FlatMatrix, labels: [int]) -> FlatMatrix {
+  n = x.rows;
+  d = x.cols;
+  k = prev.rows;
+  acc = loop i {
+    initial .sums = zeros_f(k * d);
+    initial .counts = zeros_i(k);
+    while i < n;
+    c = get_i(labels, i);
+    counts' = set_i(counts, c, get_i(counts, c) + 1);
+    sums' = add_row_to_centroid(sums, x, i, c);
+  };
+  new_data = loop c {
+    initial .out = acc.sums;
+    while c < k;
+    cnt = get_i(acc.counts, c);
+    base_c = c * d;
+    out' = loop j {
+      initial .o = out;
+      while j < d;
+      idx = base_c + j;
+      v = if cnt > 0 then get_f(o, idx) / f64(cnt) else get_f(prev.data, idx);
+      o' = set_f(o, idx, v);
+    }.o;
+  }.out;
+  FlatMatrix(rows: k, cols: d, data: new_data)
+}
+
+/// Fits k-Means++ clustering with deterministic `seededRandom` seeding and flat Lloyd updates.
+kmeans_pp_fit(x: FlatMatrix, k: int, max_iter: int, seed: int) -> KMeansModel
+  | SklearnError = if !validate_matrix(x) { #badShape } else if k <= 0 || k > x.rows || max_iter <= 0 {
+  #badParam
+} else {
+  c0 = kmeans_pp_seed(x, k, seed);
+  res = loop it {
+    initial .centers = c0;
+    initial .labels = fill_i(x.rows, -1);
+    initial .inertia = 0.0;
+    initial .converged = false;
+    while it < max_iter && !converged;
+    (lbls, iner) = kmeans_assign(x, centers);
+    same = loop i {
+      initial .ok = true;
+      while i < x.rows && ok;
+      ok' = get_i(lbls, i) == get_i(labels, i);
+    }.ok;
+    labels' = lbls;
+    inertia' = iner;
+    if same {
+      converged' = true;
+    } else {
+      centers' = kmeans_update(x, centers, lbls);
+    };
+  };
+  KMeansModel(centroids: res.centers, labels: res.labels, inertia: res.inertia)
+};
+
+/// Predicts nearest centroid index for each row of `x`.
+kmeans_predict(m: KMeansModel, x: FlatMatrix) -> [int] {
+  (lbls, _) = kmeans_assign(x, m.centroids);
+  lbls
+}
+
+/// Collects indices of all rows within squared Euclidean distance `eps_sq` of row `idx`.
+local region_query(x: FlatMatrix, idx: int, eps_sq: f64) -> [int] = loop j {
+  initial .out: [int] = [];
+  while j < x.rows;
+  if row_dist_sq(x, idx, j) <= eps_sq {
+    out' = out.push(j);
+  };
+}.out;
+
+/// Appends all elements of `src` onto `dst` (`RC == 1`).
+local append_ints(dst: [int], src: [int]) -> [int] = loop k {
+  initial .out = dst;
+  while k < src.len;
+  out' = out.push(get_i(src, k));
+}.out;
+
+/// Expands DBSCAN cluster `cid` from core point `seed_idx` using a flat-array BFS queue (`RC == 1`).
+local dbscan_expand(
+  x: FlatMatrix,
+  labels: [int],
+  visited: [int],
+  seed_idx: int,
+  seed_nbrs: [int],
+  cid: int,
+  eps_sq: f64,
+  min_pts: int,
+) -> ([int], [int]) {
+  lbl0 = set_i(labels, seed_idx, cid);
+  st = loop {
+    initial .lbl = lbl0;
+    initial .vis = visited;
+    initial .queue = seed_nbrs;
+    initial .head = 0;
+    while head < queue.len;
+    q = get_i(queue, head);
+    head' = head + 1;
+    if get_i(vis, q) == 0 {
+      vis' = set_i(vis, q, 1);
+      q_nbrs = region_query(x, q, eps_sq);
+      if q_nbrs.len >= min_pts {
+        queue' = append_ints(queue, q_nbrs);
+      };
+    };
+    if get_i(lbl, q) < 0 {
+      lbl' = set_i(lbl, q, cid);
+    };
+  };
+  (st.lbl, st.vis)
+}
+
+/// Fits density-based DBSCAN clustering (`-1` for noise, `0..n_clusters-1` for clusters).
+dbscan_fit(x: FlatMatrix, eps: f64, min_pts: int) -> DbscanResult | SklearnError = if !validate_matrix(x) {
+  #badShape
+} else if !is_finite_f(eps) { #nonFinite } else if eps <= 0.0 || min_pts <= 0 { #badParam } else {
+  eps_sq = eps * eps;
+  st = loop i {
+    initial .labels = fill_i(x.rows, -1);
+    initial .visited = zeros_i(x.rows);
+    initial .cid = 0;
+    while i < x.rows;
+    if get_i(visited, i) == 0 {
+      vis1 = set_i(visited, i, 1);
+      nbrs = region_query(x, i, eps_sq);
+      if nbrs.len < min_pts {
+        visited' = vis1;
+      } else {
+        (lbl2, vis2) = dbscan_expand(x, labels, vis1, i, nbrs, cid, eps_sq, min_pts);
+        labels' = lbl2;
+        visited' = vis2;
+        cid' = cid + 1;
+      };
+    };
+  };
+  DbscanResult(labels: st.labels, n_clusters: st.cid)
+};
