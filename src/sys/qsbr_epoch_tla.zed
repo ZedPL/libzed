@@ -1,0 +1,393 @@
+// Pure-Zed TLA+ Explicit-State BFS Verification Model for Wave-Scoped QSBR Epoch Reclamation
+// (`PortCaps = []`, DOCS/TODO §13.1). Exhaustively explores all interleavings of 2 concurrent reader workers
+// (`w0`, `w1`), `INACTIVE` parked-thread exclusion, a 2-object intrusive `RetireQueue`, wave-epoch advance,
+// and asymmetric grace-period barrier (`membarrier`), certifying zero use-after-free, bounded retirement, and
+// deadlock freedom, plus 4 negative ablation bug controls.
+
+import src.tla_model.checker.{
+  CheckReport,
+  CounterexampleTrace,
+  Transition,
+  check_deadlock_free,
+  check_invariant,
+};
+
+/// Toggleable injected protocol bugs proving the TLA+ model checker is fail-closed.
+type QsbrBug = #none | #bugSkipBarrier | #bugIgnoreActiveReader | #bugParkKeepsPtr | #bugLeakPending;
+
+/// Symbolic TLA+ action tags for wave-scoped QSBR transitions.
+type QsbrAct = #w0Enter
+  | #w0Quiesce
+  | #w0Park
+  | #w0Deref
+  | #w1Enter
+  | #w1Quiesce
+  | #w1Park
+  | #w1Deref
+  | #retireObj0
+  | #retireObj1
+  | #advanceWave
+  | #graceBarrier
+  | #drainObj0
+  | #drainObj1;
+
+/// Action ID lookup table for TLA+ counterexample trace reconstruction.
+QSBR_ACT_IDS = {
+  #w0Enter -> 1,
+  #w0Quiesce -> 2,
+  #w0Park -> 3,
+  #w0Deref -> 4,
+  #w1Enter -> 5,
+  #w1Quiesce -> 6,
+  #w1Park -> 7,
+  #w1Deref -> 8,
+  #retireObj0 -> 9,
+  #retireObj1 -> 10,
+  #advanceWave -> 11,
+  #graceBarrier -> 12,
+  #drainObj0 -> 13,
+  #drainObj1 -> 14,
+};
+
+/// Bounded model parameters for exhaustive BFS state-space exploration.
+QSBR_TLA_CFG = {
+  #maxEpoch -> 2,
+  #inactiveCode -> 3,
+  #maxRetiredBound -> 2,
+  #maxStates -> 65536,
+  #maxDepth -> 32,
+};
+
+/// Encoded object lifecycle states (`live=0`, `retired=1`, `freed=2`).
+QSBR_OBJ = { #live -> 0, #retired -> 1, #freed -> 2 };
+
+/// Unpacked TLA+ state of the 2-reader, 2-object wave-scoped QSBR protocol.
+struct QsbrTlaState {
+  global_epoch: int,
+  barrier_epoch: int,
+  w0_epoch: int,
+  w1_epoch: int,
+  w0_holds: int,
+  w1_holds: int,
+  obj0_state: int,
+  obj0_retire_ep: int,
+  obj1_state: int,
+  obj1_retire_ep: int,
+  pending_retired: int,
+  uaf_detected: int,
+}
+
+/// Maps a symbolic `QsbrAct` tag to its integer action ID.
+local qsbr_act(tag: QsbrAct) -> int = QSBR_ACT_IDS[tag];
+
+/// Appends a transition onto [acc].
+local push_tr(acc: [Transition], tag: QsbrAct, next_state: int) -> [Transition] = acc.push(
+  Transition(action_id: qsbr_act(tag), next_state:),
+);
+
+/// Packs all 12 scalar state fields bijectively into a 23-bit non-negative integer key (`0` allocations).
+qsbr_tla_pack_raw(
+  ge: int,
+  be: int,
+  w0e: int,
+  w1e: int,
+  w0h: int,
+  w1h: int,
+  o0s: int,
+  o0e: int,
+  o1s: int,
+  o1e: int,
+  pend: int,
+  uaf: int,
+) -> int {
+  lo = bitOr(
+    bitOr(bitAnd(ge, 3), shl(bitAnd(be, 3), 2)),
+    bitOr(shl(bitAnd(w0e, 3), 4), shl(bitAnd(w1e, 3), 6)),
+  );
+  mid = bitOr(
+    bitOr(shl(bitAnd(w0h, 3), 8), shl(bitAnd(w1h, 3), 10)),
+    bitOr(shl(bitAnd(o0s, 3), 12), shl(bitAnd(o0e, 3), 14)),
+  );
+  hi = bitOr(
+    bitOr(shl(bitAnd(o1s, 3), 16), shl(bitAnd(o1e, 3), 18)),
+    bitOr(shl(bitAnd(pend, 3), 20), shl(bitAnd(uaf, 1), 22)),
+  );
+  bitOr(bitOr(lo, mid), hi)
+}
+
+/// Packs a `QsbrTlaState` struct into its canonical integer key.
+qsbr_tla_pack(s: QsbrTlaState) -> int = qsbr_tla_pack_raw(
+  s.global_epoch,
+  s.barrier_epoch,
+  s.w0_epoch,
+  s.w1_epoch,
+  s.w0_holds,
+  s.w1_holds,
+  s.obj0_state,
+  s.obj0_retire_ep,
+  s.obj1_state,
+  s.obj1_retire_ep,
+  s.pending_retired,
+  s.uaf_detected,
+);
+
+/// Unpacks a canonical integer key into a `QsbrTlaState` struct.
+qsbr_tla_unpack(code: int) -> QsbrTlaState = QsbrTlaState(
+  global_epoch: bitAnd(code, 3),
+  barrier_epoch: bitAnd(shr(code, 2), 3),
+  w0_epoch: bitAnd(shr(code, 4), 3),
+  w1_epoch: bitAnd(shr(code, 6), 3),
+  w0_holds: bitAnd(shr(code, 8), 3),
+  w1_holds: bitAnd(shr(code, 10), 3),
+  obj0_state: bitAnd(shr(code, 12), 3),
+  obj0_retire_ep: bitAnd(shr(code, 14), 3),
+  obj1_state: bitAnd(shr(code, 16), 3),
+  obj1_retire_ep: bitAnd(shr(code, 18), 3),
+  pending_retired: bitAnd(shr(code, 20), 3),
+  uaf_detected: bitAnd(shr(code, 22), 1),
+);
+
+/// Initial TLA+ state: `global_epoch=0`, `barrier_epoch=0`, both workers `INACTIVE`, both objects `#live`.
+qsbr_tla_init() -> int = qsbr_tla_pack_raw(
+  0,
+  0,
+  QSBR_TLA_CFG[#inactiveCode],
+  QSBR_TLA_CFG[#inactiveCode],
+  0,
+  0,
+  QSBR_OBJ[#live],
+  0,
+  QSBR_OBJ[#live],
+  0,
+  0,
+  0,
+);
+
+/// Packs [s] with updated worker-0 `(epoch, holds, uaf)` fields.
+local with_w0(s: QsbrTlaState, ep: int, h: int, uaf: int) -> int = qsbr_tla_pack_raw(
+  s.global_epoch,
+  s.barrier_epoch,
+  ep,
+  s.w1_epoch,
+  h,
+  s.w1_holds,
+  s.obj0_state,
+  s.obj0_retire_ep,
+  s.obj1_state,
+  s.obj1_retire_ep,
+  s.pending_retired,
+  uaf,
+);
+
+/// Packs [s] with updated worker-1 `(epoch, holds, uaf)` fields.
+local with_w1(s: QsbrTlaState, ep: int, h: int, uaf: int) -> int = qsbr_tla_pack_raw(
+  s.global_epoch,
+  s.barrier_epoch,
+  s.w0_epoch,
+  ep,
+  s.w0_holds,
+  h,
+  s.obj0_state,
+  s.obj0_retire_ep,
+  s.obj1_state,
+  s.obj1_retire_ep,
+  s.pending_retired,
+  uaf,
+);
+
+/// Packs [s] with updated `(global_epoch, barrier_epoch)`.
+local with_epochs(s: QsbrTlaState, ge: int, be: int) -> int = qsbr_tla_pack_raw(
+  ge,
+  be,
+  s.w0_epoch,
+  s.w1_epoch,
+  s.w0_holds,
+  s.w1_holds,
+  s.obj0_state,
+  s.obj0_retire_ep,
+  s.obj1_state,
+  s.obj1_retire_ep,
+  s.pending_retired,
+  s.uaf_detected,
+);
+
+/// Packs [s] with updated `obj0` lifecycle `(state, retire_ep, pending_retired)`.
+local with_obj0(s: QsbrTlaState, st: int, ep: int, pend: int) -> int = qsbr_tla_pack_raw(
+  s.global_epoch,
+  s.barrier_epoch,
+  s.w0_epoch,
+  s.w1_epoch,
+  s.w0_holds,
+  s.w1_holds,
+  st,
+  ep,
+  s.obj1_state,
+  s.obj1_retire_ep,
+  pend,
+  s.uaf_detected,
+);
+
+/// Packs [s] with updated `obj1` lifecycle `(state, retire_ep, pending_retired)`.
+local with_obj1(s: QsbrTlaState, st: int, ep: int, pend: int) -> int = qsbr_tla_pack_raw(
+  s.global_epoch,
+  s.barrier_epoch,
+  s.w0_epoch,
+  s.w1_epoch,
+  s.w0_holds,
+  s.w1_holds,
+  s.obj0_state,
+  s.obj0_retire_ep,
+  st,
+  ep,
+  pend,
+  s.uaf_detected,
+);
+
+/// Computes the bitmask of currently live objects (`bit 0 = obj0`, `bit 1 = obj1`).
+local live_obj_mask(s: QsbrTlaState) -> int = bitOr(
+  if s.obj0_state == QSBR_OBJ[#live] { 1 } else { 0 },
+  if s.obj1_state == QSBR_OBJ[#live] { 2 } else { 0 },
+);
+
+/// Returns `1` iff dereferencing held bitmask [holds] hits a `#freed` object in [s].
+local deref_uaf(s: QsbrTlaState, holds: int) -> int {
+  bad0 = bitAnd(holds, 1) != 0 && s.obj0_state == QSBR_OBJ[#freed];
+  bad1 = bitAnd(holds, 2) != 0 && s.obj1_state == QSBR_OBJ[#freed];
+  if bad0 || bad1 { 1 } else { s.uaf_detected }
+}
+
+/// Checks whether a retired object at [retire_ep] is eligible for reclamation under [bug].
+local can_drain_obj(s: QsbrTlaState, retire_ep: int, bug: QsbrBug) -> bool {
+  inact = QSBR_TLA_CFG[#inactiveCode];
+  w0_ok = s.w0_epoch == inact || s.w0_epoch > retire_ep;
+  w1_ok = if bug is #bugIgnoreActiveReader { true } else { s.w1_epoch == inact || s.w1_epoch > retire_ep };
+  bar_ok = if bug is #bugSkipBarrier { true } else { s.barrier_epoch > retire_ep };
+  w0_ok && w1_ok && bar_ok
+}
+
+/// Generates all enabled worker-0 transitions (`#w0Enter`, `#w0Quiesce`, `#w0Park`, `#w0Deref`).
+local step_w0(acc: [Transition], s: QsbrTlaState, bug: QsbrBug) -> [Transition] {
+  inact = QSBR_TLA_CFG[#inactiveCode];
+  live = live_obj_mask(s);
+  t1 = if s.w0_epoch == inact {
+    push_tr(acc, #w0Enter, with_w0(s, s.global_epoch, live, s.uaf_detected))
+  } else { acc };
+  t2 = if s.w0_epoch != inact && s.w0_epoch < s.global_epoch {
+    push_tr(t1, #w0Quiesce, with_w0(s, s.global_epoch, live, s.uaf_detected))
+  } else { t1 };
+  t3 = if s.w0_epoch != inact {
+    nh = if bug is #bugParkKeepsPtr { s.w0_holds } else { 0 };
+    push_tr(t2, #w0Park, with_w0(s, inact, nh, s.uaf_detected))
+  } else { t2 };
+  if s.w0_holds != 0 {
+    push_tr(t3, #w0Deref, with_w0(s, s.w0_epoch, s.w0_holds, deref_uaf(s, s.w0_holds)))
+  } else { t3 }
+}
+
+/// Generates all enabled worker-1 transitions (`#w1Enter`, `#w1Quiesce`, `#w1Park`, `#w1Deref`).
+local step_w1(acc: [Transition], s: QsbrTlaState, bug: QsbrBug) -> [Transition] {
+  inact = QSBR_TLA_CFG[#inactiveCode];
+  live = live_obj_mask(s);
+  t1 = if s.w1_epoch == inact {
+    push_tr(acc, #w1Enter, with_w1(s, s.global_epoch, live, s.uaf_detected))
+  } else { acc };
+  t2 = if s.w1_epoch != inact && s.w1_epoch < s.global_epoch {
+    push_tr(t1, #w1Quiesce, with_w1(s, s.global_epoch, live, s.uaf_detected))
+  } else { t1 };
+  t3 = if s.w1_epoch != inact {
+    nh = if bug is #bugParkKeepsPtr { s.w1_holds } else { 0 };
+    push_tr(t2, #w1Park, with_w1(s, inact, nh, s.uaf_detected))
+  } else { t2 };
+  if s.w1_holds != 0 {
+    push_tr(t3, #w1Deref, with_w1(s, s.w1_epoch, s.w1_holds, deref_uaf(s, s.w1_holds)))
+  } else { t3 }
+}
+
+/// Generates writer & reclaimer transitions (`#retireObj*`, `#advanceWave`, `#graceBarrier`, `#drainObj*`).
+local step_writer_reclaimer(acc: [Transition], s: QsbrTlaState, bug: QsbrBug) -> [Transition] {
+  t1 = if s.obj0_state == QSBR_OBJ[#live] {
+    push_tr(acc, #retireObj0, with_obj0(s, QSBR_OBJ[#retired], s.global_epoch, min(s.pending_retired + 1, 3)))
+  } else { acc };
+  t2 = if s.obj1_state == QSBR_OBJ[#live] {
+    push_tr(t1, #retireObj1, with_obj1(s, QSBR_OBJ[#retired], s.global_epoch, min(s.pending_retired + 1, 3)))
+  } else { t1 };
+  t3 = if s.global_epoch < QSBR_TLA_CFG[#maxEpoch] {
+    push_tr(t2, #advanceWave, with_epochs(s, s.global_epoch + 1, s.barrier_epoch))
+  } else { t2 };
+  t4 = if s.barrier_epoch < s.global_epoch {
+    push_tr(t3, #graceBarrier, with_epochs(s, s.global_epoch, s.global_epoch))
+  } else { t3 };
+  t5 = if s.obj0_state == QSBR_OBJ[#retired] && can_drain_obj(s, s.obj0_retire_ep, bug) {
+    np = if bug is #bugLeakPending { min(s.pending_retired + 1, 3) } else { max(s.pending_retired - 1, 0) };
+    push_tr(t4, #drainObj0, with_obj0(s, QSBR_OBJ[#freed], s.obj0_retire_ep, np))
+  } else { t4 };
+  if s.obj1_state == QSBR_OBJ[#retired] && can_drain_obj(s, s.obj1_retire_ep, bug) {
+    np = if bug is #bugLeakPending { min(s.pending_retired + 1, 3) } else { max(s.pending_retired - 1, 0) };
+    push_tr(t5, #drainObj1, with_obj1(s, QSBR_OBJ[#freed], s.obj1_retire_ep, np))
+  } else { t5 }
+}
+
+/// Complete TLA+ next-state relation for wave-scoped QSBR under optional injected [bug].
+qsbr_tla_step(code: int, bug: QsbrBug) -> [Transition] {
+  s = qsbr_tla_unpack(code);
+  t0: [Transition] = [];
+  t1 = step_w0(t0, s, bug);
+  t2 = step_w1(t1, s, bug);
+  step_writer_reclaimer(t2, s, bug)
+}
+
+/// Terminal-state predicate: both objects freed, both workers parked `INACTIVE`, barrier caught up.
+qsbr_tla_is_terminal(code: int) -> bool {
+  s = qsbr_tla_unpack(code);
+  inact = QSBR_TLA_CFG[#inactiveCode];
+  s.obj0_state == QSBR_OBJ[#freed]
+    && s.obj1_state == QSBR_OBJ[#freed]
+    && s.w0_epoch == inact
+    && s.w1_epoch == inact
+    && s.barrier_epoch == s.global_epoch
+}
+
+/// Safety invariant checked across 100% of reachable states: zero UAF, parked-thread isolation, bounded
+/// retirement (`pending_retired <= maxRetiredBound`), and barrier monotonicity.
+qsbr_tla_invariant(code: int) -> bool {
+  ge = bitAnd(code, 3);
+  be = bitAnd(shr(code, 2), 3);
+  w0e = bitAnd(shr(code, 4), 3);
+  w1e = bitAnd(shr(code, 6), 3);
+  w0h = bitAnd(shr(code, 8), 3);
+  w1h = bitAnd(shr(code, 10), 3);
+  o0s = bitAnd(shr(code, 12), 3);
+  o0e = bitAnd(shr(code, 14), 3);
+  o1s = bitAnd(shr(code, 16), 3);
+  o1e = bitAnd(shr(code, 18), 3);
+  pend = bitAnd(shr(code, 20), 3);
+  uaf = bitAnd(shr(code, 22), 1);
+  inact = QSBR_TLA_CFG[#inactiveCode];
+  no_uaf = uaf == 0
+    && !(o0s == QSBR_OBJ[#freed] && (bitAnd(w0h, 1) != 0 || bitAnd(w1h, 1) != 0))
+    && !(o1s == QSBR_OBJ[#freed] && (bitAnd(w0h, 2) != 0 || bitAnd(w1h, 2) != 0));
+  park_clean = (w0e != inact || w0h == 0) && (w1e != inact || w1h == 0);
+  actual_ret = if o0s == QSBR_OBJ[#retired] { 1 } else { 0 } + if o1s == QSBR_OBJ[#retired] { 1 } else { 0 };
+  bounded_ret = pend == actual_ret && pend <= QSBR_TLA_CFG[#maxRetiredBound];
+  bar_valid = be <= ge && (o0s != QSBR_OBJ[#freed] || be > o0e) && (o1s != QSBR_OBJ[#freed] || be > o1e);
+  no_uaf && park_clean && bounded_ret && bar_valid
+}
+
+/// Exhaustively verifies the QSBR safety invariant across all reachable states under [bug].
+verify_qsbr_safety(bug: QsbrBug) -> CheckReport | #counterexample(CounterexampleTrace) = check_invariant(
+  qsbr_tla_init(),
+  QSBR_TLA_CFG[#maxStates],
+  QSBR_TLA_CFG[#maxDepth],
+  c -> qsbr_tla_step(c, bug),
+  qsbr_tla_invariant,
+);
+
+/// Exhaustively verifies deadlock freedom across all non-terminal reachable states under [bug].
+verify_qsbr_deadlock_free(bug: QsbrBug) -> CheckReport
+  | #counterexample(CounterexampleTrace) = check_deadlock_free(
+  qsbr_tla_init(),
+  QSBR_TLA_CFG[#maxStates],
+  QSBR_TLA_CFG[#maxDepth],
+  c -> qsbr_tla_step(c, bug),
+  qsbr_tla_is_terminal,
+);
