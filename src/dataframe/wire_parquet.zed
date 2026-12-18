@@ -1,0 +1,474 @@
+// Zero-copy columnar Parquet-page (`PAR1`) wire codec over `Bytes` + `RevBytesWriter`
+// (`libzed::dataframe::wire_parquet`, `PortCaps = []`).
+//
+// Frames each column into CRC-32 verified data pages with `[min_i64, max_i64]` zone-map headers, supporting
+// `O(1)` column projection pruning, `O(1)` page skipping on pushed predicates, and `0 B` zero-allocation
+// fused scans directly over `Bytes`.
+
+import src.codec.base.{
+  rev_write_bytes,
+  rev_write_u16,
+  rev_write_u32,
+  rev_write_u64,
+  rev_write_u8,
+  rev_writer_finish_bytes,
+  rev_writer_new,
+};
+import src.codec.crc.{codec_bytes_get_u8, crc32_ieee_bytes, crc32_ieee_bytes_slice};
+import src.dataframe.types.{
+  ColKind,
+  Column,
+  DataFrame,
+  col_bool,
+  col_cat_from_strs,
+  col_float,
+  col_int,
+  col_int_dense,
+  col_is_valid,
+  col_str,
+  df_empty,
+  df_new,
+};
+import src.dataframe.wire_arrow.{
+  FusedScanResult,
+  PredOp,
+  WIRE_CFG,
+  WireError,
+  wire_decode_str_vec,
+  wire_eval_pred,
+  wire_i64_le,
+  wire_kind_to_tag,
+  wire_match_magic4,
+  wire_read_str,
+  wire_rev_write_col_data,
+  wire_rev_write_str,
+  wire_rev_write_str_vec,
+  wire_rev_write_valid,
+  wire_tag_to_kind,
+  wire_u16_le,
+  wire_u32_le,
+  wire_u64_le,
+  wire_valid_bit,
+  wire_want_col,
+  wire_zone_may_match,
+};
+import src.ml_ext.gguf_bits.{bits_to_f64};
+
+/// Zone-map min/max summary for one Parquet integer data page.
+struct PageIntStats { has: int, mn: int, mx: int }
+
+/// Computes `(has, mn, mx)` zone-map statistics for an `#colInt` page `[start, start + cnt)`.
+local page_int_stats(c: Column, start: int, cnt: int) -> PageIntStats {
+  if c.kind != #colInt { PageIntStats(has: 0, mn: 0, mx: 0) } else {
+    st = loop i {
+      initial .has = 0;
+      initial .mn = 0;
+      initial .mx = 0;
+      while i < cnt;
+      r = start + i;
+      if col_is_valid(c, r) {
+        v = c.ints[r] else #outOfBounds -> 0;
+        mn' = if has == 0 || v < mn { v } else { mn };
+        mx' = if has == 0 || v > mx { v } else { mx };
+        has' = 1;
+      };
+    };
+    PageIntStats(has: st.has, mn: st.mn, mx: st.mx)
+  }
+}
+
+/// Encodes one CRC-32 verified Parquet data page with `[min_i64, max_i64]` zone-map header.
+local encode_parquet_page(c: Column, start: int, cnt: int) -> Bytes {
+  pw = wire_rev_write_valid(wire_rev_write_col_data(rev_writer_new(), c, start, cnt), c, start, cnt);
+  pbytes = rev_writer_finish_bytes(pw);
+  pcrc = crc32_ieee_bytes(pbytes);
+  st = page_int_stats(c, start, cnt);
+  p1 = rev_write_u32(rev_write_bytes(rev_writer_new(), pbytes), pcrc, #little);
+  p2 = rev_write_u64(rev_write_u64(p1, st.mx, #little), st.mn, #little);
+  p3 = rev_write_u32(rev_write_u32(rev_write_u8(p2, st.has), pbytes.len, #little), cnt, #little);
+  rev_writer_finish_bytes(p3)
+}
+
+/// Encodes one Parquet column (`n_pages` CRC-32 framed pages + optional `#colCat` dict) to `Bytes`.
+local encode_parquet_col(c: Column, page_rows: int) -> Bytes {
+  pr = max(1, page_rows);
+  n_pages = if c.n_rows == 0 { 0 } else { (c.n_rows + pr - 1) div pr };
+  w1 = loop pi_rev {
+    initial .acc = rev_writer_new();
+    while pi_rev < n_pages;
+    pi = n_pages - 1 - pi_rev;
+    start = pi * pr;
+    cnt = min(pr, c.n_rows - start);
+    acc' = rev_write_bytes(acc, encode_parquet_page(c, start, cnt));
+  }.acc;
+  w2 = if c.kind == #colCat { wire_rev_write_str_vec(w1, c.dict, 0, c.dict.len) } else { w1 };
+  w3 = wire_rev_write_str(
+    rev_write_u8(rev_write_u32(w2, n_pages, #little), wire_kind_to_tag(c.kind)),
+    c.name,
+  );
+  rev_writer_finish_bytes(w3)
+}
+
+/// Encodes `df` into a Parquet-page (`PAR1`) columnar `Bytes` frame with min/max zone-maps.
+df_to_parquet_pages(df: DataFrame, page_rows: int) -> Bytes {
+  pr = max(1, page_rows);
+  nc = df.cols.len;
+  st = loop i {
+    initial .w = rev_write_bytes(rev_writer_new(), "PAR1".bytes());
+    initial .col_lens: [int] = [];
+    while i < nc;
+    c = df.cols[nc - 1 - i] else #outOfBounds -> col_int_dense("", []);
+    cb = encode_parquet_col(c, pr);
+    w' = rev_write_bytes(w, cb);
+    col_lens' = col_lens.push(cb.len);
+  };
+  dir_end = WIRE_CFG[#parHdr] + nc * 4;
+  offs = loop i {
+    initial .cur = dir_end;
+    initial .out: [int] = [];
+    while i < nc;
+    out' = out.push(cur);
+    cur' = cur + (st.col_lens[nc - 1 - i] else #outOfBounds -> 0);
+  }.out;
+  w_dir = loop i {
+    initial .w = st.w;
+    while i < nc;
+    w' = rev_write_u32(w, offs[nc - 1 - i] else #outOfBounds -> 0, #little);
+  }.w;
+  w_hdr = rev_write_bytes(
+    rev_write_u16(
+      rev_write_u32(rev_write_u32(rev_write_u32(w_dir, pr, #little), nc, #little), df.n_rows, #little),
+      WIRE_CFG[#ver],
+      #little,
+    ),
+    "PAR1".bytes(),
+  );
+  rev_writer_finish_bytes(w_hdr)
+}
+
+/// Accumulates `cnt` decoded values of one validated Parquet page into typed builders.
+local append_page_ints(b: Bytes, dp: int, cnt: int, iv: [int]) -> [int] = loop r {
+  initial .o = iv;
+  while r < cnt;
+  o' = o.push(wire_i64_le(b, dp + r * 8));
+}.o;
+
+/// Accumulates `cnt` decoded float values of one validated Parquet page.
+local append_page_floats(b: Bytes, dp: int, cnt: int, fv: [f64]) -> [f64] = loop r {
+  initial .o = fv;
+  while r < cnt;
+  o' = o.push(bits_to_f64(wire_u64_le(b, dp + r * 8)));
+}.o;
+
+/// Accumulates `cnt` decoded bool values of one validated Parquet page.
+local append_page_bools(b: Bytes, dp: int, cnt: int, bv: [bool]) -> [bool] = loop r {
+  initial .o = bv;
+  while r < cnt;
+  o' = o.push(codec_bytes_get_u8(b, dp + r) != 0);
+}.o;
+
+/// Accumulates `cnt` decoded categorical strings from dict `dvals` for one Parquet page.
+local append_page_cats(
+  b: Bytes,
+  dp: int,
+  cnt: int,
+  dvals: [Utf8String],
+  sv: [Utf8String],
+) -> [Utf8String] = loop r {
+  initial .o = sv;
+  while r < cnt;
+  cd = wire_u32_le(b, dp + r * 4);
+  o' = o.push(dvals[cd] else #outOfBounds -> "");
+}.o;
+
+/// Finalizes a decoded Parquet column from accumulated page buffers.
+local build_parquet_col(
+  name: Utf8String,
+  kind: ColKind,
+  n_rows: int,
+  flags: [bool],
+  iv: [int],
+  fv: [f64],
+  bv: [bool],
+  sv: [Utf8String],
+) -> Column | WireError = if flags.len != n_rows { #badSchema } else {
+  match kind {
+    #colInt -> col_int(name, iv, flags) else #lengthMismatch -> #badSchema,
+    #colFloat -> col_float(name, fv, flags) else #lengthMismatch -> #badSchema,
+    #colBool -> col_bool(name, bv, flags) else #lengthMismatch -> #badSchema,
+    #colStr -> col_str(name, sv, flags) else #lengthMismatch -> #badSchema,
+    #colCat -> col_cat_from_strs(name, sv, flags) else #lengthMismatch -> #badSchema,
+  }
+};
+
+/// Decodes all pages of one Parquet column once `name`, `kind`, `n_pages`, and `dict` are parsed.
+local decode_parquet_pages_loop(
+  b: Bytes,
+  name: Utf8String,
+  kind: ColKind,
+  n_pages: int,
+  start_p: int,
+  dvals: [Utf8String],
+  n_rows: int,
+) -> Column | WireError {
+  st = loop pi {
+    initial .p = start_p;
+    initial .flags: [bool] = [];
+    initial .iv: [int] = [];
+    initial .fv: [f64] = [];
+    initial .bv: [bool] = [];
+    initial .sv: [Utf8String] = [];
+    initial .err: WireError | #ok = #ok;
+    while err is #ok && pi < n_pages;
+    if p + WIRE_CFG[#pageHdr] > b.len {
+      err' = #truncated;
+    } else {
+      cnt = wire_u32_le(b, p);
+      blen = wire_u32_le(b, p + 4);
+      pcrc = wire_u32_le(b, p + 25);
+      body_p = p + WIRE_CFG[#pageHdr];
+      if body_p + blen > b.len {
+        err' = #truncated;
+      } else if crc32_ieee_bytes_slice(b, body_p, blen) != pcrc {
+        err' = #corruptChecksum;
+      } else {
+        nw = wire_u32_le(b, body_p);
+        bm_p = body_p + 4;
+        dp = bm_p + nw * 8;
+        flags' = loop r {
+          initial .fl = flags;
+          while r < cnt;
+          fl' = fl.push(wire_valid_bit(b, bm_p, r));
+        }.fl;
+        match kind {
+          #colInt -> {
+            iv' = append_page_ints(b, dp, cnt, iv);
+          },
+          #colFloat -> {
+            fv' = append_page_floats(b, dp, cnt, fv);
+          },
+          #colBool -> {
+            bv' = append_page_bools(b, dp, cnt, bv);
+          },
+          #colCat -> {
+            sv' = append_page_cats(b, dp, cnt, dvals, sv);
+          },
+          #colStr -> match wire_decode_str_vec(b, dp) {
+            #truncated -> {
+              err' = #truncated;
+            },
+            pv -> {
+              sv' = loop r {
+                initial .o = sv;
+                while r < pv.vals.len;
+                o' = o.push(pv.vals[r] else #outOfBounds -> "");
+              }.o;
+            },
+          },
+        };
+        p' = body_p + blen;
+      };
+    };
+  };
+  match st.err {
+    #ok -> build_parquet_col(name, kind, n_rows, st.flags, st.iv, st.fv, st.bv, st.sv),
+    #badMagic -> #badMagic,
+    #unsupportedVersion -> #unsupportedVersion,
+    #truncated -> #truncated,
+    #corruptChecksum -> #corruptChecksum,
+    #badColumnKind -> #badColumnKind,
+    #badSchema -> #badSchema,
+  }
+}
+
+/// Decodes one Parquet column starting at `pos` in `Bytes`.
+local decode_parquet_col(b: Bytes, pos: int, n_rows: int) -> Column | WireError {
+  if pos + 4 > b.len { #truncated } else {
+    nlen = wire_u32_le(b, pos);
+    p0 = pos + 4 + nlen;
+    if p0 + 5 > b.len { #truncated } else {
+      name = wire_read_str(b, pos + 4, nlen);
+      n_pages = wire_u32_le(b, p0 + 1);
+      match wire_tag_to_kind(codec_bytes_get_u8(b, p0)) {
+        #badColumnKind -> #badColumnKind,
+        kind -> if kind == #colCat {
+          match wire_decode_str_vec(b, p0 + 5) {
+            #truncated -> #truncated,
+            dv -> decode_parquet_pages_loop(b, name, kind, n_pages, dv.next, dv.vals, n_rows),
+          }
+        } else { decode_parquet_pages_loop(b, name, kind, n_pages, p0 + 5, [], n_rows) },
+      }
+    }
+  }
+}
+
+/// Decodes a Parquet-page (`PAR1`) `Bytes` frame, pruning any column not in `keep_cols` (empty = all).
+df_from_parquet_pages_projected(b: Bytes, keep_cols: [Utf8String]) -> DataFrame | WireError {
+  min_sz = WIRE_CFG[#parHdr] + WIRE_CFG[#parFtr];
+  if b.len < min_sz { #truncated } else if !wire_match_magic4(b, 0, 80, 65, 82, 49)
+    || !wire_match_magic4(b, b.len - 4, 80, 65, 82, 49) { #badMagic } else if wire_u16_le(b, 4)
+    != WIRE_CFG[#ver] { #unsupportedVersion } else {
+    n_rows = wire_u32_le(b, 6);
+    n_cols = wire_u32_le(b, 10);
+    if min_sz + n_cols * 4 > b.len { #truncated } else if n_cols == 0 { df_empty() } else {
+      st = loop i {
+        initial .cols: [Column] = [];
+        initial .err: WireError | #ok = #ok;
+        while err is #ok && i < n_cols;
+        off = wire_u32_le(b, WIRE_CFG[#parHdr] + i * 4);
+        if off + 4 > b.len {
+          err' = #truncated;
+        } else {
+          nlen = wire_u32_le(b, off);
+          if off + 4 + nlen > b.len {
+            err' = #truncated;
+          } else {
+            cname = wire_read_str(b, off + 4, nlen);
+            if wire_want_col(keep_cols, cname) {
+              match decode_parquet_col(b, off, n_rows) {
+                #badMagic -> {
+                  err' = #badMagic;
+                },
+                #unsupportedVersion -> {
+                  err' = #unsupportedVersion;
+                },
+                #truncated -> {
+                  err' = #truncated;
+                },
+                #corruptChecksum -> {
+                  err' = #corruptChecksum;
+                },
+                #badColumnKind -> {
+                  err' = #badColumnKind;
+                },
+                #badSchema -> {
+                  err' = #badSchema;
+                },
+                col -> {
+                  cols' = cols.push(col);
+                },
+              };
+            };
+          };
+        };
+      };
+      match st.err {
+        #ok -> if st.cols.len == 0 { df_empty() } else {
+          df_new(st.cols) else #lengthMismatch -> #badSchema, #duplicateColumn -> #badSchema
+        },
+        #badMagic -> #badMagic,
+        #unsupportedVersion -> #unsupportedVersion,
+        #truncated -> #truncated,
+        #corruptChecksum -> #corruptChecksum,
+        #badColumnKind -> #badColumnKind,
+        #badSchema -> #badSchema,
+      }
+    }
+  }
+}
+
+/// Decodes all columns of a Parquet-page (`PAR1`) `Bytes` frame with full page CRC-32 checks.
+df_from_parquet_pages(b: Bytes) -> DataFrame | WireError = df_from_parquet_pages_projected(b, []);
+
+/// Scans one non-skipped Parquet page pair directly in `Bytes` with zero heap allocation.
+local scan_parquet_page(
+  b: Bytes,
+  f_body: int,
+  a_body: int,
+  cnt: int,
+  op: PredOp,
+  rhs: int,
+  acc: FusedScanResult,
+) -> FusedScanResult {
+  fbm = f_body + 4;
+  fdata = fbm + wire_u32_le(b, f_body) * 8;
+  abm = a_body + 4;
+  adata = abm + wire_u32_le(b, a_body) * 8;
+  ps = loop r {
+    initial .m = acc.matched;
+    initial .sv = acc.sum_val;
+    initial .mn = acc.min_val;
+    initial .mx = acc.max_val;
+    while r < cnt;
+    if wire_valid_bit(b, fbm, r) && wire_eval_pred(wire_i64_le(b, fdata + r * 8), op, rhs) {
+      if wire_valid_bit(b, abm, r) {
+        av = wire_i64_le(b, adata + r * 8);
+        sv' = sv + av;
+        mn' = if m == 0 || av < mn { av } else { mn };
+        mx' = if m == 0 || av > mx { av } else { mx };
+        m' = m + 1;
+      };
+    };
+  };
+  FusedScanResult(
+    matched: ps.m,
+    sum_val: ps.sv,
+    min_val: ps.mn,
+    max_val: ps.mx,
+    pages_skipped: acc.pages_skipped,
+  )
+}
+
+/// Zero-copy `0 B` allocation fused scan over Parquet-page (`PAR1`) `Bytes` with zone-map skipping.
+parquet_fused_scan_int(
+  b: Bytes,
+  filter_col_idx: int,
+  op: PredOp,
+  rhs: int,
+  agg_col_idx: int,
+) -> FusedScanResult | WireError {
+  min_sz = WIRE_CFG[#parHdr] + WIRE_CFG[#parFtr];
+  if b.len < min_sz { #truncated } else if !wire_match_magic4(b, 0, 80, 65, 82, 49)
+    || !wire_match_magic4(b, b.len - 4, 80, 65, 82, 49) { #badMagic } else {
+    n_cols = wire_u32_le(b, 10);
+    if filter_col_idx < 0 || filter_col_idx >= n_cols || agg_col_idx < 0 || agg_col_idx >= n_cols {
+      #badSchema
+    } else {
+      foff = wire_u32_le(b, WIRE_CFG[#parHdr] + filter_col_idx * 4);
+      aoff = wire_u32_le(b, WIRE_CFG[#parHdr] + agg_col_idx * 4);
+      fp0 = foff + 4 + wire_u32_le(b, foff);
+      ap0 = aoff + 4 + wire_u32_le(b, aoff);
+      if codec_bytes_get_u8(b, fp0) != 0 || codec_bytes_get_u8(b, ap0) != 0 { #badColumnKind } else {
+        n_pages = wire_u32_le(b, fp0 + 1);
+        page_hdr = WIRE_CFG[#pageHdr];
+        res = loop pi {
+          initial .fp = fp0 + 5;
+          initial .ap = ap0 + 5;
+          initial .m = 0;
+          initial .sv = 0;
+          initial .mn = 0;
+          initial .mx = 0;
+          initial .sk = 0;
+          while pi < n_pages;
+          cnt = wire_u32_le(b, fp);
+          f_blen = wire_u32_le(b, fp + 4);
+          a_blen = wire_u32_le(b, ap + 4);
+          has_st = codec_bytes_get_u8(b, fp + 8);
+          p_min = wire_i64_le(b, fp + 9);
+          p_max = wire_i64_le(b, fp + 17);
+          f_body = fp + page_hdr;
+          a_body = ap + page_hdr;
+          if has_st == 1 && !wire_zone_may_match(op, rhs, p_min, p_max) {
+            sk' = sk + 1;
+          } else {
+            cur = FusedScanResult(matched: m, sum_val: sv, min_val: mn, max_val: mx, pages_skipped: sk);
+            nxt = scan_parquet_page(b, f_body, a_body, cnt, op, rhs, cur);
+            m' = nxt.matched;
+            sv' = nxt.sum_val;
+            mn' = nxt.min_val;
+            mx' = nxt.max_val;
+          };
+          fp' = f_body + f_blen;
+          ap' = a_body + a_blen;
+        };
+        FusedScanResult(
+          matched: res.m,
+          sum_val: res.sv,
+          min_val: res.mn,
+          max_val: res.mx,
+          pages_skipped: res.sk,
+        )
+      }
+    }
+  }
+}
