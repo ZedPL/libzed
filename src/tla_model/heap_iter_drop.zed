@@ -77,6 +77,28 @@ struct DropState { live_mask: int, stack_mask: int, stack_depth: int, freed_mask
 /// Look up integer action ID for a symbolic `HeapAct` tag.
 local heap_act(tag: HeapAct) -> int = HEAP_ACT_IDS[tag];
 
+/// Bitfield masks and shifts for packed `heap_atomic` and `iter_drop` states.
+local HD_BITS = {
+  #mask2 -> 3,
+  #mask3 -> 7,
+  #shEpoch -> 2,
+  #shObj -> 4,
+  #shRetire -> 6,
+  #shReader -> 8,
+  #shReaderEp -> 10,
+  #shReused -> 12,
+  #shHolds -> 13,
+  #shStack -> 3,
+  #shDepth -> 6,
+  #shFreed -> 9,
+  #shDblFree -> 12,
+  #node2Bit -> 4,
+  #childrenMask -> 6,
+};
+
+/// Extract a bitfield from `code` at shift `sh` with mask `mask`.
+local bget(code: int, sh: int[0..], mask: int) -> int = bitAnd(shr(code, sh), mask);
+
 /// Append a `Transition` onto `acc` with typed `[Transition]` return.
 local push_tr(acc: [Transition], tag: HeapAct, next_state: int) -> [Transition] = acc.push(
   Transition(action_id: heap_act(tag), next_state:),
@@ -85,23 +107,25 @@ local push_tr(acc: [Transition], tag: HeapAct, next_state: int) -> [Transition] 
 /// Pack scalar `heap_atomic` fields bijectively into a non-negative integer key without heap allocation.
 local heap_pack_raw(
   rc: int,
-  global_epoch: int,
-  obj_state: int,
-  retire_epoch: int,
-  reader_state: int,
-  reader_epoch: int,
-  reused_once: int,
-  reader_holds_ptr: int,
-) -> int = bitOr(
-  bitOr(
-    bitOr(bitAnd(rc, 3), shl(bitAnd(global_epoch, 3), 2)),
-    bitOr(shl(bitAnd(obj_state, 3), 4), shl(bitAnd(retire_epoch, 3), 6)),
-  ),
-  bitOr(
-    bitOr(shl(bitAnd(reader_state, 3), 8), shl(bitAnd(reader_epoch, 3), 10)),
-    bitOr(shl(bitAnd(reused_once, 1), 12), shl(bitAnd(reader_holds_ptr, 1), 13)),
-  ),
-);
+  g_ep: int,
+  o_st: int,
+  r_ep: int,
+  rd_st: int,
+  rd_ep: int,
+  reused: int,
+  holds: int,
+) -> int {
+  m = HD_BITS[#mask2];
+  lo = bitOr(
+    bitOr(bitAnd(rc, m), shl(bitAnd(g_ep, m), HD_BITS[#shEpoch])),
+    bitOr(shl(bitAnd(o_st, m), HD_BITS[#shObj]), shl(bitAnd(r_ep, m), HD_BITS[#shRetire])),
+  );
+  hi = bitOr(
+    bitOr(shl(bitAnd(rd_st, m), HD_BITS[#shReader]), shl(bitAnd(rd_ep, m), HD_BITS[#shReaderEp])),
+    bitOr(shl(bitAnd(reused, 1), HD_BITS[#shReused]), shl(bitAnd(holds, 1), HD_BITS[#shHolds])),
+  );
+  bitOr(lo, hi)
+}
 
 /// Pack `HeapState` bijectively into a non-negative integer key.
 heap_pack(s: HeapState) -> int = heap_pack_raw(
@@ -117,14 +141,14 @@ heap_pack(s: HeapState) -> int = heap_pack_raw(
 
 /// Unpack `HeapState` from its integer key.
 heap_unpack(code: int) -> HeapState = HeapState(
-  rc: bitAnd(code, 3),
-  global_epoch: bitAnd(shr(code, 2), 3),
-  obj_state: bitAnd(shr(code, 4), 3),
-  retire_epoch: bitAnd(shr(code, 6), 3),
-  reader_state: bitAnd(shr(code, 8), 3),
-  reader_epoch: bitAnd(shr(code, 10), 3),
-  reused_once: bitAnd(shr(code, 12), 1),
-  reader_holds_ptr: bitAnd(shr(code, 13), 1),
+  rc: bitAnd(code, HD_BITS[#mask2]),
+  global_epoch: bget(code, HD_BITS[#shEpoch], HD_BITS[#mask2]),
+  obj_state: bget(code, HD_BITS[#shObj], HD_BITS[#mask2]),
+  retire_epoch: bget(code, HD_BITS[#shRetire], HD_BITS[#mask2]),
+  reader_state: bget(code, HD_BITS[#shReader], HD_BITS[#mask2]),
+  reader_epoch: bget(code, HD_BITS[#shReaderEp], HD_BITS[#mask2]),
+  reused_once: bget(code, HD_BITS[#shReused], 1),
+  reader_holds_ptr: bget(code, HD_BITS[#shHolds], 1),
 );
 
 /// Initial state of `heap_atomic` (live object `rc=1`, epoch 0, parked `INACTIVE` reader).
@@ -133,19 +157,19 @@ heap_init() -> int = heap_pack_raw(1, 0, 0, 0, 0, 0, 0, 0);
 /// Safety invariant for `heap_atomic`: zero UAF (`reader_state != 2`), zero resurrection
 /// (`obj_state > 0 => rc == 0`), and no parked reader holding a pointer (zero-alloc scalar).
 heap_invariant(code: int) -> bool {
-  rc = bitAnd(code, 3);
-  obj_state = bitAnd(shr(code, 4), 3);
-  reader_state = bitAnd(shr(code, 8), 3);
-  reader_holds_ptr = bitAnd(shr(code, 13), 1);
+  rc = bitAnd(code, HD_BITS[#mask2]);
+  obj_state = bget(code, HD_BITS[#shObj], HD_BITS[#mask2]);
+  reader_state = bget(code, HD_BITS[#shReader], HD_BITS[#mask2]);
+  reader_holds_ptr = bget(code, HD_BITS[#shHolds], 1);
   reader_state != 2 && (obj_state == 0 || rc == 0) && (reader_holds_ptr == 0 || reader_state != 0)
 }
 
 /// Terminal predicate for `heap_atomic` (object cleanly reclaimed, reader parked, epoch complete).
 heap_is_terminal(code: int) -> bool {
-  rc = bitAnd(code, 3);
-  global_epoch = bitAnd(shr(code, 2), 3);
-  obj_state = bitAnd(shr(code, 4), 3);
-  reader_state = bitAnd(shr(code, 8), 3);
+  rc = bitAnd(code, HD_BITS[#mask2]);
+  global_epoch = bget(code, HD_BITS[#shEpoch], HD_BITS[#mask2]);
+  obj_state = bget(code, HD_BITS[#shObj], HD_BITS[#mask2]);
+  reader_state = bget(code, HD_BITS[#shReader], HD_BITS[#mask2]);
   obj_state == 2 && rc == 0 && reader_state == 0 && global_epoch == 2
 }
 
@@ -254,14 +278,14 @@ local heap_reader_steps_raw(
 
 /// Enumerate all enabled atomic interleaving transitions for `heap_atomic` under `bug`.
 heap_step(code: int, bug: HeapBug) -> [Transition] {
-  rc = bitAnd(code, 3);
-  global_epoch = bitAnd(shr(code, 2), 3);
-  obj_state = bitAnd(shr(code, 4), 3);
-  retire_epoch = bitAnd(shr(code, 6), 3);
-  reader_state = bitAnd(shr(code, 8), 3);
-  reader_epoch = bitAnd(shr(code, 10), 3);
-  reused_once = bitAnd(shr(code, 12), 1);
-  reader_holds_ptr = bitAnd(shr(code, 13), 1);
+  rc = bitAnd(code, HD_BITS[#mask2]);
+  global_epoch = bget(code, HD_BITS[#shEpoch], HD_BITS[#mask2]);
+  obj_state = bget(code, HD_BITS[#shObj], HD_BITS[#mask2]);
+  retire_epoch = bget(code, HD_BITS[#shRetire], HD_BITS[#mask2]);
+  reader_state = bget(code, HD_BITS[#shReader], HD_BITS[#mask2]);
+  reader_epoch = bget(code, HD_BITS[#shReaderEp], HD_BITS[#mask2]);
+  reused_once = bget(code, HD_BITS[#shReused], 1);
+  reader_holds_ptr = bget(code, HD_BITS[#shHolds], 1);
   t1: [Transition] = heap_rc_steps_raw(
     rc,
     global_epoch,
@@ -341,19 +365,12 @@ verify_heap_atomic_deadlock_free() -> CheckReport
 );
 
 /// Pack scalar `iter_drop` fields bijectively into a non-negative integer key without heap allocation.
-local drop_pack_raw(
-  live_mask: int,
-  stack_mask: int,
-  stack_depth: int,
-  freed_mask: int,
-  double_free: int,
-) -> int = bitOr(
-  bitOr(
-    bitOr(bitAnd(live_mask, 7), shl(bitAnd(stack_mask, 7), 3)),
-    bitOr(shl(bitAnd(stack_depth, 7), 6), shl(bitAnd(freed_mask, 7), 9)),
-  ),
-  shl(bitAnd(double_free, 1), 12),
-);
+local drop_pack_raw(live: int, st: int, dep: int, fr: int, df: int) -> int {
+  m = HD_BITS[#mask3];
+  lo = bitOr(bitAnd(live, m), shl(bitAnd(st, m), HD_BITS[#shStack]));
+  hi = bitOr(shl(bitAnd(dep, m), HD_BITS[#shDepth]), shl(bitAnd(fr, m), HD_BITS[#shFreed]));
+  bitOr(bitOr(lo, hi), shl(bitAnd(df, 1), HD_BITS[#shDblFree]))
+}
 
 /// Pack `DropState` bijectively into a non-negative integer key (3-bit `stack_depth` prevents wrap).
 drop_pack(s: DropState) -> int = drop_pack_raw(
@@ -366,56 +383,58 @@ drop_pack(s: DropState) -> int = drop_pack_raw(
 
 /// Unpack `DropState` from its integer key.
 drop_unpack(code: int) -> DropState = DropState(
-  live_mask: bitAnd(code, 7),
-  stack_mask: bitAnd(shr(code, 3), 7),
-  stack_depth: bitAnd(shr(code, 6), 7),
-  freed_mask: bitAnd(shr(code, 9), 7),
-  double_free: bitAnd(shr(code, 12), 1),
+  live_mask: bitAnd(code, HD_BITS[#mask3]),
+  stack_mask: bget(code, HD_BITS[#shStack], HD_BITS[#mask3]),
+  stack_depth: bget(code, HD_BITS[#shDepth], HD_BITS[#mask3]),
+  freed_mask: bget(code, HD_BITS[#shFreed], HD_BITS[#mask3]),
+  double_free: bget(code, HD_BITS[#shDblFree], 1),
 );
 
 /// Initial state of `iter_drop` (3 live nodes `0b111` in binary tree `0 -> {1, 2}`, empty stack, 0 freed).
-drop_init() -> int = drop_pack_raw(7, 0, 0, 0, 0);
+drop_init() -> int = drop_pack_raw(HD_BITS[#mask3], 0, 0, 0, 0);
 
 /// Safety invariant for `iter_drop`: zero double-free, bounded stack depth `<= 2`, disjoint live/freed sets,
 /// exact node conservation (`live | freed == 0b111`), and `live_mask == 0` upon completion (zero-alloc).
 drop_invariant(code: int) -> bool {
-  live_mask = bitAnd(code, 7);
-  stack_mask = bitAnd(shr(code, 3), 7);
-  stack_depth = bitAnd(shr(code, 6), 7);
-  freed_mask = bitAnd(shr(code, 9), 7);
-  double_free = bitAnd(shr(code, 12), 1);
+  live_mask = bitAnd(code, HD_BITS[#mask3]);
+  stack_mask = bget(code, HD_BITS[#shStack], HD_BITS[#mask3]);
+  stack_depth = bget(code, HD_BITS[#shDepth], HD_BITS[#mask3]);
+  freed_mask = bget(code, HD_BITS[#shFreed], HD_BITS[#mask3]);
+  double_free = bget(code, HD_BITS[#shDblFree], 1);
   double_free == 0
     && stack_depth <= 2
     && bitAnd(live_mask, freed_mask) == 0
-    && bitOr(live_mask, freed_mask) == 7
+    && bitOr(live_mask, freed_mask) == HD_BITS[#mask3]
     && (stack_mask != 0 || freed_mask == 0 || live_mask == 0)
 }
 
 /// Terminal predicate for `iter_drop` (all 3 nodes freed, stack empty).
 drop_is_terminal(code: int) -> bool {
-  live_mask = bitAnd(code, 7);
-  stack_mask = bitAnd(shr(code, 3), 7);
-  freed_mask = bitAnd(shr(code, 9), 7);
-  live_mask == 0 && stack_mask == 0 && freed_mask == 7
+  live_mask = bitAnd(code, HD_BITS[#mask3]);
+  stack_mask = bget(code, HD_BITS[#shStack], HD_BITS[#mask3]);
+  freed_mask = bget(code, HD_BITS[#shFreed], HD_BITS[#mask3]);
+  live_mask == 0 && stack_mask == 0 && freed_mask == HD_BITS[#mask3]
 }
 
 /// Return lowest set node index (`0`, `1`, or `2`) in `mask`, or `-1` if `mask == 0`.
 local lowest_node(mask: int) -> int = if bitAnd(mask, 1) != 0 { 0 } else if bitAnd(mask, 2) != 0 {
   1
-} else if bitAnd(mask, 4) != 0 { 2 } else { -1 };
+} else if bitAnd(mask, HD_BITS[#node2Bit]) != 0 { 2 } else { -1 };
 
 /// Enumerate all enabled transitions for `iter_drop` over binary tree `0 -> {1, 2}` under `bug`.
 drop_step(code: int, bug: HeapBug) -> [Transition] {
-  live_mask = bitAnd(code, 7);
-  stack_mask = bitAnd(shr(code, 3), 7);
-  stack_depth = bitAnd(shr(code, 6), 7);
-  freed_mask = bitAnd(shr(code, 9), 7);
+  live_mask = bitAnd(code, HD_BITS[#mask3]);
+  stack_mask = bget(code, HD_BITS[#shStack], HD_BITS[#mask3]);
+  stack_depth = bget(code, HD_BITS[#shDepth], HD_BITS[#mask3]);
+  freed_mask = bget(code, HD_BITS[#shFreed], HD_BITS[#mask3]);
   t0: [Transition] = [];
-  if stack_mask == 0 && live_mask == 7 && freed_mask == 0 {
-    t0.push(Transition(action_id: heap_act(#dropStart), next_state: drop_pack_raw(7, 1, 1, 0, 0)))
+  if stack_mask == 0 && live_mask == HD_BITS[#mask3] && freed_mask == 0 {
+    t0.push(
+      Transition(action_id: heap_act(#dropStart), next_state: drop_pack_raw(HD_BITS[#mask3], 1, 1, 0, 0)),
+    )
   } else if stack_mask != 0 {
     nd = lowest_node(stack_mask);
-    bit = if nd == 0 { 1 } else if nd == 1 { 2 } else { 4 };
+    bit = if nd == 0 { 1 } else if nd == 1 { 2 } else { HD_BITS[#node2Bit] };
     if bitAnd(freed_mask, bit) != 0 {
       t0.push(
         Transition(
@@ -430,7 +449,7 @@ drop_step(code: int, bug: HeapBug) -> [Transition] {
         ),
       )
     } else {
-      child_mask = if nd == 0 { 6 } else { 0 };
+      child_mask = if nd == 0 { HD_BITS[#childrenMask] } else { 0 };
       child_cnt = if nd == 0 { 2 } else { 0 };
       popped_stack = if bug == #bugDoubleFreeDrop && nd == 0 { stack_mask } else { bitXor(stack_mask, bit) };
       popped_depth = if bug == #bugDoubleFreeDrop && nd == 0 { stack_depth } else if stack_depth > 0 {
@@ -440,7 +459,7 @@ drop_step(code: int, bug: HeapBug) -> [Transition] {
         Transition(
           action_id: heap_act(#dropStep),
           next_state: drop_pack_raw(
-            bitAnd(live_mask, bitXor(7, bit)),
+            bitAnd(live_mask, bitXor(HD_BITS[#mask3], bit)),
             bitOr(popped_stack, child_mask),
             popped_depth + child_cnt,
             bitOr(freed_mask, bit),
