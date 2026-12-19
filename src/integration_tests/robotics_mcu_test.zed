@@ -145,28 +145,50 @@ local bytes_eq(a: [int], b: [int]) -> bool {
   }
 }
 
+/// Verifies `SO(3)`/`SE(3)` Lie-group round-trips and Q30 CORDIC `sincos`/`atan2` parity at [angle].
+local verify_lie_and_cordic(angle: f64) -> bool {
+  w_vec = Vec3(x: 0.0, y: 0.0, z: angle);
+  w_back = quat_log(quat_exp(w_vec));
+  se_t = se3_exp(
+    Twist6(lin: Vec3(x: ROBO_FLOAT[#twistX], y: ROBO_FLOAT[#twistY], z: ROBO_FLOAT[#twistZ]), ang: w_vec),
+  );
+  se_id = se3_compose(se_t, se3_inverse(se_t));
+  se_err = vec3_norm(se3_log(se_id).lin) + vec3_norm(se3_log(se_id).ang);
+  lie_ok = fabs(w_back.z - angle) < ROBO_FLOAT[#lieTol] && se_err < ROBO_FLOAT[#lieTol];
+  (sn_q30, cs_q30) = cordic_sincos(f64_to_q30(angle));
+  atan_q30 = cordic_atan2(sn_q30, cs_q30);
+  inv_q30 = 1.0 / ROBO_FLOAT[#q30Scale];
+  cordic_ok = fabs(f64(cs_q30.raw) * inv_q30 - cos(angle)) < ROBO_FLOAT[#cordicTol]
+    && fabs(f64(sn_q30.raw) * inv_q30 - sin(angle)) < ROBO_FLOAT[#cordicTol]
+    && fabs(f64(atan_q30.raw) * inv_q30 - angle) < ROBO_FLOAT[#cordicTol];
+  lie_ok && cordic_ok
+}
+
+/// Builds the 3-node CopperList IMU -> Pose -> Control DAG fixture.
+local build_robo_graph() -> CopperGraph = CopperGraph(
+  nodes: [
+    CopperNode(id: 0, kind: #src, slot: #imu, budget_us: ROBO_SPEC[#imuBudgetUs], gain_u: 1),
+    CopperNode(
+      id: 1,
+      kind: #task,
+      slot: #pose,
+      budget_us: ROBO_SPEC[#poseBudgetUs],
+      gain_u: ROBO_SPEC[#poseGain],
+    ),
+    CopperNode(
+      id: ROBO_SPEC[#sinkId],
+      kind: #sink,
+      slot: #control,
+      budget_us: ROBO_SPEC[#ctrlBudgetUs],
+      gain_u: 1,
+    ),
+  ],
+  edges: [CopperEdge(src: 0, dst: 1, slot: #imu), CopperEdge(src: 1, dst: ROBO_SPEC[#sinkId], slot: #pose)],
+);
+
 /// End-to-end test: CopperList + SO(3)/SE(3) + AD-EKF -> flight_log replay -> Q30 CORDIC parity.
 test_robotics_copper_ekf_log_cordic_pipeline() -> bool {
-  g = CopperGraph(
-    nodes: [
-      CopperNode(id: 0, kind: #src, slot: #imu, budget_us: ROBO_SPEC[#imuBudgetUs], gain_u: 1),
-      CopperNode(
-        id: 1,
-        kind: #task,
-        slot: #pose,
-        budget_us: ROBO_SPEC[#poseBudgetUs],
-        gain_u: ROBO_SPEC[#poseGain],
-      ),
-      CopperNode(
-        id: ROBO_SPEC[#sinkId],
-        kind: #sink,
-        slot: #control,
-        budget_us: ROBO_SPEC[#ctrlBudgetUs],
-        gain_u: 1,
-      ),
-    ],
-    edges: [CopperEdge(src: 0, dst: 1, slot: #imu), CopperEdge(src: 1, dst: ROBO_SPEC[#sinkId], slot: #pose)],
-  );
+  g = build_robo_graph();
   match copper_plan_compile(g) {
     #cycleDetected -> false,
     #invalidEdge -> false,
@@ -207,28 +229,12 @@ test_robotics_copper_ekf_log_cordic_pipeline() -> bool {
       (hx, hv) = ekf_meas_jacobian(st.ekf.x0, st.ekf.x1);
       log_bytes = flight_log_encode(st.recs);
       replay_ok = flight_log_replay_matches(st.recs, log_bytes);
-      tampered = log_bytes.set(
-        log_bytes.len - 1,
-        bitXor(get_int(log_bytes, log_bytes.len - 1), ROBO_SPEC[#byteMask]),
-      )
-        else #outOfBounds -> [];
+      tampered = if log_bytes.len > 0 {
+        last_idx = log_bytes.len - 1;
+        flipped = bitXor(get_int(log_bytes, last_idx), ROBO_SPEC[#byteMask]);
+        log_bytes.set(last_idx, flipped) else #outOfBounds -> []
+      } else { log_bytes };
       tamper_rejected = match flight_log_decode(tampered) { #badChecksum -> true, _ -> false };
-      w_vec = Vec3(x: 0.0, y: 0.0, z: st.ekf.x0);
-      q_rot = quat_exp(w_vec);
-      w_back = quat_log(q_rot);
-      se_t = se3_exp(
-        Twist6(lin: Vec3(x: ROBO_FLOAT[#twistX], y: ROBO_FLOAT[#twistY], z: ROBO_FLOAT[#twistZ]), ang: w_vec),
-      );
-      se_id = se3_compose(se_t, se3_inverse(se_t));
-      se_err = vec3_norm(se3_log(se_id).lin) + vec3_norm(se3_log(se_id).ang);
-      lie_ok = fabs(w_back.z - st.ekf.x0) < ROBO_FLOAT[#lieTol] && se_err < ROBO_FLOAT[#lieTol];
-      ang_q30 = f64_to_q30(st.ekf.x0);
-      (sn_q30, cs_q30) = cordic_sincos(ang_q30);
-      atan_q30 = cordic_atan2(sn_q30, cs_q30);
-      inv_q30 = 1.0 / ROBO_FLOAT[#q30Scale];
-      cordic_ok = fabs(f64(cs_q30.raw) * inv_q30 - cos(st.ekf.x0)) < ROBO_FLOAT[#cordicTol]
-        && fabs(f64(sn_q30.raw) * inv_q30 - sin(st.ekf.x0)) < ROBO_FLOAT[#cordicTol]
-        && fabs(f64(atan_q30.raw) * inv_q30 - st.ekf.x0) < ROBO_FLOAT[#cordicTol];
       sram_ok = match verify_mcu_budget(
         McuBudget(
           target: #cortexM4,
@@ -246,8 +252,7 @@ test_robotics_copper_ekf_log_cordic_pipeline() -> bool {
         && hv == hv
         && replay_ok
         && tamper_rejected
-        && lie_ok
-        && cordic_ok
+        && verify_lie_and_cordic(st.ekf.x0)
         && sram_ok
     },
   }

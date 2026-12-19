@@ -11,9 +11,11 @@ import src.backlink.dag_check.{DAG_CFG, dag_fill_bools, dag_group_edges, dag_kah
 import src.backlink.slot_index.{
   BacklinkEntry,
   EdgeKind,
-  SLOT_SENTINEL,
   OutEdge,
+  SLOT_SENTINEL,
   slot_alloc,
+  slot_find_out_edge,
+  slot_out_targets,
   slot_free,
   slot_get_bl,
   slot_get_bool,
@@ -65,7 +67,20 @@ local raw_node(g: KeyedGraph, k: int) -> GraphNode = g.nodes[k]
 
 /// In-place (Perceus `rc == 1`) replacement of slot [k] in `g.nodes`.
 local set_node(g: KeyedGraph, k: int, node: GraphNode) -> KeyedGraph = if k >= 0 && k < g.nodes.len {
-  g with { nodes = g.nodes.set(k, node) else #outOfBounds -> [] }
+  live = g.live;
+  free_list = g.free_list;
+  live_count = g.live_count;
+  edge_count = g.edge_count;
+  version = g.version;
+  nodes = g.nodes;
+  KeyedGraph(
+    nodes: nodes.set(k, node) else #outOfBounds -> [],
+    live:,
+    free_list:,
+    live_count:,
+    edge_count:,
+    version:,
+  )
 } else { g };
 
 /// Takes slot [k] out of `g.nodes` so adjacency buffers drop to Perceus `rc == 1`.
@@ -75,6 +90,7 @@ local take_node(g: KeyedGraph, k: int) -> (KeyedGraph, GraphNode) {
 }
 
 /// Constructs an empty `KeyedGraph`.
+/// ## Returns: empty `KeyedGraph` with zero nodes and edges.
 graph_new() -> KeyedGraph = KeyedGraph(
   nodes: [],
   live: [],
@@ -85,51 +101,59 @@ graph_new() -> KeyedGraph = KeyedGraph(
 );
 
 /// Returns the number of live nodes in [g].
+/// ## Params: `g` — graph snapshot. ## Returns: live node count.
 graph_live_count(g: KeyedGraph) -> int = g.live_count;
 
 /// Returns the total number of directed edges in [g].
+/// ## Params: `g` — graph snapshot. ## Returns: directed edge count.
 graph_edge_count(g: KeyedGraph) -> int = g.edge_count;
 
 /// Returns the dense slot capacity (`nodes.len`) of [g].
+/// ## Params: `g` — graph snapshot. ## Returns: allocated slot capacity.
 graph_capacity(g: KeyedGraph) -> int = g.nodes.len;
 
 /// Returns `true` iff key [k] is live in `dom(G)`.
+/// ## Params: `g` — graph snapshot; `k` — slot key. ## Returns: `true` if live.
 graph_is_live(g: KeyedGraph, k: int) -> bool = k >= 0 && k < g.live.len && slot_get_bool(g.live, k);
 
 /// Inserts a new node with payload [label] in O(1), reusing a freed slot when available.
+/// ## Params: `g` — graph snapshot; `label` — integer payload. ## Returns: `(updated_graph, key)`.
 graph_insert_node(g: KeyedGraph, label: int) -> (KeyedGraph, int) {
   (new_live, new_free, key) = slot_alloc(g.live, g.free_list);
   node = empty_node(key, label);
   new_nodes = if key == g.nodes.len { g.nodes.push(node) } else {
     g.nodes.set(key, node) else #outOfBounds -> []
   };
-  next_g = KeyedGraph(
-    nodes: new_nodes,
-    live: new_live,
-    free_list: new_free,
-    live_count: g.live_count + 1,
-    edge_count: g.edge_count,
-    version: g.version + 1,
-  );
-  (next_g, key)
+  (
+    KeyedGraph(
+      nodes: new_nodes,
+      live: new_live,
+      free_list: new_free,
+      live_count: g.live_count + 1,
+      edge_count: g.edge_count,
+      version: g.version + 1,
+    ),
+    key,
+  )
 }
 
 /// Checked lookup of a live node by key [k].
+/// ## Params: `g` — graph snapshot; `k` — slot key. ## Returns: `GraphNode` or `#notFound`.
 graph_get_node(g: KeyedGraph, k: int) -> GraphNode | #notFound = if graph_is_live(g, k) {
   raw_node(g, k)
 } else { #notFound };
 
 /// Total zero-`#notFound` dereference of backlink `bl_idx` on live child [child_key].
+/// ## Params: `g` — graph; `child_key` — live child slot; `bl_idx` — backlink index. ## Returns: owner `GraphNode`.
 graph_get_backlink_node(g: KeyedGraph, child_key: int, bl_idx: int) -> GraphNode {
-  child = raw_node(g, child_key);
-  bl = slot_get_bl(child.backlinks, bl_idx);
+  bl = slot_get_bl(raw_node(g, child_key).backlinks, bl_idx);
   raw_node(g, bl.owner)
 }
 
 /// Total zero-`#notFound` dereference of outgoing edge `out_idx` on live node [owner_key].
+/// ## Params: `g` — graph; `owner_key` — live owner slot; `out_idx` — edge index. ## Returns: target `GraphNode`.
 graph_get_out_target_node(g: KeyedGraph, owner_key: int, out_idx: int) -> GraphNode {
-  owner = raw_node(g, owner_key);
-  edge = slot_get_out(owner.out_edges, out_idx);
+  edge = slot_get_out(raw_node(g, owner_key).out_edges, out_idx);
   raw_node(g, edge.target)
 }
 
@@ -153,18 +177,6 @@ local is_tree_ancestor(g: KeyedGraph, anc: int, descendant: int) -> bool {
   }
 }
 
-/// Returns the index of outgoing edge `u -> c` in `G[u].out_edges`, or `SLOT_SENTINEL[#none]` if absent.
-local find_out_edge(node: GraphNode, target: int) -> int {
-  n = node.out_edges.len;
-  loop i {
-    initial .found = SLOT_SENTINEL[#none];
-    while i < n && found == SLOT_SENTINEL[#none];
-    if slot_get_out(node.out_edges, i).target == target {
-      found' = i;
-    };
-  }.found
-}
-
 /// Classifies a newly added directed edge `u -> c` relative to the spanning DAG.
 local classify_edge(g: KeyedGraph, u: int, c: int) -> EdgeKind {
   if u == c { #back } else {
@@ -177,8 +189,9 @@ local classify_edge(g: KeyedGraph, u: int, c: int) -> EdgeKind {
   }
 }
 
-/// Adds directed edge `u -> c` with explicit [kind] in strict O(1) via Perceus `rc == 1` take-and-replace (no
-/// duplicate scan).
+/// Adds directed edge `u -> c` with explicit [kind] in strict O(1) via Perceus `rc == 1` take-and-replace.
+/// ## Params: `g` — graph; `u` — source key; `c` — target key; `kind` — edge classification.
+/// ## Returns: updated `KeyedGraph` or `#notFound`.
 graph_add_edge_fast(g: KeyedGraph, u: int, c: int, kind: EdgeKind) -> KeyedGraph | #notFound {
   if !graph_is_live(g, u) || !graph_is_live(g, c) { #notFound } else if u == c {
     (g0, un) = take_node(g, u);
@@ -210,18 +223,18 @@ graph_add_edge_fast(g: KeyedGraph, u: int, c: int, kind: EdgeKind) -> KeyedGraph
   }
 }
 
-/// Adds directed edge `u -> c`, automatically classifying spanning-tree vs back/forward/cross edges and
-/// rejecting duplicate `u -> c` edges.
+/// Adds directed edge `u -> c`, automatically classifying spanning-tree vs back/forward/cross edges.
+/// ## Params: `g` — graph; `u` — source key; `c` — target key.
+/// ## Returns: updated `KeyedGraph`, or `#notFound` / `#duplicateEdge`.
 graph_add_edge(g: KeyedGraph, u: int, c: int) -> KeyedGraph | #notFound | #duplicateEdge {
-  if !graph_is_live(g, u) || !graph_is_live(g, c) { #notFound } else if find_out_edge(raw_node(g, u), c)
-    != SLOT_SENTINEL[#none] { #duplicateEdge } else {
-    kind = classify_edge(g, u, c);
-    graph_add_edge_fast(g, u, c, kind)
-  }
+  if !graph_is_live(g, u) || !graph_is_live(g, c) { #notFound } else if slot_find_out_edge(
+    raw_node(g, u).out_edges,
+    c,
+  )
+    != SLOT_SENTINEL[#none] { #duplicateEdge } else { graph_add_edge_fast(g, u, c, classify_edge(g, u, c)) }
 }
 
-/// Collects all existing edges of [g] into parallel `(from, to)` arrays and a `u * cap + c` membership map in
-/// `O(V + E)` time.
+/// Collects all existing edges of [g] into parallel `(from, to)` arrays and a `u * cap + c` membership map.
 local collect_existing_edges(g: KeyedGraph) -> ([int], [int], Map(int, bool)) {
   cap = g.nodes.len;
   st = loop u {
@@ -250,6 +263,8 @@ local collect_existing_edges(g: KeyedGraph) -> ([int], [int], Map(int, bool)) {
 }
 
 /// Batch acyclic edge insertion in `O(V + E)` via Kahn check and topological insert.
+/// ## Params: `g` — graph; `edges` — candidate `(src, dst)` pairs.
+/// ## Returns: updated acyclic `KeyedGraph`, or `#notFound` / `#duplicateEdge` / `#hasCycle`.
 graph_add_edges_checked(g: KeyedGraph, edges: [(int, int)]) -> KeyedGraph
   | #notFound
   | #duplicateEdge
@@ -292,10 +307,8 @@ local patch_owner_out_slot(
   new_bl_slot: int,
 ) -> KeyedGraph {
   (g0, on) = take_node(g, moved_owner);
-  old_e = slot_get_out(on.out_edges, moved_out_slot);
-  patched_e = old_e with { backlink_slot = new_bl_slot };
-  on2 = on with { out_edges = slot_set_out(on.out_edges, moved_out_slot, patched_e) };
-  set_node(g0, moved_owner, on2)
+  patched_e = slot_get_out(on.out_edges, moved_out_slot) with { backlink_slot = new_bl_slot };
+  set_node(g0, moved_owner, on with { out_edges = slot_set_out(on.out_edges, moved_out_slot, patched_e) })
 }
 
 /// Back-patches `G[moved_target].backlinks[moved_bl_slot].out_slot = new_out_slot` in O(1).
@@ -306,14 +319,13 @@ local patch_target_bl_slot(
   new_out_slot: int,
 ) -> KeyedGraph {
   (g0, tn) = take_node(g, moved_target);
-  old_b = slot_get_bl(tn.backlinks, moved_bl_slot);
-  patched_b = old_b with { out_slot = new_out_slot };
-  tn2 = tn with { backlinks = slot_set_bl(tn.backlinks, moved_bl_slot, patched_b) };
-  set_node(g0, moved_target, tn2)
+  patched_b = slot_get_bl(tn.backlinks, moved_bl_slot) with { out_slot = new_out_slot };
+  set_node(g0, moved_target, tn with { backlinks = slot_set_bl(tn.backlinks, moved_bl_slot, patched_b) })
 }
 
-/// Removes outgoing edge `G[u].out_edges[out_idx]` in strict O(1) via intrusive dense `swap_remove` + dual
-/// back-patch on both `u` and its target child `c` at Perceus `rc == 1`.
+/// Removes outgoing edge `G[u].out_edges[out_idx]` in strict O(1) via intrusive dense `swap_remove`.
+/// ## Params: `g` — graph; `u` — source key; `out_idx` — outgoing edge slot index.
+/// ## Returns: updated `KeyedGraph`, or `#notFound` / `#outOfBounds`.
 graph_remove_edge_at(g: KeyedGraph, u: int, out_idx: int) -> KeyedGraph | #notFound | #outOfBounds {
   if !graph_is_live(g, u) { #notFound } else {
     (g0, un) = take_node(g, u);
@@ -345,17 +357,18 @@ graph_remove_edge_at(g: KeyedGraph, u: int, out_idx: int) -> KeyedGraph | #notFo
 }
 
 /// Removes directed edge `u -> c` by target key.
+/// ## Params: `g` — graph; `u` — source key; `c` — target key. ## Returns: updated `KeyedGraph` or `#notFound`.
 graph_remove_edge(g: KeyedGraph, u: int, c: int) -> KeyedGraph | #notFound {
   if !graph_is_live(g, u) || !graph_is_live(g, c) { #notFound } else {
-    idx = find_out_edge(raw_node(g, u), c);
+    idx = slot_find_out_edge(raw_node(g, u).out_edges, c);
     if idx == SLOT_SENTINEL[#none] { #notFound } else {
       graph_remove_edge_at(g, u, idx) else #outOfBounds -> #notFound
     }
   }
 }
 
-/// Removes node [u] and unlinks every outgoing edge and incoming backlink in O(deg(u)) via O(1) intrusive
-/// dense-slot `swap_remove`, recycling slot [u] onto `free_list`.
+/// Removes node [u] and unlinks every incident edge in O(deg(u)), recycling slot [u] onto `free_list`.
+/// ## Params: `g` — graph; `u` — live node key to remove. ## Returns: updated `KeyedGraph` or `#notFound`.
 graph_remove_node(g: KeyedGraph, u: int) -> KeyedGraph | #notFound {
   if !graph_is_live(g, u) { #notFound } else {
     g_out = loop {
@@ -382,16 +395,6 @@ graph_remove_node(g: KeyedGraph, u: int) -> KeyedGraph | #notFound {
   }
 }
 
-/// Snapshots the outgoing target keys of node [u] in `O(out_deg(u))` time.
-local snapshot_out_targets(g: KeyedGraph, u: int) -> [int] {
-  es = raw_node(g, u).out_edges;
-  loop i {
-    initial .acc: [int] = [];
-    while i < es.len;
-    acc' = acc.push(slot_get_out(es, i).target);
-  }.acc
-}
-
 /// Enqueues any live node in [kids] whose remaining backlink count is zero and is not yet [queued].
 local enqueue_orphans(g: KeyedGraph, kids: [int], q0: [int], qd0: [bool]) -> ([int], [bool]) {
   res = loop i {
@@ -408,9 +411,10 @@ local enqueue_orphans(g: KeyedGraph, kids: [int], q0: [int], qd0: [bool]) -> ([i
 }
 
 /// Deterministic `O(V + E)` cascading removal from [root] via worklist queue.
+/// ## Params: `g` — graph; `root` — live root key. ## Returns: `(updated_graph, deleted_keys)` or `#notFound`.
 graph_remove_subgraph_postorder(g: KeyedGraph, root: int) -> (KeyedGraph, [int]) | #notFound {
   if !graph_is_live(g, root) { #notFound } else {
-    root_kids = snapshot_out_targets(g, root);
+    root_kids = slot_out_targets(raw_node(g, root).out_edges);
     g1 = graph_remove_node(g, root) else #notFound -> g;
     (q0, qd0) = enqueue_orphans(
       g1,
@@ -427,7 +431,7 @@ graph_remove_subgraph_postorder(g: KeyedGraph, root: int) -> (KeyedGraph, [int])
       while head < q.len;
       k = slot_get_int(q, head, SLOT_SENTINEL[#none]);
       if graph_is_live(cur, k) && raw_node(cur, k).backlinks.len == 0 {
-        kids = snapshot_out_targets(cur, k);
+        kids = slot_out_targets(raw_node(cur, k).out_edges);
         cg = graph_remove_node(cur, k) else #notFound -> cur;
         (nq, nqd) = enqueue_orphans(cg, kids, q, queued);
         cur' = cg;
@@ -441,11 +445,8 @@ graph_remove_subgraph_postorder(g: KeyedGraph, root: int) -> (KeyedGraph, [int])
   }
 }
 
-/// Verifies all Option-A backlink and intrusive dense-slot invariants across the entire graph:
-/// 1. `u in G[c].backlinks <=> u in dom(G) && (u -> c) in E(G)`;
-/// 2. Dual intrusive handles match (`G[u].out_edges[i].backlink_slot == j` iff
-///    `G[c].backlinks[j].out_slot == i`);
-/// 3. Exact `live_count`, `edge_count`, and zero edges on freed slots.
+/// Verifies all Option-A backlink and intrusive dense-slot invariants across the entire graph.
+/// ## Params: `g` — graph snapshot to audit. ## Returns: `true` iff all structural invariants hold.
 graph_verify_invariants(g: KeyedGraph) -> bool {
   cap = g.nodes.len;
   st = loop u {
