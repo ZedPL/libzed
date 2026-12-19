@@ -4,7 +4,7 @@
 //! queries, and Perceus `RC == 1` in-place leaf/branch updates when unshared.
 
 /// Named configuration constants for the persistent B+-Tree.
-local BP_CFG = { #maxKeys -> 32, #splitMid -> 16, #firstTx -> 0 };
+local BP_CFG = { #maxKeys -> 32, #splitMid -> 16, #firstTx -> 0, #bisectDiv -> 2 };
 
 /// Persistent B+-Tree node: sorted leaf entries or internal routing branch.
 type BpNode = #leaf(keys: [int], vals: [int]) | #branch(keys: [int], children: [BpNode]);
@@ -39,7 +39,7 @@ local bp_lower_bound(keys: [int], target: int) -> int = loop {
   initial .lo = 0;
   initial .hi = keys.len;
   while lo < hi;
-  mid = lo + (hi - lo) / 2;
+  mid = lo + (hi - lo) / BP_CFG[#bisectDiv];
   k = keys[mid] else #outOfBounds -> target;
   lo' = if k < target then mid + 1 else lo;
   hi' = if k < target then hi else mid;
@@ -50,7 +50,7 @@ local bp_child_idx(keys: [int], target: int) -> int = loop {
   initial .lo = 0;
   initial .hi = keys.len;
   while lo < hi;
-  mid = lo + (hi - lo) / 2;
+  mid = lo + (hi - lo) / BP_CFG[#bisectDiv];
   k = keys[mid] else #outOfBounds -> target + 1;
   lo' = if k <= target then mid + 1 else lo;
   hi' = if k <= target then hi else mid;
@@ -318,5 +318,74 @@ mvcc_commit_batch(db: MvccDb, ops: [MvccWriteOp]) -> MvccDb {
     op = ops[i] else #outOfBounds -> #del(0);
     cur' = match op { #put(k, v) -> mvcc_put(cur, k, v), #del(k) -> mvcc_delete(cur, k) };
   }.cur;
-  applied with { tx_id = base_tx + 1 }
+  MvccDb(root: applied.root, tx_id: base_tx + 1, len: applied.len)
 }
+
+/// Singleton-key test fixtures for `mvcc_bptree` inline tests.
+local BP_TEST_CFG = {
+  #k10 -> 10,
+  #k20 -> 20,
+  #k100 -> 100,
+  #v100 -> 100,
+  #v150 -> 150,
+  #v200 -> 200,
+  #v1000 -> 1000,
+  #rangeLo -> 5,
+  #rangeHi -> 25,
+  #snapLen -> 2,
+  #snapTx -> 2,
+  #liveTx -> 4,
+  #valScale -> 10,
+  #splitLo -> 10,
+  #splitHi -> 19,
+  #splitRangeLen -> 10,
+  #minSplitHeight -> 2,
+};
+
+/// Inline verification of MVCC B+-Tree CRUD, snapshots, node splits, range scans, and batch commits.
+local mvcc_test_basic_and_snapshot() -> bool {
+  d0 = mvcc_new();
+  d1 = mvcc_put(mvcc_put(d0, BP_TEST_CFG[#k10], BP_TEST_CFG[#v100]), BP_TEST_CFG[#k20], BP_TEST_CFG[#v200]);
+  snap = mvcc_snapshot(d1);
+  d2 = mvcc_delete(mvcc_put(d1, BP_TEST_CFG[#k10], BP_TEST_CFG[#v150]), BP_TEST_CFG[#k20]);
+  snap_ok = mvcc_snap_len(snap) == BP_TEST_CFG[#snapLen]
+    && mvcc_snap_tx_id(snap) == BP_TEST_CFG[#snapTx]
+    && match mvcc_snap_get(snap, BP_TEST_CFG[#k10]) {
+      #found(v) -> v == BP_TEST_CFG[#v100],
+      #missing -> false,
+    }
+    && match mvcc_snap_get(snap, BP_TEST_CFG[#k20]) {
+      #found(v) -> v == BP_TEST_CFG[#v200],
+      #missing -> false,
+    }
+    && mvcc_snap_range(snap, BP_TEST_CFG[#rangeLo], BP_TEST_CFG[#rangeHi]).len == BP_TEST_CFG[#snapLen];
+  live_ok = mvcc_len(d2) == 1
+    && mvcc_tx_id(d2) == BP_TEST_CFG[#liveTx]
+    && match mvcc_get(d2, BP_TEST_CFG[#k10]) { #found(v) -> v == BP_TEST_CFG[#v150], #missing -> false }
+    && mvcc_get(d2, BP_TEST_CFG[#k20]) is #missing;
+  snap_ok && live_ok
+} test { mvcc_test_basic_and_snapshot() -> true }
+
+/// Inline verification of multi-leaf splits, sorted scans, and atomic batch transaction IDs.
+local mvcc_test_splits_and_batch() -> bool {
+  n = BP_CFG[#maxKeys] + BP_CFG[#splitMid];
+  db = loop i {
+    initial .cur = mvcc_new();
+    while i < n;
+    cur' = mvcc_put(cur, n - i, (n - i) * BP_TEST_CFG[#valScale]);
+  }.cur;
+  all = mvcc_all(db);
+  rng = mvcc_range(db, BP_TEST_CFG[#splitLo], BP_TEST_CFG[#splitHi]);
+  batched = mvcc_commit_batch(db, [#put(BP_TEST_CFG[#k100], BP_TEST_CFG[#v1000]), #del(1)]);
+  mvcc_len(db) == n
+    && mvcc_height(db) >= BP_TEST_CFG[#minSplitHeight]
+    && all.len == n
+    && (all[0] else #outOfBounds -> KvPair(key: 0, val: 0)).key == 1
+    && rng.len == BP_TEST_CFG[#splitRangeLen]
+    && mvcc_tx_id(batched) == mvcc_tx_id(db) + 1
+    && match mvcc_get(batched, BP_TEST_CFG[#k100]) {
+      #found(v) -> v == BP_TEST_CFG[#v1000],
+      #missing -> false,
+    }
+    && mvcc_get(batched, 1) is #missing
+} test { mvcc_test_splits_and_batch() -> true }

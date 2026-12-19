@@ -1,5 +1,5 @@
-// Zero-copy columnar Arrow IPC (`ARW1`) wire codec and shared binary primitives over `Bytes` +
-// `RevBytesWriter` (`libzed::dataframe::wire_arrow`, `PortCaps = []`).
+// Zero-copy columnar Arrow IPC (`ARW1`) wire codec over `Bytes` + `RevBytesWriter`
+// (`libzed::dataframe::wire_arrow`, `PortCaps = []`).
 //
 // Supports all 5 `Column` kinds (`#colInt`, `#colFloat`, `#colBool`, `#colStr`, `#colCat`), 60-bit packed
 // validity bitmasks, CRC-32 IEEE integrity verification, `O(1)` random column seek for projection pruning,
@@ -10,7 +10,6 @@ import src.codec.base.{
   rev_write_bytes,
   rev_write_u16,
   rev_write_u32,
-  rev_write_u64,
   rev_write_u8,
   rev_writer_finish_bytes,
   rev_writer_len,
@@ -26,221 +25,33 @@ import src.dataframe.types.{
   col_float,
   col_int,
   col_int_dense,
-  col_is_valid,
   col_str,
   df_empty,
   df_new,
 };
-import src.ml_ext.gguf_bits.{bits_to_f64, f64_to_bits};
-import src.text.text.ascii.{ascii_format_byte};
-
-/// Closed union of fail-closed Arrow IPC and Parquet-page wire codec errors.
-type WireError = #badMagic
-  | #unsupportedVersion
-  | #truncated
-  | #corruptChecksum
-  | #badColumnKind
-  | #badSchema;
-
-/// Predicate comparison operators supported by lazy filter pushdown and zero-alloc fused scans.
-type PredOp = #eq | #ne | #lt | #le | #gt | #ge;
-
-/// Result of a `0 B` zero-allocation fused scan over `DataFrame`, Arrow IPC, or Parquet-page `Bytes`.
-struct FusedScanResult { matched: int, sum_val: int, min_val: int, max_val: int, pages_skipped: int }
-
-/// Wire format constants for Arrow IPC (`ARW1`) and Parquet-page (`PAR1`) framing.
-WIRE_CFG = { #arwHdr -> 18, #parHdr -> 18, #parFtr -> 4, #pageHdr -> 29, #ver -> 1, #maskBits -> 60 };
-
-/// Evaluates integer predicate `lhs <op> rhs` with zero allocations.
-wire_eval_pred(lhs: int, op: PredOp, rhs: int) -> bool = match op {
-  #eq -> lhs == rhs,
-  #ne -> lhs != rhs,
-  #lt -> lhs < rhs,
-  #le -> lhs <= rhs,
-  #gt -> lhs > rhs,
-  #ge -> lhs >= rhs,
+import src.dataframe.wire_common.{
+  FusedScanResult,
+  PredOp,
+  WIRE_CFG,
+  WireError,
+  wire_decode_str_vec,
+  wire_eval_pred,
+  wire_i64_le,
+  wire_kind_to_tag,
+  wire_match_arw_magic,
+  wire_read_str,
+  wire_rev_write_col_data,
+  wire_rev_write_str,
+  wire_rev_write_str_vec,
+  wire_rev_write_valid,
+  wire_tag_to_kind,
+  wire_u16_le,
+  wire_u32_le,
+  wire_u64_le,
+  wire_valid_bit,
+  wire_want_col,
 };
-
-/// Returns `true` iff a Parquet page with `[min_v, max_v]` zone-map can satisfy `x <op> rhs`.
-wire_zone_may_match(op: PredOp, rhs: int, min_v: int, max_v: int) -> bool = match op {
-  #eq -> rhs >= min_v && rhs <= max_v,
-  #ne -> !(min_v == rhs && max_v == rhs),
-  #lt -> min_v < rhs,
-  #le -> min_v <= rhs,
-  #gt -> max_v > rhs,
-  #ge -> max_v >= rhs,
-};
-
-/// Reads an unsigned 16-bit little-endian integer from `Bytes` at `pos` (`0 B` alloc).
-wire_u16_le(b: Bytes, pos: int) -> int = bitOr(
-  codec_bytes_get_u8(b, pos),
-  shl(codec_bytes_get_u8(b, pos + 1), 8),
-);
-
-/// Reads an unsigned 32-bit little-endian integer from `Bytes` at `pos` (`0 B` alloc).
-wire_u32_le(b: Bytes, pos: int) -> int {
-  b0 = codec_bytes_get_u8(b, pos);
-  b1 = codec_bytes_get_u8(b, pos + 1);
-  b2 = codec_bytes_get_u8(b, pos + 2);
-  b3 = codec_bytes_get_u8(b, pos + 3);
-  bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
-}
-
-/// Reads a signed 64-bit little-endian integer from `Bytes` at `pos` (`0 B` alloc).
-wire_i64_le(b: Bytes, pos: int) -> int {
-  lo = wire_u32_le(b, pos);
-  hi = wire_u32_le(b, pos + 4);
-  if hi >= 2147483648 { lo + (hi - 4294967296) * 4294967296 } else { lo + hi * 4294967296 }
-}
-
-/// Reads an unsigned 64-bit little-endian integer from `Bytes` at `pos` (`0 B` alloc).
-wire_u64_le(b: Bytes, pos: int) -> int = wire_u32_le(b, pos) + wire_u32_le(b, pos + 4) * 4294967296;
-
-/// Reads a `slen`-byte ASCII/UTF-8 string slice from `Bytes` starting at `pos`.
-wire_read_str(b: Bytes, pos: int, slen: int) -> Utf8String {
-  frags = loop i {
-    initial .out: [Utf8String] = [];
-    while i < slen;
-    out' = out.push(ascii_format_byte(codec_bytes_get_u8(b, pos + i)));
-  }.out;
-  frags.concat("")
-}
-
-/// Tests bit `row` in a packed 60-bit validity bitmap stored at `bm_pos` in `Bytes` (`0 B` alloc).
-wire_valid_bit(b: Bytes, bm_pos: int, row: int) -> bool {
-  wi = row div WIRE_CFG[#maskBits];
-  bi = row mod WIRE_CFG[#maskBits];
-  bitAnd(shr(wire_u64_le(b, bm_pos + wi * 8), bi), 1) == 1
-}
-
-/// Checks whether 4 bytes at `pos` match `m0..m3`.
-wire_match_magic4(b: Bytes, pos: int, m0: int, m1: int, m2: int, m3: int) -> bool = pos >= 0
-  && pos + 4 <= b.len
-  && codec_bytes_get_u8(b, pos) == m0
-  && codec_bytes_get_u8(b, pos + 1) == m1
-  && codec_bytes_get_u8(b, pos + 2) == m2
-  && codec_bytes_get_u8(b, pos + 3) == m3;
-
-/// Maps `ColKind` to a wire type tag (`0..=4`).
-wire_kind_to_tag(k: ColKind) -> int = match k {
-  #colInt -> 0,
-  #colFloat -> 1,
-  #colBool -> 2,
-  #colStr -> 3,
-  #colCat -> 4,
-};
-
-/// Maps wire type tag (`0..=4`) to `ColKind`.
-wire_tag_to_kind(t: int) -> ColKind | #badColumnKind = match t {
-  0 -> #colInt,
-  1 -> #colFloat,
-  2 -> #colBool,
-  3 -> #colStr,
-  4 -> #colCat,
-  _ -> #badColumnKind,
-};
-
-/// Returns `true` iff `keep` is empty (decode all) or contains `name`.
-wire_want_col(keep: [Utf8String], name: Utf8String) -> bool = if keep.len == 0 { true } else {
-  loop i {
-    initial .found = false;
-    while !found && i < keep.len;
-    if (keep[i] else #outOfBounds -> "") == name {
-      found' = true;
-    };
-  }.found
-};
-
-/// Writes a length-prefixed UTF-8 string (`u32 len || bytes`) into `RevBytesWriter` in reverse.
-wire_rev_write_str(w: RevBytesWriter, s: Utf8String) -> RevBytesWriter {
-  sb = s.bytes();
-  rev_write_u32(rev_write_bytes(w, sb), sb.len, #little)
-}
-
-/// Writes `cnt` strings from `xs[start..]` into `RevBytesWriter` in reverse (`u32 cnt || strs`).
-wire_rev_write_str_vec(w: RevBytesWriter, xs: [Utf8String], start: int, cnt: int) -> RevBytesWriter {
-  w1 = loop i {
-    initial .acc = w;
-    while i < cnt;
-    s = xs[start + cnt - 1 - i] else #outOfBounds -> "";
-    acc' = rev_write_bytes(acc, rev_writer_finish_bytes(wire_rev_write_str(rev_writer_new(), s)));
-  }.acc;
-  rev_write_u32(w1, cnt, #little)
-}
-
-/// Encodes slice `[start, start + cnt)` of column `c` values into `RevBytesWriter` in reverse.
-wire_rev_write_col_data(w: RevBytesWriter, c: Column, start: int, cnt: int) -> RevBytesWriter {
-  match c.kind {
-    #colInt -> loop i {
-      initial .acc = w;
-      while i < cnt;
-      acc' = rev_write_u64(acc, c.ints[start + cnt - 1 - i] else #outOfBounds -> 0, #little);
-    }.acc,
-    #colFloat -> loop i {
-      initial .acc = w;
-      while i < cnt;
-      fv = c.floats[start + cnt - 1 - i] else #outOfBounds -> 0.0;
-      acc' = rev_write_u64(acc, f64_to_bits(fv), #little);
-    }.acc,
-    #colBool -> loop i {
-      initial .acc = w;
-      while i < cnt;
-      bv = c.bools[start + cnt - 1 - i] else #outOfBounds -> false;
-      acc' = rev_write_u8(acc, if bv { 1 } else { 0 });
-    }.acc,
-    #colStr -> wire_rev_write_str_vec(w, c.strs, start, cnt),
-    #colCat -> loop i {
-      initial .acc = w;
-      while i < cnt;
-      acc' = rev_write_u32(acc, c.ints[start + cnt - 1 - i] else #outOfBounds -> 0, #little);
-    }.acc,
-  }
-}
-
-/// Packs validity flags for rows `[start, start + cnt)` into 60-bit words and writes in reverse.
-wire_rev_write_valid(w: RevBytesWriter, c: Column, start: int, cnt: int) -> RevBytesWriter {
-  nw = if cnt <= 0 { 0 } else { (cnt + WIRE_CFG[#maskBits] - 1) div WIRE_CFG[#maskBits] };
-  w1 = loop wi_rev {
-    initial .acc = w;
-    while wi_rev < nw;
-    wi = nw - 1 - wi_rev;
-    word = loop b {
-      initial .wd = 0;
-      while b < WIRE_CFG[#maskBits];
-      r = wi * WIRE_CFG[#maskBits] + b;
-      if r < cnt && col_is_valid(c, start + r) {
-        wd' = bitOr(wd, shl(1, b));
-      };
-    }.wd;
-    acc' = rev_write_u64(acc, word, #little);
-  }.acc;
-  rev_write_u32(w1, nw, #little)
-}
-
-/// Decodes `u32 cnt` length-prefixed UTF-8 strings starting at `pos` in `Bytes`.
-wire_decode_str_vec(b: Bytes, pos: int) -> { vals: [Utf8String], next: int } | #truncated {
-  if pos + 4 > b.len { #truncated } else {
-    cnt = wire_u32_le(b, pos);
-    st = loop i {
-      initial .p = pos + 4;
-      initial .out: [Utf8String] = [];
-      initial .ok = true;
-      while ok && i < cnt;
-      if p + 4 > b.len {
-        ok' = false;
-      } else {
-        slen = wire_u32_le(b, p);
-        if p + 4 + slen > b.len {
-          ok' = false;
-        } else {
-          out' = out.push(wire_read_str(b, p + 4, slen));
-          p' = p + 4 + slen;
-        };
-      };
-    };
-    if !st.ok { #truncated } else { { vals: st.out, next: st.p } }
-  }
-}
+import src.ml_ext.gguf_bits.{bits_to_f64};
 
 /// Encodes one full Arrow IPC column payload into `RevBytesWriter` in reverse order.
 local rev_write_arrow_col(w: RevBytesWriter, c: Column) -> RevBytesWriter {
@@ -262,7 +73,7 @@ df_to_arrow_ipc(df: DataFrame) -> Bytes {
     w' = rev_write_arrow_col(w, c);
     col_lens' = col_lens.push(rev_writer_len(w') - before);
   };
-  dir_end = WIRE_CFG[#arwHdr] + nc * 4;
+  dir_end = WIRE_CFG[#arwHdr] + nc * WIRE_CFG[#u32Bytes];
   offs = loop i {
     initial .cur = dir_end;
     initial .out: [int] = [];
@@ -307,19 +118,19 @@ local decode_arrow_col_body(
     out' = out.push(wire_valid_bit(b, bm_pos, r));
   }.out;
   match kind {
-    #colInt -> if p_data + n_rows * 8 > b.len { #truncated } else {
+    #colInt -> if p_data + n_rows * WIRE_CFG[#u64Bytes] > b.len { #truncated } else {
       vs = loop r {
         initial .out: [int] = [];
         while r < n_rows;
-        out' = out.push(wire_i64_le(b, p_data + r * 8));
+        out' = out.push(wire_i64_le(b, p_data + r * WIRE_CFG[#u64Bytes]));
       }.out;
       col_int(name, vs, flags) else #lengthMismatch -> #badSchema
     },
-    #colFloat -> if p_data + n_rows * 8 > b.len { #truncated } else {
+    #colFloat -> if p_data + n_rows * WIRE_CFG[#u64Bytes] > b.len { #truncated } else {
       vs = loop r {
         initial .out: [f64] = [];
         while r < n_rows;
-        out' = out.push(bits_to_f64(wire_u64_le(b, p_data + r * 8)));
+        out' = out.push(bits_to_f64(wire_u64_le(b, p_data + r * WIRE_CFG[#u64Bytes])));
       }.out;
       col_float(name, vs, flags) else #lengthMismatch -> #badSchema
     },
@@ -337,11 +148,11 @@ local decode_arrow_col_body(
     },
     #colCat -> match wire_decode_str_vec(b, p_data) {
       #truncated -> #truncated,
-      dv -> if dv.next + n_rows * 4 > b.len { #truncated } else {
+      dv -> if dv.next + n_rows * WIRE_CFG[#u32Bytes] > b.len { #truncated } else {
         strs = loop r {
           initial .out: [Utf8String] = [];
           while r < n_rows;
-          cd = wire_u32_le(b, dv.next + r * 4);
+          cd = wire_u32_le(b, dv.next + r * WIRE_CFG[#u32Bytes]);
           out' = out.push(dv.vals[cd] else #outOfBounds -> "");
         }.out;
         col_cat_from_strs(name, strs, flags) else #lengthMismatch -> #badSchema
@@ -352,16 +163,16 @@ local decode_arrow_col_body(
 
 /// Decodes one Arrow IPC column starting at `pos` in `Bytes`.
 local decode_arrow_col(b: Bytes, pos: int, n_rows: int) -> Column | WireError {
-  if pos + 4 > b.len { #truncated } else {
+  if pos + WIRE_CFG[#u32Bytes] > b.len { #truncated } else {
     nlen = wire_u32_le(b, pos);
-    p_kind = pos + 4 + nlen;
-    if p_kind + 5 > b.len { #truncated } else {
-      name = wire_read_str(b, pos + 4, nlen);
+    p_kind = pos + WIRE_CFG[#u32Bytes] + nlen;
+    if p_kind + WIRE_CFG[#colMetaBytes] > b.len { #truncated } else {
+      name = wire_read_str(b, pos + WIRE_CFG[#u32Bytes], nlen);
       match wire_tag_to_kind(codec_bytes_get_u8(b, p_kind)) {
         #badColumnKind -> #badColumnKind,
         kind -> {
-          bm_pos = p_kind + 5;
-          p_data = bm_pos + wire_u32_le(b, p_kind + 1) * 8;
+          bm_pos = p_kind + WIRE_CFG[#colMetaBytes];
+          p_data = bm_pos + wire_u32_le(b, p_kind + 1) * WIRE_CFG[#u64Bytes];
           if p_data > b.len { #truncated } else {
             decode_arrow_col_body(b, name, kind, bm_pos, p_data, n_rows)
           }
@@ -373,29 +184,28 @@ local decode_arrow_col(b: Bytes, pos: int, n_rows: int) -> Column | WireError {
 
 /// Decodes an Arrow IPC (`ARW1`) `Bytes` frame, pruning any column not in `keep_cols` (empty = all).
 df_from_arrow_ipc_projected(b: Bytes, keep_cols: [Utf8String]) -> DataFrame | WireError {
-  if b.len < WIRE_CFG[#arwHdr] { #truncated } else if !wire_match_magic4(b, 0, 65, 82, 87, 49) {
+  if b.len < WIRE_CFG[#arwHdr] { #truncated } else if !wire_match_arw_magic(b, 0) {
     #badMagic
-  } else if wire_u16_le(b, 4) != WIRE_CFG[#ver] { #unsupportedVersion } else {
-    n_rows = wire_u32_le(b, 6);
-    n_cols = wire_u32_le(b, 10);
-    want_crc = wire_u32_le(b, 14);
+  } else if wire_u16_le(b, WIRE_CFG[#offVer]) != WIRE_CFG[#ver] { #unsupportedVersion } else {
+    n_rows = wire_u32_le(b, WIRE_CFG[#offRows]);
+    n_cols = wire_u32_le(b, WIRE_CFG[#offCols]);
+    want_crc = wire_u32_le(b, WIRE_CFG[#offCrc]);
     got_crc = crc32_ieee_bytes_slice(b, WIRE_CFG[#arwHdr], b.len - WIRE_CFG[#arwHdr]);
-    if got_crc != want_crc { #corruptChecksum } else if WIRE_CFG[#arwHdr] + n_cols * 4 > b.len {
-      #truncated
-    } else if n_cols == 0 { df_empty() } else {
+    if got_crc != want_crc { #corruptChecksum } else if WIRE_CFG[#arwHdr] + n_cols * WIRE_CFG[#u32Bytes]
+      > b.len { #truncated } else if n_cols == 0 { df_empty() } else {
       st = loop i {
         initial .cols: [Column] = [];
         initial .err: WireError | #ok = #ok;
         while err is #ok && i < n_cols;
-        off = wire_u32_le(b, WIRE_CFG[#arwHdr] + i * 4);
-        if off + 4 > b.len {
+        off = wire_u32_le(b, WIRE_CFG[#arwHdr] + i * WIRE_CFG[#u32Bytes]);
+        if off + WIRE_CFG[#u32Bytes] > b.len {
           err' = #truncated;
         } else {
           nlen = wire_u32_le(b, off);
-          if off + 4 + nlen > b.len {
+          if off + WIRE_CFG[#u32Bytes] + nlen > b.len {
             err' = #truncated;
           } else {
-            cname = wire_read_str(b, off + 4, nlen);
+            cname = wire_read_str(b, off + WIRE_CFG[#u32Bytes], nlen);
             if wire_want_col(keep_cols, cname) {
               match decode_arrow_col(b, off, n_rows) {
                 #badMagic -> {
@@ -445,33 +255,34 @@ df_from_arrow_ipc(b: Bytes) -> DataFrame | WireError = df_from_arrow_ipc_project
 /// Zero-copy `0 B` allocation fused scan over an Arrow IPC (`ARW1`) `Bytes` frame.
 arrow_fused_scan_int(b: Bytes, filter_col_idx: int, op: PredOp, rhs: int, agg_col_idx: int) -> FusedScanResult
   | WireError {
-  if b.len < WIRE_CFG[#arwHdr] { #truncated } else if !wire_match_magic4(b, 0, 65, 82, 87, 49) {
-    #badMagic
-  } else {
-    n_rows = wire_u32_le(b, 6);
-    n_cols = wire_u32_le(b, 10);
+  if b.len < WIRE_CFG[#arwHdr] { #truncated } else if !wire_match_arw_magic(b, 0) { #badMagic } else {
+    n_rows = wire_u32_le(b, WIRE_CFG[#offRows]);
+    n_cols = wire_u32_le(b, WIRE_CFG[#offCols]);
     if filter_col_idx < 0 || filter_col_idx >= n_cols || agg_col_idx < 0 || agg_col_idx >= n_cols {
       #badSchema
     } else {
-      foff = wire_u32_le(b, WIRE_CFG[#arwHdr] + filter_col_idx * 4);
-      aoff = wire_u32_le(b, WIRE_CFG[#arwHdr] + agg_col_idx * 4);
-      fk_pos = foff + 4 + wire_u32_le(b, foff);
-      ak_pos = aoff + 4 + wire_u32_le(b, aoff);
+      foff = wire_u32_le(b, WIRE_CFG[#arwHdr] + filter_col_idx * WIRE_CFG[#u32Bytes]);
+      aoff = wire_u32_le(b, WIRE_CFG[#arwHdr] + agg_col_idx * WIRE_CFG[#u32Bytes]);
+      fk_pos = foff + WIRE_CFG[#u32Bytes] + wire_u32_le(b, foff);
+      ak_pos = aoff + WIRE_CFG[#u32Bytes] + wire_u32_le(b, aoff);
       if codec_bytes_get_u8(b, fk_pos) != 0 || codec_bytes_get_u8(b, ak_pos) != 0 { #badColumnKind } else {
-        fbm = fk_pos + 5;
-        fdata = fbm + wire_u32_le(b, fk_pos + 1) * 8;
-        abm = ak_pos + 5;
-        adata = abm + wire_u32_le(b, ak_pos + 1) * 8;
-        if fdata + n_rows * 8 > b.len || adata + n_rows * 8 > b.len { #truncated } else {
+        fbm = fk_pos + WIRE_CFG[#colMetaBytes];
+        fdata = fbm + wire_u32_le(b, fk_pos + 1) * WIRE_CFG[#u64Bytes];
+        abm = ak_pos + WIRE_CFG[#colMetaBytes];
+        adata = abm + wire_u32_le(b, ak_pos + 1) * WIRE_CFG[#u64Bytes];
+        if fdata + n_rows * WIRE_CFG[#u64Bytes] > b.len || adata + n_rows * WIRE_CFG[#u64Bytes] > b.len {
+          #truncated
+        } else {
           res = loop r {
             initial .matched = 0;
             initial .sum_v = 0;
             initial .min_v = 0;
             initial .max_v = 0;
             while r < n_rows;
-            if wire_valid_bit(b, fbm, r) && wire_eval_pred(wire_i64_le(b, fdata + r * 8), op, rhs) {
+            if wire_valid_bit(b, fbm, r)
+              && wire_eval_pred(wire_i64_le(b, fdata + r * WIRE_CFG[#u64Bytes]), op, rhs) {
               if wire_valid_bit(b, abm, r) {
-                av = wire_i64_le(b, adata + r * 8);
+                av = wire_i64_le(b, adata + r * WIRE_CFG[#u64Bytes]);
                 sum_v' = sum_v + av;
                 min_v' = if matched == 0 || av < min_v { av } else { min_v };
                 max_v' = if matched == 0 || av > max_v { av } else { max_v };

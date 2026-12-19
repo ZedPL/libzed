@@ -29,7 +29,7 @@ import src.dataframe.types.{
   df_empty,
   df_new,
 };
-import src.dataframe.wire_arrow.{
+import src.dataframe.wire_common.{
   FusedScanResult,
   PredOp,
   WIRE_CFG,
@@ -38,7 +38,7 @@ import src.dataframe.wire_arrow.{
   wire_eval_pred,
   wire_i64_le,
   wire_kind_to_tag,
-  wire_match_magic4,
+  wire_match_par_magic,
   wire_read_str,
   wire_rev_write_col_data,
   wire_rev_write_str,
@@ -122,7 +122,7 @@ df_to_parquet_pages(df: DataFrame, page_rows: int) -> Bytes {
     w' = rev_write_bytes(w, cb);
     col_lens' = col_lens.push(cb.len);
   };
-  dir_end = WIRE_CFG[#parHdr] + nc * 4;
+  dir_end = WIRE_CFG[#parHdr] + nc * WIRE_CFG[#u32Bytes];
   offs = loop i {
     initial .cur = dir_end;
     initial .out: [int] = [];
@@ -150,14 +150,14 @@ df_to_parquet_pages(df: DataFrame, page_rows: int) -> Bytes {
 local append_page_ints(b: Bytes, dp: int, cnt: int, iv: [int]) -> [int] = loop r {
   initial .o = iv;
   while r < cnt;
-  o' = o.push(wire_i64_le(b, dp + r * 8));
+  o' = o.push(wire_i64_le(b, dp + r * WIRE_CFG[#u64Bytes]));
 }.o;
 
 /// Accumulates `cnt` decoded float values of one validated Parquet page.
 local append_page_floats(b: Bytes, dp: int, cnt: int, fv: [f64]) -> [f64] = loop r {
   initial .o = fv;
   while r < cnt;
-  o' = o.push(bits_to_f64(wire_u64_le(b, dp + r * 8)));
+  o' = o.push(bits_to_f64(wire_u64_le(b, dp + r * WIRE_CFG[#u64Bytes])));
 }.o;
 
 /// Accumulates `cnt` decoded bool values of one validated Parquet page.
@@ -177,7 +177,7 @@ local append_page_cats(
 ) -> [Utf8String] = loop r {
   initial .o = sv;
   while r < cnt;
-  cd = wire_u32_le(b, dp + r * 4);
+  cd = wire_u32_le(b, dp + r * WIRE_CFG[#u32Bytes]);
   o' = o.push(dvals[cd] else #outOfBounds -> "");
 }.o;
 
@@ -224,8 +224,8 @@ local decode_parquet_pages_loop(
       err' = #truncated;
     } else {
       cnt = wire_u32_le(b, p);
-      blen = wire_u32_le(b, p + 4);
-      pcrc = wire_u32_le(b, p + 25);
+      blen = wire_u32_le(b, p + WIRE_CFG[#pgOffLen]);
+      pcrc = wire_u32_le(b, p + WIRE_CFG[#pgOffCrc]);
       body_p = p + WIRE_CFG[#pageHdr];
       if body_p + blen > b.len {
         err' = #truncated;
@@ -233,8 +233,8 @@ local decode_parquet_pages_loop(
         err' = #corruptChecksum;
       } else {
         nw = wire_u32_le(b, body_p);
-        bm_p = body_p + 4;
-        dp = bm_p + nw * 8;
+        bm_p = body_p + WIRE_CFG[#u32Bytes];
+        dp = bm_p + nw * WIRE_CFG[#u64Bytes];
         flags' = loop r {
           initial .fl = flags;
           while r < cnt;
@@ -283,20 +283,22 @@ local decode_parquet_pages_loop(
 
 /// Decodes one Parquet column starting at `pos` in `Bytes`.
 local decode_parquet_col(b: Bytes, pos: int, n_rows: int) -> Column | WireError {
-  if pos + 4 > b.len { #truncated } else {
+  if pos + WIRE_CFG[#u32Bytes] > b.len { #truncated } else {
     nlen = wire_u32_le(b, pos);
-    p0 = pos + 4 + nlen;
-    if p0 + 5 > b.len { #truncated } else {
-      name = wire_read_str(b, pos + 4, nlen);
+    p0 = pos + WIRE_CFG[#u32Bytes] + nlen;
+    if p0 + WIRE_CFG[#colMetaBytes] > b.len { #truncated } else {
+      name = wire_read_str(b, pos + WIRE_CFG[#u32Bytes], nlen);
       n_pages = wire_u32_le(b, p0 + 1);
       match wire_tag_to_kind(codec_bytes_get_u8(b, p0)) {
         #badColumnKind -> #badColumnKind,
         kind -> if kind == #colCat {
-          match wire_decode_str_vec(b, p0 + 5) {
+          match wire_decode_str_vec(b, p0 + WIRE_CFG[#colMetaBytes]) {
             #truncated -> #truncated,
             dv -> decode_parquet_pages_loop(b, name, kind, n_pages, dv.next, dv.vals, n_rows),
           }
-        } else { decode_parquet_pages_loop(b, name, kind, n_pages, p0 + 5, [], n_rows) },
+        } else {
+          decode_parquet_pages_loop(b, name, kind, n_pages, p0 + WIRE_CFG[#colMetaBytes], [], n_rows)
+        },
       }
     }
   }
@@ -305,25 +307,28 @@ local decode_parquet_col(b: Bytes, pos: int, n_rows: int) -> Column | WireError 
 /// Decodes a Parquet-page (`PAR1`) `Bytes` frame, pruning any column not in `keep_cols` (empty = all).
 df_from_parquet_pages_projected(b: Bytes, keep_cols: [Utf8String]) -> DataFrame | WireError {
   min_sz = WIRE_CFG[#parHdr] + WIRE_CFG[#parFtr];
-  if b.len < min_sz { #truncated } else if !wire_match_magic4(b, 0, 80, 65, 82, 49)
-    || !wire_match_magic4(b, b.len - 4, 80, 65, 82, 49) { #badMagic } else if wire_u16_le(b, 4)
+  if b.len < min_sz { #truncated } else if !wire_match_par_magic(b, 0)
+    || !wire_match_par_magic(b, b.len - WIRE_CFG[#parFtr]) { #badMagic } else if wire_u16_le(
+    b,
+    WIRE_CFG[#offVer],
+  )
     != WIRE_CFG[#ver] { #unsupportedVersion } else {
-    n_rows = wire_u32_le(b, 6);
-    n_cols = wire_u32_le(b, 10);
-    if min_sz + n_cols * 4 > b.len { #truncated } else if n_cols == 0 { df_empty() } else {
+    n_rows = wire_u32_le(b, WIRE_CFG[#offRows]);
+    n_cols = wire_u32_le(b, WIRE_CFG[#offCols]);
+    if min_sz + n_cols * WIRE_CFG[#u32Bytes] > b.len { #truncated } else if n_cols == 0 { df_empty() } else {
       st = loop i {
         initial .cols: [Column] = [];
         initial .err: WireError | #ok = #ok;
         while err is #ok && i < n_cols;
-        off = wire_u32_le(b, WIRE_CFG[#parHdr] + i * 4);
-        if off + 4 > b.len {
+        off = wire_u32_le(b, WIRE_CFG[#parHdr] + i * WIRE_CFG[#u32Bytes]);
+        if off + WIRE_CFG[#u32Bytes] > b.len {
           err' = #truncated;
         } else {
           nlen = wire_u32_le(b, off);
-          if off + 4 + nlen > b.len {
+          if off + WIRE_CFG[#u32Bytes] + nlen > b.len {
             err' = #truncated;
           } else {
-            cname = wire_read_str(b, off + 4, nlen);
+            cname = wire_read_str(b, off + WIRE_CFG[#u32Bytes], nlen);
             if wire_want_col(keep_cols, cname) {
               match decode_parquet_col(b, off, n_rows) {
                 #badMagic -> {
@@ -380,19 +385,19 @@ local scan_parquet_page(
   rhs: int,
   acc: FusedScanResult,
 ) -> FusedScanResult {
-  fbm = f_body + 4;
-  fdata = fbm + wire_u32_le(b, f_body) * 8;
-  abm = a_body + 4;
-  adata = abm + wire_u32_le(b, a_body) * 8;
+  fbm = f_body + WIRE_CFG[#u32Bytes];
+  fdata = fbm + wire_u32_le(b, f_body) * WIRE_CFG[#u64Bytes];
+  abm = a_body + WIRE_CFG[#u32Bytes];
+  adata = abm + wire_u32_le(b, a_body) * WIRE_CFG[#u64Bytes];
   ps = loop r {
     initial .m = acc.matched;
     initial .sv = acc.sum_val;
     initial .mn = acc.min_val;
     initial .mx = acc.max_val;
     while r < cnt;
-    if wire_valid_bit(b, fbm, r) && wire_eval_pred(wire_i64_le(b, fdata + r * 8), op, rhs) {
+    if wire_valid_bit(b, fbm, r) && wire_eval_pred(wire_i64_le(b, fdata + r * WIRE_CFG[#u64Bytes]), op, rhs) {
       if wire_valid_bit(b, abm, r) {
-        av = wire_i64_le(b, adata + r * 8);
+        av = wire_i64_le(b, adata + r * WIRE_CFG[#u64Bytes]);
         sv' = sv + av;
         mn' = if m == 0 || av < mn { av } else { mn };
         mx' = if m == 0 || av > mx { av } else { mx };
@@ -418,22 +423,22 @@ parquet_fused_scan_int(
   agg_col_idx: int,
 ) -> FusedScanResult | WireError {
   min_sz = WIRE_CFG[#parHdr] + WIRE_CFG[#parFtr];
-  if b.len < min_sz { #truncated } else if !wire_match_magic4(b, 0, 80, 65, 82, 49)
-    || !wire_match_magic4(b, b.len - 4, 80, 65, 82, 49) { #badMagic } else {
-    n_cols = wire_u32_le(b, 10);
+  if b.len < min_sz { #truncated } else if !wire_match_par_magic(b, 0)
+    || !wire_match_par_magic(b, b.len - WIRE_CFG[#parFtr]) { #badMagic } else {
+    n_cols = wire_u32_le(b, WIRE_CFG[#offCols]);
     if filter_col_idx < 0 || filter_col_idx >= n_cols || agg_col_idx < 0 || agg_col_idx >= n_cols {
       #badSchema
     } else {
-      foff = wire_u32_le(b, WIRE_CFG[#parHdr] + filter_col_idx * 4);
-      aoff = wire_u32_le(b, WIRE_CFG[#parHdr] + agg_col_idx * 4);
-      fp0 = foff + 4 + wire_u32_le(b, foff);
-      ap0 = aoff + 4 + wire_u32_le(b, aoff);
+      foff = wire_u32_le(b, WIRE_CFG[#parHdr] + filter_col_idx * WIRE_CFG[#u32Bytes]);
+      aoff = wire_u32_le(b, WIRE_CFG[#parHdr] + agg_col_idx * WIRE_CFG[#u32Bytes]);
+      fp0 = foff + WIRE_CFG[#u32Bytes] + wire_u32_le(b, foff);
+      ap0 = aoff + WIRE_CFG[#u32Bytes] + wire_u32_le(b, aoff);
       if codec_bytes_get_u8(b, fp0) != 0 || codec_bytes_get_u8(b, ap0) != 0 { #badColumnKind } else {
         n_pages = wire_u32_le(b, fp0 + 1);
         page_hdr = WIRE_CFG[#pageHdr];
         res = loop pi {
-          initial .fp = fp0 + 5;
-          initial .ap = ap0 + 5;
+          initial .fp = fp0 + WIRE_CFG[#colMetaBytes];
+          initial .ap = ap0 + WIRE_CFG[#colMetaBytes];
           initial .m = 0;
           initial .sv = 0;
           initial .mn = 0;
@@ -441,11 +446,11 @@ parquet_fused_scan_int(
           initial .sk = 0;
           while pi < n_pages;
           cnt = wire_u32_le(b, fp);
-          f_blen = wire_u32_le(b, fp + 4);
-          a_blen = wire_u32_le(b, ap + 4);
-          has_st = codec_bytes_get_u8(b, fp + 8);
-          p_min = wire_i64_le(b, fp + 9);
-          p_max = wire_i64_le(b, fp + 17);
+          f_blen = wire_u32_le(b, fp + WIRE_CFG[#pgOffLen]);
+          a_blen = wire_u32_le(b, ap + WIRE_CFG[#pgOffLen]);
+          has_st = codec_bytes_get_u8(b, fp + WIRE_CFG[#pgOffHasStats]);
+          p_min = wire_i64_le(b, fp + WIRE_CFG[#pgOffMin]);
+          p_max = wire_i64_le(b, fp + WIRE_CFG[#pgOffMax]);
           f_body = fp + page_hdr;
           a_body = ap + page_hdr;
           if has_st == 1 && !wire_zone_may_match(op, rhs, p_min, p_max) {

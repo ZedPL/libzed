@@ -6,7 +6,7 @@
 //! alignment, and fails closed on truncated buffers, bad magic, malformed chunk headers, or sample
 //! misalignment.
 
-/// RIFF/WAVE format constants and ASCII four-character codes.
+/// RIFF/WAVE format constants, bit depths, byte offsets, and ASCII four-character codes.
 local WAV_C = {
   #riffMagic -> 0x46464952,
   #waveMagic -> 0x45564157,
@@ -18,11 +18,55 @@ local WAV_C = {
   #maxChannels -> 8,
   #minRate -> 1,
   #maxRate -> 384000,
+  #defaultRate -> 44100,
   #headerBytes -> 12,
+  #chunkHdrBytes -> 8,
+  #riffTypeBytes -> 4,
   #fmtBodyBytes -> 16,
+  #wordAlign -> 2,
+  #byteMask -> 255,
+  #bitsPerByte -> 8,
+  #shift8 -> 8,
+  #shift16 -> 16,
+  #shift24 -> 24,
+  #bps8 -> 8,
+  #bps16 -> 16,
+  #bps24 -> 24,
+  #bps32 -> 32,
+  #offU32B1 -> 1,
+  #offU32B2 -> 2,
+  #offU32B3 -> 3,
+  #offRiffSz -> 4,
+  #offWaveId -> 8,
+  #offFmtCh -> 2,
+  #offFmtSr -> 4,
+  #offFmtBr -> 8,
+  #offFmtBa -> 12,
+  #offFmtBps -> 14,
+  #junkMul -> 17,
+  #junkAdd -> 3,
   #fnvOffset -> 2166136261,
   #fnvPrime -> 16777619,
   #u32Mask -> 0xFFFFFFFF,
+};
+
+/// Signed/unsigned integer bounds and wrap moduli for 8/16/24/32-bit PCM depths.
+local WAV_BOUNDS = {
+  #min8 -> -128,
+  #max8 -> 127,
+  #bias8 -> 128,
+  #min16 -> -32768,
+  #max16 -> 32767,
+  #sign16 -> 32768,
+  #mod16 -> 65536,
+  #min24 -> -8388608,
+  #max24 -> 8388607,
+  #sign24 -> 8388608,
+  #mod24 -> 16777216,
+  #min32 -> -2147483648,
+  #max32 -> 2147483647,
+  #sign32 -> 2147483648,
+  #mod32 -> 4294967296,
 };
 
 /// PCM stream format parameters for a WAV/RIFF container.
@@ -69,6 +113,9 @@ struct SampleBounds {
   max_val: int,
 }
 
+/// Internal error state for declarative RIFF subchunk scanning.
+local type ScanErr = #ok | #truncated | #invalidFormat | #badChunk;
+
 /// Internal accumulator for declarative RIFF subchunk scanning.
 local struct ChunkScan {
   pos: int,
@@ -78,17 +125,20 @@ local struct ChunkScan {
   data_off: int,
   data_sz: int,
   skipped: int,
-  err: int,
+  err: ScanErr,
 }
 
 /// Returns inclusive signed sample bounds for `bits_per_sample` (`8`, `16`, `24`, or `32`).
-wav_sample_bounds(bits_per_sample: int) -> SampleBounds | #invalidFormat = match bits_per_sample {
-  8 -> SampleBounds(min_val: -128, max_val: 127),
-  16 -> SampleBounds(min_val: -32768, max_val: 32767),
-  24 -> SampleBounds(min_val: -8388608, max_val: 8388607),
-  32 -> SampleBounds(min_val: -2147483648, max_val: 2147483647),
-  _ -> #invalidFormat,
-};
+wav_sample_bounds(bits_per_sample: int) -> SampleBounds | #invalidFormat = if bits_per_sample
+  == WAV_C[#bps8] {
+  SampleBounds(min_val: WAV_BOUNDS[#min8], max_val: WAV_BOUNDS[#max8])
+} else if bits_per_sample == WAV_C[#bps16] {
+  SampleBounds(min_val: WAV_BOUNDS[#min16], max_val: WAV_BOUNDS[#max16])
+} else if bits_per_sample == WAV_C[#bps24] {
+  SampleBounds(min_val: WAV_BOUNDS[#min24], max_val: WAV_BOUNDS[#max24])
+} else if bits_per_sample == WAV_C[#bps32] {
+  SampleBounds(min_val: WAV_BOUNDS[#min32], max_val: WAV_BOUNDS[#max32])
+} else { #invalidFormat };
 
 /// Validates and constructs a `WavFormat`.
 wav_format_new(channels: int, sample_rate: int, bits_per_sample: int) -> WavFormat | #invalidFormat {
@@ -103,70 +153,74 @@ wav_format_new(channels: int, sample_rate: int, bits_per_sample: int) -> WavForm
 }
 
 /// Reads one unsigned byte masked to `0..=255` from `bytes` at `idx`.
-local get_u8(bytes: [int], idx: int) -> int = bitAnd(bytes[idx] else #outOfBounds -> 0, 255);
+local get_u8(bytes: [int], idx: int) -> int = bitAnd(bytes[idx] else #outOfBounds -> 0, WAV_C[#byteMask]);
 
 /// Reads a little-endian unsigned 16-bit integer at `off`.
-local read_u16_le(bytes: [int], off: int) -> int = get_u8(bytes, off) + shl(get_u8(bytes, off + 1), 8);
+local read_u16_le(bytes: [int], off: int) -> int = get_u8(bytes, off)
+  + shl(get_u8(bytes, off + WAV_C[#offU32B1]), WAV_C[#shift8]);
 
 /// Reads a little-endian unsigned 32-bit integer at `off`.
 local read_u32_le(bytes: [int], off: int) -> int = get_u8(bytes, off)
-  + shl(get_u8(bytes, off + 1), 8)
-  + shl(get_u8(bytes, off + 2), 16)
-  + shl(get_u8(bytes, off + 3), 24);
+  + shl(get_u8(bytes, off + WAV_C[#offU32B1]), WAV_C[#shift8])
+  + shl(get_u8(bytes, off + WAV_C[#offU32B2]), WAV_C[#shift16])
+  + shl(get_u8(bytes, off + WAV_C[#offU32B3]), WAV_C[#shift24]);
 
 /// Appends a little-endian unsigned 16-bit integer to `buf`.
-local push_u16_le(buf: [int], val: int) -> [int] = buf.push(bitAnd(val, 255)).push(bitAnd(shr(val, 8), 255));
+local push_u16_le(buf: [int], val: int) -> [int] = buf
+  .push(bitAnd(val, WAV_C[#byteMask]))
+  .push(bitAnd(shr(val, WAV_C[#shift8]), WAV_C[#byteMask]));
 
 /// Appends a little-endian unsigned 32-bit integer to `buf`.
 local push_u32_le(buf: [int], val: int) -> [int] = buf
-  .push(bitAnd(val, 255))
-  .push(bitAnd(shr(val, 8), 255))
-  .push(bitAnd(shr(val, 16), 255))
-  .push(bitAnd(shr(val, 24), 255));
+  .push(bitAnd(val, WAV_C[#byteMask]))
+  .push(bitAnd(shr(val, WAV_C[#shift8]), WAV_C[#byteMask]))
+  .push(bitAnd(shr(val, WAV_C[#shift16]), WAV_C[#byteMask]))
+  .push(bitAnd(shr(val, WAV_C[#shift24]), WAV_C[#byteMask]));
 
 /// Appends one signed PCM sample encoded at `bits_per_sample` to `buf`.
-local push_pcm_sample(buf: [int], s: int, bits_per_sample: int) -> [int] = match bits_per_sample {
-  8 -> buf.push(bitAnd(s + 128, 255)),
-  16 -> {
-    u = if s < 0 { s + 65536 } else { s };
-    push_u16_le(buf, u)
-  },
-  24 -> {
-    u = if s < 0 { s + 16777216 } else { s };
-    buf.push(bitAnd(u, 255)).push(bitAnd(shr(u, 8), 255)).push(bitAnd(shr(u, 16), 255))
-  },
-  _ -> {
-    u = if s < 0 { s + 4294967296 } else { s };
-    push_u32_le(buf, u)
-  },
+local push_pcm_sample(buf: [int], s: int, bits_per_sample: int) -> [int] = if bits_per_sample
+  == WAV_C[#bps8] { buf.push(bitAnd(s + WAV_BOUNDS[#bias8], WAV_C[#byteMask])) } else if bits_per_sample
+  == WAV_C[#bps16] {
+  u = if s < 0 { s + WAV_BOUNDS[#mod16] } else { s };
+  push_u16_le(buf, u)
+} else if bits_per_sample == WAV_C[#bps24] {
+  u = if s < 0 { s + WAV_BOUNDS[#mod24] } else { s };
+  buf
+    .push(bitAnd(u, WAV_C[#byteMask]))
+    .push(bitAnd(shr(u, WAV_C[#shift8]), WAV_C[#byteMask]))
+    .push(bitAnd(shr(u, WAV_C[#shift16]), WAV_C[#byteMask]))
+} else {
+  u = if s < 0 { s + WAV_BOUNDS[#mod32] } else { s };
+  push_u32_le(buf, u)
 };
 
 /// Decodes one signed PCM sample at byte offset `off` for `bits_per_sample`.
-local read_pcm_sample(bytes: [int], off: int, bits_per_sample: int) -> int = match bits_per_sample {
-  8 -> get_u8(bytes, off) - 128,
-  16 -> {
-    u = read_u16_le(bytes, off);
-    if u >= 32768 { u - 65536 } else { u }
-  },
-  24 -> {
-    u = get_u8(bytes, off) + shl(get_u8(bytes, off + 1), 8) + shl(get_u8(bytes, off + 2), 16);
-    if u >= 8388608 { u - 16777216 } else { u }
-  },
-  _ -> {
-    u = read_u32_le(bytes, off);
-    if u >= 2147483648 { u - 4294967296 } else { u }
-  },
+local read_pcm_sample(bytes: [int], off: int, bits_per_sample: int) -> int = if bits_per_sample
+  == WAV_C[#bps8] { get_u8(bytes, off) - WAV_BOUNDS[#bias8] } else if bits_per_sample == WAV_C[#bps16] {
+  u = read_u16_le(bytes, off);
+  if u >= WAV_BOUNDS[#sign16] { u - WAV_BOUNDS[#mod16] } else { u }
+} else if bits_per_sample == WAV_C[#bps24] {
+  u = get_u8(bytes, off)
+    + shl(get_u8(bytes, off + WAV_C[#offU32B1]), WAV_C[#shift8])
+    + shl(get_u8(bytes, off + WAV_C[#offU32B2]), WAV_C[#shift16]);
+  if u >= WAV_BOUNDS[#sign24] { u - WAV_BOUNDS[#mod24] } else { u }
+} else {
+  u = read_u32_le(bytes, off);
+  if u >= WAV_BOUNDS[#sign32] { u - WAV_BOUNDS[#mod32] } else { u }
 };
 
 /// Builds the RIFF/WAVE header, `fmt ` chunk, optional `JUNK` chunk, and `data` chunk header.
 local build_wav_prefix(vfmt: WavFormat, data_bytes: int, junk_len: int) -> [int] {
   bps = vfmt.bits_per_sample;
-  block_align = vfmt.channels * (bps / 8);
+  block_align = vfmt.channels * (bps / WAV_C[#bitsPerByte]);
   byte_rate = vfmt.sample_rate * block_align;
-  data_pad = data_bytes mod 2;
-  junk_pad = junk_len mod 2;
-  junk_total = if junk_len > 0 { 8 + junk_len + junk_pad } else { 0 };
-  riff_size = 4 + (8 + WAV_C[#fmtBodyBytes]) + junk_total + (8 + data_bytes + data_pad);
+  data_pad = data_bytes mod WAV_C[#wordAlign];
+  junk_pad = junk_len mod WAV_C[#wordAlign];
+  junk_total = if junk_len > 0 { WAV_C[#chunkHdrBytes] + junk_len + junk_pad } else { 0 };
+  riff_size = WAV_C[#riffTypeBytes]
+    + (WAV_C[#chunkHdrBytes] + WAV_C[#fmtBodyBytes])
+    + junk_total
+    + (WAV_C[#chunkHdrBytes] + data_bytes + data_pad);
   h0 = push_u32_le(push_u32_le(push_u32_le([], WAV_C[#riffMagic]), riff_size), WAV_C[#waveMagic]);
   h1 = push_u32_le(push_u32_le(h0, WAV_C[#fmtMagic]), WAV_C[#fmtBodyBytes]);
   h2 = push_u16_le(push_u16_le(h1, WAV_C[#pcmTag]), vfmt.channels);
@@ -177,7 +231,7 @@ local build_wav_prefix(vfmt: WavFormat, data_bytes: int, junk_len: int) -> [int]
     loop j {
       initial .b = jhdr;
       while j < junk_len + junk_pad;
-      b' = b.push(bitAnd(j * 17 + 3, 255));
+      b' = b.push(bitAnd(j * WAV_C[#junkMul] + WAV_C[#junkAdd], WAV_C[#byteMask]));
     }.b
   } else { h4 };
   push_u32_le(push_u32_le(h5, WAV_C[#dataMagic]), data_bytes)
@@ -197,7 +251,7 @@ wav_encode_with_junk(fmt: WavFormat, samples: [int], junk_len: int) -> [int]
         #sampleCountMismatch
       } else {
         bps = vfmt.bits_per_sample;
-        data_bytes = samples.len * (bps / 8);
+        data_bytes = samples.len * (bps / WAV_C[#bitsPerByte]);
         prefix = build_wav_prefix(vfmt, data_bytes, junk_len);
         enc = loop i {
           initial .b = prefix;
@@ -207,7 +261,9 @@ wav_encode_with_junk(fmt: WavFormat, samples: [int], junk_len: int) -> [int]
           oob' = s < bounds.min_val || s > bounds.max_val;
           b' = if oob' { b } else { push_pcm_sample(b, s, bps) };
         };
-        if enc.oob { #sampleOutOfRange } else if data_bytes mod 2 == 1 { enc.b.push(0) } else { enc.b }
+        if enc.oob { #sampleOutOfRange } else if data_bytes mod WAV_C[#wordAlign] == 1 {
+          enc.b.push(0)
+        } else { enc.b }
       },
     },
   }
@@ -223,16 +279,16 @@ wav_encode(fmt: WavFormat, samples: [int]) -> [int]
 local parse_fmt_chunk(bytes: [int], off: int, sz: int) -> WavFormat | #invalidFormat | #badChunk {
   if sz < WAV_C[#fmtBodyBytes] { #badChunk } else {
     tag = read_u16_le(bytes, off);
-    ch = read_u16_le(bytes, off + 2);
-    sr = read_u32_le(bytes, off + 4);
-    br = read_u32_le(bytes, off + 8);
-    ba = read_u16_le(bytes, off + 12);
-    bps = read_u16_le(bytes, off + 14);
+    ch = read_u16_le(bytes, off + WAV_C[#offFmtCh]);
+    sr = read_u32_le(bytes, off + WAV_C[#offFmtSr]);
+    br = read_u32_le(bytes, off + WAV_C[#offFmtBr]);
+    ba = read_u16_le(bytes, off + WAV_C[#offFmtBa]);
+    bps = read_u16_le(bytes, off + WAV_C[#offFmtBps]);
     if tag != WAV_C[#pcmTag] { #invalidFormat } else {
       match wav_format_new(ch, sr, bps) {
         #invalidFormat -> #invalidFormat,
         vfmt -> {
-          exp_ba = vfmt.channels * (vfmt.bits_per_sample / 8);
+          exp_ba = vfmt.channels * (vfmt.bits_per_sample / WAV_C[#bitsPerByte]);
           exp_br = vfmt.sample_rate * exp_ba;
           if ba != exp_ba || br != exp_br { #badChunk } else { vfmt }
         },
@@ -241,8 +297,8 @@ local parse_fmt_chunk(bytes: [int], off: int, sz: int) -> WavFormat | #invalidFo
   }
 }
 
-/// Tags `ChunkScan` with failure code `code` and terminates scanning at `riff_end`.
-local scan_err(st: ChunkScan, riff_end: int, code: int) -> ChunkScan = ChunkScan(
+/// Tags `ChunkScan` with failure `code` and terminates scanning at `riff_end`.
+local scan_err(st: ChunkScan, riff_end: int, code: ScanErr) -> ChunkScan = ChunkScan(
   pos: riff_end,
   has_fmt: st.has_fmt,
   has_data: st.has_data,
@@ -255,17 +311,17 @@ local scan_err(st: ChunkScan, riff_end: int, code: int) -> ChunkScan = ChunkScan
 
 /// Advances the RIFF subchunk scanner by one chunk within `[st.pos, riff_end)`.
 local step_riff_chunk(bytes: [int], riff_end: int, st: ChunkScan) -> ChunkScan {
-  if st.pos + 8 > riff_end { scan_err(st, riff_end, 1) } else {
+  if st.pos + WAV_C[#chunkHdrBytes] > riff_end { scan_err(st, riff_end, #truncated) } else {
     cid = read_u32_le(bytes, st.pos);
-    csz = read_u32_le(bytes, st.pos + 4);
-    body = st.pos + 8;
-    if body + csz > riff_end { scan_err(st, riff_end, 1) } else {
-      pad = csz mod 2;
+    csz = read_u32_le(bytes, st.pos + WAV_C[#offRiffSz]);
+    body = st.pos + WAV_C[#chunkHdrBytes];
+    if body + csz > riff_end { scan_err(st, riff_end, #truncated) } else {
+      pad = csz mod WAV_C[#wordAlign];
       nxt = if body + csz + pad <= riff_end { body + csz + pad } else { body + csz };
       if cid == WAV_C[#fmtMagic] {
         match parse_fmt_chunk(bytes, body, csz) {
-          #invalidFormat -> scan_err(st, riff_end, 2),
-          #badChunk -> scan_err(st, riff_end, 3),
+          #invalidFormat -> scan_err(st, riff_end, #invalidFormat),
+          #badChunk -> scan_err(st, riff_end, #badChunk),
           parsed -> ChunkScan(
             pos: nxt,
             has_fmt: true,
@@ -274,7 +330,7 @@ local step_riff_chunk(bytes: [int], riff_end: int, st: ChunkScan) -> ChunkScan {
             data_off: st.data_off,
             data_sz: st.data_sz,
             skipped: st.skipped,
-            err: 0,
+            err: #ok,
           ),
         }
       } else if cid == WAV_C[#dataMagic] {
@@ -286,7 +342,7 @@ local step_riff_chunk(bytes: [int], riff_end: int, st: ChunkScan) -> ChunkScan {
           data_off: body,
           data_sz: csz,
           skipped: st.skipped,
-          err: 0,
+          err: #ok,
         )
       } else {
         ChunkScan(
@@ -297,7 +353,7 @@ local step_riff_chunk(bytes: [int], riff_end: int, st: ChunkScan) -> ChunkScan {
           data_off: st.data_off,
           data_sz: st.data_sz,
           skipped: st.skipped + 1,
-          err: 0,
+          err: #ok,
         )
       }
     }
@@ -316,41 +372,43 @@ wav_parse_header(bytes: [int]) -> WavHeader
   | #sampleCountMismatch {
   if bytes.len < WAV_C[#headerBytes] { #truncated } else {
     riff = read_u32_le(bytes, 0);
-    riff_sz = read_u32_le(bytes, 4);
-    wave = read_u32_le(bytes, 8);
-    if riff != WAV_C[#riffMagic] || wave != WAV_C[#waveMagic] { #badMagic } else if riff_sz < 4 {
-      #badChunk
-    } else {
-      riff_end = 8 + riff_sz;
+    riff_sz = read_u32_le(bytes, WAV_C[#offRiffSz]);
+    wave = read_u32_le(bytes, WAV_C[#offWaveId]);
+    if riff != WAV_C[#riffMagic] || wave != WAV_C[#waveMagic] { #badMagic } else if riff_sz
+      < WAV_C[#riffTypeBytes] { #badChunk } else {
+      riff_end = WAV_C[#chunkHdrBytes] + riff_sz;
       if riff_end > bytes.len { #truncated } else {
         init = ChunkScan(
           pos: WAV_C[#headerBytes],
           has_fmt: false,
           has_data: false,
-          fmt: WavFormat(channels: 1, sample_rate: 44100, bits_per_sample: 16),
+          fmt: WavFormat(channels: 1, sample_rate: WAV_C[#defaultRate], bits_per_sample: WAV_C[#bps16]),
           data_off: 0,
           data_sz: 0,
           skipped: 0,
-          err: 0,
+          err: #ok,
         );
         scan = loop {
           initial .st = init;
-          while st.pos < riff_end && st.err == 0;
+          while st.pos < riff_end && st.err is #ok;
           st' = step_riff_chunk(bytes, riff_end, st);
         }.st;
-        if scan.err == 1 { #truncated } else if scan.err == 2 { #invalidFormat } else if scan.err == 3 {
-          #badChunk
-        } else if !scan.has_fmt { #missingFmt } else if !scan.has_data { #missingData } else {
-          ba = scan.fmt.channels * (scan.fmt.bits_per_sample / 8);
-          if ba <= 0 { #badChunk } else if scan.data_sz mod ba != 0 { #sampleCountMismatch } else {
-            WavHeader(
-              format: scan.fmt,
-              data_offset: scan.data_off,
-              data_bytes: scan.data_sz,
-              frame_count: scan.data_sz / ba,
-              skipped_chunks: scan.skipped,
-            )
-          }
+        match scan.err {
+          #truncated -> #truncated,
+          #invalidFormat -> #invalidFormat,
+          #badChunk -> #badChunk,
+          #ok -> if !scan.has_fmt { #missingFmt } else if !scan.has_data { #missingData } else {
+            ba = scan.fmt.channels * (scan.fmt.bits_per_sample / WAV_C[#bitsPerByte]);
+            if ba <= 0 { #badChunk } else if scan.data_sz mod ba != 0 { #sampleCountMismatch } else {
+              WavHeader(
+                format: scan.fmt,
+                data_offset: scan.data_off,
+                data_bytes: scan.data_sz,
+                frame_count: scan.data_sz / ba,
+                skipped_chunks: scan.skipped,
+              )
+            }
+          },
         }
       }
     }
@@ -376,7 +434,7 @@ wav_decode(bytes: [int]) -> WavAudio
     #sampleCountMismatch -> #sampleCountMismatch,
     hdr -> {
       bps = hdr.format.bits_per_sample;
-      stride = bps / 8;
+      stride = bps / WAV_C[#bitsPerByte];
       total_samples = hdr.frame_count * hdr.format.channels;
       samples = loop i {
         initial .out: [int] = [];
@@ -408,3 +466,35 @@ wav_pcm_digest(samples: [int]) -> int = loop i {
   v = bitAnd(s, WAV_C[#u32Mask]);
   h' = bitAnd(bitXor(h, v) * WAV_C[#fnvPrime], WAV_C[#u32Mask]);
 }.h;
+
+/// Helper verifying a single WAV PCM encode/decode round-trip.
+local wav_test_rt(bps: int, ch: int, xs: [int], junk: int) -> bool {
+  fmt = WavFormat(channels: ch, sample_rate: WAV_C[#defaultRate], bits_per_sample: bps);
+  match wav_encode_with_junk(fmt, xs, junk) {
+    #invalidFormat -> false,
+    #sampleCountMismatch -> false,
+    #sampleOutOfRange -> false,
+    buf -> match wav_decode(buf) {
+      WavAudio(format:, samples:, frame_count:, skipped_chunks:) -> format.bits_per_sample == bps
+        && frame_count == xs.len / ch
+        && skipped_chunks == if junk > 0 { 1 } else { 0 }
+        && wav_samples_equal(samples, xs)
+        && wav_pcm_digest(samples) == wav_pcm_digest(xs),
+      _ -> false,
+    },
+  }
+}
+
+/// Inline verification of 8/16/24/32-bit PCM round-trips, JUNK skipping, and fail-closed errors.
+local wav_test_roundtrip_and_errors() -> bool {
+  ok8 = wav_test_rt(WAV_C[#bps8], 1, [WAV_BOUNDS[#min8], 0, WAV_BOUNDS[#max8]], WAV_C[#junkAdd]);
+  ok16 = wav_test_rt(WAV_C[#bps16], WAV_C[#wordAlign], [WAV_BOUNDS[#min16], WAV_BOUNDS[#max16], -1, 1], 0);
+  ok24 = wav_test_rt(WAV_C[#bps24], 1, [WAV_BOUNDS[#min24], 0, WAV_BOUNDS[#max24]], WAV_C[#offU32B3]);
+  ok32 = wav_test_rt(WAV_C[#bps32], 1, [WAV_BOUNDS[#min32], 0, WAV_BOUNDS[#max32]], 0);
+  trunc_ok = wav_parse_header([0, 1, WAV_C[#wordAlign]]) is #truncated;
+  oob_ok = wav_encode(
+    WavFormat(channels: 1, sample_rate: WAV_C[#defaultRate], bits_per_sample: WAV_C[#bps8]),
+    [WAV_BOUNDS[#bias8]],
+  ) is #sampleOutOfRange;
+  ok8 && ok16 && ok24 && ok32 && trunc_ok && oob_ok
+} test { wav_test_roundtrip_and_errors() -> true }

@@ -26,7 +26,13 @@ local WAL_CFG = {
   #opDel -> 2,
   #seedCrc -> 137941391,
   #mixMul -> 48271,
+  #mixAdd -> 17,
   #crcMod -> 2147483647,
+  #offSeq -> 1,
+  #offOp -> 2,
+  #offKey -> 3,
+  #offVal -> 4,
+  #offCrc -> 5,
 };
 
 /// Named constants for LSM memtable flush and SSTable compaction thresholds.
@@ -35,6 +41,8 @@ local LSM_CFG = {
   #defaultCompactTrigger -> 4,
   #minThreshold -> 2,
   #tombDead -> 1,
+  #bisectDiv -> 2,
+  #secondLastOff -> 2,
 };
 
 /// WAL record mutation kind.
@@ -91,7 +99,8 @@ local crc_fold(x: int) -> int {
 }
 
 /// Deterministic single-word mixing step for chained WAL checksums.
-local crc_mix(acc: int, x: int) -> int = (acc * WAL_CFG[#mixMul] + crc_fold(x) + 17) mod WAL_CFG[#crcMod];
+local crc_mix(acc: int, x: int) -> int = (acc * WAL_CFG[#mixMul] + crc_fold(x) + WAL_CFG[#mixAdd])
+  mod WAL_CFG[#crcMod];
 
 /// Computes the chained checksum over `(prev_crc, magic, seq, op_code, key, val)`.
 wal_compute_crc(prev_crc: int, seq: int, op_code: int, key: int, val: int) -> int {
@@ -123,11 +132,11 @@ wal_decode_and_verify(wal: [int]) -> WalDecodeRes {
       while i < count && !err_found;
       base = i * stride;
       magic = wal[base] else #outOfBounds -> 0;
-      seq = wal[base + 1] else #outOfBounds -> 0;
-      code = wal[base + 2] else #outOfBounds -> 0;
-      key = wal[base + 3] else #outOfBounds -> 0;
-      val = wal[base + 4] else #outOfBounds -> 0;
-      crc = wal[base + 5] else #outOfBounds -> 0;
+      seq = wal[base + WAL_CFG[#offSeq]] else #outOfBounds -> 0;
+      code = wal[base + WAL_CFG[#offOp]] else #outOfBounds -> 0;
+      key = wal[base + WAL_CFG[#offKey]] else #outOfBounds -> 0;
+      val = wal[base + WAL_CFG[#offVal]] else #outOfBounds -> 0;
+      crc = wal[base + WAL_CFG[#offCrc]] else #outOfBounds -> 0;
       bad_magic = magic != WAL_CFG[#magic];
       bad_seq = seq != i + 1;
       bad_op = code != WAL_CFG[#opPut] && code != WAL_CFG[#opDel];
@@ -151,7 +160,7 @@ local sst_lower_bound(keys: [int], target: int) -> int = loop {
   initial .lo = 0;
   initial .hi = keys.len;
   while lo < hi;
-  mid = lo + (hi - lo) / 2;
+  mid = lo + (hi - lo) / LSM_CFG[#bisectDiv];
   k = keys[mid] else #outOfBounds -> target;
   lo' = if k < target then mid + 1 else lo;
   hi' = if k < target then hi else mid;
@@ -323,7 +332,7 @@ lsm_compact(eng: LsmEngine) -> LsmEngine {
     empty_run = sst_build([], [], [], 0, 0);
     newest = eng.ssts[eng.ssts.len - 1] else #outOfBounds -> empty_run;
     merged = loop {
-      initial .idx = eng.ssts.len - 2;
+      initial .idx = eng.ssts.len - LSM_CFG[#secondLastOff];
       initial .acc = newest;
       while idx >= 0;
       older = eng.ssts[idx] else #outOfBounds -> empty_run;
@@ -434,3 +443,45 @@ lsm_recover_wal(
     #ok(replayed)
   },
 };
+
+/// Singleton-key test fixtures for `lsm_wal` inline tests.
+local LSM_TEST_CFG = {
+  #memLimit -> 2,
+  #levelCap -> 2,
+  #k2 -> 2,
+  #k3 -> 3,
+  #v10 -> 10,
+  #v20 -> 20,
+  #v30 -> 30,
+  #rangeLen -> 2,
+};
+
+/// Inline verification of LSM puts, tombstones, snapshots, compaction, and WAL crash recovery.
+local lsm_test_crud_compact_and_wal() -> bool {
+  e0 = lsm_new(LSM_TEST_CFG[#memLimit], LSM_TEST_CFG[#levelCap]);
+  e1 = lsm_put(lsm_put(e0, 1, LSM_TEST_CFG[#v10]), LSM_TEST_CFG[#k2], LSM_TEST_CFG[#v20]);
+  snap = lsm_snapshot(e1);
+  e2 = lsm_compact(
+    lsm_flush(lsm_delete(lsm_put(e1, LSM_TEST_CFG[#k3], LSM_TEST_CFG[#v30]), LSM_TEST_CFG[#k2])),
+  );
+  snap_ok = match lsm_snap_get(snap, LSM_TEST_CFG[#k2]) {
+    #found(v) -> v == LSM_TEST_CFG[#v20],
+    #missing -> false,
+  };
+  live_ok = match lsm_get(e2, 1) { #found(v) -> v == LSM_TEST_CFG[#v10], #missing -> false }
+    && lsm_get(e2, LSM_TEST_CFG[#k2]) is #missing
+    && lsm_range(e2, 1, LSM_TEST_CFG[#k3]).len == LSM_TEST_CFG[#rangeLen]
+    && lsm_sst_count(e2) == 1;
+  wal = lsm_wal_bytes(e2);
+  rec_ok = match lsm_recover_wal(wal, LSM_TEST_CFG[#memLimit], LSM_TEST_CFG[#levelCap]) {
+    #ok(re) -> match lsm_get(re, LSM_TEST_CFG[#k3]) {
+      #found(v) -> v == LSM_TEST_CFG[#v30],
+      #missing -> false,
+    }
+      && lsm_get(re, LSM_TEST_CFG[#k2]) is #missing,
+    #err(_) -> false,
+  };
+  trunc_ok = wal_decode_and_verify([WAL_CFG[#magic]]) is #err(#truncatedWal);
+  bad_magic_ok = wal_decode_and_verify([0, 1, 1, 1, 1, 1]) is #err(#badMagic);
+  snap_ok && live_ok && rec_ok && trunc_ok && bad_magic_ok
+} test { lsm_test_crud_compact_and_wal() -> true }

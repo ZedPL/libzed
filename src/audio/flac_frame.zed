@@ -4,6 +4,28 @@
 //! stereo decorrelation (independent, left-side, right-side, mid-side), CONSTANT/VERBATIM/FIXED (`0..=4`) and
 //! quantized Levinson-Durbin LPC (`1..=12`) subframes, and Rice/Rice2 residual coding.
 
+import src.audio.flac_codec_core.{
+  BitReader,
+  BitWriter,
+  FLAC_C,
+  FLAC_FIXED_COEFFS,
+  flac_asr,
+  flac_br_fail,
+  flac_br_read,
+  flac_bw_n_signed,
+  flac_bw_write,
+  flac_crc_msb,
+  flac_crc_step,
+  flac_fit_lpc,
+  flac_lpc_pred,
+  flac_read_n_signed,
+  flac_read_rice,
+  flac_u8_at,
+  flac_ushl,
+  flac_ushr,
+  flac_write_rice,
+};
+
 /// Configuration for encoding one lossless FLAC audio frame (`channel_mode`: 0 mono, 1 indep, 8/9/10
 /// left/right/mid-side; `predictor_mode`: 0 auto, 1 verbatim, 2 fixed, 3 lpc; `lpc_order`: `1..=12`;
 /// `rice_order`: `0..=4`; `frame_number`: `0..=2047`).
@@ -32,233 +54,37 @@ struct FlacFrame {
   footer_crc16: int,
 }
 
-local struct BitWriter { bytes: [int], acc: int, bits: int }
-
-local struct BitReader { bs: [int], p: int, lim: int, err: int }
-
-local u8_at(bs: [int], i: int) -> int = bitAnd(bs[i] else #outOfBounds -> 0, 255);
-
-local ushl(x: int, n: int) -> int = if n <= 0 { x } else { shl(x, n) };
-
-local ushr(x: int, n: int) -> int = if n <= 0 { x } else { shr(x, n) };
-
-local asr(x: int, s: int) -> int = if s <= 0 { x } else {
-  d = shl(1, s);
-  if x >= 0 { x / d else #divByZero -> 0 } else { -((-x + d - 1) / d else #divByZero -> 0) }
-};
-
-local br_fail(br: BitReader, c: int) -> BitReader = BitReader(bs: br.bs, p: br.p, lim: br.lim, err: c);
-
-local crc_step(crc: int, bv: int, top: int, mask: int, sh: int, poly: int) -> int = loop b {
-  initial .c = bitXor(crc, ushl(bitAnd(bv, 255), sh));
-  while b < 8;
-  c' = bitAnd(if bitAnd(c, top) != 0 { bitXor(shl(c, 1), poly) } else { shl(c, 1) }, mask);
-}.c;
-
-local crc_msb(bytes: [int], s0: int, e0: int, top: int, mask: int, sh: int, poly: int) -> int = loop i {
-  initial .crc = 0;
-  while if s0 < 0 { 0 } else { s0 } + i < if e0 > bytes.len { bytes.len } else { e0 };
-  crc' = crc_step(crc, u8_at(bytes, if s0 < 0 { 0 } else { s0 } + i), top, mask, sh, poly);
-}.crc;
-
 /// Advances an RFC 9639 FLAC CRC-16 (`poly 0x8005`) state by one byte (zero heap allocation).
-flac_crc16_step(crc: int, byte_val: int) -> int = crc_step(crc, byte_val, 32768, 65535, 8, 0x8005);
+flac_crc16_step(crc: int, byte_val: int) -> int = flac_crc_step(
+  crc,
+  byte_val,
+  FLAC_C[#crc16Top],
+  FLAC_C[#crc16Mask],
+  FLAC_C[#crc16Shift],
+  FLAC_C[#crc16Poly],
+);
 
 /// Computes RFC 9639 FLAC CRC-8 (`poly 0x07`) over `bytes[start..end_idx]`.
-flac_crc8(bytes: [int], start: int, end_idx: int) -> int = crc_msb(bytes, start, end_idx, 128, 255, 0, 0x07);
-
-/// Computes RFC 9639 FLAC CRC-16 (`poly 0x8005`) over `bytes[start..end_idx]`.
-flac_crc16(bytes: [int], start: int, end_idx: int) -> int = crc_msb(
+flac_crc8(bytes: [int], start: int, end_idx: int) -> int = flac_crc_msb(
   bytes,
   start,
   end_idx,
-  32768,
-  65535,
-  8,
-  0x8005,
+  FLAC_C[#crc8Top],
+  FLAC_C[#crc8Mask],
+  0,
+  FLAC_C[#crc8Poly],
 );
 
-local bw_write(bw: BitWriter, val: int, n: int) -> BitWriter = if n <= 0 { bw } else {
-  r = loop {
-    initial .bs = bw.bytes;
-    initial .acc = bitOr(ushl(bw.acc, n), bitAnd(val, ushl(1, n) - 1));
-    initial .bits = bw.bits + n;
-    while bits >= 8;
-    rem = bits - 8;
-    bs' = bs.push(bitAnd(ushr(acc, rem), 255));
-    acc' = if rem > 0 { bitAnd(acc, ushl(1, rem) - 1) } else { 0 };
-    bits' = rem;
-  };
-  BitWriter(bytes: r.bs, acc: r.acc, bits: r.bits)
-};
-
-local bw_n_signed(bw: BitWriter, xs: [int], cnt: int, bps: int) -> BitWriter = loop i {
-  initial .w = bw;
-  while i < cnt;
-  v = xs[i] else #outOfBounds -> 0;
-  w' = bw_write(w, if v < 0 { v + ushl(1, bps) } else { v }, bps);
-}.w;
-
-local br_read(br: BitReader, n: int) -> { br: BitReader, val: int } = if br.err != 0 || n <= 0 {
-  { br: br, val: 0 }
-} else if br.p + n > br.lim { { br: br_fail(br, 1), val: 0 } } else {
-  r = loop {
-    initial .p = br.p;
-    initial .rem = n;
-    initial .acc = 0;
-    while rem > 0;
-    avail = 8 - p mod 8;
-    take = if rem < avail { rem } else { avail };
-    acc' = bitOr(ushl(acc, take), bitAnd(ushr(u8_at(br.bs, p / 8), avail - take), ushl(1, take) - 1));
-    p' = p + take;
-    rem' = rem - take;
-  };
-  { br: BitReader(bs: br.bs, p: r.p, lim: br.lim, err: 0), val: r.acc }
-};
-
-local br_unary(br: BitReader) -> { br: BitReader, val: int } {
-  r = loop {
-    initial .p = br.p;
-    initial .q = 0;
-    while p < br.lim && q <= 1024 && bitAnd(ushr(u8_at(br.bs, p / 8), 7 - p mod 8), 1) == 0;
-    p' = p + 1;
-    q' = q + 1;
-  };
-  if r.p >= br.lim { { br: br_fail(br, 1), val: 0 } } else if r.q > 1024 {
-    { br: br_fail(br, 2), val: 0 }
-  } else { { br: BitReader(bs: br.bs, p: r.p + 1, lim: br.lim, err: 0), val: r.q } }
-}
-
-local lpc_pred(xs: [int], idx: int, cs: [int], sh: int) -> int = asr(
-  loop j {
-    initial .s = 0;
-    while j < cs.len;
-    s' = s + (cs[j] else #outOfBounds -> 0) * (xs[idx - 1 - j] else #outOfBounds -> 0);
-  }.s,
-  sh,
+/// Computes RFC 9639 FLAC CRC-16 (`poly 0x8005`) over `bytes[start..end_idx]`.
+flac_crc16(bytes: [int], start: int, end_idx: int) -> int = flac_crc_msb(
+  bytes,
+  start,
+  end_idx,
+  FLAC_C[#crc16Top],
+  FLAC_C[#crc16Mask],
+  FLAC_C[#crc16Shift],
+  FLAC_C[#crc16Poly],
 );
-
-local fit_lpc(xs: [int], ord: int, bps: int) -> [int] {
-  dn = if bps > 16 { 4 } else { 0 };
-  r = loop lag {
-    initial .out: [int] = [];
-    while lag <= ord;
-    out' = out.push(
-      loop i {
-        initial .s = 0;
-        while i < xs.len - lag;
-        s' = s + asr(xs[i] else #outOfBounds -> 0, dn) * asr(xs[i + lag] else #outOfBounds -> 0, dn);
-      }.s,
-    );
-  }.out;
-  r0 = r[0] else #outOfBounds -> 0;
-  ld = loop m {
-    initial .a: [int] = [];
-    initial .err = r0;
-    while m < ord;
-    num = loop j {
-      initial .s = (r[m + 1] else #outOfBounds -> 0) * 4096;
-      while j < m;
-      s' = s - (a[j] else #outOfBounds -> 0) * (r[m - j] else #outOfBounds -> 0);
-    }.s;
-    raw = if err > 0 { num / err } else { 0 };
-    rf = if raw > 4055 { 4055 } else if raw < -4055 { -4055 } else { raw };
-    a' = loop j {
-      initial .na: [int] = [];
-      while j < m;
-      na' = na.push((a[j] else #outOfBounds -> 0) - rf * (a[m - 1 - j] else #outOfBounds -> 0) / 4096);
-    }.na.push(rf);
-    err' = if err > 0 { err * (4096 - rf * rf / 4096) / 4096 } else { 0 };
-  }.a;
-  loop i {
-    initial .cs: [int] = [];
-    while i < ord;
-    q = if r0 <= 0 { 0 } else { (ld[i] else #outOfBounds -> 0) / 16 };
-    cs' = cs.push(if q > 2047 { 2047 } else if q < -2048 { -2048 } else { q });
-  }.cs
-}
-
-local write_rice(bw: BitWriter, res: [int], bs: int, pord: int, rord: int, bps: int) -> BitWriter {
-  pb = if bps >= 16 { 5 } else { 4 };
-  max_k = if bps >= 16 { 30 } else { 14 };
-  np = ushl(1, rord);
-  pbase = bs / np else #divByZero -> bs;
-  loop p {
-    initial .w = bw_write(bw, bitOr(if bps >= 16 { 16 } else { 0 }, rord), 6);
-    initial .idx = 0;
-    while p < np;
-    cnt = if p == 0 { pbase - pord } else { pbase };
-    st = loop j {
-      initial .su = 0;
-      initial .mu = 0;
-      while j < cnt;
-      rv = res[idx + j] else #outOfBounds -> 0;
-      u = if rv >= 0 { rv * 2 } else { -rv * 2 - 1 };
-      su' = su + u;
-      mu' = if u > mu { u } else { mu };
-    };
-    k = loop b {
-      initial .kv = 0;
-      while b < max_k && (ushl(1, kv) * cnt < st.su || ushr(st.mu, kv) > 20);
-      kv' = kv + 1;
-    }.kv;
-    w' = loop j {
-      initial .ww = bw_write(w, k, pb);
-      while j < cnt;
-      rv = res[idx + j] else #outOfBounds -> 0;
-      u = if rv >= 0 { rv * 2 } else { -rv * 2 - 1 };
-      ww' = bw_write(bw_write(ww, 1, ushr(u, k) + 1), bitAnd(u, ushl(1, k) - 1), k);
-    }.ww;
-    idx' = idx + cnt;
-  }.w
-}
-
-local read_n_signed(br0: BitReader, cnt: int, bps: int) -> { br: BitReader, res: [int] } = loop i {
-  initial .br = br0;
-  initial .res: [int] = [];
-  while i < cnt && br.err == 0;
-  sr = br_read(br, bps);
-  br' = sr.br;
-  res' = res.push(if sr.val >= ushl(1, bps - 1) { sr.val - ushl(1, bps) } else { sr.val });
-};
-
-local read_rice(br: BitReader, bs: int, pord: int) -> { br: BitReader, res: [int] } {
-  h6 = br_read(br, 6);
-  m = bitAnd(shr(h6.val, 4), 3);
-  po = bitAnd(h6.val, 15);
-  np = ushl(1, if po <= 4 { po } else { 0 });
-  pbase = bs / np else #divByZero -> 0;
-  if h6.br.err != 0 || m > 1 || po > 4 || bs mod np != 0 || pbase < pord {
-    { br: br_fail(h6.br, if h6.br.err == 1 { 1 } else { 2 }), res: [] }
-  } else {
-    pb = if m == 1 { 5 } else { 4 };
-    esc = if m == 1 { 31 } else { 15 };
-    fin = loop p {
-      initial .c = h6.br;
-      initial .o: [int] = [];
-      while p < np && c.err == 0;
-      cnt = if p == 0 { pbase - pord } else { pbase };
-      kr = br_read(c, pb);
-      if kr.br.err != 0 || kr.val == esc {
-        c' = br_fail(kr.br, if kr.br.err == 1 { 1 } else { 2 });
-      } else {
-        d = loop j {
-          initial .c2 = kr.br;
-          initial .o2 = o;
-          while j < cnt && c2.err == 0;
-          qr = br_unary(c2);
-          rr = br_read(qr.br, kr.val);
-          u = bitOr(ushl(qr.val, kr.val), rr.val);
-          c2' = rr.br;
-          o2' = o2.push(if bitAnd(u, 1) == 0 { u / 2 } else { -((u + 1) / 2) });
-        };
-        c' = d.c2;
-        o' = d.o2;
-      };
-    };
-    { br: fin.c, res: fin.o }
-  }
-}
 
 local encode_subframe(bw: BitWriter, xs: [int], bps: int, cfg: FlacConfig) -> BitWriter {
   n = xs.len;
@@ -268,89 +94,104 @@ local encode_subframe(bw: BitWriter, xs: [int], bps: int, cfg: FlacConfig) -> Bi
     while i < n && ok;
     ok' = (xs[i] else #outOfBounds -> 0) == f0;
   }.ok;
-  if is_c && cfg.predictor_mode != 1 {
-    bw_write(bw_write(bw, 0, 8), if f0 < 0 { f0 + ushl(1, bps) } else { f0 }, bps)
-  } else if cfg.predictor_mode == 1 || n <= 4 { bw_n_signed(bw_write(bw, 2, 8), xs, n, bps) } else {
-    use_lpc = (cfg.predictor_mode == 3 || cfg.predictor_mode == 0) && n > cfg.lpc_order + 2;
+  if is_c && cfg.predictor_mode != FLAC_C[#predVerbatim] {
+    flac_bw_write(
+      flac_bw_write(bw, FLAC_C[#subConstHdr], FLAC_C[#bitsPerByte]),
+      if f0 < 0 { f0 + flac_ushl(1, bps) } else { f0 },
+      bps,
+    )
+  } else if cfg.predictor_mode == FLAC_C[#predVerbatim] || n <= FLAC_C[#fixedMaxOrd] {
+    flac_bw_n_signed(flac_bw_write(bw, FLAC_C[#subVerbHdr], FLAC_C[#bitsPerByte]), xs, n, bps)
+  } else {
+    use_lpc = (cfg.predictor_mode == FLAC_C[#predLpc] || cfg.predictor_mode == FLAC_C[#predAuto])
+      && n > cfg.lpc_order + FLAC_C[#lpcMinMargin];
     best = if use_lpc { 0 } else {
       loop ord {
         initial .bo = 0;
-        initial .bsum = 1000000000000;
-        while ord <= 4 && ord < n;
-        fc = [[], [1], [2, -1], [3, -3, 1], [4, -6, 4, -1]][ord] else #outOfBounds -> [];
+        initial .bsum = FLAC_C[#fixedInitBest];
+        while ord <= FLAC_C[#fixedMaxOrd] && ord < n;
+        fc = FLAC_FIXED_COEFFS[ord] else #outOfBounds -> [];
         s = loop i {
           initial .a = 0;
           while ord + i < n;
-          d = (xs[ord + i] else #outOfBounds -> 0) - lpc_pred(xs, ord + i, fc, 0);
+          d = (xs[ord + i] else #outOfBounds -> 0) - flac_lpc_pred(xs, ord + i, fc, 0);
           a' = a + if d < 0 { -d } else { d };
         }.a;
         bo' = if s < bsum { ord } else { bo };
         bsum' = if s < bsum { s } else { bsum };
       }.bo
     };
-    cs = if use_lpc { fit_lpc(xs, cfg.lpc_order, bps) } else {
-      [[], [1], [2, -1], [3, -3, 1], [4, -6, 4, -1]][best] else #outOfBounds -> []
+    cs = if use_lpc { flac_fit_lpc(xs, cfg.lpc_order, bps) } else {
+      FLAC_FIXED_COEFFS[best] else #outOfBounds -> []
     };
-    sh = if use_lpc { 8 } else { 0 };
+    sh = if use_lpc { FLAC_C[#lpcShift] } else { 0 };
     ord = cs.len;
-    w1 = bw_n_signed(bw_write(bw, shl(if use_lpc { 32 + ord - 1 } else { 8 + best }, 1), 8), xs, ord, bps);
-    w2 = if use_lpc { bw_n_signed(bw_write(w1, bitOr(shl(11, 5), sh), 9), cs, ord, 12) } else { w1 };
+    sub_code = if use_lpc { FLAC_C[#lpcSubBase] + ord - 1 } else { FLAC_C[#fixedSubBase] + best };
+    w1 = flac_bw_n_signed(flac_bw_write(bw, shl(sub_code, 1), FLAC_C[#bitsPerByte]), xs, ord, bps);
+    w2 = if use_lpc {
+      lpc_hdr = bitOr(shl(FLAC_C[#lpcPrecCode], FLAC_C[#lpcPrecShift]), sh);
+      flac_bw_n_signed(flac_bw_write(w1, lpc_hdr, FLAC_C[#lpcHdrBits]), cs, ord, FLAC_C[#lpcPrecBits])
+    } else { w1 };
     res = loop i {
       initial .o: [int] = [];
       while ord + i < n;
-      o' = o.push((xs[ord + i] else #outOfBounds -> 0) - lpc_pred(xs, ord + i, cs, sh));
+      o' = o.push((xs[ord + i] else #outOfBounds -> 0) - flac_lpc_pred(xs, ord + i, cs, sh));
     }.o;
     rord = if cfg.rice_order > 0
-      && cfg.rice_order <= 4
-      && n mod ushl(1, cfg.rice_order) == 0
-      && (n / ushl(1, cfg.rice_order) else #divByZero -> 0) > ord { cfg.rice_order } else { 0 };
-    write_rice(w2, res, n, ord, rord, bps)
+      && cfg.rice_order <= FLAC_C[#riceMaxOrder]
+      && n mod flac_ushl(1, cfg.rice_order) == 0
+      && (n / flac_ushl(1, cfg.rice_order) else #divByZero -> 0) > ord { cfg.rice_order } else { 0 };
+    flac_write_rice(w2, res, n, ord, rord, bps)
   }
 }
 
 local decode_subframe(br: BitReader, bs: int, bps: int) -> { br: BitReader, sub_type: int, samples: [int] } {
-  h = br_read(br, 8);
-  st = bitAnd(shr(h.val, 1), 63);
-  if h.br.err != 0 || bitAnd(h.val, 0x81) != 0 {
-    { br: br_fail(h.br, 4), sub_type: -1, samples: [] }
+  h = flac_br_read(br, FLAC_C[#bitsPerByte]);
+  st = bitAnd(shr(h.val, 1), FLAC_C[#subTypeMask]);
+  if !(h.br.err is #ok) || bitAnd(h.val, FLAC_C[#subReservedMask]) != 0 {
+    { br: flac_br_fail(h.br, #invalidSubframe), sub_type: -1, samples: [] }
   } else if st == 0 {
-    sv0 = br_read(h.br, bps);
-    sv = { br: sv0.br, val: if sv0.val >= ushl(1, bps - 1) { sv0.val - ushl(1, bps) } else { sv0.val } };
+    sv0 = flac_br_read(h.br, bps);
+    sv = {
+      br: sv0.br,
+      val: if sv0.val >= flac_ushl(1, bps - 1) { sv0.val - flac_ushl(1, bps) } else { sv0.val },
+    };
     {
       br: sv.br,
       sub_type: 0,
       samples: loop i {
         initial .o: [int] = [];
-        while i < bs && sv.br.err == 0;
+        while i < bs && sv.br.err is #ok;
         o' = o.push(sv.val);
       }.o,
     }
   } else if st == 1 {
-    r = read_n_signed(h.br, bs, bps);
+    r = flac_read_n_signed(h.br, bs, bps);
     { br: r.br, sub_type: 1, samples: r.res }
-  } else if st >= 8 && st <= 12 || st >= 32 && st <= 43 {
-    is_lpc = st >= 32;
-    ord = if is_lpc { st - 31 } else { st - 8 };
-    wm = read_n_signed(h.br, ord, bps);
+  } else if st >= FLAC_C[#fixedSubBase] && st <= FLAC_C[#fixedSubMax]
+    || st >= FLAC_C[#lpcSubBase] && st <= FLAC_C[#lpcSubMax] {
+    is_lpc = st >= FLAC_C[#lpcSubBase];
+    ord = if is_lpc { st - FLAC_C[#lpcOrdOffset] } else { st - FLAC_C[#fixedSubBase] };
+    wm = flac_read_n_signed(h.br, ord, bps);
     lr = if is_lpc {
-      psh = br_read(wm.br, 9);
-      pr = shr(psh.val, 5);
-      sh = bitAnd(psh.val, 31);
-      if psh.br.err != 0 || pr == 15 || sh >= 16 { { br: br_fail(psh.br, 4), cs: [], sh: 0 } } else {
-        cs = read_n_signed(psh.br, ord, pr + 1);
+      psh = flac_br_read(wm.br, FLAC_C[#lpcHdrBits]);
+      pr = shr(psh.val, FLAC_C[#lpcPrecShift]);
+      sh = bitAnd(psh.val, FLAC_C[#lpcShiftMask]);
+      if !(psh.br.err is #ok) || pr == FLAC_C[#lpcBadPrec] || sh >= FLAC_C[#lpcMaxShift] {
+        { br: flac_br_fail(psh.br, #invalidSubframe), cs: [], sh: 0 }
+      } else {
+        cs = flac_read_n_signed(psh.br, ord, pr + 1);
         { br: cs.br, cs: cs.res, sh: sh }
       }
-    } else {
-      { br: wm.br, cs: [[], [1], [2, -1], [3, -3, 1], [4, -6, 4, -1]][ord] else #outOfBounds -> [], sh: 0 }
-    };
-    rr = read_rice(lr.br, bs, ord);
+    } else { { br: wm.br, cs: FLAC_FIXED_COEFFS[ord] else #outOfBounds -> [], sh: 0 } };
+    rr = flac_read_rice(lr.br, bs, ord);
     xs = loop i {
       initial .o = wm.res;
-      while i < rr.res.len && rr.br.err == 0;
-      o' = o.push(lpc_pred(o, ord + i, lr.cs, lr.sh) + (rr.res[i] else #outOfBounds -> 0));
+      while i < rr.res.len && rr.br.err is #ok;
+      o' = o.push(flac_lpc_pred(o, ord + i, lr.cs, lr.sh) + (rr.res[i] else #outOfBounds -> 0));
     }.o;
     { br: rr.br, sub_type: st, samples: xs }
-  } else { { br: br_fail(h.br, 4), sub_type: st, samples: [] } }
+  } else { { br: flac_br_fail(h.br, #invalidSubframe), sub_type: st, samples: [] } }
 }
 
 local interleave_stereo(c0: [int], c1: [int], m: int, bs: int) -> [int] = loop i {
@@ -358,9 +199,13 @@ local interleave_stereo(c0: [int], c1: [int], m: int, bs: int) -> [int] = loop i
   while i < bs;
   a = c0[i] else #outOfBounds -> 0;
   b = c1[i] else #outOfBounds -> 0;
-  o' = o
-    .push(if m == 9 { a + b } else if m == 10 { asr(a * 2 + bitAnd(b, 1) + b, 1) } else { a })
-    .push(if m == 8 { a - b } else if m == 10 { asr(a * 2 + bitAnd(b, 1) - b, 1) } else { b });
+  l_out = if m == FLAC_C[#chRightSide] { a + b } else if m == FLAC_C[#chMidSide] {
+    flac_asr(a * FLAC_C[#stereoCh] + bitAnd(b, 1) + b, 1)
+  } else { a };
+  r_out = if m == FLAC_C[#chLeftSide] { a - b } else if m == FLAC_C[#chMidSide] {
+    flac_asr(a * FLAC_C[#stereoCh] + bitAnd(b, 1) - b, 1)
+  } else { b };
+  o' = o.push(l_out).push(r_out);
 }.o;
 
 /// Encodes interleaved signed PCM `samples` into one RFC 9639 lossless FLAC frame with CRC-8/CRC-16.
@@ -371,48 +216,90 @@ flac_encode_frame(cfg: FlacConfig, samples: [int]) -> [int]
   sr = cfg.sample_rate;
   cm = cfg.channel_mode;
   fn = cfg.frame_number;
-  bpc = if cfg.bits_per_sample == 8 { 1 } else if cfg.bits_per_sample == 16 { 4 } else if cfg.bits_per_sample
-    == 24 { 6 } else { 0 };
-  src = if sr == 44100 { 9 } else if sr == 48000 { 10 } else if sr == 96000 { 11 } else { 13 };
-  c_ok = cfg.channels == 1 && cm == 0 || cfg.channels == 2 && (cm == 1 || cm >= 8 && cm <= 10);
-  p_ok = cfg.predictor_mode >= 0 && cfg.predictor_mode <= 3 && cfg.lpc_order >= 1 && cfg.lpc_order <= 12;
-  cfg_ok = bpc != 0 && c_ok && p_ok && sr >= 1 && (src != 13 || sr <= 65535) && fn >= 0 && fn <= 2047;
+  bpc = if cfg.bits_per_sample == FLAC_C[#bps8] { FLAC_C[#bpc8] } else if cfg.bits_per_sample
+    == FLAC_C[#bps16] { FLAC_C[#bpc16] } else if cfg.bits_per_sample == FLAC_C[#bps24] {
+    FLAC_C[#bpc24]
+  } else { 0 };
+  src = if sr == FLAC_C[#sr44100] { FLAC_C[#srCode44100] } else if sr == FLAC_C[#sr48000] {
+    FLAC_C[#srCode48000]
+  } else if sr == FLAC_C[#sr96000] { FLAC_C[#srCode96000] } else { FLAC_C[#srCodeCustom16] };
+  c_ok = cfg.channels == 1 && cm == FLAC_C[#chMono]
+    || cfg.channels == FLAC_C[#stereoCh]
+      && (cm == FLAC_C[#chIndep] || cm >= FLAC_C[#chLeftSide] && cm <= FLAC_C[#chMidSide]);
+  p_ok = cfg.predictor_mode >= FLAC_C[#predAuto]
+    && cfg.predictor_mode <= FLAC_C[#predLpc]
+    && cfg.lpc_order >= 1
+    && cfg.lpc_order <= FLAC_C[#maxLpcOrd];
+  cfg_ok = bpc != 0
+    && c_ok
+    && p_ok
+    && sr >= 1
+    && (src != FLAC_C[#srCodeCustom16] || sr <= FLAC_C[#maxU16])
+    && fn >= 0
+    && fn <= FLAC_C[#maxFrameNum];
   if !cfg_ok { #invalidConfig } else if samples.len == 0 || samples.len mod cfg.channels != 0 {
     #sampleCountMismatch
   } else {
     bs = samples.len / cfg.channels else #divByZero -> 0;
-    lim = ushl(1, cfg.bits_per_sample - 1);
+    lim = flac_ushl(1, cfg.bits_per_sample - 1);
     oob = loop i {
       initial .bad = false;
       while i < samples.len && !bad;
       v = samples[i] else #outOfBounds -> 0;
       bad' = v < -lim || v > lim - 1;
     }.bad;
-    if bs > 65535 { #invalidConfig } else if oob { #sampleOutOfRange } else {
-      bsc = if bs <= 256 { 6 } else { 7 };
-      h16 = bitOr(shl(bsc, 12), bitOr(shl(src, 8), bitOr(shl(cm, 4), shl(bpc, 1))));
-      w1 = bw_write(BitWriter(bytes: [], acc: 0, bits: 0), bitOr(shl(0xFFF8, 16), h16), 32);
-      w2 = if fn < 128 { bw_write(w1, fn, 8) } else {
-        bw_write(w1, bitOr(shl(bitOr(0xC0, ushr(fn, 6)), 8), bitOr(0x80, bitAnd(fn, 63))), 16)
+    if bs > FLAC_C[#maxU16] { #invalidConfig } else if oob { #sampleOutOfRange } else {
+      bsc = if bs <= FLAC_C[#maxBs8] { FLAC_C[#bsCode8] } else { FLAC_C[#bsCode16] };
+      h16 = bitOr(
+        shl(bsc, FLAC_C[#bsShift]),
+        bitOr(shl(src, FLAC_C[#srShift]), bitOr(shl(cm, FLAC_C[#chShift]), shl(bpc, 1))),
+      );
+      w1 = flac_bw_write(
+        BitWriter(bytes: [], acc: 0, bits: 0),
+        bitOr(shl(FLAC_C[#syncPrefix], FLAC_C[#syncShift]), h16),
+        FLAC_C[#hdrBits],
+      );
+      w2 = if fn < FLAC_C[#utf8SingleMax] { flac_bw_write(w1, fn, FLAC_C[#bitsPerByte]) } else {
+        lead = bitOr(FLAC_C[#utf8TwoLead], flac_ushr(fn, FLAC_C[#utf8ContShift]));
+        cont = bitOr(FLAC_C[#utf8ContLead], bitAnd(fn, FLAC_C[#utf8ContDataMask]));
+        flac_bw_write(w1, bitOr(shl(lead, FLAC_C[#bitsPerByte]), cont), FLAC_C[#bps16])
       };
-      w4 = bw_write(w2, bs - 1, if bsc == 6 { 8 } else { 16 });
-      w5 = if src == 13 { bw_write(w4, sr, 16) } else { w4 };
-      w6 = bw_write(w5, flac_crc8(w5.bytes, 0, w5.bytes.len), 8);
+      w4 = flac_bw_write(
+        w2,
+        bs - 1,
+        if bsc == FLAC_C[#bsCode8] { FLAC_C[#bitsPerByte] } else { FLAC_C[#bps16] },
+      );
+      w5 = if src == FLAC_C[#srCodeCustom16] { flac_bw_write(w4, sr, FLAC_C[#bps16]) } else { w4 };
+      w6 = flac_bw_write(w5, flac_crc8(w5.bytes, 0, w5.bytes.len), FLAC_C[#bitsPerByte]);
       w7 = if cfg.channels == 1 { encode_subframe(w6, samples, cfg.bits_per_sample, cfg) } else {
         sp = loop i {
           initial .c0: [int] = [];
           initial .c1: [int] = [];
           while i < bs;
-          l = samples[i * 2] else #outOfBounds -> 0;
-          r = samples[i * 2 + 1] else #outOfBounds -> 0;
-          c0' = c0.push(if cm == 9 { l - r } else if cm == 10 { asr(l + r, 1) } else { l });
-          c1' = c1.push(if cm == 1 || cm == 9 { r } else { l - r });
+          l = samples[i * FLAC_C[#stereoCh]] else #outOfBounds -> 0;
+          r = samples[i * FLAC_C[#stereoCh] + 1] else #outOfBounds -> 0;
+          c0' = c0.push(
+            if cm == FLAC_C[#chRightSide] { l - r } else if cm == FLAC_C[#chMidSide] {
+              flac_asr(l + r, 1)
+            } else { l },
+          );
+          c1' = c1.push(if cm == FLAC_C[#chIndep] || cm == FLAC_C[#chRightSide] { r } else { l - r });
         };
-        w0s = encode_subframe(w6, sp.c0, cfg.bits_per_sample + if cm == 9 { 1 } else { 0 }, cfg);
-        encode_subframe(w0s, sp.c1, cfg.bits_per_sample + if cm == 8 || cm == 10 { 1 } else { 0 }, cfg)
+        w0s = encode_subframe(
+          w6,
+          sp.c0,
+          cfg.bits_per_sample + if cm == FLAC_C[#chRightSide] { 1 } else { 0 },
+          cfg,
+        );
+        encode_subframe(
+          w0s,
+          sp.c1,
+          cfg.bits_per_sample + if cm == FLAC_C[#chLeftSide] || cm == FLAC_C[#chMidSide] { 1 } else { 0 },
+          cfg,
+        )
       };
-      wa = if w7.bits == 0 { w7 } else { bw_write(w7, 0, 8 - w7.bits) };
-      bw_write(wa, flac_crc16(wa.bytes, 0, wa.bytes.len), 16).bytes
+      wa = if w7.bits == 0 { w7 } else { flac_bw_write(w7, 0, FLAC_C[#bitsPerByte] - w7.bits) };
+      flac_bw_write(wa, flac_crc16(wa.bytes, 0, wa.bytes.len), FLAC_C[#bps16]).bytes
     }
   }
 }
@@ -427,70 +314,187 @@ flac_decode_frame(bytes: [int]) -> FlacFrame
   | #invalidHeader
   | #invalidSubframe
   | #corruptResidual {
-  if bytes.len < 8 { #truncated } else {
-    pend = bytes.len - 2;
-    crc16 = bitOr(shl(u8_at(bytes, pend), 8), u8_at(bytes, pend + 1));
+  if bytes.len < FLAC_C[#minFrameBytes] { #truncated } else {
+    pend = bytes.len - FLAC_C[#footerBytes];
+    crc16 = bitOr(shl(flac_u8_at(bytes, pend), FLAC_C[#bitsPerByte]), flac_u8_at(bytes, pend + 1));
     if flac_crc16(bytes, 0, pend) != crc16 { #badFooterCrc16 } else {
-      h32 = br_read(BitReader(bs: bytes, p: 0, lim: pend * 8, err: 0), 32);
-      if shr(h32.val, 18) != 0x3FFE || bitAnd(shr(h32.val, 16), 2) != 0 { #badSync } else {
-        bsc = bitAnd(shr(h32.val, 12), 15);
-        src = bitAnd(shr(h32.val, 8), 15);
-        chc = bitAnd(shr(h32.val, 4), 15);
-        bpc = bitAnd(shr(h32.val, 1), 7);
-        f0 = br_read(h32.br, 8);
-        fnr = if f0.br.err != 0 || f0.val < 128 { f0 } else {
-          f1 = br_read(f0.br, 8);
-          if f1.br.err != 0 || bitAnd(f0.val, 0xE0) != 0xC0 || bitAnd(f1.val, 0xC0) != 0x80 {
-            { br: br_fail(f1.br, if f1.br.err == 1 { 1 } else { 3 }), val: 0 }
-          } else { { br: f1.br, val: bitOr(shl(bitAnd(f0.val, 31), 6), bitAnd(f1.val, 63)) } }
+      h32 = flac_br_read(
+        BitReader(bs: bytes, p: 0, lim: pend * FLAC_C[#bitsPerByte], err: #ok),
+        FLAC_C[#hdrBits],
+      );
+      if shr(h32.val, FLAC_C[#syncCodeShift]) != FLAC_C[#syncCode14]
+        || bitAnd(shr(h32.val, FLAC_C[#syncShift]), FLAC_C[#stereoCh]) != 0 { #badSync } else {
+        bsc = bitAnd(shr(h32.val, FLAC_C[#bsShift]), FLAC_C[#nibbleMask]);
+        src = bitAnd(shr(h32.val, FLAC_C[#srShift]), FLAC_C[#nibbleMask]);
+        chc = bitAnd(shr(h32.val, FLAC_C[#chShift]), FLAC_C[#nibbleMask]);
+        bpc = bitAnd(shr(h32.val, 1), FLAC_C[#bpcMask]);
+        f0 = flac_br_read(h32.br, FLAC_C[#bitsPerByte]);
+        fnr = if !(f0.br.err is #ok) || f0.val < FLAC_C[#utf8SingleMax] { f0 } else {
+          f1 = flac_br_read(f0.br, FLAC_C[#bitsPerByte]);
+          if !(f1.br.err is #ok)
+            || bitAnd(f0.val, FLAC_C[#utf8TwoMask]) != FLAC_C[#utf8TwoLead]
+            || bitAnd(f1.val, FLAC_C[#utf8ContMask]) != FLAC_C[#utf8ContLead] {
+            {
+              br: flac_br_fail(f1.br, if f1.br.err is #truncated { #truncated } else { #invalidHeader }),
+              val: 0,
+            }
+          } else {
+            lead_v = bitAnd(f0.val, FLAC_C[#utf8LeadDataMask]);
+            cont_v = bitAnd(f1.val, FLAC_C[#utf8ContDataMask]);
+            { br: f1.br, val: bitOr(shl(lead_v, FLAC_C[#utf8ContShift]), cont_v) }
+          }
         };
-        bsr = if bsc == 6 || bsc == 7 { br_read(fnr.br, if bsc == 6 { 8 } else { 16 }) } else {
-          { br: fnr.br, val: -1 }
+        bsr = if bsc == FLAC_C[#bsCode8] || bsc == FLAC_C[#bsCode16] {
+          flac_br_read(fnr.br, if bsc == FLAC_C[#bsCode8] { FLAC_C[#bitsPerByte] } else { FLAC_C[#bps16] })
+        } else { { br: fnr.br, val: -1 } };
+        sr0 = if src == FLAC_C[#srCode44100] { FLAC_C[#sr44100] } else if src == FLAC_C[#srCode48000] {
+          FLAC_C[#sr48000]
+        } else if src == FLAC_C[#srCode96000] { FLAC_C[#sr96000] } else { 0 };
+        srr = if src == FLAC_C[#srCodeCustom16] { flac_br_read(bsr.br, FLAC_C[#bps16]) } else {
+          { br: bsr.br, val: sr0 }
         };
-        sr0 = if src == 9 { 44100 } else if src == 10 { 48000 } else if src == 11 { 96000 } else { 0 };
-        srr = if src == 13 { br_read(bsr.br, 16) } else { { br: bsr.br, val: sr0 } };
-        crc8r = br_read(srr.br, 8);
-        bps = if bpc == 1 { 8 } else if bpc == 4 { 16 } else if bpc == 6 { 24 } else { 0 };
-        ch = if chc == 0 { 1 } else if chc == 1 || chc >= 8 && chc <= 10 { 2 } else { 0 };
-        bad_h = crc8r.br.err != 0
+        crc8r = flac_br_read(srr.br, FLAC_C[#bitsPerByte]);
+        bps = if bpc == FLAC_C[#bpc8] { FLAC_C[#bps8] } else if bpc == FLAC_C[#bpc16] {
+          FLAC_C[#bps16]
+        } else if bpc == FLAC_C[#bpc24] { FLAC_C[#bps24] } else { 0 };
+        ch = if chc == FLAC_C[#chMono] { 1 } else if chc == FLAC_C[#chIndep]
+          || chc >= FLAC_C[#chLeftSide] && chc <= FLAC_C[#chMidSide] { FLAC_C[#stereoCh] } else { 0 };
+        bad_h = !(crc8r.br.err is #ok)
           || bitAnd(h32.val, 1) != 0
           || bsr.val < 0
           || srr.val <= 0
           || bps == 0
           || ch == 0;
-        if crc8r.br.err == 1 { #truncated } else if bad_h { #invalidHeader } else if flac_crc8(
+        if crc8r.br.err is #truncated { #truncated } else if bad_h { #invalidHeader } else if flac_crc8(
           bytes,
           0,
-          srr.br.p / 8,
+          srr.br.p / FLAC_C[#bitsPerByte],
         )
           != crc8r.val { #badHeaderCrc8 } else {
           bs = bsr.val + 1;
-          d0 = decode_subframe(crc8r.br, bs, bps + if ch == 2 && chc == 9 { 1 } else { 0 });
-          d1 = if ch == 2 {
-            decode_subframe(d0.br, bs, bps + if chc == 8 || chc == 10 { 1 } else { 0 })
-          } else { { br: d0.br, sub_type: -1, samples: [] } };
-          pad = if d1.br.err != 0 || d1.br.p mod 8 == 0 { { br: d1.br, val: 0 } } else {
-            br_read(d1.br, 8 - d1.br.p mod 8)
-          };
-          if pad.br.err == 1 { #truncated } else if pad.br.err == 4 { #invalidSubframe } else if pad.br.err
-            != 0
-            || pad.val != 0
-            || pad.br.p != pend * 8 { #corruptResidual } else {
-            FlacFrame(
-              sample_rate: srr.val,
-              bits_per_sample: bps,
-              channels: ch,
-              channel_mode: chc,
-              block_size: bs,
-              frame_number: fnr.val,
-              subframe_types: if ch == 1 { [d0.sub_type] } else { [d0.sub_type, d1.sub_type] },
-              samples: if ch == 1 { d0.samples } else { interleave_stereo(d0.samples, d1.samples, chc, bs) },
-              header_crc8: crc8r.val,
-              footer_crc16: crc16,
+          d0 = decode_subframe(
+            crc8r.br,
+            bs,
+            bps + if ch == FLAC_C[#stereoCh] && chc == FLAC_C[#chRightSide] { 1 } else { 0 },
+          );
+          d1 = if ch == FLAC_C[#stereoCh] {
+            decode_subframe(
+              d0.br,
+              bs,
+              bps + if chc == FLAC_C[#chLeftSide] || chc == FLAC_C[#chMidSide] { 1 } else { 0 },
             )
+          } else { { br: d0.br, sub_type: -1, samples: [] } };
+          pad = if !(d1.br.err is #ok) || d1.br.p mod FLAC_C[#bitsPerByte] == 0 {
+            { br: d1.br, val: 0 }
+          } else { flac_br_read(d1.br, FLAC_C[#bitsPerByte] - d1.br.p mod FLAC_C[#bitsPerByte]) };
+          match pad.br.err {
+            #truncated -> #truncated,
+            #invalidSubframe -> #invalidSubframe,
+            #invalidHeader -> #invalidHeader,
+            #corruptResidual -> #corruptResidual,
+            #ok -> if pad.val != 0 || pad.br.p != pend * FLAC_C[#bitsPerByte] { #corruptResidual } else {
+              FlacFrame(
+                sample_rate: srr.val,
+                bits_per_sample: bps,
+                channels: ch,
+                channel_mode: chc,
+                block_size: bs,
+                frame_number: fnr.val,
+                subframe_types: if ch == 1 { [d0.sub_type] } else { [d0.sub_type, d1.sub_type] },
+                samples: if ch == 1 { d0.samples } else {
+                  interleave_stereo(d0.samples, d1.samples, chc, bs)
+                },
+                header_crc8: crc8r.val,
+                footer_crc16: crc16,
+              )
+            },
           }
         }
       }
     }
   }
 }
+
+/// Helper checking bit-exact FLAC frame encode/decode round-trip.
+local flac_test_rt(cfg: FlacConfig, xs: [int]) -> bool = match flac_encode_frame(cfg, xs) {
+  (#invalidConfig | #sampleCountMismatch | #sampleOutOfRange) -> false,
+  enc -> match flac_decode_frame(enc) {
+    (#truncated
+    | #badSync
+    | #badHeaderCrc8
+    | #badFooterCrc16
+    | #invalidHeader
+    | #invalidSubframe
+    | #corruptResidual) -> false,
+    fr -> fr.samples.len == xs.len
+      && fr.frame_number == cfg.frame_number
+      && fr.block_size == xs.len / cfg.channels
+      && loop i {
+        initial .eq = true;
+        while i < xs.len && eq;
+        eq' = (fr.samples[i] else #outOfBounds -> 0) == (xs[i] else #outOfBounds -> 0);
+      }.eq,
+  },
+};
+
+/// Inline verification of CONSTANT, VERBATIM, FIXED, LPC, mid-side stereo, and CRC-16 fail-closed detection.
+local flac_test_modes_and_errors() -> bool {
+  mono_cfg = FlacConfig(
+    sample_rate: FLAC_C[#sr44100],
+    bits_per_sample: FLAC_C[#bps16],
+    channels: 1,
+    channel_mode: FLAC_C[#chMono],
+    predictor_mode: FLAC_C[#predFixed],
+    lpc_order: FLAC_C[#fixedMaxOrd],
+    rice_order: 1,
+    frame_number: 1,
+  );
+  lpc_cfg = FlacConfig(
+    sample_rate: FLAC_C[#sr48000],
+    bits_per_sample: FLAC_C[#bps16],
+    channels: FLAC_C[#stereoCh],
+    channel_mode: FLAC_C[#chMidSide],
+    predictor_mode: FLAC_C[#predLpc],
+    lpc_order: FLAC_C[#fixedMaxOrd],
+    rice_order: 0,
+    frame_number: FLAC_C[#utf8SingleMax],
+  );
+  wave = [
+    0,
+    1,
+    FLAC_C[#stereoCh],
+    FLAC_C[#riceMethodMask],
+    FLAC_C[#fixedMaxOrd],
+    FLAC_C[#rice2ParamBits],
+    FLAC_C[#bsCode8],
+    FLAC_C[#bpcMask],
+  ];
+  stereo = [
+    0,
+    0,
+    FLAC_C[#bitsPerByte],
+    -FLAC_C[#bitsPerByte],
+    FLAC_C[#bps16],
+    -FLAC_C[#bps16],
+    FLAC_C[#bps24],
+    -FLAC_C[#bps24],
+    FLAC_C[#bps16],
+    FLAC_C[#bitsPerByte],
+    0,
+    -FLAC_C[#bitsPerByte],
+    -FLAC_C[#bps16],
+    0,
+    FLAC_C[#bitsPerByte],
+    FLAC_C[#bps16],
+  ];
+  ok_fixed = flac_test_rt(mono_cfg, wave);
+  ok_lpc = flac_test_rt(lpc_cfg, stereo);
+  trunc_ok = flac_decode_frame([0, 1]) is #truncated;
+  bad_crc_ok = match flac_encode_frame(mono_cfg, wave) {
+    (#invalidConfig | #sampleCountMismatch | #sampleOutOfRange) -> false,
+    enc -> flac_decode_frame(
+      enc.set(enc.len - 1, bitXor(flac_u8_at(enc, enc.len - 1), 1)) else #outOfBounds -> [],
+    ) is #badFooterCrc16,
+  };
+  ok_fixed && ok_lpc && trunc_ok && bad_crc_ok
+} test { flac_test_modes_and_errors() -> true }

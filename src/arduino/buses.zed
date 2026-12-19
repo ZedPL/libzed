@@ -19,6 +19,9 @@ BUS_CFG = { #byteMask -> 255, #i2cMinAddr -> 8, #i2cMaxAddr -> 119, #spiIdleByte
 /// Simulated I2C slave device with 7-bit address and register bank.
 struct I2cDevice { addr: int, regs: [int] }
 
+/// Single-word boxed result for local SPI byte exchange.
+local struct SpiExecOut { rx: [int], bus: MockBoardBus }
+
 /// Deterministic in-memory microcontroller bus state for host and bare-metal parity.
 struct MockBoardBus {
   board: BoardId,
@@ -186,16 +189,7 @@ bus_inject_uart_rx(bus: MockBoardBus, bytes: [int]) -> MockBoardBus {
 bus_attach_i2c_device(bus: MockBoardBus, addr: int, regs: [int]) -> MockBoardBus | #invalidAddress {
   if addr < BUS_CFG[#i2cMinAddr] || addr > BUS_CFG[#i2cMaxAddr] { #invalidAddress } else {
     dev = I2cDevice(addr:, regs:);
-    existing = loop {
-      initial i = 0;
-      initial .idx = -1;
-      while i < bus.i2c_devs.len && idx < 0;
-      d = bus.i2c_devs[i] else #outOfBounds -> I2cDevice(addr: -1, regs: []);
-      if d.addr == addr {
-        idx' = i;
-      };
-      i' = i + 1;
-    }.idx;
+    existing = i2c_find_dev(bus.i2c_devs, addr);
     next_devs = if existing >= 0 { bus.i2c_devs.set(existing, dev) else #outOfBounds -> [] } else {
       bus.i2c_devs.push(dev)
     };
@@ -297,31 +291,44 @@ serial_read(bus: MockBoardBus, rx_pin: int, max_len: int) -> ([int], MockBoardBu
   },
 };
 
-/// Applies `write_bytes` starting at `reg` to `regs` and reads `read_len` bytes back.
-local i2c_apply_regs(regs: [int], reg: int, write_bytes: [int], read_len: int) -> ([int], [int]) {
-  updated = loop {
-    initial i = 0;
-    initial .rs = regs;
-    while i < write_bytes.len;
-    idx = reg + i;
-    val = bitAnd(write_bytes[i] else #outOfBounds -> 0, BUS_CFG[#byteMask]);
-    if idx >= 0 && idx < rs.len {
-      rs' = rs.set(idx, val) else #outOfBounds -> [];
-    };
-    i' = i + 1;
-  }.rs;
+/// Writes `write_bytes` starting at `reg` into `regs`, returning the updated register bank.
+local i2c_write_regs(regs: [int], reg: int, write_bytes: [int]) -> [int] = loop {
+  initial i = 0;
+  initial .rs = regs;
+  while i < write_bytes.len;
+  idx = reg + i;
+  val = bitAnd(write_bytes[i] else #outOfBounds -> 0, BUS_CFG[#byteMask]);
+  if idx >= 0 && idx < rs.len {
+    rs' = rs.set(idx, val) else #outOfBounds -> [];
+  };
+  i' = i + 1;
+}.rs;
+
+/// Reads `read_len` bytes starting at `reg` from `regs`.
+local i2c_read_regs(regs: [int], reg: int, read_len: int) -> [int] {
   rlen = if read_len < 0 { 0 } else { read_len };
-  rx = loop {
+  loop {
     initial i = 0;
     initial .acc: [int] = [];
     while i < rlen;
     idx = reg + i;
-    b = if idx >= 0 && idx < updated.len { updated[idx] else #outOfBounds -> 0 } else { 0 };
+    b = if idx >= 0 && idx < regs.len { regs[idx] else #outOfBounds -> 0 } else { 0 };
     acc' = acc.push(bitAnd(b, BUS_CFG[#byteMask]));
     i' = i + 1;
-  }.acc;
-  (rx, updated)
+  }.acc
 }
+
+/// Finds the index of the I2C slave at `addr` in `devs`, or `-1` if absent.
+local i2c_find_dev(devs: [I2cDevice], addr: int) -> int = loop {
+  initial i = 0;
+  initial .idx = -1;
+  while i < devs.len && idx < 0;
+  d = devs[i] else #outOfBounds -> I2cDevice(addr: -1, regs: []);
+  if d.addr == addr {
+    idx' = i;
+  };
+  i' = i + 1;
+}.idx;
 
 /// Performs an I2C register write-then-read transaction on an already-validated bus.
 local i2c_exec(bus: MockBoardBus, addr: int, reg: int, write_bytes: [int], read_len: int) -> (
@@ -331,19 +338,11 @@ local i2c_exec(bus: MockBoardBus, addr: int, reg: int, write_bytes: [int], read_
   | #i2cNack
   | #invalidAddress {
   if addr < BUS_CFG[#i2cMinAddr] || addr > BUS_CFG[#i2cMaxAddr] { #invalidAddress } else {
-    found = loop {
-      initial i = 0;
-      initial .idx = -1;
-      while i < bus.i2c_devs.len && idx < 0;
-      d = bus.i2c_devs[i] else #outOfBounds -> I2cDevice(addr: -1, regs: []);
-      if d.addr == addr {
-        idx' = i;
-      };
-      i' = i + 1;
-    }.idx;
+    found = i2c_find_dev(bus.i2c_devs, addr);
     if found < 0 { #i2cNack } else {
       dev = bus.i2c_devs[found] else #outOfBounds -> I2cDevice(addr:, regs: []);
-      (rx, next_regs) = i2c_apply_regs(dev.regs, reg, write_bytes, read_len);
+      next_regs = i2c_write_regs(dev.regs, reg, write_bytes);
+      rx = i2c_read_regs(next_regs, reg, read_len);
       next_devs = bus.i2c_devs.set(found, I2cDevice(addr:, regs: next_regs)) else #outOfBounds -> [];
       next_bus = MockBoardBus(
         board: bus.board,
@@ -390,7 +389,7 @@ i2c_transfer(
 };
 
 /// Executes full-duplex SPI byte exchange on already-validated pins.
-local spi_exec(bus: MockBoardBus, tx_bytes: [int]) -> ([int], MockBoardBus) {
+local spi_exec(bus: MockBoardBus, tx_bytes: [int]) -> SpiExecOut {
   res = loop {
     initial i = 0;
     initial .rx: [int] = [];
@@ -420,7 +419,7 @@ local spi_exec(bus: MockBoardBus, tx_bytes: [int]) -> ([int], MockBoardBus) {
     spi_mosi: res.tx_log,
     tick_us: bus.tick_us,
   );
-  (res.rx, next_bus)
+  SpiExecOut(rx: res.rx, bus: next_bus)
 }
 
 /// Performs a full-duplex SPI byte exchange on claimed `#spi` MOSI/MISO/SCK pins.
@@ -436,8 +435,22 @@ spi_transfer(bus: MockBoardBus, mosi: int, miso: int, sck: int, tx_bytes: [int])
       _ -> match bus_require_mode(bus, sck, #spi) {
         #pinNotClaimed -> #pinNotClaimed,
         #unsupportedMode -> #unsupportedMode,
-        _ -> spi_exec(bus, tx_bytes),
+        _ -> {
+          r = spi_exec(bus, tx_bytes);
+          (r.rx, r.bus)
+        },
       },
     },
   }
 };
+
+/// Inline verification of I2C address guards, UART loopback, and SPI pin-aliasing rejection.
+local buses_test_guards() -> bool {
+  b0 = bus_new(#uno);
+  bad_lo = bus_attach_i2c_device(b0, BUS_CFG[#i2cMinAddr] - 1, [0]) is #invalidAddress;
+  bad_hi = bus_attach_i2c_device(b0, BUS_CFG[#i2cMaxAddr] + 1, [0]) is #invalidAddress;
+  ok_dev = !(bus_attach_i2c_device(b0, BUS_CFG[#i2cMinAddr], [1]) is #invalidAddress);
+  alias_i2c = i2c_transfer(b0, 0, 0, BUS_CFG[#i2cMinAddr], 0, [], 1) is #unsupportedMode;
+  alias_spi = spi_transfer(b0, 0, 0, 1, [1]) is #unsupportedMode;
+  bad_lo && bad_hi && ok_dev && alias_i2c && alias_spi
+} test { buses_test_guards() -> true }

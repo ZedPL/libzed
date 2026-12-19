@@ -1,0 +1,272 @@
+// Capability-typed `PortCaps` Hardware Abstraction Layer for UART, I2C, SPI, and DMA on `MockMmioBus`
+// (`libzed.arduino.hal_serial_dma`, `PortCaps = []`).
+
+import src.arduino.boards_uno_rp2040_esp32.{
+  HalBoardId,
+  HalPinError,
+  PortCaps,
+  hal_append_bytes,
+  hal_board_spec,
+  hal_copy_bytes,
+  hal_dma_claim,
+  hal_dma_release,
+  hal_pin_claim_many,
+  hal_set_at,
+  port_caps_single,
+};
+import src.arduino.hal_gpio_pwm_adc.{
+  AnalogDmaRegs,
+  MMIO_CFG,
+  MockMmioBus,
+  SerialRegs,
+  mmio_free_pins,
+  mmio_with_analog,
+  mmio_with_pins,
+  mmio_with_serial,
+  mock_mmio_new,
+};
+import src.arduino.units.{UNITS_F64, uart_baud_verify};
+
+/// Capability-typed UART transceiver handle owning exclusive TX and RX pins.
+struct UartPort { board: HalBoardId, tx: int, rx: int, baud_hz: f64 with units("Hz"), caps: PortCaps }
+
+/// Capability-typed I2C controller handle owning exclusive SDA and SCL pins.
+struct I2cPort { board: HalBoardId, sda: int, scl: int, freq_hz: f64 with units("Hz"), caps: PortCaps }
+
+/// Capability-typed SPI controller handle owning exclusive SCK, MOSI, MISO, and CS pins.
+struct SpiPort { board: HalBoardId, sck: int, mosi: int, miso: int, cs: int, caps: PortCaps }
+
+/// Capability-typed DMA channel handle for zero-CPU memory transfers.
+struct DmaChannel { board: HalBoardId, channel: int, caps: PortCaps }
+
+/// Computes inverted-echo MISO bytes for deterministic SPI loopback.
+local spi_invert_bytes(tx: [int]) -> [int] = loop {
+  initial i = 0;
+  initial .acc: [int] = [];
+  while i < tx.len;
+  acc' = acc.push(bitXor(bitAnd(tx[i] else #outOfBounds -> 0, MMIO_CFG[#byteMask]), MMIO_CFG[#byteMask]));
+  i' = i + 1;
+}.acc;
+
+/// Claims exclusive `tx` and `rx` pins as a capability-typed `UartPort` after verifying baud drift.
+claim_uart(b: MockMmioBus, tx: int, rx: int, baud_hz: f64 with units("Hz")) -> (MockMmioBus, UartPort)
+  | HalPinError
+  | #invalidFreq
+  | #baudErrorTooHigh = match uart_baud_verify(
+  hal_board_spec(b.board).cpu_hz,
+  baud_hz,
+  MMIO_CFG[#uartMaxDriftPct],
+) {
+  #invalidFreq -> #invalidFreq,
+  #baudErrorTooHigh -> #baudErrorTooHigh,
+  _ -> match hal_pin_claim_many(b.pins, [tx, rx], #uart) {
+    #pinOutOfRange -> #pinOutOfRange,
+    #pinConflict -> #pinConflict,
+    #unsupportedMode -> #unsupportedMode,
+    p -> (
+      mmio_with_pins(b, p, MMIO_CFG[#uartPins]),
+      UartPort(board: b.board, tx:, rx:, baud_hz:, caps: port_caps_single(#uart)),
+    ),
+  },
+};
+
+/// Appends bytes to the mock-MMIO UART TX FIFO.
+uart_write_bytes(b: MockMmioBus, port: UartPort, data: [int]) -> MockMmioBus {
+  _ = port.tx;
+  s = b.serial;
+  mmio_with_serial(
+    b,
+    SerialRegs(utx: hal_append_bytes(s.utx, data), urx: s.urx, i2c: s.i2c, stx: s.stx, srx: s.srx),
+    data.len,
+  )
+}
+
+/// Injects incoming bytes into the mock-MMIO UART RX FIFO for deterministic testing.
+mmio_inject_uart_rx(b: MockMmioBus, data: [int]) -> MockMmioBus {
+  s = b.serial;
+  mmio_with_serial(
+    b,
+    SerialRegs(utx: s.utx, urx: hal_append_bytes(s.urx, data), i2c: s.i2c, stx: s.stx, srx: s.srx),
+    data.len,
+  )
+}
+
+/// Drains all bytes from the mock-MMIO UART RX FIFO via `port`.
+uart_read_all(b: MockMmioBus, port: UartPort) -> (MockMmioBus, [int]) {
+  _ = port.rx;
+  s = b.serial;
+  (mmio_with_serial(b, SerialRegs(utx: s.utx, urx: [], i2c: s.i2c, stx: s.stx, srx: s.srx), s.urx.len), s.urx)
+}
+
+/// Releases both TX and RX pins owned by `port`.
+release_uart(b: MockMmioBus, port: UartPort) -> MockMmioBus | #pinNotClaimed = mmio_free_pins(
+  b,
+  [port.tx, port.rx],
+);
+
+/// Claims exclusive `sda` and `scl` pins as a capability-typed `I2cPort`.
+claim_i2c(b: MockMmioBus, sda: int, scl: int, freq_hz: f64 with units("Hz")) -> (MockMmioBus, I2cPort)
+  | HalPinError
+  | #invalidBusFreq {
+  hz = freq_hz without units("Hz");
+  if hz < MMIO_CFG[#i2cMinHz] || hz > MMIO_CFG[#i2cMaxHz] { #invalidBusFreq } else {
+    match hal_pin_claim_many(b.pins, [sda, scl], #i2c) {
+      #pinOutOfRange -> #pinOutOfRange,
+      #pinConflict -> #pinConflict,
+      #unsupportedMode -> #unsupportedMode,
+      p -> (
+        mmio_with_pins(b, p, MMIO_CFG[#i2cPins]),
+        I2cPort(board: b.board, sda:, scl:, freq_hz:, caps: port_caps_single(#i2c)),
+      ),
+    }
+  }
+}
+
+/// Writes `val` (byte-masked) to mock I2C slave `addr` (`0..=127`) register `reg` (`0..=255`).
+i2c_write_reg(b: MockMmioBus, port: I2cPort, addr: int, reg: int, val: int) -> MockMmioBus | #invalidI2cAddr {
+  _ = port.sda;
+  if addr < 0 || addr > MMIO_CFG[#maxI2cAddr] || reg < 0 || reg >= MMIO_CFG[#i2cSlots] {
+    #invalidI2cAddr
+  } else {
+    slot = bitAnd(addr * MMIO_CFG[#i2cHashMul] + reg, MMIO_CFG[#byteMask]);
+    s = b.serial;
+    ni = hal_set_at(s.i2c, slot, bitAnd(val, MMIO_CFG[#byteMask]));
+    mmio_with_serial(b, SerialRegs(utx: s.utx, urx: s.urx, i2c: ni, stx: s.stx, srx: s.srx), 1)
+  }
+}
+
+/// Reads a mock I2C slave register written via `i2c_write_reg`.
+i2c_read_reg(b: MockMmioBus, port: I2cPort, addr: int, reg: int) -> int | #invalidI2cAddr {
+  _ = port.scl;
+  if addr < 0 || addr > MMIO_CFG[#maxI2cAddr] || reg < 0 || reg >= MMIO_CFG[#i2cSlots] {
+    #invalidI2cAddr
+  } else {
+    b.serial.i2c[bitAnd(addr * MMIO_CFG[#i2cHashMul] + reg, MMIO_CFG[#byteMask])] else #outOfBounds -> 0
+  }
+}
+
+/// Releases both SDA and SCL pins owned by `port`.
+release_i2c(b: MockMmioBus, port: I2cPort) -> MockMmioBus | #pinNotClaimed = mmio_free_pins(
+  b,
+  [port.sda, port.scl],
+);
+
+/// Claims exclusive SCK, MOSI, MISO, and CS pins as a capability-typed `SpiPort`.
+claim_spi(b: MockMmioBus, sck: int, mosi: int, miso: int, cs: int, freq_hz: f64 with units("Hz")) -> (
+  MockMmioBus,
+  SpiPort,
+)
+  | HalPinError
+  | #invalidBusFreq {
+  hz = freq_hz without units("Hz");
+  if hz <= UNITS_F64[#unitZero] || hz > MMIO_CFG[#spiMaxHz] { #invalidBusFreq } else {
+    match hal_pin_claim_many(b.pins, [sck, mosi, miso, cs], #spi) {
+      #pinOutOfRange -> #pinOutOfRange,
+      #pinConflict -> #pinConflict,
+      #unsupportedMode -> #unsupportedMode,
+      p -> (
+        mmio_with_pins(b, p, MMIO_CFG[#spiPins]),
+        SpiPort(board: b.board, sck:, mosi:, miso:, cs:, caps: port_caps_single(#spi)),
+      ),
+    }
+  }
+}
+
+/// Performs a full-duplex deterministic SPI transfer, returning inverted-echo MISO bytes.
+spi_transfer(b: MockMmioBus, port: SpiPort, tx: [int]) -> (MockMmioBus, [int]) {
+  _ = port.cs;
+  rx = spi_invert_bytes(tx);
+  s = b.serial;
+  nt = hal_append_bytes(s.stx, tx);
+  nr = hal_append_bytes(s.srx, rx);
+  (mmio_with_serial(b, SerialRegs(utx: s.utx, urx: s.urx, i2c: s.i2c, stx: nt, srx: nr), tx.len), rx)
+}
+
+/// Releases all four pins owned by `port`.
+release_spi(b: MockMmioBus, port: SpiPort) -> MockMmioBus | #pinNotClaimed = mmio_free_pins(
+  b,
+  [port.sck, port.mosi, port.miso, port.cs],
+);
+
+/// Claims a hardware DMA channel (`#dmaUnsupported` on AVR boards without DMA).
+claim_dma(b: MockMmioBus, channel: int) -> (MockMmioBus, DmaChannel)
+  | #dmaUnsupported
+  | #dmaOutOfRange
+  | #dmaChannelConflict = match hal_dma_claim(b.pins, channel) {
+  #dmaUnsupported -> #dmaUnsupported,
+  #dmaOutOfRange -> #dmaOutOfRange,
+  #dmaChannelConflict -> #dmaChannelConflict,
+  p -> (mmio_with_pins(b, p, 1), DmaChannel(board: b.board, channel:, caps: port_caps_single(#dma))),
+};
+
+/// Writes `data` into the mock-MMIO DMA SRAM buffer starting at `offset`.
+dma_mem_write(b: MockMmioBus, ch: DmaChannel, offset: int, data: [int]) -> MockMmioBus | #dmaOutOfBounds {
+  _ = ch.channel;
+  if offset < 0 || offset + data.len > b.analog.dma.len { #dmaOutOfBounds } else {
+    ns = hal_copy_bytes(b.analog.dma, data, 0, offset, data.len);
+    mmio_with_analog(b, AnalogDmaRegs(pwm: b.analog.pwm, adc: b.analog.adc, dma: ns), data.len)
+  }
+}
+
+/// Copies `count` bytes from `src` to `dst` inside the mock-MMIO DMA SRAM buffer.
+dma_mem_copy(b: MockMmioBus, ch: DmaChannel, src: int, dst: int, count: int) -> MockMmioBus
+  | #dmaOutOfBounds {
+  _ = ch.channel;
+  n = b.analog.dma.len;
+  if count < 0 || src < 0 || dst < 0 || src + count > n || dst + count > n { #dmaOutOfBounds } else {
+    ns = hal_copy_bytes(b.analog.dma, b.analog.dma, src, dst, count);
+    mmio_with_analog(b, AnalogDmaRegs(pwm: b.analog.pwm, adc: b.analog.adc, dma: ns), count)
+  }
+}
+
+/// Reads `count` bytes from the mock-MMIO DMA SRAM buffer starting at `offset`.
+dma_mem_read(b: MockMmioBus, ch: DmaChannel, offset: int, count: int) -> [int] | #dmaOutOfBounds {
+  _ = ch.channel;
+  if count < 0 || offset < 0 || offset + count > b.analog.dma.len { #dmaOutOfBounds } else {
+    loop {
+      initial i = 0;
+      initial .acc: [int] = [];
+      while i < count;
+      acc' = acc.push(b.analog.dma[offset + i] else #outOfBounds -> 0);
+      i' = i + 1;
+    }.acc
+  }
+}
+
+/// Releases a previously claimed hardware DMA channel.
+release_dma(b: MockMmioBus, ch: DmaChannel) -> MockMmioBus | #dmaNotClaimed = match hal_dma_release(
+  b.pins,
+  ch.channel,
+) {
+  #dmaNotClaimed -> #dmaNotClaimed,
+  p -> mmio_with_pins(b, p, 1),
+};
+
+/// Inline verification of capability-typed I2C, SPI, and DMA operations on `MockMmioBus`.
+local hal_serial_dma_test_all() -> bool {
+  b0 = mock_mmio_new(#rp2040);
+  spec = hal_board_spec(#rp2040);
+  sda = spec.i2c_pins[0] else #outOfBounds -> 0;
+  scl = spec.i2c_pins[1] else #outOfBounds -> 1;
+  i2c_ok = match claim_i2c(b0, sda, scl, MMIO_CFG[#i2cMinHz] with units("Hz")) {
+    (#pinOutOfRange | #pinConflict | #unsupportedMode | #invalidBusFreq) -> false,
+    (b1, port) -> match i2c_write_reg(b1, port, MMIO_CFG[#i2cHashMul], 0, MMIO_CFG[#maxI2cAddr]) {
+      #invalidI2cAddr -> false,
+      b2 -> match i2c_read_reg(b2, port, MMIO_CFG[#i2cHashMul], 0) {
+        #invalidI2cAddr -> false,
+        v -> v == MMIO_CFG[#maxI2cAddr],
+      },
+    },
+  };
+  dma_ok = match claim_dma(b0, 0) {
+    (#dmaUnsupported | #dmaOutOfRange | #dmaChannelConflict) -> false,
+    (b1, ch) -> match dma_mem_write(b1, ch, 0, [MMIO_CFG[#i2cHashMul], MMIO_CFG[#maxI2cAddr]]) {
+      #dmaOutOfBounds -> false,
+      b2 -> match dma_mem_read(b2, ch, 0, MMIO_CFG[#i2cPins]) {
+        #dmaOutOfBounds -> false,
+        xs -> xs.len == MMIO_CFG[#i2cPins] && (xs[0] else #outOfBounds -> 0) == MMIO_CFG[#i2cHashMul],
+      },
+    },
+  };
+  i2c_ok && dma_ok
+} test { hal_serial_dma_test_all() -> true }
