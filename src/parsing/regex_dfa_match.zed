@@ -5,14 +5,26 @@
 //! DFA tables, zero-allocation matching loops, and Thompson lockstep NFA fallback on `#dfaStateLimit`.
 
 import src.parsing.regex_ast_nfa.{RX_CFG, RX_NFA, RegexNfa, nfa_class_matches, regex_compile_nfa};
+import src.parsing.regex_char_class.{
+  rx_bs_empty,
+  rx_bs_eq_flat,
+  rx_bs_has,
+  rx_bs_set,
+  rx_extract_bs,
+  rx_fill_i,
+};
 
-/// DFA construction limits and open-addressing hash-table sizing constants.
+/// DFA construction limits, byte alphabet geometry, and open-addressing hash-table constants.
 DFA_CFG = {
   #max_dfa_states -> 512,
   #ht_cap -> 1024,
   #ht_mask -> 1023,
   #fnv_basis -> 2166136261,
   #fnv_prime -> 16777619,
+  #hash_mask -> 2147483647,
+  #byte_count -> 256,
+  #lf -> 10,
+  #no_state -> -1,
 };
 
 /// Compiled dual-table DFA (anchored full-match + unanchored linear-time search) with byte equivalence
@@ -28,35 +40,38 @@ struct RegexDfa {
   search_states: int,
 }
 
+/// Internal single-table DFA compilation result.
 local struct SingleDfa { trans: [int], acc: [int], num_states: int, ok: bool }
 
+/// Reads integer at [i] from [xs] with fallback [d].
 local gi(xs: [int], i: int, d: int) -> int = xs[i] else #outOfBounds -> d;
 
+/// Writes [v] at [i] in [xs] preserving unique Perceus ownership.
 local si(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> [];
 
+/// Reads byte at [i] from UTF-8 string [s], or `-1` when out of bounds.
 local sb_at(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> -1;
 
-local fill_i(n: int, v: int) -> [int] = loop i {
-  initial .out: [int] = [];
-  while i < n;
-  out' = out.push(v);
-}.out;
-
+/// Returns `true` iff NFA state [sid] accepts input byte [b].
 local nfa_state_matches_byte(nfa: RegexNfa, sid: int, b: int) -> bool {
-  k = gi(nfa.kinds, sid, -1);
-  if k == RX_NFA[#lit] { gi(nfa.arg, sid, -1) == b } else if k == RX_NFA[#any] { b != 10 } else if k
-    == RX_NFA[#class] { nfa_class_matches(nfa.class_words, gi(nfa.arg, sid, -1), b) } else { false }
+  k = gi(nfa.kinds, sid, DFA_CFG[#no_state]);
+  if k == RX_NFA[#lit] { gi(nfa.arg, sid, DFA_CFG[#no_state]) == b } else if k == RX_NFA[#any] {
+    b != DFA_CFG[#lf]
+  } else if k == RX_NFA[#class] {
+    nfa_class_matches(nfa.class_words, gi(nfa.arg, sid, DFA_CFG[#no_state]), b)
+  } else { false }
 }
 
+/// Refines byte equivalence classes [cls_of] against the byte predicate of NFA state [sid].
 local refine_ec(cls_of: [int], num_ec: int, nfa: RegexNfa, sid: int) -> ([int], int) {
   r = loop b {
     initial .co = cls_of;
     initial .ne = num_ec;
-    initial .smap = fill_i(num_ec, -1);
-    while b < 256;
+    initial .smap = rx_fill_i(num_ec, DFA_CFG[#no_state]);
+    while b < DFA_CFG[#byte_count];
     if nfa_state_matches_byte(nfa, sid, b) {
       old = gi(co, b, 0);
-      mapped = gi(smap, old, -1);
+      mapped = gi(smap, old, DFA_CFG[#no_state]);
       if mapped < 0 {
         smap' = si(smap, old, ne);
         co' = si(co, b, ne);
@@ -69,12 +84,13 @@ local refine_ec(cls_of: [int], num_ec: int, nfa: RegexNfa, sid: int) -> ([int], 
   (r.co, r.ne)
 }
 
+/// Partition-refines all 256 byte values into minimal equivalence classes for [nfa].
 local build_equiv_classes(nfa: RegexNfa) -> ([int], [int]) {
   raw = loop s {
-    initial .co = fill_i(256, 0);
+    initial .co = rx_fill_i(DFA_CFG[#byte_count], 0);
     initial .ne = 1;
     while s < nfa.kinds.len;
-    k = gi(nfa.kinds, s, -1);
+    k = gi(nfa.kinds, s, DFA_CFG[#no_state]);
     if k == RX_NFA[#lit] || k == RX_NFA[#any] || k == RX_NFA[#class] {
       (co1, ne1) = refine_ec(co, ne, nfa, s);
       co' = co1;
@@ -82,12 +98,12 @@ local build_equiv_classes(nfa: RegexNfa) -> ([int], [int]) {
     };
   };
   comp = loop b {
-    initial .remap = fill_i(raw.ne, -1);
-    initial .b2e = fill_i(256, 0);
+    initial .remap = rx_fill_i(raw.ne, DFA_CFG[#no_state]);
+    initial .b2e = rx_fill_i(DFA_CFG[#byte_count], 0);
     initial .reps: [int] = [];
-    while b < 256;
+    while b < DFA_CFG[#byte_count];
     old = gi(raw.co, b, 0);
-    id = gi(remap, old, -1);
+    id = gi(remap, old, DFA_CFG[#no_state]);
     if id < 0 {
       nid = reps.len;
       remap' = si(remap, old, nid);
@@ -100,51 +116,22 @@ local build_equiv_classes(nfa: RegexNfa) -> ([int], [int]) {
   (comp.b2e, comp.reps)
 }
 
-local bs_has(bs: [int], sid: int) -> bool {
-  wi = sid div RX_CFG[#word_bits];
-  bi = sid mod RX_CFG[#word_bits];
-  bitAnd(gi(bs, wi, 0), shl(1, bi)) != 0
-}
-
-local bs_set(bs: [int], sid: int) -> [int] {
-  wi = sid div RX_CFG[#word_bits];
-  bi = sid mod RX_CFG[#word_bits];
-  si(bs, wi, bitOr(gi(bs, wi, 0), shl(1, bi)))
-}
-
-local bs_empty(bs: [int]) -> bool = loop i {
-  initial .z = true;
-  while i < bs.len && z;
-  if gi(bs, i, 0) != 0 {
-    z' = false;
-  };
-}.z;
-
+/// Computes a 31-bit FNV-1a hash over bitset words [bs].
 local bs_hash(bs: [int]) -> int = loop i {
   initial .h = DFA_CFG[#fnv_basis];
   while i < bs.len;
-  h' = bitAnd(bitXor(h, gi(bs, i, 0)) * DFA_CFG[#fnv_prime], 2147483647);
+  h' = bitAnd(bitXor(h, gi(bs, i, 0)) * DFA_CFG[#fnv_prime], DFA_CFG[#hash_mask]);
 }.h;
 
-local bs_eq_flat(flat: [int], idx: int, bs: [int], words: int) -> bool {
-  base = idx * words;
-  loop i {
-    initial .eq = true;
-    while i < words && eq;
-    if gi(flat, base + i, -1) != gi(bs, i, -2) {
-      eq' = false;
-    };
-  }.eq
-}
-
+/// Computes the epsilon closure of [seeds] in [nfa] as a [words]-word bitset.
 local eps_closure(nfa: RegexNfa, seeds: [int], words: int) -> [int] {
   init = loop i {
-    initial .bs = fill_i(words, 0);
+    initial .bs = rx_fill_i(words, 0);
     initial .stk: [int] = [];
     while i < seeds.len;
-    s = gi(seeds, i, -1);
-    if s >= 0 && !bs_has(bs, s) {
-      bs' = bs_set(bs, s);
+    s = gi(seeds, i, DFA_CFG[#no_state]);
+    if s >= 0 && !rx_bs_has(bs, s) {
+      bs' = rx_bs_set(bs, s);
       stk' = stk.push(s);
     };
   };
@@ -152,24 +139,25 @@ local eps_closure(nfa: RegexNfa, seeds: [int], words: int) -> [int] {
     initial .bs = init.bs;
     initial .q = init.stk;
     while head < q.len;
-    s = gi(q, head, -1);
-    if gi(nfa.kinds, s, -1) == RX_NFA[#split] {
-      o1 = gi(nfa.out1, s, -1);
-      o2 = gi(nfa.out2, s, -1);
-      (bs1, q1) = if o1 >= 0 && !bs_has(bs, o1) { (bs_set(bs, o1), q.push(o1)) } else { (bs, q) };
-      (bs2, q2) = if o2 >= 0 && !bs_has(bs1, o2) { (bs_set(bs1, o2), q1.push(o2)) } else { (bs1, q1) };
+    s = gi(q, head, DFA_CFG[#no_state]);
+    if gi(nfa.kinds, s, DFA_CFG[#no_state]) == RX_NFA[#split] {
+      o1 = gi(nfa.out1, s, DFA_CFG[#no_state]);
+      o2 = gi(nfa.out2, s, DFA_CFG[#no_state]);
+      (bs1, q1) = if o1 >= 0 && !rx_bs_has(bs, o1) { (rx_bs_set(bs, o1), q.push(o1)) } else { (bs, q) };
+      (bs2, q2) = if o2 >= 0 && !rx_bs_has(bs1, o2) { (rx_bs_set(bs1, o2), q1.push(o2)) } else { (bs1, q1) };
       bs' = bs2;
       q' = q2;
     };
   }.bs
 }
 
+/// Advances NFA bitset [bs] by one input byte [b] and takes the epsilon closure.
 local nfa_step_byte(nfa: RegexNfa, bs: [int], b: int, words: int, add_start: bool) -> [int] {
   seeds = loop s {
     initial .out: [int] = if add_start then [nfa.start] else [];
     while s < nfa.kinds.len;
-    if bs_has(bs, s) && nfa_state_matches_byte(nfa, s, b) {
-      o1 = gi(nfa.out1, s, -1);
+    if rx_bs_has(bs, s) && nfa_state_matches_byte(nfa, s, b) {
+      o1 = gi(nfa.out1, s, DFA_CFG[#no_state]);
       if o1 >= 0 {
         out' = out.push(o1);
       };
@@ -178,6 +166,7 @@ local nfa_step_byte(nfa: RegexNfa, bs: [int], b: int, words: int, add_start: boo
   eps_closure(nfa, seeds, words)
 }
 
+/// Interns NFA state bitset [bs] into the open-addressed DFA state table.
 local dfa_intern(
   ht: [int],
   flat: [int],
@@ -189,13 +178,13 @@ local dfa_intern(
 ) -> ([int], [int], [int], int, int, bool) {
   slot = loop step {
     initial .p = bitAnd(bs_hash(bs), DFA_CFG[#ht_mask]);
-    initial .found = -1;
+    initial .found = DFA_CFG[#no_state];
     initial .done = false;
     while step < DFA_CFG[#ht_cap] && !done;
-    cur = gi(ht, p, -1);
+    cur = gi(ht, p, DFA_CFG[#no_state]);
     if cur < 0 {
       done' = true;
-    } else if bs_eq_flat(flat, cur, bs, words) {
+    } else if rx_bs_eq_flat(flat, cur, bs, words) {
       found' = cur;
       done' = true;
     } else {
@@ -203,7 +192,7 @@ local dfa_intern(
     };
   };
   if slot.found >= 0 { (ht, flat, acc, num_states, slot.found, true) } else if num_states
-    >= DFA_CFG[#max_dfa_states] { (ht, flat, acc, num_states, -1, false) } else {
+    >= DFA_CFG[#max_dfa_states] { (ht, flat, acc, num_states, DFA_CFG[#no_state], false) } else {
     nid = num_states;
     ht1 = si(ht, slot.p, nid);
     flat1 = loop i {
@@ -211,26 +200,18 @@ local dfa_intern(
       while i < words;
       out' = out.push(gi(bs, i, 0));
     }.out;
-    acc1 = acc.push(if bs_has(bs, accept_sid) then 1 else 0);
+    acc1 = acc.push(if rx_bs_has(bs, accept_sid) then 1 else 0);
     (ht1, flat1, acc1, num_states + 1, nid, true)
   }
 }
 
-local extract_bs(flat: [int], sid: int, words: int) -> [int] {
-  base = sid * words;
-  loop i {
-    initial .out: [int] = [];
-    while i < words;
-    out' = out.push(gi(flat, base + i, 0));
-  }.out
-}
-
+/// Runs subset construction over [nfa] and equivalence-class representatives [ec_rep].
 local compile_single_dfa(nfa: RegexNfa, ec_rep: [int], unanchored: bool) -> SingleDfa {
   words = (nfa.kinds.len + RX_CFG[#word_bits] - 1) div RX_CFG[#word_bits];
   num_ec = ec_rep.len;
   bs0 = eps_closure(nfa, [nfa.start], words);
   (ht0, flat0, acc0, ns0, _, ok0) = dfa_intern(
-    fill_i(DFA_CFG[#ht_cap], -1),
+    rx_fill_i(DFA_CFG[#ht_cap], DFA_CFG[#no_state]),
     [],
     [],
     0,
@@ -247,7 +228,7 @@ local compile_single_dfa(nfa: RegexNfa, ec_rep: [int], unanchored: bool) -> Sing
     initial .cur = 0;
     initial .ok = ok0;
     while cur < ns && ok;
-    cur_bs = extract_bs(flat, cur, words);
+    cur_bs = rx_extract_bs(flat, cur, words);
     row = loop ec {
       initial .r_ht = ht;
       initial .r_flat = flat;
@@ -257,8 +238,8 @@ local compile_single_dfa(nfa: RegexNfa, ec_rep: [int], unanchored: bool) -> Sing
       initial .r_ok = true;
       while ec < num_ec && r_ok;
       nxt_bs = nfa_step_byte(nfa, cur_bs, gi(ec_rep, ec, 0), words, unanchored);
-      if bs_empty(nxt_bs) {
-        r_trans' = r_trans.push(-1);
+      if rx_bs_empty(nxt_bs) {
+        r_trans' = r_trans.push(DFA_CFG[#no_state]);
       } else {
         (h1, f1, a1, n1, tid, tok) = dfa_intern(r_ht, r_flat, r_acc, r_ns, nxt_bs, words, nfa.accept);
         if !tok {
@@ -283,8 +264,13 @@ local compile_single_dfa(nfa: RegexNfa, ec_rep: [int], unanchored: bool) -> Sing
   SingleDfa(trans: res.trans, acc: res.acc, num_states: res.ns, ok: res.ok)
 }
 
-/// Compiles [pattern] into a dual-table [RegexDfa] (anchored + unanchored), failing closed on syntax or
-/// budget.
+/// Compiles [pattern] into a dual-table [RegexDfa] (anchored + unanchored).
+///
+/// ## Params
+/// - `pattern`: UTF-8 regular expression pattern string.
+///
+/// ## Returns
+/// Compiled `RegexDfa`, or `#syntaxError` / `#tooComplex` / `#dfaStateLimit`.
 regex_compile_dfa(pattern: Utf8String) -> RegexDfa | #syntaxError | #tooComplex | #dfaStateLimit {
   match regex_compile_nfa(pattern) {
     #syntaxError -> #syntaxError,
@@ -311,8 +297,14 @@ regex_compile_dfa(pattern: Utf8String) -> RegexDfa | #syntaxError | #tooComplex 
   }
 }
 
-/// Returns `true` iff the entire string [text] matches [dfa] in strictly `O(text.byte_len)` time (`0 B`
-/// alloc).
+/// Returns `true` iff the entire string [text] matches [dfa] in `O(text.byte_len)` (`0 B` alloc).
+///
+/// ## Params
+/// - `dfa`: Compiled `RegexDfa`.
+/// - `text`: Input string to test.
+///
+/// ## Returns
+/// `true` if the full string matches, `false` otherwise.
 dfa_is_match_full(dfa: RegexDfa, text: Utf8String) -> bool {
   n = text.byte_len;
   k = dfa.num_ec;
@@ -321,13 +313,19 @@ dfa_is_match_full(dfa: RegexDfa, text: Utf8String) -> bool {
     while i < n && st >= 0;
     b = sb_at(text, i);
     ec = gi(dfa.byte_to_ec, b, 0);
-    st' = gi(dfa.full_trans, st * k + ec, -1);
+    st' = gi(dfa.full_trans, st * k + ec, DFA_CFG[#no_state]);
   }.st;
   fin >= 0 && gi(dfa.full_acc, fin, 0) == 1
 }
 
-/// Returns `true` iff any substring of [text] matches [dfa] in strictly `O(text.byte_len)` time (`0 B`
-/// alloc).
+/// Returns `true` iff any substring of [text] matches [dfa] in `O(text.byte_len)` (`0 B` alloc).
+///
+/// ## Params
+/// - `dfa`: Compiled `RegexDfa`.
+/// - `text`: Input string to search.
+///
+/// ## Returns
+/// `true` if any substring matches, `false` otherwise.
 dfa_is_match(dfa: RegexDfa, text: Utf8String) -> bool {
   n = text.byte_len;
   k = dfa.num_ec;
@@ -337,7 +335,7 @@ dfa_is_match(dfa: RegexDfa, text: Utf8String) -> bool {
     while i < n && !hit && st >= 0;
     b = sb_at(text, i);
     ec = gi(dfa.byte_to_ec, b, 0);
-    nxt = gi(dfa.search_trans, st * k + ec, -1);
+    nxt = gi(dfa.search_trans, st * k + ec, DFA_CFG[#no_state]);
     st' = nxt;
     if nxt >= 0 && gi(dfa.search_acc, nxt, 0) == 1 {
       hit' = true;
@@ -346,23 +344,29 @@ dfa_is_match(dfa: RegexDfa, text: Utf8String) -> bool {
   res.hit
 }
 
-/// Finds the leftmost-longest match `(start, end)` of [dfa] in [text], or `#noMatch`. Uses the unanchored
-/// `search_trans` DFA to reject non-matching inputs in a single `O(n)` pass.
+/// Finds the leftmost-longest match `(start, end)` of [dfa] in [text], or `#noMatch`.
+///
+/// ## Params
+/// - `dfa`: Compiled `RegexDfa`.
+/// - `text`: Input string to search.
+///
+/// ## Returns
+/// Byte span `(start, end)` of the leftmost-longest match, or `#noMatch`.
 dfa_find(dfa: RegexDfa, text: Utf8String) -> (int, int) | #noMatch {
   if !dfa_is_match(dfa, text) { #noMatch } else {
     n = text.byte_len;
     k = dfa.num_ec;
     found = loop start {
-      initial .s_hit = -1;
-      initial .e_hit = -1;
+      initial .s_hit = DFA_CFG[#no_state];
+      initial .e_hit = DFA_CFG[#no_state];
       while start <= n && s_hit < 0;
       scan = loop j {
         initial .st = 0;
-        initial .best = if gi(dfa.full_acc, 0, 0) == 1 then start else -1;
+        initial .best = if gi(dfa.full_acc, 0, 0) == 1 then start else DFA_CFG[#no_state];
         while start + j < n && st >= 0;
         b = sb_at(text, start + j);
         ec = gi(dfa.byte_to_ec, b, 0);
-        nxt = gi(dfa.full_trans, st * k + ec, -1);
+        nxt = gi(dfa.full_trans, st * k + ec, DFA_CFG[#no_state]);
         st' = nxt;
         if nxt >= 0 && gi(dfa.full_acc, nxt, 0) == 1 {
           best' = start + j + 1;
@@ -377,29 +381,45 @@ dfa_find(dfa: RegexDfa, text: Utf8String) -> (int, int) | #noMatch {
   }
 }
 
+/// Executes lockstep Thompson NFA simulation over [text] in full or unanchored mode.
 local nfa_match_impl(nfa: RegexNfa, text: Utf8String, full: bool) -> bool {
   words = (nfa.kinds.len + RX_CFG[#word_bits] - 1) div RX_CFG[#word_bits];
   n = text.byte_len;
   bs0 = eps_closure(nfa, [nfa.start], words);
   r = loop i {
     initial .bs = bs0;
-    initial .hit = !full && bs_has(bs0, nfa.accept);
-    while i < n && !hit && !(full && bs_empty(bs));
+    initial .hit = !full && rx_bs_has(bs0, nfa.accept);
+    while i < n && !hit && !(full && rx_bs_empty(bs));
     nxt = nfa_step_byte(nfa, bs, sb_at(text, i), words, !full);
     bs' = nxt;
-    if !full && bs_has(nxt, nfa.accept) {
+    if !full && rx_bs_has(nxt, nfa.accept) {
       hit' = true;
     };
   };
-  if full then bs_has(r.bs, nfa.accept) else r.hit
+  if full then rx_bs_has(r.bs, nfa.accept) else r.hit
 }
 
-/// Lockstep Thompson NFA full-string matcher (`O(S * n)` fallback when DFA state budget is exceeded).
+/// Lockstep Thompson NFA full-string matcher (`O(S * n)` fallback on `#dfaStateLimit`).
+///
+/// ## Params
+/// - `nfa`: Compiled `RegexNfa`.
+/// - `text`: Input string to test.
+///
+/// ## Returns
+/// `true` iff the entire string matches [nfa].
 nfa_is_match_full(nfa: RegexNfa, text: Utf8String) -> bool = nfa_match_impl(nfa, text, true);
 
-/// Lockstep Thompson NFA substring matcher (`O(S * n)` fallback when DFA state budget is exceeded).
+/// Lockstep Thompson NFA substring matcher (`O(S * n)` fallback on `#dfaStateLimit`).
+///
+/// ## Params
+/// - `nfa`: Compiled `RegexNfa`.
+/// - `text`: Input string to search.
+///
+/// ## Returns
+/// `true` iff any substring of [text] matches [nfa].
 nfa_is_match(nfa: RegexNfa, text: Utf8String) -> bool = nfa_match_impl(nfa, text, false);
 
+/// Compiles [pattern] to DFA (with Thompson NFA fallback on `#dfaStateLimit`) and matches [text].
 local regex_match_impl(pattern: Utf8String, text: Utf8String, full: bool) -> bool
   | #syntaxError
   | #tooComplex {
@@ -416,11 +436,25 @@ local regex_match_impl(pattern: Utf8String, text: Utf8String, full: bool) -> boo
 }
 
 /// Compiles [pattern] and tests full-string match against [text] in guaranteed linear time.
+///
+/// ## Params
+/// - `pattern`: UTF-8 regular expression pattern string.
+/// - `text`: Input string to test.
+///
+/// ## Returns
+/// `true`/`false` match result, or `#syntaxError` / `#tooComplex`.
 regex_is_match_full(pattern: Utf8String, text: Utf8String) -> bool
   | #syntaxError
   | #tooComplex = regex_match_impl(pattern, text, true);
 
 /// Compiles [pattern] and tests substring match against [text] in guaranteed linear time.
+///
+/// ## Params
+/// - `pattern`: UTF-8 regular expression pattern string.
+/// - `text`: Input string to search.
+///
+/// ## Returns
+/// `true`/`false` match result, or `#syntaxError` / `#tooComplex`.
 regex_is_match(pattern: Utf8String, text: Utf8String) -> bool | #syntaxError | #tooComplex = regex_match_impl(
   pattern,
   text,
@@ -428,6 +462,13 @@ regex_is_match(pattern: Utf8String, text: Utf8String) -> bool | #syntaxError | #
 );
 
 /// Compiles [pattern] and finds the leftmost-longest match `(start, end)` in [text].
+///
+/// ## Params
+/// - `pattern`: UTF-8 regular expression pattern string.
+/// - `text`: Input string to search.
+///
+/// ## Returns
+/// Byte span `(start, end)`, `#noMatch`, `#syntaxError`, or `#tooComplex`.
 regex_find(pattern: Utf8String, text: Utf8String) -> (int, int) | #noMatch | #syntaxError | #tooComplex {
   match regex_compile_dfa(pattern) {
     #syntaxError -> #syntaxError,

@@ -24,7 +24,7 @@ import src.smt.cdcl.types.{
 // --- Alethe Proof Certificate AST & Verdict Types ---
 
 /// Standard Alethe proof rule tag supported by the independent `O(|C|)` checker.
-type AletheRule = #assume | #rup | #resolution | #abvRow | #fpInterval | #falseRule;
+type AletheRule = #assume | #rup | #resolution | (#abvRow | #fpInterval) | #falseRule;
 
 /// Single step in an Alethe UNSAT proof certificate.
 struct AletheStep {
@@ -372,6 +372,62 @@ local alethe_check_rup(db: AletheDb, marks: [int], stamp: int[1..], step: Alethe
   }
 }
 
+/// State carried across single-step Alethe proof verification.
+local struct AletheStepState {
+  db: AletheDb,
+  marks: [int],
+  stamp: int[1..],
+  derived_empty: bool,
+  err: #none | AletheVerdict,
+}
+
+/// Validates and applies a single `AletheStep` at index `i` onto `st0`.
+local alethe_apply_step(st0: AletheStepState, st: AletheStep, i: int) -> AletheStepState {
+  db = st0.db;
+  if st.id <= 0 || st.id >= db.id_active.len || get_bool(db.id_active, st.id, false) {
+    st0 with { err = #invalidStep(step_idx: i) }
+  } else {
+    match st.rule {
+      #assume -> if alethe_has_neg_lit(st.clause) || st.premises.len != 0 {
+        st0 with { err = #invalidStep(step_idx: i) }
+      } else {
+        st0 with {
+          db = alethe_db_insert(db, st.id, st.clause),
+          derived_empty = st0.derived_empty || st.clause.len == 0,
+        }
+      },
+      (#abvRow | #fpInterval) -> if alethe_has_neg_lit(st.clause) || st.clause.len == 0 {
+        st0 with { err = #invalidStep(step_idx: i) }
+      } else { st0 with { db = alethe_db_insert(db, st.id, st.clause) } },
+      #falseRule -> {
+        pid = get_int(st.premises, 0, NONE_IDX);
+        bad = st.clause.len != 0
+          || st.premises.len != 1
+          || pid <= 0
+          || pid >= st.id
+          || pid >= db.id_active.len
+          || !get_bool(db.id_active, pid, false)
+          || get_int(db.id_len, pid, -1) != 0;
+        if bad { st0 with { err = #invalidStep(step_idx: i) } } else {
+          st0 with { db = alethe_db_insert(db, st.id, []), derived_empty = true }
+        }
+      },
+      _ -> {
+        (mk2, v) = alethe_check_rup(db, st0.marks, st0.stamp, st);
+        s1 = st0 with { marks = mk2, stamp = st0.stamp + 1 };
+        match v {
+          #ok -> s1 with {
+            db = alethe_db_insert(db, st.id, st.clause),
+            derived_empty = s1.derived_empty || st.clause.len == 0,
+          },
+          #missing(pid:) -> s1 with { err = #unknownPremise(premise_id: pid) },
+          #fail -> s1 with { err = #invalidStep(step_idx: i) },
+        }
+      },
+    }
+  }
+}
+
 /// Independently verifies an `AletheProof` in linear `O(|C| + sum |premises|)` time under deterministic
 /// `fuel`, and cross-checks its embedded `LratProof` via `verify_lrat_proof`.
 verify_alethe_proof(ap: AletheProof, fuel: int[1..]) -> AletheVerdict {
@@ -379,84 +435,26 @@ verify_alethe_proof(ap: AletheProof, fuel: int[1..]) -> AletheVerdict {
     #lratMismatch
   } else {
     (max_id, max_l) = alethe_measure_bounds(ap);
-    id_cap = max_id + 1;
-    mark_cap = max_l + 4;
     db0 = AletheDb(
       lits: [],
-      id_off: fill_ints(id_cap, 0),
-      id_len: fill_ints(id_cap, 0),
-      id_active: fill_bools(id_cap, false),
+      id_off: fill_ints(max_id + 1, 0),
+      id_len: fill_ints(max_id + 1, 0),
+      id_active: fill_bools(max_id + 1, false),
     );
     res = loop {
       initial i = 0;
-      initial .db = db0;
-      initial .marks = fill_ints(mark_cap, 0);
-      initial .stamp: int[1..] = 1;
-      initial .derived_empty = false;
-      initial .err: #none | AletheVerdict = #none;
-      while i < ap.steps.len && err is #none;
-      st = ap.steps[i] else #outOfBounds -> AletheStep(id: 0, rule: #assume, clause: [], premises: []);
-      if st.id <= 0 || st.id >= db.id_active.len || get_bool(db.id_active, st.id, false) {
-        err' = #invalidStep(step_idx: i);
-      } else {
-        match st.rule {
-          #assume -> if alethe_has_neg_lit(st.clause) || st.premises.len != 0 {
-            err' = #invalidStep(step_idx: i);
-          } else {
-            db' = alethe_db_insert(db, st.id, st.clause);
-            if st.clause.len == 0 {
-              derived_empty' = true;
-            };
-          },
-          #abvRow -> if alethe_has_neg_lit(st.clause) || st.clause.len == 0 {
-            // Fail closed: theory axioms must be non-empty clauses; cannot smuggle empty clause directly.
-            err' = #invalidStep(step_idx: i);
-          } else {
-            db' = alethe_db_insert(db, st.id, st.clause);
-          },
-          #fpInterval -> if alethe_has_neg_lit(st.clause) || st.clause.len == 0 {
-            err' = #invalidStep(step_idx: i);
-          } else {
-            db' = alethe_db_insert(db, st.id, st.clause);
-          },
-          #falseRule -> {
-            pid = get_int(st.premises, 0, NONE_IDX);
-            if st.clause.len != 0
-              || st.premises.len != 1
-              || pid <= 0
-              || pid >= st.id
-              || pid >= db.id_active.len
-              || !get_bool(db.id_active, pid, false)
-              || get_int(db.id_len, pid, -1) != 0 {
-              err' = #invalidStep(step_idx: i);
-            } else {
-              db' = alethe_db_insert(db, st.id, []);
-              derived_empty' = true;
-            };
-          },
-          _ -> {
-            (mk2, v) = alethe_check_rup(db, marks, stamp, st);
-            marks' = mk2;
-            stamp' = stamp + 1;
-            match v {
-              #ok -> {
-                db' = alethe_db_insert(db, st.id, st.clause);
-                if st.clause.len == 0 {
-                  derived_empty' = true;
-                };
-              },
-              #missing(pid:) -> {
-                err' = #unknownPremise(premise_id: pid);
-              },
-              #fail -> {
-                err' = #invalidStep(step_idx: i);
-              },
-            };
-          },
-        };
-      };
+      initial .st = AletheStepState(
+        db: db0,
+        marks: fill_ints(max_l + 4, 0),
+        stamp: 1,
+        derived_empty: false,
+        err: #none,
+      );
+      while i < ap.steps.len && st.err is #none;
+      step = ap.steps[i] else #outOfBounds -> AletheStep(id: 0, rule: #assume, clause: [], premises: []);
+      st' = alethe_apply_step(st, step, i);
       i' = i + 1;
-    };
+    }.st;
     match res.err { #none -> if res.derived_empty { #valid } else { #missingEmptyClause }, v -> v }
   }
 }

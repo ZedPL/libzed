@@ -50,14 +50,9 @@ struct CertBundle {
 /// Closed verification verdict returned by binary, peephole, and constant-time replayers.
 struct BinaryVerdict { status: BinaryStatus = #ok, failing_index: int = -1, digest: int = 0 }
 
-/// Auto-total map of constant-time error codes, bitwidth bounds, and canonical bundle header constants.
+/// Auto-total map of bitwidth bounds, canonical bundle header layout, and 60-bit digest constants.
 local BIN_C = {
   #noIdx -> -1,
-  #codeOk -> 0,
-  #codeBadReg -> 1,
-  #codeSecretBranch -> 2,
-  #codeSecretMem -> 3,
-  #codeNonDit -> 4,
   #maxBvWidth -> 60,
   #bundleMagic -> 0x5A454443,
   #bundleVersion -> 1,
@@ -93,44 +88,35 @@ local hash_mix(h: int, w: int) -> int {
   hash_mix_half(hash_mix_half(h, lo), hi)
 }
 
-/// Maps an internal `MOp` constant-time error code into a closed `BinaryVerdict`.
-local ct_code_to_verdict(code: int, idx: int, final_taint_sum: int) -> BinaryVerdict {
-  if code == BIN_C[#codeBadReg] {
-    BinaryVerdict(status: #invalidReg, failing_index: idx, digest: final_taint_sum)
-  } else {
-    if code == BIN_C[#codeSecretBranch] {
-      BinaryVerdict(status: #secretBranch, failing_index: idx, digest: final_taint_sum)
-    } else {
-      if code == BIN_C[#codeSecretMem] {
-        BinaryVerdict(status: #secretMemAddr, failing_index: idx, digest: final_taint_sum)
-      } else { BinaryVerdict(status: #forbiddenNonDitOp, failing_index: idx, digest: final_taint_sum) }
-    }
-  }
-}
-
 /// Evaluates one `MOpInstr` against operand taints `(ta, tb)` and conservative memory taint [mem_tainted],
-/// returning `(err_code, writes_dst, dst_taint, next_mem_tainted)`.
-local eval_mop_taint(kind: MOpKind, ta: int, tb: int, mem_tainted: bool) -> (int, bool, int, bool) {
+/// returning `(status, writes_dst, dst_taint, next_mem_tainted)`.
+local eval_mop_taint(kind: MOpKind, ta: int, tb: int, mem_tainted: bool) -> (BinaryStatus, bool, int, bool) {
   comb = if ta != 0 || tb != 0 then 1 else 0;
   match kind {
-    #aluDit -> (BIN_C[#codeOk], true, comb, mem_tainted),
-    #selectDit -> (BIN_C[#codeOk], true, comb, mem_tainted),
-    #branch -> if comb != 0 { (BIN_C[#codeSecretBranch], false, 0, mem_tainted) } else {
-      (BIN_C[#codeOk], false, 0, mem_tainted)
+    #aluDit -> (#ok, true, comb, mem_tainted),
+    #selectDit -> (#ok, true, comb, mem_tainted),
+    #branch -> if comb != 0 { (#secretBranch, false, 0, mem_tainted) } else { (#ok, false, 0, mem_tainted) },
+    #load -> if ta != 0 { (#secretMemAddr, false, 0, mem_tainted) } else {
+      (#ok, true, if tb != 0 || mem_tainted then 1 else 0, mem_tainted)
     },
-    #load -> if ta != 0 { (BIN_C[#codeSecretMem], false, 0, mem_tainted) } else {
-      (BIN_C[#codeOk], true, if tb != 0 || mem_tainted then 1 else 0, mem_tainted)
+    #store -> if ta != 0 { (#secretMemAddr, false, 0, mem_tainted) } else {
+      (#ok, false, 0, mem_tainted || tb != 0)
     },
-    #store -> if ta != 0 { (BIN_C[#codeSecretMem], false, 0, mem_tainted) } else {
-      (BIN_C[#codeOk], false, 0, mem_tainted || tb != 0)
-    },
-    #varTimeDiv -> if comb != 0 { (BIN_C[#codeNonDit], false, 0, mem_tainted) } else {
-      (BIN_C[#codeOk], true, 0, mem_tainted)
+    #varTimeDiv -> if comb != 0 { (#forbiddenNonDitOp, false, 0, mem_tainted) } else {
+      (#ok, true, 0, mem_tainted)
     },
   }
 }
 
 /// Deterministic `O(|instrs|)` 1-bit `#secret` constant-time `MOp` trace verifier.
+///
+/// ## Params
+/// - `num_regs`: Register file cardinality (`>= 1`).
+/// - `init_secret`: Initial per-register secret-taint flags (`len == num_regs`; non-zero means `#secret`).
+/// - `instrs`: Ordered `MOpInstr` trace to verify.
+///
+/// ## Returns
+/// `BinaryVerdict` with `#ok` and trace digest, or the first failing status and instruction index.
 replay_mop_constant_time(num_regs: int[1..], init_secret: [int], instrs: [MOpInstr]) -> BinaryVerdict {
   if len(init_secret) != num_regs { BinaryVerdict(status: #invalidReg, failing_index: 0, digest: 0) } else {
     init_taint = for i in 0..<num_regs {
@@ -141,10 +127,10 @@ replay_mop_constant_time(num_regs: int[1..], init_secret: [int], instrs: [MOpIns
     st = loop i {
       initial .taint = init_taint;
       initial .mem_tainted = false;
-      initial .err = BIN_C[#codeOk];
+      initial .err: BinaryStatus = #ok;
       initial .bad_i = BIN_C[#noIdx];
       initial .acc_hash = BIN_C[#hashSeed];
-      while i < n && err == BIN_C[#codeOk];
+      while i < n && err == #ok;
       ins = instrs[i] else #outOfBounds -> MOpInstr(kind: #aluDit, dst: -1, src_a: -1, src_b: -1);
       regs_ok = ins.dst >= 0
         && ins.dst < num_regs
@@ -154,24 +140,26 @@ replay_mop_constant_time(num_regs: int[1..], init_secret: [int], instrs: [MOpIns
         && ins.src_b < num_regs;
       ta = if regs_ok { taint[ins.src_a] else #outOfBounds -> 0 } else { 0 };
       tb = if regs_ok { taint[ins.src_b] else #outOfBounds -> 0 } else { 0 };
-      (code, writes, dt, next_mem) = if regs_ok { eval_mop_taint(ins.kind, ta, tb, mem_tainted) } else {
-        (BIN_C[#codeBadReg], false, 0, mem_tainted)
+      (status, writes, dt, next_mem) = if regs_ok { eval_mop_taint(ins.kind, ta, tb, mem_tainted) } else {
+        (#invalidReg, false, 0, mem_tainted)
       };
-      taint' = if code == BIN_C[#codeOk] && writes { taint.set(ins.dst, dt) else #outOfBounds -> [] } else {
-        taint
-      };
-      mem_tainted' = if code == BIN_C[#codeOk] then next_mem else mem_tainted;
-      err' = code;
-      bad_i' = if code != BIN_C[#codeOk] then i else bad_i;
+      taint' = if status == #ok && writes { taint.set(ins.dst, dt) else #outOfBounds -> [] } else { taint };
+      mem_tainted' = if status == #ok then next_mem else mem_tainted;
+      err' = status;
+      bad_i' = if status != #ok then i else bad_i;
       acc_hash' = hash_mix(acc_hash, dt * BIN_C[#taintWeightDst] + ta * BIN_C[#taintWeightA] + tb);
     };
-    if st.err != BIN_C[#codeOk] { ct_code_to_verdict(st.err, st.bad_i, st.acc_hash) } else {
-      BinaryVerdict(status: #ok, failing_index: BIN_C[#noIdx], digest: st.acc_hash)
-    }
+    BinaryVerdict(status: st.err, failing_index: st.bad_i, digest: st.acc_hash)
   }
 }
 
 /// Verifies a bitvector peephole rewrite equivalence witness at `w.bit_width` (`1..=60` bits).
+///
+/// ## Params
+/// - `w`: `BvPeepholeWitness` specifying rewrite op, bit width, immediate, sample input, and claimed output.
+///
+/// ## Returns
+/// `BinaryVerdict` with `#ok` and output digest, or `#peepholeMismatch` on width/value violation.
 replay_bv_peephole(w: BvPeepholeWitness) -> BinaryVerdict {
   if w.bit_width > BIN_C[#maxBvWidth] {
     BinaryVerdict(status: #peepholeMismatch, failing_index: 0, digest: 0)
@@ -197,6 +185,16 @@ replay_bv_peephole(w: BvPeepholeWitness) -> BinaryVerdict {
 }
 
 /// Computes the canonical 60-bit tamper-evident digest over a `CertBundle` header and [payload].
+///
+/// ## Params
+/// - `version`: Bundle format version word.
+/// - `domain_code`: Arithmetic-domain replayer status code.
+/// - `runtime_code`: Runtime-safety replayer status code.
+/// - `ct_code`: Constant-time replayer status code.
+/// - `payload`: Canonical certificate payload words.
+///
+/// ## Returns
+/// Deterministic 60-bit attestation digest covering header fields, payload length, and payload words.
 compute_bundle_digest(
   version: int,
   domain_code: int,
@@ -220,6 +218,15 @@ compute_bundle_digest(
 }
 
 /// Constructs and seals a standalone `CertBundle` with its canonical attestation digest.
+///
+/// ## Params
+/// - `domain_code`: Positive arithmetic-domain attestation code.
+/// - `runtime_code`: Positive runtime-safety attestation code.
+/// - `ct_code`: Positive constant-time attestation code.
+/// - `payload`: Canonical certificate payload words.
+///
+/// ## Returns
+/// Sealed `CertBundle` stamped with `#bundleVersion` and its computed digest.
 seal_cert_bundle(domain_code: int, runtime_code: int, ct_code: int, payload: [int]) -> CertBundle {
   ver = BIN_C[#bundleVersion];
   dig = compute_bundle_digest(ver, domain_code, runtime_code, ct_code, payload);
@@ -227,6 +234,12 @@ seal_cert_bundle(domain_code: int, runtime_code: int, ct_code: int, payload: [in
 }
 
 /// Serializes [b] into a flat canonical integer word stream `[magic, ver, d, r, ct, len, payload..., dig]`.
+///
+/// ## Params
+/// - `b`: Sealed `CertBundle` to serialize.
+///
+/// ## Returns
+/// Canonical word array ready for standalone wire attestation.
 serialize_cert_bundle(b: CertBundle) -> [int] {
   plen = len(b.payload);
   total = BIN_C[#bundleMinWords] + plen;
@@ -250,6 +263,13 @@ serialize_cert_bundle(b: CertBundle) -> [int] {
 }
 
 /// Verifies a serialized `CertBundle` word stream in `O(|raw|)`, failing closed on truncation or tampering.
+///
+/// ## Params
+/// - `raw`: Flat canonical integer word stream produced by `serialize_cert_bundle`.
+///
+/// ## Returns
+/// `BinaryVerdict` with `#ok` and verified digest, or `#truncatedBundle` / `#badBundleVersion` /
+/// `#badBundleDigest`.
 verify_cert_bundle_bytes(raw: [int]) -> BinaryVerdict {
   n = len(raw);
   if n < BIN_C[#bundleMinWords] {
@@ -263,38 +283,32 @@ verify_cert_bundle_bytes(raw: [int]) -> BinaryVerdict {
     plen = raw[BIN_C[#idxPlen]] else #outOfBounds -> -1;
     if magic != BIN_C[#bundleMagic] {
       BinaryVerdict(status: #badBundleVersion, failing_index: BIN_C[#idxMagic], digest: magic)
+    } else if ver != BIN_C[#bundleVersion] {
+      BinaryVerdict(status: #badBundleVersion, failing_index: BIN_C[#idxVer], digest: ver)
+    } else if d_code <= 0 || r_code <= 0 || ct_code <= 0 {
+      bad_idx = if d_code <= 0 { BIN_C[#idxDomain] } else if r_code <= 0 { BIN_C[#idxRuntime] } else {
+        BIN_C[#idxCt]
+      };
+      BinaryVerdict(status: #badBundleVersion, failing_index: bad_idx, digest: 0)
+    } else if plen < 0 || plen != n - BIN_C[#bundleMinWords] {
+      BinaryVerdict(status: #truncatedBundle, failing_index: BIN_C[#idxPlen], digest: plen)
     } else {
-      if ver != BIN_C[#bundleVersion] {
-        BinaryVerdict(status: #badBundleVersion, failing_index: BIN_C[#idxVer], digest: ver)
-      } else {
-        if d_code <= 0 || r_code <= 0 || ct_code <= 0 {
-          bad_idx = if d_code <= 0 { BIN_C[#idxDomain] } else {
-            if r_code <= 0 then BIN_C[#idxRuntime] else BIN_C[#idxCt]
-          };
-          BinaryVerdict(status: #badBundleVersion, failing_index: bad_idx, digest: 0)
-        } else {
-          if plen < 0 || plen != n - BIN_C[#bundleMinWords] {
-            BinaryVerdict(status: #truncatedBundle, failing_index: BIN_C[#idxPlen], digest: plen)
-          } else {
-            stored_dig = raw[n - 1] else #outOfBounds -> -1;
-            h0 = hash_mix(BIN_C[#hashSeed], magic);
-            h1 = hash_mix(h0, ver);
-            h2 = hash_mix(h1, d_code);
-            h3 = hash_mix(h2, r_code);
-            h4 = hash_mix(h3, ct_code);
-            h5 = hash_mix(h4, plen);
-            computed = loop i {
-              initial .h = h5;
-              while i < plen;
-              w = raw[BIN_C[#headerWords] + i] else #outOfBounds -> 0;
-              h' = hash_mix(h, w);
-            }.h;
-            if computed == stored_dig {
-              BinaryVerdict(status: #ok, failing_index: BIN_C[#noIdx], digest: computed)
-            } else { BinaryVerdict(status: #badBundleDigest, failing_index: n - 1, digest: computed) }
-          }
-        }
-      }
+      stored_dig = raw[n - 1] else #outOfBounds -> -1;
+      h0 = hash_mix(BIN_C[#hashSeed], magic);
+      h1 = hash_mix(h0, ver);
+      h2 = hash_mix(h1, d_code);
+      h3 = hash_mix(h2, r_code);
+      h4 = hash_mix(h3, ct_code);
+      h5 = hash_mix(h4, plen);
+      computed = loop i {
+        initial .h = h5;
+        while i < plen;
+        w = raw[BIN_C[#headerWords] + i] else #outOfBounds -> 0;
+        h' = hash_mix(h, w);
+      }.h;
+      if computed == stored_dig {
+        BinaryVerdict(status: #ok, failing_index: BIN_C[#noIdx], digest: computed)
+      } else { BinaryVerdict(status: #badBundleDigest, failing_index: n - 1, digest: computed) }
     }
   }
 }
