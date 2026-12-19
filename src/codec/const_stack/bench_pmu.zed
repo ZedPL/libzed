@@ -1,0 +1,160 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling benchmark suite for `src/codec/const_stack/**`,
+//! `src/collections/robin_hood_unique.zed`, and bijective constant-map lookups (`PortCaps = []`).
+//!
+//! Proves under live Linux `PERF_COUNT_HW_INSTRUCTIONS`
+//! (`ZED_BENCH_REQUIRE_PMU=1 ZED_RT_ASSERT_UNIQUE=1 taskset -c 0` + `zedc bench --dot-assign --require-pmu`):
+//! 1. `bench_alloc_const_stack_roundtrip`: `O(n)` `MustAllocate` (`<= 9.0x`) wire scan + complement-span
+//!    preservation.
+//! 2. `bench_o1_max_wire_bytes_proof`: `O(1)` `ExpectZero` (`<= 1.5x`, `0 -> 0 B`) refinement bound proof.
+//! 3. `bench_alloc_robin_hood_unique_churn`: `O(n)` `MustAllocate` (`<= 9.0x`) Perceus `RC == 1` Robin Hood
+//!    churn.
+//! 4. `bench_o1_bimap_lookup`: `O(1)` `ExpectZero` (`<= 1.5x`, `0 -> 0 B`) forward/inverse bijective table
+//!    lookup.
+//! 5. `test_pmu_scaling_negative_controls`: verifies `bench_eval_scaling` fails closed on violations.
+
+import src.codec.const_stack.lazy_view.{roundtrip_patch_varint_field};
+import src.codec.const_stack.max_wire_bytes.{
+  proven_buf_finish_bytes,
+  proven_buf_new,
+  proven_write_fixed32_field,
+  proven_write_varint_field,
+  tag_wire_bytes,
+  varint_max_bytes_interval,
+  zigzag_max_bytes_interval,
+};
+import src.codec.const_stack.types.{wire_type_from_id, wire_type_to_id};
+import src.codec.crc.{codec_u8_to_bytes};
+import src.collections.robin_hood_unique.{rhu_delete, rhu_get, rhu_insert, rhu_len, rhu_with_capacity};
+import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
+import src.vfs.policy.{vfs_plan_from_id, vfs_plan_to_id};
+
+/// Benchmark scale floors and fixed `O(1)` repetition count.
+PMU_CS_CFG = { #minN -> 64, #o1Reps -> 128, #bytesPerField -> 5, #knownBudget -> 8 };
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): builds a message with `n` unknown fixed32 fields + 1 known varint,
+/// scans `LazyView` + coalesced `ComplementSpans`, proves `maxWireBytes`, and re-encodes via `ProvenBuf`.
+bench_alloc_const_stack_roundtrip(n: int) -> int {
+  cnt = max(PMU_CS_CFG[#minN], n);
+  cap = cnt * PMU_CS_CFG[#bytesPerField] + PMU_CS_CFG[#knownBudget];
+  msg = match proven_buf_new(cap, cap) {
+    #bufferFull -> codec_u8_to_bytes([]),
+    pb0 -> {
+      pb1 = loop i {
+        initial .cur = pb0;
+        while i < cnt;
+        cur' = proven_write_fixed32_field(cur, 9, i * 17 + 3);
+      }.cur;
+      pb2 = proven_write_varint_field(pb1, 1, cnt);
+      proven_buf_finish_bytes(pb2)
+    },
+  };
+  match roundtrip_patch_varint_field(msg, [1], 1, min(cnt + 7, 2147483647)) {
+    #bufferFull -> 0,
+    #truncated -> 0,
+    #invalidTag -> 0,
+    #invalidWireType -> 0,
+    #varintOverflow -> 0,
+    #groupMismatch -> 0,
+    #nestingTooDeep -> 0,
+    #invalidSpan -> 0,
+    out_b -> out_b.len,
+  }
+}
+
+/// `O(1)` `ExpectZero` (`<= 1.5x`, `0 -> 0 B`): exact `maxWireBytes` refinement interval bound proofs
+/// independent of `n`.
+bench_o1_max_wire_bytes_proof(n: int) -> int {
+  hi = 1000 + n mod 256;
+  loop rep {
+    initial .acc = 0;
+    while rep < PMU_CS_CFG[#o1Reps];
+    b1 = tag_wire_bytes(1) + varint_max_bytes_interval(0, hi);
+    b2 = tag_wire_bytes(2) + zigzag_max_bytes_interval(-64, 63);
+    acc' = acc + b1 + b2;
+  }.acc
+}
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): Perceus `RC == 1` `RobinHoodUnique` insert `n`, lookup `n`,
+/// tombstone-free backward-shift delete `n/2`, and reinsert `n/2`.
+bench_alloc_robin_hood_unique_churn(n: int) -> int {
+  cnt = max(PMU_CS_CFG[#minN], n);
+  m0 = rhu_with_capacity(cnt * 2);
+  m1 = loop i {
+    initial .m = m0;
+    while i < cnt;
+    m' = rhu_insert(m, i * 17 + 5, i * 3);
+  }.m;
+  hits = loop i {
+    initial .acc = 0;
+    while i < cnt;
+    v = rhu_get(m1, i * 17 + 5) else #notFound -> 0;
+    acc' = acc + v;
+  }.acc;
+  half = cnt div 2;
+  m2 = loop i {
+    initial .m = m1;
+    while i < half;
+    m' = rhu_delete(m, i * 17 + 5);
+  }.m;
+  m3 = loop i {
+    initial .m = m2;
+    while i < half;
+    m' = rhu_insert(m, cnt * 17 + i * 19 + 1, i);
+  }.m;
+  rhu_len(m3) + hits mod 97
+}
+
+/// `O(1)` `ExpectZero` (`<= 1.5x`, `0 -> 0 B`): forward and inverse bijective table lookups independent of
+/// `n`.
+bench_o1_bimap_lookup(n: int) -> int {
+  base = n mod 4;
+  loop rep {
+    initial .acc = 0;
+    while rep < PMU_CS_CFG[#o1Reps];
+    wt_id = (rep + base) mod 6;
+    w_back = match wire_type_from_id(wt_id) { #invalidWireType -> 0, wt -> wire_type_to_id(wt) };
+    p_id = (rep + base) mod 4;
+    p_back = match vfs_plan_from_id(p_id) { #invalidPlan -> 0, pk -> vfs_plan_to_id(pk) };
+    acc' = acc + w_back + p_back;
+  }.acc
+}
+
+/// Fail-closed negative controls proving `bench_eval_scaling` rejects quadratic blowup, `O(1)` slowdown,
+/// unexpected `ExpectZero` heap allocation, and `live_after > 0` leaks.
+test_pmu_scaling_negative_controls() -> bool {
+  quad_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(
+        small_work: 10000,
+        large_work: 640000,
+        small_bytes: 1024,
+        large_bytes: 8192,
+        live_after: 0,
+      ),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  o1_slow_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 1800, small_bytes: 0, large_bytes: 0, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  o1_alloc_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 64, live_after: 0),
+      #o1,
+      #expectZero,
+    ),
+  );
+  leak_fail = !bench_verdict_passed(
+    bench_eval_scaling(
+      ScalingInput(small_work: 1000, large_work: 8000, small_bytes: 256, large_bytes: 2048, live_after: 1),
+      #linear,
+      #mustAllocate,
+    ),
+  );
+  quad_fail && o1_slow_fail && o1_alloc_fail && leak_fail
+}

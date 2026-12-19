@@ -1,0 +1,421 @@
+//! Zero-copy `Bytes`-backed lazy `FieldSpan` views and zero-alloc unknown-field preservation via complement
+//! spans (`libzed.codec.const_stack.lazy_view`, `docs/TODO.md` §6.0 UMP-8, `PortCaps = []`).
+//!
+//! - Scans wire framing in a single linear `O(N)` pass without decoding field payloads (dead fields incur
+//!   zero decoding work).
+//! - Records `FieldSpan`s for requested known fields and coalesces all unknown field byte ranges into
+//!   disjoint sorted `ComplementSpans` (`0 B` payload copies).
+//! - Round-trip re-encoding via `ProvenBuf` replays complement spans verbatim in reverse order, preserving
+//!   all unknown fields (varints, fixed32/64, LEN, packed, and legacy groups) bit-for-bit.
+
+import src.codec.const_stack.max_wire_bytes.{
+  ProvenBuf,
+  proven_buf_finish_bytes,
+  proven_buf_new,
+  proven_write_bytes_range,
+  proven_write_varint_field,
+  schema_max_wire_bytes,
+  zigzag_decode_i64,
+};
+import src.codec.const_stack.types.{
+  ComplementSpans,
+  ConstStackError,
+  FieldBound,
+  FieldSpan,
+  WIRE_CONST,
+  WireRange,
+  WireType,
+  complement_spans_empty,
+  complement_spans_push,
+  wire_range_in_bounds,
+  wire_range_len,
+  wire_type_from_id,
+};
+import src.codec.crc.{codec_bytes_get_u8, codec_u8_to_bytes};
+
+/// Zero-copy lazy message view over an immutable backing `Bytes` buffer.
+struct LazyView {
+  local _tag: #lazyView = #lazyView,
+  data: Bytes,
+  range: WireRange,
+  spans: [FieldSpan],
+  complements: ComplementSpans,
+}
+
+/// Decodes an unsigned base-128 varint starting at [pos] within `[pos..limit)`, returning
+/// `(value, next_pos)`.
+local scan_varint(data: Bytes, pos: int[0..], limit: int[0..]) -> (int, int[0..])
+  | #truncated
+  | #varintOverflow {
+  res = loop step {
+    initial .cur: int[0..] = pos;
+    initial .acc = 0;
+    initial .shift: int[0..] = 0;
+    initial .status: #running | #ok | #truncated | #varintOverflow = #running;
+    while status == #running;
+    if cur >= limit {
+      status' = #truncated;
+    } else if step >= WIRE_CONST[#varintMaxBytes] {
+      status' = #varintOverflow;
+    } else {
+      b = codec_bytes_get_u8(data, cur);
+      low = bitAnd(b, WIRE_CONST[#varintDataMask]);
+      acc' = bitOr(acc, shl(low, shift));
+      cur' = cur + 1;
+      shift' = shift + 7;
+      if bitAnd(b, WIRE_CONST[#varintContBit]) == 0 {
+        status' = #ok;
+      };
+    };
+  };
+  match res.status { #ok -> (res.acc, res.cur), #truncated -> #truncated, _ -> #varintOverflow }
+}
+
+/// Checks whether [field_num] appears in [known_fields].
+local is_known_field(known_fields: [int], field_num: int) -> bool = loop i {
+  initial .found = false;
+  while i < known_fields.len && !found;
+  kf = known_fields[i] else #outOfBounds -> 0;
+  found' = kf == field_num;
+}.found;
+
+/// Skips a non-group wire payload starting at [after_tag] and returns the next cursor offset.
+local skip_payload_non_group(data: Bytes, after_tag: int[0..], limit: int[0..], wt: WireType) -> int[0..]
+  | ConstStackError = match wt {
+  #varint -> match scan_varint(data, after_tag, limit) {
+    #truncated -> #truncated,
+    #varintOverflow -> #varintOverflow,
+    tv -> tv[1],
+  },
+  #fixed64 -> if after_tag + WIRE_CONST[#fixed64Bytes] > limit { #truncated } else {
+    after_tag + WIRE_CONST[#fixed64Bytes]
+  },
+  #fixed32 -> if after_tag + WIRE_CONST[#fixed32Bytes] > limit { #truncated } else {
+    after_tag + WIRE_CONST[#fixed32Bytes]
+  },
+  #len -> match scan_varint(data, after_tag, limit) {
+    #truncated -> #truncated,
+    #varintOverflow -> #varintOverflow,
+    lv -> if lv[0] < 0 || lv[1] + lv[0] > limit { #truncated } else { max(0, lv[1] + lv[0]) },
+  },
+  #sgroup -> #invalidWireType,
+  #egroup -> #groupMismatch,
+};
+
+/// Advances past one member inside a legacy SGROUP, returning `#endGroup(next)` on matching EGROUP.
+local step_group_member(data: Bytes, cur: int[0..], limit: int[0..], group_field: int, depth: int) -> #cont(
+  int[0..],
+)
+  | #endGroup(int[0..])
+  | ConstStackError {
+  if cur >= limit { #truncated } else {
+    match scan_varint(data, cur, limit) {
+      #truncated -> #truncated,
+      #varintOverflow -> #varintOverflow,
+      tv -> {
+        tag = tv[0];
+        after_tag = tv[1];
+        fnum = shr(tag, WIRE_CONST[#tagShift]);
+        wt_id = bitAnd(tag, WIRE_CONST[#wireMask]);
+        if fnum < 1 || fnum > 536870911 { #invalidTag } else {
+          match wire_type_from_id(wt_id) {
+            #invalidWireType -> #invalidWireType,
+            #egroup -> if fnum == group_field { #endGroup(after_tag) } else { #groupMismatch },
+            #sgroup -> match skip_group(data, after_tag, limit, fnum, depth + 1) {
+              #bufferFull -> #bufferFull,
+              #truncated -> #truncated,
+              #invalidTag -> #invalidTag,
+              #invalidWireType -> #invalidWireType,
+              #varintOverflow -> #varintOverflow,
+              #groupMismatch -> #groupMismatch,
+              #nestingTooDeep -> #nestingTooDeep,
+              #invalidSpan -> #invalidSpan,
+              nxt -> #cont(nxt),
+            },
+            wt -> match skip_payload_non_group(data, after_tag, limit, wt) {
+              #bufferFull -> #bufferFull,
+              #truncated -> #truncated,
+              #invalidTag -> #invalidTag,
+              #invalidWireType -> #invalidWireType,
+              #varintOverflow -> #varintOverflow,
+              #groupMismatch -> #groupMismatch,
+              #nestingTooDeep -> #nestingTooDeep,
+              #invalidSpan -> #invalidSpan,
+              nxt -> #cont(nxt),
+            },
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Advances past a legacy SGROUP payload until matching EGROUP for [group_field], enforcing `maxGroupDepth`.
+local skip_group(data: Bytes, start_pos: int[0..], limit: int[0..], group_field: int, depth: int) -> int[0..]
+  | ConstStackError {
+  if depth > WIRE_CONST[#maxGroupDepth] { #nestingTooDeep } else {
+    res = loop {
+      initial .cur: int[0..] = start_pos;
+      initial .done = false;
+      initial .err: #none | ConstStackError = #none;
+      while !done && err == #none;
+      step = step_group_member(data, cur, limit, group_field, depth);
+      cur' = match step { #cont(nxt) -> nxt, #endGroup(nxt) -> nxt, _ -> cur };
+      done' = match step { #endGroup(_) -> true, _ -> false };
+      err' = match step { #cont(_) -> #none, #endGroup(_) -> #none, e -> e };
+    };
+    match res.err { #none -> res.cur, e -> e }
+  }
+}
+
+/// Scans a single top-level field starting at [cur], returning `#known(FieldSpan)` or `#unknown(WireRange)`.
+local scan_one_field(data: Bytes, cur: int[0..], limit: int[0..], known_fields: [int]) -> #known(FieldSpan)
+  | #unknown(WireRange)
+  | ConstStackError {
+  match scan_varint(data, cur, limit) {
+    #truncated -> #truncated,
+    #varintOverflow -> #varintOverflow,
+    tv -> {
+      tag = tv[0];
+      after_tag = tv[1];
+      fnum = shr(tag, WIRE_CONST[#tagShift]);
+      wt_id = bitAnd(tag, WIRE_CONST[#wireMask]);
+      if fnum < 1 || fnum > 536870911 { #invalidTag } else {
+        match wire_type_from_id(wt_id) {
+          #invalidWireType -> #invalidWireType,
+          #egroup -> #groupMismatch,
+          wt -> {
+            next_or_err = match wt {
+              #sgroup -> skip_group(data, after_tag, limit, fnum, 1),
+              _ -> skip_payload_non_group(data, after_tag, limit, wt),
+            };
+            match next_or_err {
+              #bufferFull -> #bufferFull,
+              #truncated -> #truncated,
+              #invalidTag -> #invalidTag,
+              #invalidWireType -> #invalidWireType,
+              #varintOverflow -> #varintOverflow,
+              #groupMismatch -> #groupMismatch,
+              #nestingTooDeep -> #nestingTooDeep,
+              #invalidSpan -> #invalidSpan,
+              nxt -> {
+                full_r = WireRange(start: cur, end: nxt);
+                if is_known_field(known_fields, fnum) {
+                  payload_start = match wt {
+                    #len -> match scan_varint(data, after_tag, limit) {
+                      #truncated -> after_tag,
+                      #varintOverflow -> after_tag,
+                      lv -> lv[1],
+                    },
+                    _ -> after_tag,
+                  };
+                  #known(
+                    FieldSpan(
+                      field_num: fnum,
+                      wire_type: wt,
+                      tag_range: WireRange(start: cur, end: after_tag),
+                      payload_range: WireRange(start: payload_start, end: nxt),
+                      full_range: full_r,
+                    ),
+                  )
+                } else { #unknown(full_r) }
+              },
+            }
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Single-pass `O(N)` scanner building a zero-copy [LazyView] with known [FieldSpan]s and unknown
+/// [ComplementSpans].
+lazy_view_scan(data: Bytes, range: WireRange, known_fields: [int]) -> LazyView | ConstStackError {
+  if !wire_range_in_bounds(range, data.len) { #invalidSpan } else {
+    res = loop {
+      initial .cur: int[0..] = range.start;
+      initial .spans: [FieldSpan] = [];
+      initial .comps = complement_spans_empty();
+      initial .err: #none | ConstStackError = #none;
+      while cur < range.end && err == #none;
+      step = scan_one_field(data, cur, range.end, known_fields);
+      spans' = match step { #known(fs) -> spans.push(fs), _ -> spans };
+      comps' = match step { #unknown(r) -> complement_spans_push(comps, r), _ -> comps };
+      cur' = match step { #known(fs) -> fs.full_range.end, #unknown(r) -> r.end, _ -> cur };
+      err' = match step { #known(_) -> #none, #unknown(_) -> #none, e -> e };
+    };
+    match res.err { #none -> LazyView(data:, range:, spans: res.spans, complements: res.comps), e -> e }
+  }
+}
+
+/// Returns the last-write-wins [FieldSpan] for [field_num] in [v], or `#notFound` if absent.
+view_get_last_span(v: LazyView, field_num: int) -> FieldSpan | #notFound {
+  hit = loop i {
+    initial .found = -1;
+    while i < v.spans.len;
+    sp = v.spans[i]
+      else #outOfBounds -> FieldSpan(
+        field_num: 1,
+        wire_type: #varint,
+        tag_range: WireRange(start: 0, end: 0),
+        payload_range: WireRange(start: 0, end: 0),
+        full_range: WireRange(start: 0, end: 0),
+      );
+    found' = if sp.field_num == field_num { i } else { found };
+  }.found;
+  if hit < 0 { #notFound } else { v.spans[hit] else #outOfBounds -> #notFound }
+}
+
+/// Lazily decodes a `#varint` [FieldSpan] on demand (zero cost for unprojected fields).
+view_decode_varint(v: LazyView, span: FieldSpan) -> int | ConstStackError = if span.wire_type != #varint {
+  #invalidWireType
+} else {
+  match scan_varint(v.data, span.payload_range.start, span.payload_range.end) {
+    #truncated -> #truncated,
+    #varintOverflow -> #varintOverflow,
+    tv -> tv[0],
+  }
+};
+
+/// Lazily decodes a ZigZag-encoded `#varint` [FieldSpan] on demand.
+view_decode_zigzag(v: LazyView, span: FieldSpan) -> int | ConstStackError = match view_decode_varint(
+  v,
+  span,
+) {
+  #bufferFull -> #bufferFull,
+  #truncated -> #truncated,
+  #invalidTag -> #invalidTag,
+  #invalidWireType -> #invalidWireType,
+  #varintOverflow -> #varintOverflow,
+  #groupMismatch -> #groupMismatch,
+  #nestingTooDeep -> #nestingTooDeep,
+  #invalidSpan -> #invalidSpan,
+  val -> zigzag_decode_i64(max(0, val)),
+};
+
+/// Lazily decodes a little-endian `#fixed32` [FieldSpan] on demand.
+view_decode_fixed32(v: LazyView, span: FieldSpan) -> int | ConstStackError {
+  if span.wire_type != #fixed32 { #invalidWireType } else if wire_range_len(span.payload_range)
+    != WIRE_CONST[#fixed32Bytes] { #truncated } else {
+    s = span.payload_range.start;
+    b0 = codec_bytes_get_u8(v.data, s);
+    b1 = codec_bytes_get_u8(v.data, s + 1);
+    b2 = codec_bytes_get_u8(v.data, s + 2);
+    b3 = codec_bytes_get_u8(v.data, s + 3);
+    bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+  }
+}
+
+/// Lazily decodes a little-endian `#fixed64` [FieldSpan] on demand.
+view_decode_fixed64(v: LazyView, span: FieldSpan) -> int | ConstStackError {
+  if span.wire_type != #fixed64 { #invalidWireType } else if wire_range_len(span.payload_range)
+    != WIRE_CONST[#fixed64Bytes] { #truncated } else {
+    s = span.payload_range.start;
+    loop i {
+      initial .acc = 0;
+      while i < WIRE_CONST[#fixed64Bytes];
+      acc' = bitOr(acc, shl(codec_bytes_get_u8(v.data, s + i), i * 8));
+    }.acc
+  }
+}
+
+/// Materializes the payload bytes of [span] as a dense `Bytes` slice.
+view_slice_payload_bytes(v: LazyView, span: FieldSpan) -> Bytes {
+  n = wire_range_len(span.payload_range);
+  raw = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(codec_bytes_get_u8(v.data, span.payload_range.start + i));
+  }.out;
+  codec_u8_to_bytes(raw)
+}
+
+/// Computes sorted, disjoint [ComplementSpans] of sorted non-overlapping [covered] ranges inside [total].
+compute_complement_spans(total: WireRange, covered: [WireRange]) -> ComplementSpans {
+  res = loop i {
+    initial .cur: int[0..] = total.start;
+    initial .comps = complement_spans_empty();
+    while i < covered.len;
+    r = covered[i] else #outOfBounds -> WireRange(start: cur, end: cur);
+    comps' = if r.start > cur { complement_spans_push(comps, WireRange(start: cur, end: r.start)) } else {
+      comps
+    };
+    cur' = max(cur, min(r.end, total.end));
+  };
+  if res.cur < total.end {
+    complement_spans_push(res.comps, WireRange(start: res.cur, end: total.end))
+  } else { res.comps }
+}
+
+/// Verifies that known [FieldSpan]s and unknown [ComplementSpans] partition [total] with exact byte
+/// conservation and strictly sorted disjointness.
+verify_complement_partition(total: WireRange, known: [FieldSpan], cs: ComplementSpans) -> bool {
+  known_bytes = loop i {
+    initial .acc = 0;
+    while i < known.len;
+    sp = known[i]
+      else #outOfBounds -> FieldSpan(
+        field_num: 1,
+        wire_type: #varint,
+        tag_range: WireRange(start: 0, end: 0),
+        payload_range: WireRange(start: 0, end: 0),
+        full_range: WireRange(start: 0, end: 0),
+      );
+    acc' = acc + wire_range_len(sp.full_range);
+  }.acc;
+  cs_ordered = loop i {
+    initial .ok = true;
+    initial .prev_end = total.start;
+    while i < cs.spans.len && ok;
+    r = cs.spans[i] else #outOfBounds -> WireRange(start: 0, end: 0);
+    ok' = r.start >= prev_end && r.end > r.start && r.end <= total.end;
+    prev_end' = r.end;
+  }.ok;
+  cs_ordered && known_bytes + cs.total_bytes == wire_range_len(total)
+}
+
+/// Copies all unknown-field [ComplementSpans] verbatim from [data] into [pb] in reverse order (`0 B` scratch
+/// alloc).
+proven_write_complement_spans(pb: ProvenBuf, data: Bytes, cs: ComplementSpans) -> ProvenBuf = loop step {
+  initial .cur = pb;
+  while step < cs.spans.len;
+  idx = cs.spans.len - 1 - step;
+  r = cs.spans[idx] else #outOfBounds -> WireRange(start: 0, end: 0);
+  cur' = proven_write_bytes_range(cur, data, r);
+}.cur;
+
+/// End-to-end zero-alloc unknown-field preservation round-trip: scans [data], patches [patch_field] to
+/// [new_val], proves exact `maxWireBytes`, and re-encodes via [ProvenBuf] preserving all unknown fields
+/// bit-for-bit.
+roundtrip_patch_varint_field(
+  data: Bytes,
+  known_fields: [int],
+  patch_field: int[1..=536870911],
+  new_val: int[0..=2147483647],
+) -> Bytes | ConstStackError {
+  match lazy_view_scan(data, WireRange(start: 0, end: data.len), known_fields) {
+    #bufferFull -> #bufferFull,
+    #truncated -> #truncated,
+    #invalidTag -> #invalidTag,
+    #invalidWireType -> #invalidWireType,
+    #varintOverflow -> #varintOverflow,
+    #groupMismatch -> #groupMismatch,
+    #nestingTooDeep -> #nestingTooDeep,
+    #invalidSpan -> #invalidSpan,
+    v -> {
+      bounds: [FieldBound] = [
+        #varintBound(patch_field, 0, 2147483647),
+        #rawSpanBound(v.complements.total_bytes),
+      ];
+      max_bytes = schema_max_wire_bytes(bounds);
+      match proven_buf_new(max_bytes, max_bytes) {
+        #bufferFull -> #bufferFull,
+        pb0 -> {
+          pb1 = proven_write_complement_spans(pb0, v.data, v.complements);
+          pb2 = proven_write_varint_field(pb1, patch_field, new_val);
+          proven_buf_finish_bytes(pb2)
+        },
+      }
+    },
+  }
+}

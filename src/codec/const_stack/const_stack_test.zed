@@ -1,0 +1,367 @@
+//! Comprehensive unit, property, and randomized oracle tests for `src/codec/const_stack/**`,
+//! `src/collections/robin_hood_unique.zed`, and cleaned-up VFS bijective constant maps
+//! (`libzed.codec.const_stack.const_stack_test`, `PortCaps = []`).
+
+import src.codec.const_stack.lazy_view.{
+  compute_complement_spans,
+  lazy_view_scan,
+  proven_write_complement_spans,
+  roundtrip_patch_varint_field,
+  verify_complement_partition,
+  view_decode_fixed32,
+  view_decode_fixed64,
+  view_decode_varint,
+  view_decode_zigzag,
+  view_get_last_span,
+  view_slice_payload_bytes,
+};
+import src.codec.const_stack.max_wire_bytes.{
+  checked_write_u8,
+  field_max_wire_bytes,
+  proven_buf_finish,
+  proven_buf_finish_bytes,
+  proven_buf_new,
+  proven_buf_remaining,
+  proven_buf_written,
+  proven_write_fixed32_field,
+  proven_write_fixed64_field,
+  proven_write_len_range_field,
+  proven_write_u8,
+  proven_write_varint_field,
+  proven_write_zigzag_field,
+  schema_max_wire_bytes,
+  tag_wire_bytes,
+  uleb128_max_bytes_for_u64,
+  varint_max_bytes_interval,
+  zigzag_decode_i64,
+  zigzag_encode_i64,
+  zigzag_max_bytes_interval,
+};
+import src.codec.const_stack.facade.{const_stack_buf_for_schema, const_stack_scan_all};
+import src.codec.const_stack.types.{
+  FieldBound,
+  WireRange,
+  complement_total_bytes,
+  wire_range_len,
+  wire_range_new,
+  wire_type_from_id,
+  wire_type_to_id,
+};
+import src.codec.crc.{codec_bytes_eq, codec_bytes_get_u8, codec_u8_to_bytes};
+import src.collections.robin_hood_unique.{
+  rhu_capacity,
+  rhu_clear,
+  rhu_contains,
+  rhu_delete,
+  rhu_fold_sum,
+  rhu_get,
+  rhu_get_or,
+  rhu_insert,
+  rhu_is_empty,
+  rhu_keys,
+  rhu_len,
+  rhu_load_permille,
+  rhu_max_psl,
+  rhu_new,
+  rhu_remove,
+  rhu_total_shifts,
+  rhu_upsert_add,
+  rhu_values,
+  rhu_verify_invariants,
+  rhu_with_capacity,
+};
+import src.vfs.policy.{
+  VFS_HINT_NESTED,
+  VFS_PLAN_ZERO_COPY,
+  vfs_cache_policy_default,
+  vfs_hint_from_id,
+  vfs_hint_to_id,
+  vfs_plan_from_id,
+  vfs_plan_to_id,
+};
+import src.vfs.resource.{
+  BACKOFF_EXP,
+  HEDGE_WIN_SECONDARY,
+  backoff_kind_from_id,
+  backoff_kind_to_id,
+  hedge_win_from_id,
+  hedge_win_to_id,
+};
+import src.vfs.slice.{
+  SLICE_BACKING_SPILL,
+  slice_backing_from_id,
+  slice_backing_to_id,
+  vfs_slice_from_bytes,
+  vfs_slice_identity,
+};
+import src.vfs.zip_view.{VFS_FMT_RAR5, vfs_fmt_from_id, vfs_fmt_to_id};
+
+/// Verifies `WIRE_TYPE_ID` and `wire_type_from_id` bijective round-trips and out-of-range rejection.
+test_wire_type_bijection() -> bool {
+  ok0 = wire_type_to_id(#varint) == 0 && match wire_type_from_id(0) { #varint -> true, _ -> false };
+  ok1 = wire_type_to_id(#fixed64) == 1 && match wire_type_from_id(1) { #fixed64 -> true, _ -> false };
+  ok2 = wire_type_to_id(#len) == 2 && match wire_type_from_id(2) { #len -> true, _ -> false };
+  ok3 = wire_type_to_id(#sgroup) == 3 && match wire_type_from_id(3) { #sgroup -> true, _ -> false };
+  ok4 = wire_type_to_id(#egroup) == 4 && match wire_type_from_id(4) { #egroup -> true, _ -> false };
+  ok5 = wire_type_to_id(#fixed32) == 5 && match wire_type_from_id(5) { #fixed32 -> true, _ -> false };
+  bad = match wire_type_from_id(6) { #invalidWireType -> true, _ -> false }
+    && match wire_type_from_id(-1) { #invalidWireType -> true, _ -> false };
+  ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && bad
+}
+
+/// Verifies exact `maxWireBytes` refinement bounds and `#bufferFull` discharge / negative controls.
+test_max_wire_bytes_proofs_and_discharge() -> bool {
+  b1 = uleb128_max_bytes_for_u64(0) == 1
+    && uleb128_max_bytes_for_u64(127) == 1
+    && uleb128_max_bytes_for_u64(128) == 2
+    && uleb128_max_bytes_for_u64(16383) == 2
+    && uleb128_max_bytes_for_u64(16384) == 3;
+  b2 = varint_max_bytes_interval(-1, 10) == 10
+    && varint_max_bytes_interval(0, 127) == 1
+    && zigzag_max_bytes_interval(-64, 63) == 1
+    && zigzag_max_bytes_interval(-65, 64) == 2
+    && zigzag_decode_i64(zigzag_encode_i64(-12345)) == -12345;
+  b3 = tag_wire_bytes(1) == 1 && tag_wire_bytes(15) == 1 && tag_wire_bytes(16) == 2;
+  schema: [FieldBound] = [
+    #varintBound(1, 0, 127),
+    #zigzagBound(2, -64, 63),
+    #fixed32Bound(3),
+    #fixed64Bound(4),
+    #lenBound(5, 3),
+  ];
+  // field 1: 1+1=2, field 2: 1+1=2, field 3: 1+4=5, field 4: 1+8=9, field 5: 1+1+3=5 => total 23.
+  total = schema_max_wire_bytes(schema);
+  b4 = total == 23 && field_max_wire_bytes(#rawSpanBound(7)) == 7;
+  // Fail-closed negative controls: under-sized buffer returns #bufferFull.
+  neg_new = match proven_buf_new(23, 22) { #bufferFull -> true, _ -> false };
+  neg_write = match proven_buf_new(0, 0) {
+    #bufferFull -> false,
+    pb0 -> match checked_write_u8(pb0, 42) { #bufferFull -> true, _ -> false },
+  };
+  // Discharged exact-capacity write succeeds with 0 remaining bytes.
+  payload = codec_u8_to_bytes([65, 66, 67]);
+  write_ok = match const_stack_buf_for_schema(schema) {
+    #bufferFull -> false,
+    pb0 -> {
+      pb1 = proven_write_len_range_field(pb0, 5, payload, WireRange(start: 0, end: 3));
+      pb2 = proven_write_fixed64_field(pb1, 4, 16909060);
+      pb3 = proven_write_fixed32_field(pb2, 3, 305419896);
+      pb4 = proven_write_zigzag_field(pb3, 2, -64);
+      pb5 = proven_write_varint_field(pb4, 1, 127);
+      proven_buf_written(pb5) == 23 && proven_buf_remaining(pb5) == 0 && proven_buf_finish(pb5).len == 23
+    },
+  };
+  b1 && b2 && b3 && b4 && neg_new && neg_write && write_ok
+}
+
+/// Verifies zero-copy `LazyView`, on-demand decoding, and complement-span unknown-field preservation.
+test_lazy_view_and_complement_spans() -> bool {
+  // Build a wire message with: field 1 (known varint = 42), field 9 (unknown fixed32 = 0x11223344), field 10
+  // (unknown SGROUP { field 1 varint = 7 } EGROUP), field 2 (known zigzag = -33), field 11 (unknown LEN
+  // "hi"), field 3 (known fixed32 = 123456), field 4 (known fixed64 = 987654321).
+  hi_bytes = codec_u8_to_bytes([104, 105]);
+  // SGROUP(10) = (10<<3)|3 = 83, inner field 1 varint 7 = [8, 7], EGROUP(10) = (10<<3)|4 = 84.
+  grp_bytes = codec_u8_to_bytes([83, 8, 7, 84]);
+  msg = match proven_buf_new(64, 64) {
+    #bufferFull -> codec_u8_to_bytes([]),
+    pb0 -> {
+      pb1 = proven_write_fixed64_field(pb0, 4, 987654321);
+      pb2 = proven_write_fixed32_field(pb1, 3, 123456);
+      pb3 = proven_write_len_range_field(pb2, 11, hi_bytes, WireRange(start: 0, end: 2));
+      pb4 = proven_write_zigzag_field(pb3, 2, -33);
+      // Write raw group bytes in reverse order
+      pb5 = proven_write_u8(proven_write_u8(proven_write_u8(proven_write_u8(pb4, 84), 7), 8), 83);
+      pb6 = proven_write_fixed32_field(pb5, 9, 287454020);
+      pb7 = proven_write_varint_field(pb6, 1, 42);
+      proven_buf_finish_bytes(pb7)
+    },
+  };
+  known = [1, 2, 3, 4];
+  match const_stack_scan_all(msg, known) {
+    #bufferFull -> false,
+    #truncated -> false,
+    #invalidTag -> false,
+    #invalidWireType -> false,
+    #varintOverflow -> false,
+    #groupMismatch -> false,
+    #nestingTooDeep -> false,
+    #invalidSpan -> false,
+    v -> {
+      part_ok = verify_complement_partition(v.range, v.spans, v.complements);
+      // Adjacent unknown fields 9 (5 B) and 10 (4 B) coalesce into 1 span of 9 B; field 11 is 4 B => 2 spans,
+      // 13 B.
+      coalesce_ok = v.complements.spans.len == 2 && complement_total_bytes(v.complements) == 13;
+      v1_ok = match view_get_last_span(v, 1) {
+        #notFound -> false,
+        sp -> match view_decode_varint(v, sp) { 42 -> true, _ -> false },
+      };
+      v2_ok = match view_get_last_span(v, 2) {
+        #notFound -> false,
+        sp -> match view_decode_zigzag(v, sp) { -33 -> true, _ -> false },
+      };
+      v3_ok = match view_get_last_span(v, 3) {
+        #notFound -> false,
+        sp -> match view_decode_fixed32(v, sp) { 123456 -> true, _ -> false },
+      };
+      v4_ok = match view_get_last_span(v, 4) {
+        #notFound -> false,
+        sp -> match view_decode_fixed64(v, sp) { 987654321 -> true, _ -> false },
+      };
+      // Round-trip patch field 1 -> 999 while preserving ALL unknown fields bit-for-bit!
+      rt_ok = match roundtrip_patch_varint_field(msg, known, 1, 999) {
+        #bufferFull -> false,
+        #truncated -> false,
+        #invalidTag -> false,
+        #invalidWireType -> false,
+        #varintOverflow -> false,
+        #groupMismatch -> false,
+        #nestingTooDeep -> false,
+        #invalidSpan -> false,
+        out_b -> match const_stack_scan_all(out_b, [1, 9, 11]) {
+          #bufferFull -> false,
+          #truncated -> false,
+          #invalidTag -> false,
+          #invalidWireType -> false,
+          #varintOverflow -> false,
+          #groupMismatch -> false,
+          #nestingTooDeep -> false,
+          #invalidSpan -> false,
+          v2 -> {
+            f1_patched = match view_get_last_span(v2, 1) {
+              #notFound -> false,
+              sp -> match view_decode_varint(v2, sp) { 999 -> true, _ -> false },
+            };
+            f9_kept = match view_get_last_span(v2, 9) {
+              #notFound -> false,
+              sp -> match view_decode_fixed32(v2, sp) { 287454020 -> true, _ -> false },
+            };
+            f11_kept = match view_get_last_span(v2, 11) {
+              #notFound -> false,
+              sp -> {
+                sl = view_slice_payload_bytes(v2, sp);
+                sl.len == 2 && codec_bytes_get_u8(sl, 0) == 104 && codec_bytes_get_u8(sl, 1) == 105
+              },
+            };
+            // Unknown group field 10 (4 bytes) is still preserved in v2.complements!
+            f10_kept = complement_total_bytes(v2.complements) == 4 && grp_bytes.len == 4;
+            f1_patched && f9_kept && f11_kept && f10_kept
+          },
+        },
+      };
+      // Also check standalone compute_complement_spans.
+      cs_manual = compute_complement_spans(
+        WireRange(start: 0, end: 20),
+        [WireRange(start: 2, end: 5), WireRange(start: 10, end: 14)],
+      );
+      cs_ok = cs_manual.spans.len == 3 && complement_total_bytes(cs_manual) == 13;
+      part_ok && coalesce_ok && v1_ok && v2_ok && v3_ok && v4_ok && rt_ok && cs_ok
+    },
+  }
+}
+
+/// Verifies fail-closed wire error detection for malformed inputs.
+test_const_stack_error_handling() -> bool {
+  // Invalid wire type 6: tag = (1<<3)|6 = 14.
+  e_wt = match const_stack_scan_all(codec_u8_to_bytes([14, 0]), [1]) { #invalidWireType -> true, _ -> false };
+  // Invalid field number 0: tag = 0.
+  e_tag = match const_stack_scan_all(codec_u8_to_bytes([0, 1]), [1]) { #invalidTag -> true, _ -> false };
+  // Truncated varint: high bit set at EOF.
+  e_trunc = match const_stack_scan_all(codec_u8_to_bytes([8, 128]), [1]) { #truncated -> true, _ -> false };
+  // Varint overflow (> 10 continuation bytes).
+  e_ovf = match const_stack_scan_all(
+    codec_u8_to_bytes([8, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 1]),
+    [1],
+  ) {
+    #varintOverflow -> true,
+    _ -> false,
+  };
+  // Stray EGROUP at top level: (2<<3)|4 = 20.
+  e_grp = match const_stack_scan_all(codec_u8_to_bytes([20]), [2]) { #groupMismatch -> true, _ -> false };
+  // Invalid WireRange.
+  e_span = match wire_range_new(5, 3) { #invalidSpan -> true, _ -> false };
+  // Proven write complement spans directly on empty complements is a no-op.
+  empty_ok = match proven_buf_new(4, 4) {
+    #bufferFull -> false,
+    pb0 -> proven_buf_written(
+      proven_write_complement_spans(
+        pb0,
+        codec_u8_to_bytes([]),
+        compute_complement_spans(WireRange(start: 0, end: 0), []),
+      ),
+    )
+      == 0,
+  };
+  e_wt
+    && e_tag
+    && e_trunc
+    && e_ovf
+    && e_grp
+    && e_span
+    && empty_ok
+    && wire_range_len(WireRange(start: 2, end: 7)) == 5
+}
+
+/// Verifies `RobinHoodUnique` Perceus `RC == 1` operations, backward-shift deletion, resize, and invariants.
+test_robin_hood_unique_operations_and_oracle() -> bool {
+  m0 = rhu_new();
+  init_ok = rhu_is_empty(m0) && rhu_capacity(m0) == 8 && rhu_verify_invariants(m0);
+  m1 = loop i {
+    initial .m = m0;
+    while i < 160;
+    m' = rhu_insert(m, i * 13 + 7, i * 5 + 1);
+  }.m;
+  grow_ok = rhu_len(m1) == 160
+    && rhu_capacity(m1) == 256
+    && rhu_load_permille(m1) == 625
+    && rhu_verify_invariants(m1);
+  // Upsert-add on existing and new keys.
+  m2 = rhu_upsert_add(rhu_upsert_add(m1, 7, 100, 999), 99999, 10, 42);
+  upsert_ok = rhu_get_or(m2, 7, 0) == 101 && rhu_get_or(m2, 99999, 0) == 42 && rhu_len(m2) == 161;
+  // Backward-shift delete half of keys and verify zero tombstones & exact PSL invariants.
+  m3 = loop i {
+    initial .m = m2;
+    while i < 80;
+    m' = rhu_delete(m, i * 13 + 7);
+  }.m;
+  del_ok = rhu_len(m3) == 81
+    && !rhu_contains(m3, 7)
+    && rhu_contains(m3, 80 * 13 + 7)
+    && rhu_total_shifts(m3) >= 0
+    && rhu_max_psl(m3) < rhu_capacity(m3)
+    && rhu_keys(m3).len == 81
+    && rhu_values(m3).len == 81
+    && rhu_fold_sum(m3) > 0
+    && rhu_verify_invariants(m3);
+  rem_ok = match rhu_remove(m3, 99999) {
+    #notFound -> false,
+    pair -> pair[1] == 42
+      && rhu_len(pair[0]) == 80
+      && match rhu_get(pair[0], 99999) { #notFound -> true, _ -> false },
+  };
+  // In-place clear preserves allocated capacity.
+  cleared = rhu_clear(rhu_with_capacity(32));
+  clear_ok = rhu_is_empty(cleared) && rhu_capacity(cleared) == 32 && rhu_verify_invariants(cleared);
+  init_ok && grow_ok && upsert_ok && del_ok && rem_ok && clear_ok
+}
+
+/// Verifies cleaned-up VFS bijective forward/inverse lookup tables preserve exact API semantics.
+test_vfs_bimap_cleanup() -> bool {
+  p_ok = vfs_plan_to_id(#zeroCopy) == VFS_PLAN_ZERO_COPY()
+    && match vfs_plan_from_id(3) { #tempSpill -> true, _ -> false }
+    && match vfs_plan_from_id(9) { #invalidPlan -> true, _ -> false }
+    && vfs_hint_to_id(#nested) == VFS_HINT_NESTED()
+    && match vfs_hint_from_id(2) { #random -> true, _ -> false }
+    && vfs_cache_policy_default().mem_cache_threshold == 262144;
+  r_ok = backoff_kind_to_id(#exp) == BACKOFF_EXP()
+    && match backoff_kind_from_id(1) { #linear -> true, _ -> false }
+    && hedge_win_to_id(#secondary) == HEDGE_WIN_SECONDARY()
+    && match hedge_win_from_id(1) { #primary -> true, _ -> false }
+    && match hedge_win_from_id(0) { #invalidHedgeWinner -> true, _ -> false };
+  s_ok = slice_backing_to_id(#spill) == SLICE_BACKING_SPILL()
+    && match slice_backing_from_id(0) { #bytes -> true, _ -> false }
+    && vfs_slice_identity(vfs_slice_from_bytes([1, 2, 3])) > 0;
+  f_ok = vfs_fmt_to_id(#rar5) == VFS_FMT_RAR5()
+    && match vfs_fmt_from_id(6) { #xz -> true, _ -> false }
+    && match vfs_fmt_from_id(99) { #invalidFmt -> true, _ -> false };
+  p_ok && r_ok && s_ok && f_ok && codec_bytes_eq([1, 2], [1, 2])
+}

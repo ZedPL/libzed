@@ -1,0 +1,203 @@
+//! Exact `maxWireBytes` refinement proofs discharging `#bufferFull` and single-pass reverse constant-stack
+//! encoding (`libzed.codec.const_stack.max_wire_bytes`, `docs/TODO.md` §6.0 UMP-8, `PortCaps = []`).
+//!
+//! - Computes exact compile-time / refinement-interval upper bounds (`maxWireBytes`) for varints, zigzag
+//!   signed ints, fixed32/fixed64, length-delimited payloads, and verbatim complement spans.
+//! - `ProvenBuf` checks `cap >= max_wire_bytes` once at construction, discharging `#bufferFull` for all
+//!   subsequent reverse-buffer writes with `0 memmove` and `RC == 1` in-place slot updates.
+
+import src.codec.const_stack.types.{FieldBound, WIRE_CONST, WireRange, WireType, wire_type_to_id};
+import src.codec.crc.{codec_bytes_get_u8, codec_u8_to_bytes};
+
+/// Exact unsigned LEB128 byte length (`1..=10`) for any non-negative `u` in `0..=hi`.
+uleb128_max_bytes_for_u64(hi: int) -> int[1..=10] = if hi <= WIRE_CONST[#varint1Max] { 1 } else if hi
+  <= WIRE_CONST[#varint2Max] { 2 } else if hi <= WIRE_CONST[#varint3Max] { 3 } else if hi
+  <= WIRE_CONST[#varint4Max] { 4 } else if hi <= WIRE_CONST[#varint5Max] { 5 } else if hi
+  <= WIRE_CONST[#varint6Max] { 6 } else if hi <= WIRE_CONST[#varint7Max] { 7 } else if hi
+  <= WIRE_CONST[#varint8Max] { 8 } else { 10 };
+
+/// Exact Protobuf varint upper bound (`1..=10` bytes) for any `int` in `[lo..=hi]`. Any negative value uses
+/// two's-complement 64-bit encoding (exact 10 bytes in Protobuf).
+varint_max_bytes_interval(lo: int, hi: int) -> int[1..=10] = if lo < 0 { WIRE_CONST[#varintMaxBytes] } else {
+  uleb128_max_bytes_for_u64(max(0, hi))
+};
+
+/// Encodes signed integer [v] using ZigZag bijective mapping (`0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3, ...`).
+zigzag_encode_i64(v: int) -> int[0..] = if v >= 0 { v * 2 } else { -v * 2 - 1 };
+
+/// Decodes non-negative ZigZag-encoded integer [z] back to signed `int`.
+zigzag_decode_i64(z: int[0..]) -> int = if bitAnd(z, 1) == 0 { shr(z, 1) } else { -(shr(z, 1) + 1) };
+
+/// Exact ZigZag varint upper bound (`1..=10` bytes) for any signed integer in `[lo..=hi]`.
+zigzag_max_bytes_interval(lo: int, hi: int) -> int[1..=10] {
+  z_lo = zigzag_encode_i64(lo);
+  z_hi = zigzag_encode_i64(hi);
+  uleb128_max_bytes_for_u64(max(z_lo, z_hi))
+}
+
+/// Exact Protobuf tag byte length (`1..=5`) for [field_num] (`(field_num << 3) | wire_type`).
+tag_wire_bytes(field_num: int[1..=536870911]) -> int[1..=5] {
+  max_tag = shl(field_num, WIRE_CONST[#tagShift]) + WIRE_CONST[#wireMask];
+  if max_tag <= WIRE_CONST[#varint1Max] { 1 } else if max_tag <= WIRE_CONST[#varint2Max] { 2 } else if max_tag
+    <= WIRE_CONST[#varint3Max] { 3 } else if max_tag <= WIRE_CONST[#varint4Max] { 4 } else { 5 }
+}
+
+/// Computes the exact `maxWireBytes` upper bound for a single schema [field].
+field_max_wire_bytes(field: FieldBound) -> int[0..] = match field {
+  #varintBound(fnum, lo, hi) -> tag_wire_bytes(fnum) + varint_max_bytes_interval(lo, hi),
+  #zigzagBound(fnum, lo, hi) -> tag_wire_bytes(fnum) + zigzag_max_bytes_interval(lo, hi),
+  #fixed32Bound(fnum) -> tag_wire_bytes(fnum) + WIRE_CONST[#fixed32Bytes],
+  #fixed64Bound(fnum) -> tag_wire_bytes(fnum) + WIRE_CONST[#fixed64Bytes],
+  #lenBound(fnum, max_payload) -> tag_wire_bytes(fnum) + uleb128_max_bytes_for_u64(max_payload) + max_payload,
+  #rawSpanBound(max_bytes) -> max_bytes,
+};
+
+/// Computes the exact `maxWireBytes` upper bound for an entire message schema.
+schema_max_wire_bytes(fields: [FieldBound]) -> int[0..] = loop i {
+  initial .acc: int[0..] = 0;
+  while i < fields.len;
+  f = fields[i] else #outOfBounds -> #rawSpanBound(0);
+  acc' = acc + field_max_wire_bytes(f);
+}.acc;
+
+/// Fixed-capacity reverse-write buffer carrying a verified `cap >= max_wire_bytes` proof witness.
+///
+/// Once constructed via `proven_buf_new`, all reverse writes advance `cursor` downward from `cap` toward `0`
+/// using Perceus `RC == 1` in-place `.set(...)` updates with `#bufferFull` discharged.
+struct ProvenBuf {
+  local _tag: #provenBuf = #provenBuf,
+  buf: [int],
+  cap: int[0..],
+  cursor: int[0..],
+  max_wire_bytes: int[0..],
+}
+
+/// Allocates a fixed-capacity [ProvenBuf] of size [cap] after proving `cap >= max_wire_bytes`. Fails closed
+/// with `#bufferFull` if `cap < max_wire_bytes`.
+proven_buf_new(max_wire_bytes: int[0..], cap: int[0..]) -> ProvenBuf | #bufferFull {
+  if cap < max_wire_bytes { #bufferFull } else {
+    zeros = loop i {
+      initial .arr: [int] = [];
+      while i < cap;
+      arr' = arr.push(0);
+    }.arr;
+    ProvenBuf(buf: zeros, cap:, cursor: cap, max_wire_bytes:)
+  }
+}
+
+/// Returns the number of bytes currently written into [pb].
+proven_buf_written(pb: ProvenBuf) -> int[0..] = max(0, pb.cap - pb.cursor);
+
+/// Returns the remaining unwritten capacity in [pb].
+proven_buf_remaining(pb: ProvenBuf) -> int[0..] = pb.cursor;
+
+/// Infallible reverse single-byte write (`#bufferFull` discharged by `maxWireBytes` proof).
+proven_write_u8(pb: ProvenBuf, b: int) -> ProvenBuf {
+  next_cur = max(0, pb.cursor - 1);
+  nbuf = pb.buf.set(next_cur, bitAnd(b, WIRE_CONST[#byteMask])) else #outOfBounds -> [];
+  ProvenBuf(buf: nbuf, cap: pb.cap, cursor: next_cur, max_wire_bytes: pb.max_wire_bytes)
+}
+
+/// Checked reverse single-byte write returning `#bufferFull` when `pb.cursor == 0` (dynamic / negative
+/// control).
+checked_write_u8(pb: ProvenBuf, b: int) -> ProvenBuf | #bufferFull = if pb.cursor <= 0 { #bufferFull } else {
+  proven_write_u8(pb, b)
+};
+
+/// Computes exact byte length (`1..=10`) of non-negative [u].
+local uleb_exact_len(u: int) -> int[1..=10] = if u < 128 { 1 } else if u < 16384 { 2 } else {
+  uleb128_max_bytes_for_u64(u)
+};
+
+/// Infallible reverse unsigned varint write into [pb] (1-byte and 2-byte fast paths).
+proven_write_varint(pb: ProvenBuf, u: int) -> ProvenBuf {
+  v = max(0, u);
+  if v < 128 { proven_write_u8(pb, v) } else if v < 16384 {
+    p1 = proven_write_u8(pb, shr(v, 7));
+    proven_write_u8(p1, bitOr(bitAnd(v, WIRE_CONST[#varintDataMask]), WIRE_CONST[#varintContBit]))
+  } else {
+    k = uleb_exact_len(v);
+    loop step {
+      initial .cur = pb;
+      while step < k;
+      g = k - 1 - step;
+      chunk = bitAnd(shr(v, max(g * 7, 0)), WIRE_CONST[#varintDataMask]);
+      byte = if g == k - 1 { chunk } else { bitOr(chunk, WIRE_CONST[#varintContBit]) };
+      cur' = proven_write_u8(cur, byte);
+    }.cur
+  }
+}
+
+/// Infallible reverse tag write for `(field_num, wt)` using `WIRE_TYPE_BIMAP`.
+proven_write_tag(pb: ProvenBuf, field_num: int[1..=536870911], wt: WireType) -> ProvenBuf {
+  tag = bitOr(shl(field_num, WIRE_CONST[#tagShift]), wire_type_to_id(wt));
+  proven_write_varint(pb, tag)
+}
+
+/// Infallible reverse varint field write `(field_num, val)` into [pb].
+proven_write_varint_field(pb: ProvenBuf, field_num: int[1..=536870911], val: int[0..]) -> ProvenBuf {
+  p1 = proven_write_varint(pb, val);
+  proven_write_tag(p1, field_num, #varint)
+}
+
+/// Infallible reverse zigzag varint field write `(field_num, val)` into [pb].
+proven_write_zigzag_field(pb: ProvenBuf, field_num: int[1..=536870911], val: int) -> ProvenBuf {
+  p1 = proven_write_varint(pb, zigzag_encode_i64(val));
+  proven_write_tag(p1, field_num, #varint)
+}
+
+/// Infallible reverse little-endian fixed32 field write `(field_num, val)` into [pb].
+proven_write_fixed32_field(pb: ProvenBuf, field_num: int[1..=536870911], val: int) -> ProvenBuf {
+  p1 = proven_write_u8(pb, shr(val, 24));
+  p2 = proven_write_u8(p1, shr(val, 16));
+  p3 = proven_write_u8(p2, shr(val, 8));
+  p4 = proven_write_u8(p3, val);
+  proven_write_tag(p4, field_num, #fixed32)
+}
+
+/// Infallible reverse little-endian fixed64 field write `(field_num, val)` into [pb].
+proven_write_fixed64_field(pb: ProvenBuf, field_num: int[1..=536870911], val: int) -> ProvenBuf {
+  p1 = loop step {
+    initial .cur = pb;
+    while step < WIRE_CONST[#fixed64Bytes];
+    shift = (7 - step) * 8;
+    cur' = proven_write_u8(cur, shr(val, max(shift, 0)));
+  }.cur;
+  proven_write_tag(p1, field_num, #fixed64)
+}
+
+/// Infallible reverse raw-span copy from immutable `Bytes` [data] over `WireRange` [r] (zero intermediate
+/// alloc).
+proven_write_bytes_range(pb: ProvenBuf, data: Bytes, r: WireRange) -> ProvenBuf {
+  span_len = max(0, r.end - r.start);
+  loop step {
+    initial .cur = pb;
+    while step < span_len;
+    src_idx = r.end - 1 - step;
+    cur' = proven_write_u8(cur, codec_bytes_get_u8(data, src_idx));
+  }.cur
+}
+
+/// Infallible reverse length-delimited field write `(field_num, data[r.start..r.end))` with `0 memmove`.
+proven_write_len_range_field(
+  pb: ProvenBuf,
+  field_num: int[1..=536870911],
+  data: Bytes,
+  r: WireRange,
+) -> ProvenBuf {
+  span_len = max(0, r.end - r.start);
+  p1 = proven_write_bytes_range(pb, data, r);
+  p2 = proven_write_varint(p1, span_len);
+  proven_write_tag(p2, field_num, #len)
+}
+
+/// Finalizes [pb] into canonical forward-order `[int]` bytes (`[cursor..cap)`, zero `memmove`).
+proven_buf_finish(pb: ProvenBuf) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < pb.cap - pb.cursor;
+  b = pb.buf[pb.cursor + i] else #outOfBounds -> 0;
+  out' = out.push(b);
+}.out;
+
+/// Finalizes [pb] directly into dense `1 B/byte` `Bytes` in canonical forward wire order.
+proven_buf_finish_bytes(pb: ProvenBuf) -> Bytes = codec_u8_to_bytes(proven_buf_finish(pb));
