@@ -27,8 +27,25 @@ import src.codec.tar.header.{
   tar_verify_checksum,
 };
 
-/// POSIX/GNU tar typeflag and path separator codes.
-local TAR_FLAG = { #dir -> 53, #gnuLongName -> 76, #pax -> 120, #slash -> 47 };
+/// POSIX/GNU tar typeflag, block geometry, and header offset constants.
+local TAR_FLAG = {
+  #regNul -> 0,
+  #regZero -> 48,
+  #dir -> 53,
+  #gnuLongName -> 76,
+  #paxGlobal -> 103,
+  #pax -> 120,
+  #slash -> 47,
+  #blockBytes -> 512,
+  #blockMask -> 511,
+  #sizeOff -> 124,
+  #sizeLen -> 12,
+  #typeflagOff -> 156,
+  #errBadTar -> 1,
+  #errChecksum -> 2,
+  #errUnsafePath -> 3,
+  #errLimit -> 4,
+};
 
 /// Incremental scanner state threaded across 512-byte TAR blocks during `tar_unpack`. Tracks pending
 /// per-entry (`L`/`x`) and global (`g`) overrides, accumulated output byte totals, terminal completion flag,
@@ -49,9 +66,9 @@ struct TarScan {
 /// 103 PAX global header), updating pending overrides in `cur`.
 local tar_step_meta(cur: TarScan, data: [int], limits: ArchiveLimits, tflag: int, hdr_sz: int) -> TarScan {
   // Metadata payloads are padded to the next 512-byte TAR block boundary.
-  if hdr_sz < 0 || 512 > data.len - cur.pos { cur with { err = 1 } } else {
-    padded = (hdr_sz + 511) div 512 * 512;
-    dstart = cur.pos + 512;
+  if hdr_sz < 0 || TAR_FLAG[#blockBytes] > data.len - cur.pos { cur with { err = 1 } } else {
+    padded = (hdr_sz + TAR_FLAG[#blockMask]) div TAR_FLAG[#blockBytes] * TAR_FLAG[#blockBytes];
+    dstart = cur.pos + TAR_FLAG[#blockBytes];
     if hdr_sz > limits.max_uncompressed_bytes { cur with { err = 4 } } else if padded > data.len - dstart {
       cur with { err = 1 }
     } else if tflag == TAR_FLAG[#gnuLongName] {
@@ -81,9 +98,9 @@ local tar_step_meta(cur: TarScan, data: [int], limits: ArchiveLimits, tflag: int
 local tar_step_entry(cur: TarScan, data: [int], limits: ArchiveLimits, tflag: int, hdr_sz: int) -> TarScan {
   // Precedence: per-entry PAX size -> global PAX size -> 512-byte header size.
   sz = if cur.next_size >= 0 { cur.next_size } else if cur.glob_size >= 0 { cur.glob_size } else { hdr_sz };
-  if sz < 0 || 512 > data.len - cur.pos { cur with { err = 1 } } else {
-    padded = (sz + 511) div 512 * 512;
-    dstart = cur.pos + 512;
+  if sz < 0 || TAR_FLAG[#blockBytes] > data.len - cur.pos { cur with { err = 1 } } else {
+    padded = (sz + TAR_FLAG[#blockMask]) div TAR_FLAG[#blockBytes] * TAR_FLAG[#blockBytes];
+    dstart = cur.pos + TAR_FLAG[#blockBytes];
     if padded > data.len - dstart { cur with { err = 1 } } else {
       // Precedence: per-entry `L`/`x` path -> global `g` path -> ustar `prefix/name`.
       raw_p = if cur.next_path.len > 0 { cur.next_path } else if cur.glob_path.len > 0 {
@@ -97,9 +114,10 @@ local tar_step_entry(cur: TarScan, data: [int], limits: ArchiveLimits, tflag: in
       if !archive_validate_path(clean_p) { cur with { err = 3 } } else if cur.entries.len
         >= limits.max_entry_count
         || limits.max_uncompressed_bytes < 0
-        || sz > limits.max_uncompressed_bytes - cur.total_bytes {
-        cur with { err = 4 }
-      } else if tflag is int[0, 48, 53] {
+        || sz > limits.max_uncompressed_bytes - cur.total_bytes { cur with { err = 4 } } else if tflag
+        == TAR_FLAG[#regNul]
+        || tflag == TAR_FLAG[#regZero]
+        || tflag == TAR_FLAG[#dir] {
         // Emit regular file (`'\0'` = 0 or `'0'` = 48) or directory (`'5'` = 53).
         body = if is_dir { codec_empty() } else { codec_slice_bytes(data, dstart, sz) };
         cur with {
@@ -122,21 +140,21 @@ local tar_step_entry(cur: TarScan, data: [int], limits: ArchiveLimits, tflag: in
 local tar_step(cur: TarScan, data: [int], limits: ArchiveLimits) -> TarScan = if cur.pos == data.len {
   // Reaching EOF with unconsumed per-entry `L`/`x` metadata is a malformed archive.
   if cur.next_path.len > 0 || cur.next_size >= 0 { cur with { err = 1 } } else { cur with { done = true } }
-} else if cur.pos + 512 > data.len {
+} else if cur.pos + TAR_FLAG[#blockBytes] > data.len {
   // Non-empty trailing fragment shorter than one 512-byte TAR block fails closed.
   cur with { err = 1 }
 } else if tar_block_is_zero(data, cur.pos) {
   // Zero sentinel block marks end-of-archive; reject dangling `L`/`x` metadata.
   if cur.next_path.len > 0 || cur.next_size >= 0 { cur with { err = 1 } } else { cur with { done = true } }
 } else if !tar_verify_checksum(data, cur.pos) { cur with { err = 2 } } else {
-  match tar_parse_octal(data, cur.pos + 124, 12) {
+  match tar_parse_octal(data, cur.pos + TAR_FLAG[#sizeOff], TAR_FLAG[#sizeLen]) {
     #badTar -> cur with { err = 1 },
     hdr_sz -> {
-      tflag = codec_get_u8(data, cur.pos + 156);
+      tflag = codec_get_u8(data, cur.pos + TAR_FLAG[#typeflagOff]);
       // Dispatch metadata extension headers (`'L'`=76, `'g'`=103, `'x'`=120).
-      if tflag is int[76, 103, 120] { tar_step_meta(cur, data, limits, tflag, hdr_sz) } else {
-        tar_step_entry(cur, data, limits, tflag, hdr_sz)
-      }
+      if tflag == TAR_FLAG[#gnuLongName] || tflag == TAR_FLAG[#paxGlobal] || tflag == TAR_FLAG[#pax] {
+        tar_step_meta(cur, data, limits, tflag, hdr_sz)
+      } else { tar_step_entry(cur, data, limits, tflag, hdr_sz) }
     },
   }
 };

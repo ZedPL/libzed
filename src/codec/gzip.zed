@@ -17,8 +17,28 @@ import src.codec.crc.{
 };
 import src.codec.deflate.{def_compress, def_inflate};
 
-/// RFC 1952 gzip header magic bytes and deflate compression method code.
-local GZIP_HDR = { #id1 -> 31, #id2 -> 139, #cmDeflate -> 8 };
+/// RFC 1952 gzip header magic bytes, flags, framing sizes, and default limits.
+local GZIP_HDR = {
+  #id1 -> 31,
+  #id2 -> 139,
+  #cmDeflate -> 8,
+  #osUnknown -> 255,
+  #flgOff -> 3,
+  #fixedHdrLen -> 10,
+  #extraHdrLen -> 12,
+  #trailerLen -> 8,
+  #isizeOff -> 4,
+  #minMemberLen -> 18,
+  #flgHcrc -> 2,
+  #flgExtra -> 4,
+  #flgName -> 8,
+  #flgComment -> 16,
+  #flgReservedMask -> 224,
+  #u16Mask -> 65535,
+  #isizeMod -> 4294967296,
+  #defaultMaxOut -> 67108864,
+  #defaultMaxRatio -> 100,
+};
 
 /// Scans past a NUL-terminated string starting at `pos` (`FNAME` / `FCOMMENT` header field).
 ///
@@ -41,28 +61,33 @@ local gz_skip_cstr(data: [int], pos: int[0..]) -> int[0..] | #badGzip {
 }
 
 /// Advances past the 10-byte fixed header and optional `FEXTRA` field (`FLG` bit 2 = `0x04`).
-local gz_skip_extra(data: [int], start: int[0..], flg: int) -> int[0..] | #badGzip = if bitAnd(flg, 4) != 0 {
-  if start + 12 > data.len { #badGzip } else {
+local gz_skip_extra(data: [int], start: int[0..], flg: int) -> int[0..] | #badGzip = if bitAnd(
+  flg,
+  GZIP_HDR[#flgExtra],
+)
+  != 0 {
+  if start + GZIP_HDR[#extraHdrLen] > data.len { #badGzip } else {
     // `XLEN` is a 16-bit little-endian byte count immediately following the 10-byte header.
-    xlen = codec_u16_le(data, start + 10);
-    next = start + 12 + xlen;
+    xlen = codec_u16_le(data, start + GZIP_HDR[#fixedHdrLen]);
+    next = start + GZIP_HDR[#extraHdrLen] + xlen;
     if next > data.len { #badGzip } else if next >= 0 { next } else { #badGzip }
   }
-} else { start + 10 };
+} else { start + GZIP_HDR[#fixedHdrLen] };
 
 /// Parses an RFC 1952 member header at `start`, returning the DEFLATE payload start offset.
 ///
 /// Validates magic `0x1F 0x8B`, method `8` (DEFLATE), zero reserved flag bits (`0xE0`), optional
 /// `FEXTRA`/`FNAME`/`FCOMMENT` sections, and optional 16-bit `FHCRC` (`FLG` bit 1 = `0x02`).
-local gz_parse_header(data: [int], start: int[0..]) -> int[0..] | #badGzip | #corruptChecksum = if start + 10
+local gz_parse_header(data: [int], start: int[0..]) -> int[0..] | #badGzip | #corruptChecksum = if start
+  + GZIP_HDR[#fixedHdrLen]
   > data.len { #badGzip } else if codec_get_u8(data, start) != GZIP_HDR[#id1]
   || codec_get_u8(data, start + 1) != GZIP_HDR[#id2]
   || codec_get_u8(data, start + 2) != GZIP_HDR[#cmDeflate] {
   // Reject non-gzip magic bytes or any compression method other than DEFLATE (`8`).
   #badGzip
 } else {
-  flg = codec_get_u8(data, start + 3);
-  if bitAnd(flg, 224) != 0 {
+  flg = codec_get_u8(data, start + GZIP_HDR[#flgOff]);
+  if bitAnd(flg, GZIP_HDR[#flgReservedMask]) != 0 {
     // RFC 1952 §2.3.1 reserves flag bits 5..7; non-zero bits fail closed.
     #badGzip
   } else {
@@ -70,19 +95,19 @@ local gz_parse_header(data: [int], start: int[0..]) -> int[0..] | #badGzip | #co
       #badGzip -> #badGzip,
       p1 -> {
         // Optional original filename (`FNAME`, bit 3 = `0x08`).
-        step2 = if bitAnd(flg, 8) != 0 { gz_skip_cstr(data, p1) } else { p1 };
+        step2 = if bitAnd(flg, GZIP_HDR[#flgName]) != 0 { gz_skip_cstr(data, p1) } else { p1 };
         match step2 {
           #badGzip -> #badGzip,
           p2 -> {
             // Optional comment (`FCOMMENT`, bit 4 = `0x10`).
-            step3 = if bitAnd(flg, 16) != 0 { gz_skip_cstr(data, p2) } else { p2 };
+            step3 = if bitAnd(flg, GZIP_HDR[#flgComment]) != 0 { gz_skip_cstr(data, p2) } else { p2 };
             match step3 {
               #badGzip -> #badGzip,
-              p3 -> if bitAnd(flg, 2) != 0 {
+              p3 -> if bitAnd(flg, GZIP_HDR[#flgHcrc]) != 0 {
                 // Optional `FHCRC`: low 16 bits of IEEE CRC-32 over header bytes.
                 if p3 + 2 > data.len { #badGzip } else {
                   want_hcrc = codec_u16_le(data, p3);
-                  got_hcrc = bitAnd(crc32_ieee_slice(data, start, p3 - start), 65535);
+                  got_hcrc = bitAnd(crc32_ieee_slice(data, start, p3 - start), GZIP_HDR[#u16Mask]);
                   if want_hcrc != got_hcrc { #corruptChecksum } else { p3 + 2 }
                 }
               } else { p3 },
@@ -114,14 +139,14 @@ local gz_decode_member(data: [int], pos: int[0..], out: [int], eff_max: int, max
       #limitExceeded -> #limitExceeded,
       inf -> {
         tr = inf.next_pos;
-        if tr + 8 > data.len { #badGzip } else {
+        if tr + GZIP_HDR[#trailerLen] > data.len { #badGzip } else {
           // RFC 1952 trailer: 4-byte LE IEEE CRC-32 followed by 4-byte LE `ISIZE`.
           want_crc = codec_u32_le(data, tr);
-          want_isize = codec_u32_le(data, tr + 4);
+          want_isize = codec_u32_le(data, tr + GZIP_HDR[#isizeOff]);
           got_crc = crc32_ieee(inf.bytes);
-          got_isize = inf.bytes.len mod 4294967296;
+          got_isize = inf.bytes.len mod GZIP_HDR[#isizeMod];
           next_out = codec_append(out, inf.bytes);
-          next_pos = tr + 8;
+          next_pos = tr + GZIP_HDR[#trailerLen];
           if got_crc != want_crc || got_isize != want_isize { #corruptChecksum } else if !archive_ratio_ok(
             data.len,
             next_out.len,
@@ -140,7 +165,7 @@ local gz_decode_member(data: [int], pos: int[0..], out: [int], eff_max: int, max
 gz_decode_limited(data: [int], max_out: int, max_ratio: int) -> [int]
   | #badGzip
   | #corruptChecksum
-  | #limitExceeded = if data.len < 18 || max_out < 0 {
+  | #limitExceeded = if data.len < GZIP_HDR[#minMemberLen] || max_out < 0 {
   // Minimum valid gzip member is 10-byte header + >= 0-byte body + 8-byte trailer = 18 bytes.
   #badGzip
 } else {
@@ -175,16 +200,16 @@ gz_decode_limited(data: [int], max_out: int, max_ratio: int) -> [int]
 /// Default-budget RFC 1952 gzip decode (64 MiB max output, 100x max expansion ratio).
 gz_decode(data: [int]) -> [int] | #badGzip | #corruptChecksum | #limitExceeded = gz_decode_limited(
   data,
-  67108864,
-  100,
-);
+  GZIP_HDR[#defaultMaxOut],
+  GZIP_HDR[#defaultMaxRatio],
+) test { [] -> #badGzip, [31, 139, 8] -> #badGzip }
 
 /// Canonical RFC 1952 gzip encoder (`mtime=0`, `XFL=0`, `OS=255`, IEEE CRC-32 + ISIZE trailer).
 gz_encode(data: [int]) -> [int] {
   // Fixed 10-byte canonical header: ID1=0x1F, ID2=0x8B, CM=8, FLG=0, MTIME=0, XFL=0, OS=255.
-  hdr = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255];
+  hdr = [GZIP_HDR[#id1], GZIP_HDR[#id2], GZIP_HDR[#cmDeflate], 0, 0, 0, 0, 0, 0, GZIP_HDR[#osUnknown]];
   body = def_compress(data);
   crc = crc32_ieee(data);
-  isize = data.len mod 4294967296;
+  isize = data.len mod GZIP_HDR[#isizeMod];
   codec_push_u32_le(codec_push_u32_le(codec_append(hdr, body), crc), isize)
 }

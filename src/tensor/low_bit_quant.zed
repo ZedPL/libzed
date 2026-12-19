@@ -10,8 +10,8 @@ import src.tensor.float_lowbit.{
   fp8_e4m3_decode,
   fp8_e4m3_encode,
 };
-import src.tensor.quant.{Q8_0Block, q8_0_dequantize, q8_0_quantize, quant_round_clamp};
-import src.tensor.quant_k.{Q4KBlock, q4_k_dequantize, q4_k_quantize};
+import src.tensor.low_bit_wire.{pack_q4_k_bytes, pack_q8_0_bytes, unpack_q4_k_bytes, unpack_q8_0_bytes};
+import src.tensor.quant.{quant_round_clamp};
 
 /// Closed union of supported low-bit and block-quantized tensor dtypes.
 type LowBitDtype = #f4e2m1 | #f6e2m3 | #f8e4m3 | #bf16 | #i4 | #q4K | #q8_0;
@@ -65,19 +65,27 @@ LOWBIT_WIRE = {
   #q4kQsBytes -> 128,
   #q4kHeaderBytes -> 4,
   #q8HeaderBytes -> 2,
+  #byteRound -> 7,
+  #fp6ExpShift -> 3,
+  #fp6MantMask -> 7,
+  #fp6MagCount -> 32,
+  #fp6GroupElems -> 4,
+  #fp6GroupBytes -> 3,
+  #fp6LastElem -> 3,
+  #u6Shift -> 6,
 };
+
+/// Floating-point bounds and exponent-step scales for OCP MXFP6 `E2M3`.
+FP6_BOUNDS = { #maxMag -> 7.5, #stepE0 -> 0.125, #stepE2 -> 0.25, #baseE3 -> 4.0 };
 
 /// Exact positive magnitude for OCP MXFP6 `E2M3` 5-bit magnitude index `0..=31` (bias `1`, max `7.5`).
 local fp6_e2m3_mag(idx: int) -> f64 {
-  exp_f = bitAnd(shr(idx, 3), 3);
-  mant = f64(bitAnd(idx, 7));
-  if exp_f == 0 { mant * 0.125 } else if exp_f == 1 { 1.0 + mant * 0.125 } else if exp_f == 2 {
-    2.0 + mant * 0.25
-  } else { 4.0 + mant * 0.5 }
+  exp_f = bitAnd(shr(idx, LOWBIT_WIRE[#fp6ExpShift]), LOWBIT_WIRE[#u2Mask]);
+  mant = f64(bitAnd(idx, LOWBIT_WIRE[#fp6MantMask]));
+  if exp_f == 0 { mant * FP6_BOUNDS[#stepE0] } else if exp_f == 1 {
+    1.0 + mant * FP6_BOUNDS[#stepE0]
+  } else if exp_f == 2 { 2.0 + mant * FP6_BOUNDS[#stepE2] } else { FP6_BOUNDS[#baseE3] + mant * 0.5 }
 }
-
-/// Floating-point bounds map for OCP MXFP6 `E2M3`.
-FP6_BOUNDS = { #maxMag -> 7.5 };
 
 /// Packed low-bit quantized tensor descriptor with immutable flat byte payload (`0..=255`).
 struct PackedTensor {
@@ -89,12 +97,16 @@ struct PackedTensor {
   bytes: [int],
 }
 
+/// Clamps [v] into unsigned 6-bit range `0..=63`.
 local clamp_u6(v: int) -> int[0..=63] = if v >= 0 && v <= 63 then v else if v < 0 then 0 else 63;
 
+/// Clamps [v] into unsigned 4-bit range `0..=15`.
 local clamp_u4(v: int) -> int[0..=15] = if v >= 0 && v <= 15 then v else if v < 0 then 0 else 15;
 
+/// Clamps [v] into unsigned 8-bit range `0..=255`.
 local clamp_u8(v: int) -> int[0..=255] = if v >= 0 && v <= 255 then v else if v < 0 then 0 else 255;
 
+/// Clamps [v] into unsigned 16-bit range `0..=65535`.
 local clamp_u16(v: int) -> int[0..=65535] = if v >= 0 && v <= 65535 then v else if v < 0 then 0 else 65535;
 
 /// Decodes an OCP MXFP6 `E2M3` 6-bit code (`0..=63`) into exact `f64`.
@@ -114,7 +126,7 @@ fp6_e2m3_encode(x: f64) -> int[0..=63] {
       best = loop i {
         initial .bi = 0;
         initial .bd = fabs(ax - fp6_e2m3_mag(0));
-        while i < 32;
+        while i < LOWBIT_WIRE[#fp6MagCount];
         d = fabs(ax - fp6_e2m3_mag(i));
         if d < bd || d == bd && bitAnd(bi, 1) == 1 && bitAnd(i, 1) == 0 {
           bi' = i;
@@ -154,7 +166,7 @@ packed_byte_len(dtype: LowBitDtype, numel: int) -> int | QuantError {
       },
       #f4e2m1 -> (numel + 1) div 2,
       #i4 -> (numel + 1) div 2,
-      #f6e2m3 -> (numel * DTYPE_BITS[#f6e2m3] + 7) div 8,
+      #f6e2m3 -> (numel * DTYPE_BITS[#f6e2m3] + LOWBIT_WIRE[#byteRound]) div LOWBIT_WIRE[#byteShift],
       #f8e4m3 -> numel,
       #bf16 -> numel * 2,
     }
@@ -198,19 +210,23 @@ local pack_fp6_bytes(xs: [f64]) -> [int] {
   n = xs.len;
   u2 = LOWBIT_WIRE[#u2Mask];
   nmask = LOWBIT_WIRE[#nibbleMask];
+  nsh = LOWBIT_WIRE[#nibbleShift];
+  u6sh = LOWBIT_WIRE[#u6Shift];
   bmask = LOWBIT_WIRE[#byteMask];
+  grp = LOWBIT_WIRE[#fp6GroupElems];
+  last = LOWBIT_WIRE[#fp6LastElem];
   loop g {
     initial .out: [int] = [];
-    while g * 4 < n;
-    base = g * 4;
+    while g * grp < n;
+    base = g * grp;
     rem = n - base;
     c0 = fp6_e2m3_encode(get_f64(xs, base));
     c1 = if rem > 1 then fp6_e2m3_encode(get_f64(xs, base + 1)) else 0;
     c2 = if rem > 2 then fp6_e2m3_encode(get_f64(xs, base + 2)) else 0;
-    c3 = if rem > 3 then fp6_e2m3_encode(get_f64(xs, base + 3)) else 0;
-    b0 = bitAnd(bitOr(c0, shl(bitAnd(c1, u2), 6)), bmask);
-    b1 = bitAnd(bitOr(shr(c1, 2), shl(bitAnd(c2, nmask), 4)), bmask);
-    b2 = bitAnd(bitOr(shr(c2, 4), shl(c3, 2)), bmask);
+    c3 = if rem > last then fp6_e2m3_encode(get_f64(xs, base + last)) else 0;
+    b0 = bitAnd(bitOr(c0, shl(bitAnd(c1, u2), u6sh)), bmask);
+    b1 = bitAnd(bitOr(shr(c1, 2), shl(bitAnd(c2, nmask), nsh)), bmask);
+    b2 = bitAnd(bitOr(shr(c2, nsh), shl(c3, 2)), bmask);
     out' = if rem == 1 then out.push(b0) else if rem == 2 then out.push(b0).push(b1) else out
       .push(b0)
       .push(b1)
@@ -221,175 +237,31 @@ local pack_fp6_bytes(xs: [f64]) -> [int] {
 /// Unpacks dense 6-bit `f6e2m3` byte stream into `numel` `f64` values.
 local unpack_fp6_bytes(bytes: [int], numel: int) -> [f64] {
   u6 = LOWBIT_WIRE[#u6Mask];
+  u6sh = LOWBIT_WIRE[#u6Shift];
   u2 = LOWBIT_WIRE[#u2Mask];
   nmask = LOWBIT_WIRE[#nibbleMask];
+  nsh = LOWBIT_WIRE[#nibbleShift];
+  grp = LOWBIT_WIRE[#fp6GroupElems];
+  gbytes = LOWBIT_WIRE[#fp6GroupBytes];
+  last = LOWBIT_WIRE[#fp6LastElem];
   loop g {
     initial .out: [f64] = [];
-    while g * 4 < numel;
-    base = g * 4;
-    bbase = g * 3;
+    while g * grp < numel;
+    base = g * grp;
+    bbase = g * gbytes;
     rem = numel - base;
     b0 = get_int(bytes, bbase);
     b1 = if rem > 1 then get_int(bytes, bbase + 1) else 0;
     b2 = if rem > 2 then get_int(bytes, bbase + 2) else 0;
     c0 = clamp_u6(bitAnd(b0, u6));
-    c1 = clamp_u6(bitOr(shr(b0, 6), shl(bitAnd(b1, nmask), 2)));
-    c2 = clamp_u6(bitOr(shr(b1, 4), shl(bitAnd(b2, u2), 4)));
+    c1 = clamp_u6(bitOr(shr(b0, u6sh), shl(bitAnd(b1, nmask), 2)));
+    c2 = clamp_u6(bitOr(shr(b1, nsh), shl(bitAnd(b2, u2), nsh)));
     c3 = clamp_u6(bitAnd(shr(b2, 2), u6));
     o1 = out.push(fp6_e2m3_decode(c0));
     o2 = if rem > 1 then o1.push(fp6_e2m3_decode(c1)) else o1;
     o3 = if rem > 2 then o2.push(fp6_e2m3_decode(c2)) else o2;
-    out' = if rem > 3 then o3.push(fp6_e2m3_decode(c3)) else o3;
+    out' = if rem > last then o3.push(fp6_e2m3_decode(c3)) else o3;
   }.out
-}
-
-/// Packs `Q8_0` blocks into GGUF 34-byte wire blocks (`d_f16` LE + 32 signed two's-complement int8).
-local pack_q8_0_bytes(xs: [f64]) -> [int] | QuantError {
-  bmask = LOWBIT_WIRE[#byteMask];
-  bsh = LOWBIT_WIRE[#byteShift];
-  match q8_0_quantize(xs) {
-    #shapeMismatch -> #invalidBlockAlign,
-    #nonFinite -> #nonFinite,
-    blocks -> loop b {
-      initial .out: [int] = [];
-      while b < blocks.len;
-      blk = blocks[b] else #outOfBounds -> Q8_0Block(d_f16: 0, qs: []);
-      o1 = out.push(bitAnd(blk.d_f16, bmask)).push(bitAnd(shr(blk.d_f16, bsh), bmask));
-      out' = loop j {
-        initial .acc = o1;
-        while j < DTYPE_BLOCK_ELEMS[#q8_0];
-        acc' = acc.push(bitAnd(get_int(blk.qs, j), bmask));
-      }.acc;
-    }.out,
-  }
-}
-
-/// Unpacks GGUF 34-byte `Q8_0` wire blocks into `f64` values.
-local unpack_q8_0_bytes(bytes: [int], numel: int) -> [f64] {
-  bbytes = DTYPE_BLOCK_BYTES[#q8_0];
-  bs = DTYPE_BLOCK_ELEMS[#q8_0];
-  nb = numel div bs;
-  bsh = LOWBIT_WIRE[#byteShift];
-  sbit = LOWBIT_WIRE[#i8SignBit];
-  wrap = LOWBIT_WIRE[#i8Wrap];
-  blocks = loop b {
-    initial .out: [Q8_0Block] = [];
-    while b < nb;
-    base = b * bbytes;
-    d_f16 = clamp_u16(bitOr(get_int(bytes, base), shl(get_int(bytes, base + 1), bsh)));
-    qs = loop j {
-      initial .acc: [int] = [];
-      while j < bs;
-      raw = get_int(bytes, base + LOWBIT_WIRE[#q8HeaderBytes] + j);
-      acc' = acc.push(if raw >= sbit then raw - wrap else raw);
-    }.acc;
-    out' = out.push(Q8_0Block(d_f16:, qs:));
-  }.out;
-  q8_0_dequantize(blocks)
-}
-
-/// Packs GGUF `Q4_K` super-blocks into 144-byte wire blocks (`d_f16`, `dmin_f16`, 12-byte scales, 128-byte
-/// qs).
-local pack_q4_k_bytes(xs: [f64]) -> [int] | QuantError {
-  bmask = LOWBIT_WIRE[#byteMask];
-  bsh = LOWBIT_WIRE[#byteShift];
-  u6 = LOWBIT_WIRE[#u6Mask];
-  u2 = LOWBIT_WIRE[#u2Mask];
-  nmask = LOWBIT_WIRE[#nibbleMask];
-  quad = LOWBIT_WIRE[#q4kScaleQuad];
-  match q4_k_quantize(xs) {
-    #shapeMismatch -> #invalidBlockAlign,
-    #nonFinite -> #nonFinite,
-    blocks -> loop b {
-      initial .out: [int] = [];
-      while b < blocks.len;
-      blk = blocks[b] else #outOfBounds -> Q4KBlock(d_f16: 0, dmin_f16: 0, scales: [], mins: [], qs: []);
-      h = out
-        .push(bitAnd(blk.d_f16, bmask))
-        .push(bitAnd(shr(blk.d_f16, bsh), bmask))
-        .push(bitAnd(blk.dmin_f16, bmask))
-        .push(bitAnd(shr(blk.dmin_f16, bsh), bmask));
-      s0 = loop j {
-        initial .acc = h;
-        while j < quad;
-        v = bitOr(
-          bitAnd(get_int(blk.scales, j), u6),
-          shl(bitAnd(shr(get_int(blk.scales, j + quad), 4), u2), 6),
-        );
-        acc' = acc.push(bitAnd(v, bmask));
-      }.acc;
-      s1 = loop j {
-        initial .acc = s0;
-        while j < quad;
-        v = bitOr(bitAnd(get_int(blk.mins, j), u6), shl(bitAnd(shr(get_int(blk.mins, j + quad), 4), u2), 6));
-        acc' = acc.push(bitAnd(v, bmask));
-      }.acc;
-      s2 = loop j {
-        initial .acc = s1;
-        while j < quad;
-        v = bitOr(
-          bitAnd(get_int(blk.scales, j + quad), nmask),
-          shl(bitAnd(get_int(blk.mins, j + quad), nmask), 4),
-        );
-        acc' = acc.push(bitAnd(v, bmask));
-      }.acc;
-      out' = loop j {
-        initial .acc = s2;
-        while j < LOWBIT_WIRE[#q4kQsBytes];
-        acc' = acc.push(bitAnd(get_int(blk.qs, j), bmask));
-      }.acc;
-    }.out,
-  }
-}
-
-/// Unpacks GGUF 144-byte `Q4_K` wire super-blocks into `f64` values.
-local unpack_q4_k_bytes(bytes: [int], numel: int) -> [f64] {
-  bbytes = DTYPE_BLOCK_BYTES[#q4K];
-  nb = numel div DTYPE_BLOCK_ELEMS[#q4K];
-  bsh = LOWBIT_WIRE[#byteShift];
-  u6 = LOWBIT_WIRE[#u6Mask];
-  nmask = LOWBIT_WIRE[#nibbleMask];
-  quad = LOWBIT_WIRE[#q4kScaleQuad];
-  blocks = loop b {
-    initial .out: [Q4KBlock] = [];
-    while b < nb;
-    base = b * bbytes;
-    d_f16 = clamp_u16(bitOr(get_int(bytes, base), shl(get_int(bytes, base + 1), bsh)));
-    dmin_f16 = clamp_u16(bitOr(get_int(bytes, base + 2), shl(get_int(bytes, base + 3), bsh)));
-    sbase = base + LOWBIT_WIRE[#q4kHeaderBytes];
-    sc_lo = loop j {
-      initial .acc: [int] = [];
-      while j < quad;
-      acc' = acc.push(bitAnd(get_int(bytes, sbase + j), u6));
-    }.acc;
-    scales = loop j {
-      initial .acc = sc_lo;
-      while j < quad;
-      lo4 = bitAnd(get_int(bytes, sbase + 8 + j), nmask);
-      hi2 = shr(get_int(bytes, sbase + j), 6);
-      acc' = acc.push(bitOr(lo4, shl(hi2, 4)));
-    }.acc;
-    mn_lo = loop j {
-      initial .acc: [int] = [];
-      while j < quad;
-      acc' = acc.push(bitAnd(get_int(bytes, sbase + quad + j), u6));
-    }.acc;
-    mins = loop j {
-      initial .acc = mn_lo;
-      while j < quad;
-      lo4 = bitAnd(shr(get_int(bytes, sbase + 8 + j), 4), nmask);
-      hi2 = shr(get_int(bytes, sbase + quad + j), 6);
-      acc' = acc.push(bitOr(lo4, shl(hi2, 4)));
-    }.acc;
-    qbase = sbase + LOWBIT_WIRE[#q4kScaleBytes];
-    qs = loop j {
-      initial .acc: [int] = [];
-      while j < LOWBIT_WIRE[#q4kQsBytes];
-      acc' = acc.push(get_int(bytes, qbase + j));
-    }.acc;
-    out' = out.push(Q4KBlock(d_f16:, dmin_f16:, scales:, mins:, qs:));
-  }.out;
-  q4_k_dequantize(blocks)
 }
 
 /// Validates structural invariants of a `PackedTensor` descriptor and byte payload.
@@ -451,11 +323,8 @@ pack_tensor(dtype: LowBitDtype, shape: [int], xs: [f64]) -> PackedTensor | Quant
             #q4K -> pack_q4_k_bytes(xs),
           };
           match encoded {
-            #shapeMismatch -> #shapeMismatch,
             #nonFinite -> #nonFinite,
-            #invalidPayload -> #invalidPayload,
             #invalidBlockAlign -> #invalidBlockAlign,
-            #unsupportedDtype -> #unsupportedDtype,
             bytes -> if bytes.len != expected { #invalidPayload } else {
               PackedTensor(
                 dtype:,
