@@ -1,11 +1,11 @@
-// Deterministic content-addressed caches: open-addressed power-of-2 probe table (`O(1)` zero-alloc lookup),
-// bounded-byte flat-array LRU cache, and zero-threshold refcount-GC cache (`libzed::sys::cache`,
-// `PortCaps = []`).
-//
-// Public facade exporting `FlatCache`, `LruCache`, and `RcCache` and all operations, keeping the `O(1)`
-// zero-allocation `flat_cache_get_o1` probe directly in this unit (`ExpectZero`) while delegating probe scans
-// and eviction array wiring to `src.sys.cache.{flat_ops,evict_ops}`. Pure, zero compiler deps, strictly
-// iterative.
+//! Deterministic content-addressed caches: open-addressed power-of-2 probe table (`O(1)` zero-alloc lookup),
+//! bounded-byte flat-array LRU cache, and zero-threshold refcount-GC cache (`libzed::sys::cache`,
+//! `PortCaps = []`).
+//!
+//! Public facade exporting `FlatCache`, `LruCache`, and `RcCache` and all operations, keeping the `O(1)`
+//! zero-allocation `flat_cache_get_o1` probe directly in this unit (`ExpectZero`) while delegating probe
+//! scans and eviction array wiring to `src.sys.cache.{flat_ops,evict_ops}`. Pure, zero compiler deps,
+//! strictly iterative.
 
 import src.core.ds.{fill_ints};
 import src.core.hash.{Digest256};
@@ -268,8 +268,9 @@ lru_cache_new(max_bytes: int) -> LruCache = LruCache(
     next: [],
 );
 
-/// Unlinks entry `idx` from `c`'s MRU..LRU doubly-linked list.
-local lru_unlink(c: LruCache, idx: int) -> LruCache {
+/// Applies either unlink (`push_front = false`) or MRU push-front (`push_front = true`) to `idx`, unpacking
+/// all fields first so Perceus preserves unique `RC = 1` in-place link updates.
+local lru_relink(c: LruCache, idx: int, push_front: bool) -> LruCache {
     max_bytes = c.max_bytes;
     used_bytes = c.used_bytes;
     live_count = c.live_count;
@@ -281,36 +282,9 @@ local lru_unlink(c: LruCache, idx: int) -> LruCache {
     alive = c.alive;
     prev = c.prev;
     next = c.next;
-    lk = lru_unlink_links(head, tail, prev, next, idx);
-    LruCache(
-        max_bytes:,
-        used_bytes:,
-        live_count:,
-        head: lk[0],
-        tail: lk[1],
-        keys:,
-        vals:,
-        sizes:,
-        alive:,
-        prev: lk[2],
-        next: lk[3],
-    )
-}
-
-/// Moves detached entry `idx` to the MRU front of `c`'s doubly-linked list.
-local lru_push_front(c: LruCache, idx: int) -> LruCache {
-    max_bytes = c.max_bytes;
-    used_bytes = c.used_bytes;
-    live_count = c.live_count;
-    head = c.head;
-    tail = c.tail;
-    keys = c.keys;
-    vals = c.vals;
-    sizes = c.sizes;
-    alive = c.alive;
-    prev = c.prev;
-    next = c.next;
-    lk = lru_push_front_links(head, tail, prev, next, idx);
+    lk = if push_front { lru_push_front_links(head, tail, prev, next, idx) } else {
+        lru_unlink_links(head, tail, prev, next, idx)
+    };
     LruCache(
         max_bytes:,
         used_bytes:,
@@ -408,7 +382,7 @@ lru_cache_touch(c: LruCache, idx: int) -> (LruCache, int) | #miss = if idx < 0
     || c_get(c.alive, idx, 0) != 1 { #miss } else {
     // Already at MRU head -> return unchanged; otherwise splice out and push to front.
     val = c_get(c.vals, idx, 0);
-    if c.head == idx { (c, val) } else { (lru_push_front(lru_unlink(c, idx), idx), val) }
+    if c.head == idx { (c, val) } else { (lru_relink(lru_relink(c, idx, false), idx, true), val) }
 };
 
 // --- 3. Zero-Threshold Refcount-GC Deterministic Cache ---
@@ -455,28 +429,9 @@ rc_cache_insert(c: RcCache, val: int, byte_size: int) -> (RcCache, int) {
     (next_c, id)
 }
 
-/// Increments the refcount of live entry `id` (no-op if out of range or dead).
-rc_cache_retain(c: RcCache, id: int) -> RcCache = if id < 0
-    || id >= c.alive.len
-    || c_get(c.alive, id, 0) != 1 { c } else {
-    vals = c.vals;
-    sizes = c.sizes;
-    refcounts = c.refcounts;
-    alive = c.alive;
-    live_bytes = c.live_bytes;
-    live_count = c.live_count;
-    RcCache(
-        vals:,
-        sizes:,
-        refcounts: c_set(refcounts, id, c_get(refcounts, id, 0) + 1),
-        alive:,
-        live_bytes:,
-        live_count:,
-    )
-};
-
-/// Decrements the refcount of live entry `id` floored at `0` (no-op if dead/invalid).
-rc_cache_release(c: RcCache, id: int) -> RcCache = if id < 0
+/// Updates the refcount of live entry `id` (`delta > 0` retains, `delta < 0` saturating-decrements),
+/// unpacking fields first for Perceus `RC = 1` in-place mutation.
+local rc_update_ref(c: RcCache, id: int, retain: bool) -> RcCache = if id < 0
     || id >= c.alive.len
     || c_get(c.alive, id, 0) != 1 { c } else {
     vals = c.vals;
@@ -486,8 +441,15 @@ rc_cache_release(c: RcCache, id: int) -> RcCache = if id < 0
     live_bytes = c.live_bytes;
     live_count = c.live_count;
     rc = c_get(refcounts, id, 0);
-    RcCache(vals:, sizes:, refcounts: c_set(refcounts, id, sat_sub(rc, 1)), alive:, live_bytes:, live_count:)
+    next_rc = if retain { rc + 1 } else { sat_sub(rc, 1) };
+    RcCache(vals:, sizes:, refcounts: c_set(refcounts, id, next_rc), alive:, live_bytes:, live_count:)
 };
+
+/// Increments the refcount of live entry `id` (no-op if out of range or dead).
+rc_cache_retain(c: RcCache, id: int) -> RcCache = rc_update_ref(c, id, true);
+
+/// Decrements the refcount of live entry `id` floored at `0` (no-op if dead/invalid).
+rc_cache_release(c: RcCache, id: int) -> RcCache = rc_update_ref(c, id, false);
 
 /// Deterministic `O(N)` sweep reclaiming every alive entry whose refcount reached `0`. Returns
 /// `(updated_cache, freed_entry_count)`.
