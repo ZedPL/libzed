@@ -98,7 +98,7 @@ only capability-safe I/O modules receive explicit least-privilege grants in
 
 ## Architecture & Verification
 
-- Full 22-crate inventory and complexity contracts: [`docs/bootstrap_manifest.md`](docs/bootstrap_manifest.md)
+- Full 22-package compiler inventory and complexity contracts: [`docs/bootstrap_manifest.md`](docs/bootstrap_manifest.md)
 - Post-bootstrap push-down extraction plan: [`docs/extract_plan.md`](docs/extract_plan.md)
 - Package manifest & capability grants: [`zed.manifest`](zed.manifest)
 - License: [`LICENSE`](LICENSE)
