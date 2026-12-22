@@ -1,48 +1,55 @@
-// Extensible `PerceusResource` protocol, constant-stack DAG drop queue, conservation tracker, and
-// `idempotentWrite` `retry`/`hedge` policies (`libzed::vfs::resource`, `PortCaps = []`).
+//! Extensible `PerceusResource` protocol, constant-stack DAG drop queue, conservation tracker, and
+//! `idempotentWrite` `retry`/`hedge` policies (`libzed::vfs::resource`, `PortCaps = []`).
 
 import src.codec.crc.{codec_empty, codec_set_i};
 import src.vfs.resource.dag_drop.{res_dag_drop_run, res_retain_deps};
 import src.vfs.resource.policy.{res_backoff_delay_ns_core, res_hedge_run, res_retry_run};
 
-// --- 1. Policy Discriminator Constants ---
-
-/// Symbolic retry backoff schedule kind (`0..=2`) and hedged-request winner (`1..=2`).
+/// Symbolic retry backoff schedule kind (`0..=2`).
 type BackoffKind = #const | #linear | #exp;
 
+/// Symbolic hedged-request winner tag (`1..=2`).
 type HedgeWinner = #primary | #secondary;
 
-/// Total singleton-key forward maps and dense `O(1)` inverse lookup for backoff & hedge tags.
+/// Total forward map from `BackoffKind` tags to wire IDs (`0..=2`).
 BACKOFF_KIND_ID = { #const -> 0, #linear -> 1, #exp -> 2 };
 
+/// Total forward map from `HedgeWinner` tags to wire IDs (`1..=2`).
 HEDGE_WIN_ID = { #primary -> 1, #secondary -> 2 };
 
+/// Converts a `BackoffKind` tag into its dense `0..=2` wire ID.
 backoff_kind_to_id(kind: BackoffKind) -> int[0..=2] = BACKOFF_KIND_ID[kind];
 
+/// Decodes a `0..=2` wire ID into a `BackoffKind`, or `#invalidBackoff`.
 backoff_kind_from_id(id: int) -> BackoffKind | #invalidBackoff = if id == 0 { #const } else if id == 1 {
     #linear
 } else if id == 2 { #exp } else { #invalidBackoff };
 
+/// Converts a `HedgeWinner` tag into its dense `1..=2` wire ID.
 hedge_win_to_id(winner: HedgeWinner) -> int[1..=2] = HEDGE_WIN_ID[winner];
 
+/// Decodes a `1..=2` wire ID into a `HedgeWinner`, or `#invalidHedgeWinner`.
 hedge_win_from_id(id: int) -> HedgeWinner | #invalidHedgeWinner = if id == HEDGE_WIN_ID[#primary] {
     #primary
 } else if id == HEDGE_WIN_ID[#secondary] { #secondary } else { #invalidHedgeWinner };
 
+/// Wire ID for constant retry backoff (`0`).
 BACKOFF_CONST() -> int = BACKOFF_KIND_ID[#const];
 
+/// Wire ID for linear retry backoff (`1`).
 BACKOFF_LINEAR() -> int = BACKOFF_KIND_ID[#linear];
 
+/// Wire ID for exponential retry backoff (`2`).
 BACKOFF_EXP() -> int = BACKOFF_KIND_ID[#exp];
 
+/// Wire ID indicating the primary request won a hedged race (`1`).
 HEDGE_WIN_PRIMARY() -> int = HEDGE_WIN_ID[#primary];
 
+/// Wire ID indicating the secondary request won a hedged race (`2`).
 HEDGE_WIN_SECONDARY() -> int = HEDGE_WIN_ID[#secondary];
 
-// --- 2. Resource Specification & Flat SoA `ResPool` ---
-
-/// Hook contract descriptor for any custom or built-in Perceus-managed resource. Normative defaults:
-/// `on_error_closes = false`, `close_idempotent_write = true`.
+/// Hook contract descriptor for Perceus resources (`on_error_closes = false`,
+/// `close_idempotent_write = true`).
 struct ResSpec {
     /// Caller-assigned resource kind identifier.
     type_id: int,
@@ -164,9 +171,7 @@ res_is_conserved(p: ResPool) -> bool = p.open_resources == 0
     && p.live_spill_files == 0
     && p.live_spill_bytes == 0;
 
-/// Acquires a managed resource retaining parent dependency handles `deps` (`rc[dep] += 1`). Fails closed with
-/// `#invalidResource` if `spec.spill_bytes < 0` or any handle in `deps` is out of range or already released
-/// (`rc <= 0`).
+/// Acquires a resource retaining parent `deps` (`rc[dep] += 1`); rejects bad `spill_bytes` or dead `deps`.
 res_acquire_with_deps(p: ResPool, spec: ResSpec, deps: [int]) -> (ResPool, int)
     | #invalidResource = if spec.spill_bytes < 0 { #invalidResource } else {
     // Delegate fail-closed validation and CSR edge retention to `dag_drop.res_retain_deps`.
@@ -212,6 +217,7 @@ res_clone(p: ResPool, id: int) -> ResPool | #invalidResource = if id < 0 || id >
     p with { rc = codec_set_i(p.rc, id, prev + 1) }
 };
 
+/// Returns `xs[idx]` when in bounds, or `def` otherwise.
 local gi(xs: [int], idx: int, def: int) -> int = if idx >= 0 && idx < xs.len { xs[idx] } else { def };
 
 /// Executes physical teardown for handle `id` at most once once `borrows[id] == 0`.
@@ -273,8 +279,7 @@ res_notify_error(p: ResPool, id: int, _err_code: int) -> (ResPool, bool) = if id
     } else { (p1, false) }
 };
 
-/// Constant-stack iterative Perceus dependency-DAG release (`O(V + E)`, reverse-dependency close). Shared
-/// RC=1 DAG teardown helper invoked when `id` reaches `RC == 0` with `borrows[id] == 0`.
+/// Shared `RC = 1` constant-stack DAG teardown helper invoked when `id` hits `RC == 0` with `borrows == 0`.
 local res_dag_finalize_zero(p: ResPool, id: int) -> ResPool {
     tids = p.type_ids;
     oec = p.on_err_closes;
@@ -357,8 +362,6 @@ res_idemp_close_noop_o1(p: ResPool, id: int) -> int = if id < 0 || id >= p.close
     -1
 } else if p.closed[id] != 0 { 1 } else { 0 };
 
-// --- 3. `WriteIdempotencyPolicy` + `RetryPolicy` + `HedgePolicy` Facade ---
-
 /// Write-idempotency policy governing whether automatic `retry` or `hedge` is permitted.
 struct WriteIdempPolicy {
     /// `true` when the operation mutates external state outside the process.
@@ -407,8 +410,7 @@ res_backoff_delay_ns(
     retry_idx: int,
 ) -> int = res_backoff_delay_ns_core(kind, base_ns, step_ns, max_ns, retry_idx);
 
-/// Outcome record returned by a successful `res_retry_checked` run (`value`, 1-based `attempts`,
-/// `total_backoff_ns`, `elapsed_ns`).
+/// Successful `res_retry_checked` outcome (`value`, 1-based `attempts`, `total_backoff_ns`, `elapsed_ns`).
 struct RetryOut { value: int, attempts: int, total_backoff_ns: int, elapsed_ns: int }
 
 /// Deterministic `RetryPolicy` check: rejects non-idempotent external writes before attempt 0 and enforces
@@ -448,8 +450,8 @@ res_retry_checked(
     }
 };
 
-/// Outcome record returned by a successful `res_hedge_checked` race (`value`, `winner`, `secondary_launched`,
-/// `cancelled_loser`, `elapsed_ns`).
+/// Successful `res_hedge_checked` outcome (`value`, `winner`, `secondary_launched`, `cancelled_loser`,
+/// `elapsed_ns`).
 struct HedgeOut { value: int, winner: int, secondary_launched: bool, cancelled_loser: bool, elapsed_ns: int }
 
 /// Deterministic hedged-request race enforcing idempotency and `deadline_ns` on all 4 branches.
