@@ -1,44 +1,48 @@
 //! Domain-separated framed BLAKE3-256 hashing, 256-bit digests, 64-bit FNV-1a, and reproducible keyed
 //! SplitMix64 PRNG (`libzed::core::hash`, `PortCaps = []`).
 //!
-//! Pure and zero global state: delegates core BLAKE3 compression and Merkle-tree chunking to
-//! `src.core.hash.blake3` and hexadecimal byte formatting to the standard prelude's `byte_to_hex`. Matches
-//! official BLAKE3 test vectors and exact 64-bit FNV-1a / SplitMix64 reference streams.
+//! Pure and zero global state: uses unboxed 32-bit half-word arithmetic for FNV-1a-64 and SplitMix64 (zero
+//! inner-loop BigInt heap allocations), direct zero-copy `Bytes` BLAKE3 hashing, zero-intermediate-array
+//! `hasher_write_int`, and Perceus `RC = 1` field unpacking in `FramedHasher`.
 
-import src.core.hash.blake3.{b3_hash_with_key, b3_iv, u64_add, u64_mask, u64_mul};
+import src.core.hash.blake3.{b3_hash_bytes_with_key, b3_hash_with_key, b3_iv, u64_mask};
 
-/// Wire-encoding, digest-width, FNV-1a, and SplitMix64 constants for `src.core.hash`.
-local HASH_CFG = {
-    #byteMask -> 255,
-    #shift1 -> 8,
-    #shift2 -> 16,
-    #shift3 -> 24,
-    #shift32 -> 32,
-    #digestWords -> 8,
-    #u64Bytes -> 8,
-    #magicZ -> 90,
-    #magicE -> 69,
-    #magicD -> 68,
-    #magicH -> 72,
-    #wireVer -> 1,
-    #tagBool -> 1,
-    #tagInt -> 2,
-    #tagBytes -> 3,
-    #tagListLen -> 4,
-    #tagDigest -> 6,
-    #fnvOffHi -> 3421674724,
-    #fnvOffLo -> 2216829733,
-    #fnvPrime -> 1099511628211,
-    #smGammaHi -> 2654435769,
-    #smGammaLo -> 2135587861,
-    #smM1Hi -> 3210233709,
-    #smM1Lo -> 484763065,
-    #smM2Hi -> 2496678331,
-    #smM2Lo -> 321982955,
-    #smShift1 -> 30,
-    #smShift2 -> 27,
-    #smShift3 -> 31,
-};
+/// Low 32-bit mask (`0xFFFF_FFFF`).
+local H_U32_MASK = 4294967295;
+
+/// Low 24-bit mask (`0x00FF_FFFF`) for unboxed FNV-1a `<< 40` term.
+local H_U24_MASK = 16777215;
+
+/// Low 16-bit mask (`0xFFFF`) for unboxed 16-bit limb multiplication.
+local H_U16_MASK = 65535;
+
+/// Standard 64-bit FNV-1a offset basis high/low 32-bit halves (`0xCBF2_9CE4_8422_2325`).
+local FNV_OFF_HI = 3421674724;
+
+local FNV_OFF_LO = 2216829733;
+
+/// SplitMix64 Weyl gamma (`0x9E37_79B9_7F4A_7C15`) high/low 32-bit halves.
+local SM_GAMMA_HI = 2654435769;
+
+local SM_GAMMA_LO = 2135587861;
+
+/// SplitMix64 Stafford Mix13 multiplier 1 (`0xBF58_476D_1CE4_E5B9`) in 16-bit limbs.
+local SM_M1_B3 = 48984;
+
+local SM_M1_B2 = 18285;
+
+local SM_M1_B1 = 7396;
+
+local SM_M1_B0 = 58809;
+
+/// SplitMix64 Stafford Mix13 multiplier 2 (`0x94D0_49BB_1331_11EB`) in 16-bit limbs.
+local SM_M2_B3 = 38096;
+
+local SM_M2_B2 = 18875;
+
+local SM_M2_B1 = 4913;
+
+local SM_M2_B0 = 4587;
 
 // --- 256-Bit Digest Type and Canonical Lowercase Hex Formatting ---
 
@@ -47,10 +51,10 @@ struct Digest256 { local _tag: #digest256 = #digest256, words: [int] }
 
 /// Formats one little-endian 32-bit digest word as 8 lowercase hex characters via prelude `byte_to_hex`.
 local word_to_hex(w: int) -> Utf8String {
-    b0 = bitAnd(w, HASH_CFG[#byteMask]);
-    b1 = bitAnd(shr(w, HASH_CFG[#shift1]), HASH_CFG[#byteMask]);
-    b2 = bitAnd(shr(w, HASH_CFG[#shift2]), HASH_CFG[#byteMask]);
-    b3 = bitAnd(shr(w, HASH_CFG[#shift3]), HASH_CFG[#byteMask]);
+    b0 = bitAnd(w, 255);
+    b1 = bitAnd(shr(w, 8), 255);
+    b2 = bitAnd(shr(w, 16), 255);
+    b3 = bitAnd(shr(w, 24), 255);
     byte_to_hex(b0) ++ byte_to_hex(b1) ++ (byte_to_hex(b2) ++ byte_to_hex(b3))
 }
 
@@ -59,7 +63,6 @@ local word_at(ws: [int], idx: int) -> int = if idx >= 0 && idx < ws.len { ws[idx
 
 /// Formats a 256-bit digest as 64 canonical lowercase hex characters in little-endian word order.
 digest_to_hex(d: Digest256) -> Utf8String {
-    // Combine the 8 fixed words in a balanced tree so rope depth stays constant (`O(1)`).
     lo = word_to_hex(word_at(d.words, 0))
         ++ word_to_hex(word_at(d.words, 1))
         ++ (word_to_hex(word_at(d.words, 2)) ++ word_to_hex(word_at(d.words, 3)));
@@ -71,14 +74,11 @@ digest_to_hex(d: Digest256) -> Utf8String {
 
 /// Returns `true` iff `a` and `b` both carry 8 words and all 8 words match in constant time (no early exit).
 digest_eq(a: Digest256, b: Digest256) -> bool {
-    len_diff = bitOr(
-        bitXor(a.words.len, HASH_CFG[#digestWords]),
-        bitXor(b.words.len, HASH_CFG[#digestWords]),
-    );
+    len_diff = bitOr(bitXor(a.words.len, 8), bitXor(b.words.len, 8));
     loop {
         initial i = 0;
         initial .diff = len_diff;
-        while i < HASH_CFG[#digestWords];
+        while i < 8;
         wa = word_at(a.words, i);
         wb = word_at(b.words, i);
         diff' = bitOr(diff, bitXor(wa, wb));
@@ -94,7 +94,7 @@ digest_cmp(a: Digest256, b: Digest256) -> Ordering = if a.words.len != b.words.l
     loop {
         initial i = 0;
         initial .ord = #eq;
-        while i < HASH_CFG[#digestWords] && is_eq(ord);
+        while i < 8 && is_eq(ord);
         wa = word_at(a.words, i);
         wb = word_at(b.words, i);
         ord' = compare(wa, wb);
@@ -105,17 +105,9 @@ digest_cmp(a: Digest256, b: Digest256) -> Ordering = if a.words.len != b.words.l
 /// Computes the raw unkeyed BLAKE3-256 digest over a byte array (`0..=255` elements).
 blake3_u8(msg: [int]) -> Digest256 = Digest256(words: b3_hash_with_key(msg, b3_iv(), 0));
 
-/// Computes the raw unkeyed BLAKE3-256 digest over a `Bytes` buffer.
-blake3_bytes(bs: Bytes) -> Digest256 {
-    arr = loop {
-        initial i = 0;
-        initial .out = [];
-        while i < bs.len;
-        out' = out.push(if i >= 0 && i < bs.len { bs[i] } else { 0 });
-        i' = i + 1;
-    }.out;
-    blake3_u8(arr)
-}
+/// Computes the raw unkeyed BLAKE3-256 digest directly over a `Bytes` buffer (zero intermediate `[int]`
+/// copy).
+blake3_bytes(bs: Bytes) -> Digest256 = Digest256(words: b3_hash_bytes_with_key(bs, b3_iv(), 0));
 
 // --- Domain-Separated Length-Framed BLAKE3 Content Hasher ---
 
@@ -158,151 +150,182 @@ hash_domain_context(d: HashDomain) -> Utf8String = HASH_DOMAIN_CONTEXT[d];
 struct FramedHasher { local _tag: #framedHasher = #framedHasher, domain: HashDomain, buf: [int] }
 
 /// Appends an unsigned 64-bit integer `val` to `buf` in little-endian byte order (8 bytes).
-local push_u64_le(buf: [int], val: int) -> [int] = loop {
-    initial i = 0;
-    initial cur = bitAnd(val, u64_mask());
-    initial .out = buf;
-    while i < HASH_CFG[#u64Bytes];
-    out' = out.push(bitAnd(cur, HASH_CFG[#byteMask]));
-    cur' = shr(cur, HASH_CFG[#shift1]);
-    i' = i + 1;
-}.out;
-
-/// Starts a fresh `FramedHasher` pre-seeded with ASCII `"ZEDH"`, format version `1`, and `domain`.
-hasher_new(domain: HashDomain) -> FramedHasher {
-    // Wire header bytes: `'Z'=90, 'E'=69, 'D'=68, 'H'=72, version=1, domain_tag=1..9`.
-    init = [
-        HASH_CFG[#magicZ],
-        HASH_CFG[#magicE],
-        HASH_CFG[#magicD],
-        HASH_CFG[#magicH],
-        HASH_CFG[#wireVer],
-        hash_domain_tag(domain),
-    ];
-    FramedHasher(domain:, buf: init)
+local push_u64_le(buf: [int], val: int) -> [int] {
+    lo = bitAnd(val, H_U32_MASK);
+    hi = bitAnd(shr(val, 32), H_U32_MASK);
+    buf
+        .push(bitAnd(lo, 255))
+        .push(bitAnd(shr(lo, 8), 255))
+        .push(bitAnd(shr(lo, 16), 255))
+        .push(bitAnd(shr(lo, 24), 255))
+        .push(bitAnd(hi, 255))
+        .push(bitAnd(shr(hi, 8), 255))
+        .push(bitAnd(shr(hi, 16), 255))
+        .push(bitAnd(shr(hi, 24), 255))
 }
 
-/// Appends tag `1` and wire byte `1` (`true`) or `0` (`false`) to `h`.
-hasher_write_bool(h: FramedHasher, v: bool) -> FramedHasher = h with {
-    buf = h.buf.push(HASH_CFG[#tagBool]).push(if v { 1 } else { 0 }),
-};
+/// Starts a fresh `FramedHasher` pre-seeded with ASCII `"ZEDH"`, format version `1`, and `domain`.
+hasher_new(domain: HashDomain) -> FramedHasher = FramedHasher(
+    domain:,
+    buf: [90, 69, 68, 72, 1, hash_domain_tag(domain)],
+);
 
-/// Appends tag `2` plus an exact length-prefixed encoding of arbitrary unbounded Zed `int` `v`.
-///
-/// Format: `[tag=2, sign_byte (0|1), u64_le(mag_len), mag_bytes_le...]`, avoiding 64-bit truncation.
+/// Appends tag `1` and wire byte `1` (`true`) or `0` (`false`) to `h`.
+hasher_write_bool(h: FramedHasher, v: bool) -> FramedHasher {
+    dom = h.domain;
+    b0 = h.buf;
+    FramedHasher(domain: dom, buf: b0.push(1).push(if v { 1 } else { 0 }))
+}
+
+/// Appends tag `2` plus an exact length-prefixed encoding of arbitrary unbounded Zed `int` `v` without
+/// allocating an intermediate magnitude byte array.
 hasher_write_int(h: FramedHasher, v: int) -> FramedHasher {
-    // Encode sign wire byte (`1` for negative, `0` otherwise) and unbounded magnitude bytes.
+    dom = h.domain;
+    b0 = h.buf;
     sign_b = if v < 0 { 1 } else { 0 };
     mag = abs(v);
-    mag_bytes = loop {
+    mag_len = loop {
         initial cur = mag;
-        initial .out = [];
+        initial .cnt = 0;
         while cur > 0;
-        out' = out.push(bitAnd(cur, HASH_CFG[#byteMask]));
-        cur' = shr(cur, HASH_CFG[#shift1]);
-    }.out;
-    // Emit tag, sign byte, 64-bit LE byte count, and all little-endian magnitude bytes.
-    b1 = push_u64_le(h.buf.push(HASH_CFG[#tagInt]).push(sign_b), mag_bytes.len);
+        cnt' = cnt + 1;
+        cur' = shr(cur, 8);
+    }.cnt;
+    b1 = push_u64_le(b0.push(2).push(sign_b), mag_len);
     b2 = loop {
-        initial i = 0;
+        initial cur = mag;
         initial .acc = b1;
-        while i < mag_bytes.len;
-        acc' = acc.push(mag_bytes[i]);
-        i' = i + 1;
+        while cur > 0;
+        acc' = acc.push(bitAnd(cur, 255));
+        cur' = shr(cur, 8);
     }.acc;
-    h with { buf = b2 }
+    FramedHasher(domain: dom, buf: b2)
 }
 
 /// Appends tag `4` followed by a 64-bit little-endian list length prefix `n`.
-hasher_write_list_len(h: FramedHasher, n: int) -> FramedHasher = h with {
-    buf = push_u64_le(h.buf.push(HASH_CFG[#tagListLen]), n),
-};
+hasher_write_list_len(h: FramedHasher, n: int) -> FramedHasher {
+    dom = h.domain;
+    b0 = h.buf;
+    FramedHasher(domain: dom, buf: push_u64_le(b0.push(4), n))
+}
 
 /// Appends tag `3`, a 64-bit length prefix, and every masked byte (`0..=255`) from `data`.
 hasher_write_u8_slice(h: FramedHasher, data: [int]) -> FramedHasher {
-    b1 = push_u64_le(h.buf.push(HASH_CFG[#tagBytes]), data.len);
+    dom = h.domain;
+    b0 = h.buf;
+    n = data.len;
+    b1 = push_u64_le(b0.push(3), n);
     b2 = loop {
         initial i = 0;
         initial .acc = b1;
-        while i < data.len;
-        acc' = acc.push(bitAnd(data[i], HASH_CFG[#byteMask]));
+        while i < n;
+        acc' = acc.push(bitAnd(data[i], 255));
         i' = i + 1;
     }.acc;
-    h with { buf = b2 }
+    FramedHasher(domain: dom, buf: b2)
 }
 
 /// Appends tag `3`, a 64-bit length prefix, and every byte from `Bytes` buffer `bs`.
 hasher_write_bytes(h: FramedHasher, bs: Bytes) -> FramedHasher {
-    b1 = push_u64_le(h.buf.push(HASH_CFG[#tagBytes]), bs.len);
+    dom = h.domain;
+    b0 = h.buf;
+    n = bs.len;
+    b1 = push_u64_le(b0.push(3), n);
     b2 = loop {
         initial i = 0;
         initial .acc = b1;
-        while i < bs.len;
-        acc' = acc.push(if i >= 0 && i < bs.len { bs[i] } else { 0 });
+        while i < n;
+        acc' = acc.push(bs[i]);
         i' = i + 1;
     }.acc;
-    h with { buf = b2 }
+    FramedHasher(domain: dom, buf: b2)
 }
 
 /// Appends tag `6` followed by all 32 little-endian bytes of nested digest `d`.
 hasher_write_digest(h: FramedHasher, d: Digest256) -> FramedHasher {
-    b1 = h.buf.push(HASH_CFG[#tagDigest]);
+    dom = h.domain;
+    b0 = h.buf;
+    b1 = b0.push(6);
     b2 = loop {
         initial wi = 0;
         initial .acc = b1;
-        while wi < HASH_CFG[#digestWords];
+        while wi < 8;
         w = word_at(d.words, wi);
         acc' = acc
-            .push(bitAnd(w, HASH_CFG[#byteMask]))
-            .push(bitAnd(shr(w, HASH_CFG[#shift1]), HASH_CFG[#byteMask]))
-            .push(bitAnd(shr(w, HASH_CFG[#shift2]), HASH_CFG[#byteMask]))
-            .push(bitAnd(shr(w, HASH_CFG[#shift3]), HASH_CFG[#byteMask]));
+            .push(bitAnd(w, 255))
+            .push(bitAnd(shr(w, 8), 255))
+            .push(bitAnd(shr(w, 16), 255))
+            .push(bitAnd(shr(w, 24), 255));
         wi' = wi + 1;
     }.acc;
-    h with { buf = b2 }
+    FramedHasher(domain: dom, buf: b2)
 }
 
 /// Finalizes the framed byte stream into its 256-bit BLAKE3 digest.
 hasher_finalize(h: FramedHasher) -> Digest256 = blake3_u8(h.buf);
 
-// --- Deterministic 64-Bit FNV-1a ---
+// --- Deterministic 64-Bit FNV-1a (100% Unboxed Inner Loop) ---
 
-/// Standard 64-bit FNV-1a offset basis (`0xCBF2_9CE4_8422_2325`).
-local fnv1a_offset() -> int = bitOr(shl(HASH_CFG[#fnvOffHi], HASH_CFG[#shift32]), HASH_CFG[#fnvOffLo]);
+/// Computes the 64-bit FNV-1a hash over byte slice `data` using unboxed 32-bit halves (`0` BigInt allocs in
+/// the byte loop; prime `2^40 + 435`).
+fnv1a_64_u8(data: [int]) -> int {
+    n = data.len;
+    st = loop {
+        initial i = 0;
+        initial .hi = FNV_OFF_HI;
+        initial .lo = FNV_OFF_LO;
+        while i < n;
+        xlo = bitXor(lo, bitAnd(data[i], 255));
+        lo_prod = xlo * 435;
+        hi_prod = hi * 435 + shl(bitAnd(xlo, H_U24_MASK), 8) + shr(lo_prod, 32);
+        lo' = bitAnd(lo_prod, H_U32_MASK);
+        hi' = bitAnd(hi_prod, H_U32_MASK);
+        i' = i + 1;
+    };
+    bitOr(shl(st.hi, 32), st.lo)
+}
 
-/// Standard 64-bit FNV-1a prime (`0x0000_0100_0000_01B3`).
-local fnv1a_prime() -> int = HASH_CFG[#fnvPrime];
+/// Computes the 64-bit FNV-1a hash over `Bytes` buffer `bs` using unboxed 32-bit halves.
+fnv1a_64_bytes(bs: Bytes) -> int {
+    n = bs.len;
+    st = loop {
+        initial i = 0;
+        initial .hi = FNV_OFF_HI;
+        initial .lo = FNV_OFF_LO;
+        while i < n;
+        xlo = bitXor(lo, bs[i]);
+        lo_prod = xlo * 435;
+        hi_prod = hi * 435 + shl(bitAnd(xlo, H_U24_MASK), 8) + shr(lo_prod, 32);
+        lo' = bitAnd(lo_prod, H_U32_MASK);
+        hi' = bitAnd(hi_prod, H_U32_MASK);
+        i' = i + 1;
+    };
+    bitOr(shl(st.hi, 32), st.lo)
+}
 
-/// Computes the 64-bit FNV-1a hash over byte slice `data` (elements masked to `0..=255`).
-fnv1a_64_u8(data: [int]) -> int = loop {
-    initial i = 0;
-    initial .h = fnv1a_offset();
-    while i < data.len;
-    b = bitAnd(data[i], HASH_CFG[#byteMask]);
-    h' = u64_mul(bitXor(h, b), fnv1a_prime());
-    i' = i + 1;
-}.h;
+// --- Reproducible Keyed SplitMix64 PRNG (100% Unboxed Half-Word Mix13) ---
 
-/// Computes the 64-bit FNV-1a hash over `Bytes` buffer `bs`.
-fnv1a_64_bytes(bs: Bytes) -> int = loop {
-    initial i = 0;
-    initial .h = fnv1a_offset();
-    while i < bs.len;
-    b = if i >= 0 && i < bs.len { bs[i] } else { 0 };
-    h' = u64_mul(bitXor(h, b), fnv1a_prime());
-    i' = i + 1;
-}.h;
+/// Unboxed 64-bit multiply `(hi, lo) * (b3, b2, b1, b0) mod 2^64` via 16-bit limbs (all values `< 2^35`).
+local u64_mul_limbs(a_hi: int, a_lo: int, b3: int, b2: int, b1: int, b0: int) -> (int, int) {
+    a0 = bitAnd(a_lo, H_U16_MASK);
+    a1 = shr(a_lo, 16);
+    a2 = bitAnd(a_hi, H_U16_MASK);
+    a3 = shr(a_hi, 16);
+    p0 = a0 * b0;
+    p1 = a0 * b1 + a1 * b0 + shr(p0, 16);
+    lo = bitOr(bitAnd(p0, H_U16_MASK), shl(bitAnd(p1, H_U16_MASK), 16));
+    p2 = a0 * b2 + a1 * b1 + a2 * b0 + shr(p1, 16);
+    p3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + shr(p2, 16);
+    hi = bitOr(bitAnd(p2, H_U16_MASK), shl(bitAnd(p3, H_U16_MASK), 16));
+    (hi, lo)
+}
 
-// --- Reproducible Keyed SplitMix64 PRNG (Deterministic 1-Core == N-Core) ---
-
-/// Steele-Lea-Flood (OOPSLA 2014) SplitMix64 additive Weyl constant (`0x9E37_79B9_7F4A_7C15`).
-local sm64_gamma() -> int = bitOr(shl(HASH_CFG[#smGammaHi], HASH_CFG[#shift32]), HASH_CFG[#smGammaLo]);
-
-/// First SplitMix64 Stafford Mix13 multiplier (`0xBF58_476D_1CE4_E5B9`).
-local sm64_m1() -> int = bitOr(shl(HASH_CFG[#smM1Hi], HASH_CFG[#shift32]), HASH_CFG[#smM1Lo]);
-
-/// Second SplitMix64 Stafford Mix13 multiplier (`0x94D0_49BB_1331_11EB`).
-local sm64_m2() -> int = bitOr(shl(HASH_CFG[#smM2Hi], HASH_CFG[#shift32]), HASH_CFG[#smM2Lo]);
+/// Unboxed 64-bit `x ^ (x >> k)` for `k in 1..=31` on 32-bit halves `(hi, lo)`.
+local u64_xorshr(hi: int, lo: int, k: int[1..=31]) -> (int, int) {
+    nhi = bitXor(hi, shr(hi, k));
+    nlo = bitXor(lo, bitAnd(bitOr(shr(lo, k), shl(hi, 32 - k)), H_U32_MASK));
+    (nhi, nlo)
+}
 
 /// Reproducible 64-bit SplitMix64 PRNG state.
 struct SplitMix64 { local _tag: #splitMix64 = #splitMix64, state: int }
@@ -310,14 +333,23 @@ struct SplitMix64 { local _tag: #splitMix64 = #splitMix64, state: int }
 /// Initializes a `SplitMix64` stream from `seed` masked to 64 unsigned bits.
 prng_new(seed: int) -> SplitMix64 = SplitMix64(state: bitAnd(seed, u64_mask()));
 
-/// Advances `p` by one step and returns `(next_prng, u64_output)`.
+/// Advances `p` by one step and returns `(next_prng, u64_output)` using unboxed 32-bit Mix13 arithmetic.
 prng_next(p: SplitMix64) -> (SplitMix64, int) {
-    // Advance Weyl sequence state and apply Stafford's Mix13 bijective finalizer.
-    s1 = u64_add(p.state, sm64_gamma());
-    z1 = u64_mul(bitXor(s1, shr(s1, HASH_CFG[#smShift1])), sm64_m1());
-    z2 = u64_mul(bitXor(z1, shr(z1, HASH_CFG[#smShift2])), sm64_m2());
-    out = bitXor(z2, shr(z2, HASH_CFG[#smShift3]));
-    (SplitMix64(state: s1), bitAnd(out, u64_mask()))
+    st_lo = bitAnd(p.state, H_U32_MASK);
+    st_hi = bitAnd(shr(p.state, 32), H_U32_MASK);
+    sum_lo = st_lo + SM_GAMMA_LO;
+    s1_lo = bitAnd(sum_lo, H_U32_MASK);
+    s1_hi = bitAnd(st_hi + SM_GAMMA_HI + shr(sum_lo, 32), H_U32_MASK);
+
+    x1 = u64_xorshr(s1_hi, s1_lo, 30);
+    m1 = u64_mul_limbs(x1[0], x1[1], SM_M1_B3, SM_M1_B2, SM_M1_B1, SM_M1_B0);
+    x2 = u64_xorshr(m1[0], m1[1], 27);
+    m2 = u64_mul_limbs(x2[0], x2[1], SM_M2_B3, SM_M2_B2, SM_M2_B1, SM_M2_B0);
+    x3 = u64_xorshr(m2[0], m2[1], 31);
+
+    s1 = bitOr(shl(s1_hi, 32), s1_lo);
+    out = bitOr(shl(x3[0], 32), x3[1]);
+    (SplitMix64(state: s1), out)
 }
 
 /// Advances `p` and returns `(next_prng, value in 0..<bound)` (or `0` when `bound <= 1`).
@@ -328,8 +360,19 @@ prng_range(p: SplitMix64, bound: int) -> (SplitMix64, int) {
 
 /// Derives an independent reproducible child stream for parallel worker `stream_id`.
 prng_split(p: SplitMix64, stream_id: int) -> SplitMix64 {
-    // Mix `stream_id + 1` with `gamma` so stream 0 never aliases the parent state directly.
-    mixed = prng_next(SplitMix64(state: bitXor(p.state, u64_mul(stream_id + 1, sm64_gamma()))));
+    sid = stream_id + 1;
+    sid_lo = bitAnd(sid, H_U32_MASK);
+    sid_hi = bitAnd(shr(sid, 32), H_U32_MASK);
+    g_mul = u64_mul_limbs(
+        sid_hi,
+        sid_lo,
+        shr(SM_GAMMA_HI, 16),
+        bitAnd(SM_GAMMA_HI, H_U16_MASK),
+        shr(SM_GAMMA_LO, 16),
+        bitAnd(SM_GAMMA_LO, H_U16_MASK),
+    );
+    gamma_prod = bitOr(shl(g_mul[0], 32), g_mul[1]);
+    mixed = prng_next(SplitMix64(state: bitXor(p.state, gamma_prod)));
     SplitMix64(state: mixed[1])
 }
 

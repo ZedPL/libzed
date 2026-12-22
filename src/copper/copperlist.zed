@@ -18,17 +18,6 @@ NODE_KIND_CODE = { #src <-> 1, #task <-> 2, #sink <-> 3 };
 /// Auto-total map from `SlotKind` to canonical digest code.
 SLOT_KIND_CODE = { #imu <-> 1, #pose <-> 2, #twist <-> 3, #control <-> 4, #telemetry <-> 5 };
 
-/// Auto-total map of scheduler hashing and fixed-point scaling constants.
-local CL_C = {
-    #fnvOffset -> 0xCBF29CE484222325,
-    #fnvPrime -> 0x100000001B3,
-    #mask64 -> 0xFFFFFFFFFFFFFFFF,
-    #defaultBudgetUs -> 1000,
-    #slotGainShift -> 3,
-    #taskBias -> 17,
-    #sinkBias -> 7,
-};
-
 /// Single static robotics task-graph node (`#src`, `#task`, or `#sink`).
 struct CopperNode {
     id: int[0..] = 0,
@@ -81,8 +70,8 @@ local clamp_pos(v: int) -> int[1..] = if v >= 1 then v else 1;
 
 /// Mixes integer [v] into 64-bit FNV-1a state [h].
 local fnv_mix(h: int, v: int) -> int = bitAnd(
-    bitXor(h, bitAnd(v, CL_C[#mask64])) * CL_C[#fnvPrime],
-    CL_C[#mask64],
+    bitXor(h, bitAnd(v, 0xFFFFFFFFFFFFFFFF)) * 0x100000001B3,
+    0xFFFFFFFFFFFFFFFF,
 );
 
 /// Reads `xs[idx]` safely with fallback [def].
@@ -178,7 +167,7 @@ copper_plan_compile(g: CopperGraph) -> CopperPlan | #cycleDetected | #invalidEdg
 
 /// Creates a fixed-capacity ring-buffer `CopperList` pre-populated with [capacity] empty slots.
 copperlist_new(capacity: int[1..]) -> CopperList {
-    slots = for _ in 0..<capacity { CopperCycleRecord(step_budget_us: CL_C[#defaultBudgetUs]) };
+    slots = for _ in 0..<capacity { CopperCycleRecord(step_budget_us: 1000) };
     CopperList(capacity:, slots:, write_pos: 0, total_written: 0, last_timestamp_us: 0)
 }
 
@@ -188,17 +177,23 @@ copperlist_len(cl: CopperList) -> int[0..] = if cl.total_written
 
 /// Appends [rec] into ring buffer [cl], enforcing monotonic `timestamp_us >= cl.last_timestamp_us`.
 copperlist_push(cl: CopperList, rec: CopperCycleRecord) -> CopperList | #nonMonotonicTime {
-    if cl.total_written > 0 && rec.timestamp_us < cl.last_timestamp_us { #nonMonotonicTime } else {
-        slots2: [CopperCycleRecord] = if cl.write_pos >= 0 && cl.write_pos < cl.slots.len {
-            cl.slots.set(cl.write_pos, rec)
+    cap = cl.capacity;
+    slots = cl.slots;
+    write_pos = cl.write_pos;
+    total_written = cl.total_written;
+    last_ts = cl.last_timestamp_us;
+    if total_written > 0 && rec.timestamp_us < last_ts { #nonMonotonicTime } else {
+        slots2: [CopperCycleRecord] = if write_pos >= 0 && write_pos < slots.len {
+            slots.set(write_pos, rec)
         } else { [] };
-        next_pos = clamp_nn((cl.write_pos + 1) mod cl.capacity);
-        cl with {
-            slots = slots2,
-            write_pos = next_pos,
-            total_written = cl.total_written + 1,
-            last_timestamp_us = rec.timestamp_us,
-        }
+        next_pos = if write_pos + 1 >= cap { 0 } else { write_pos + 1 };
+        CopperList(
+            capacity: cap,
+            slots: slots2,
+            write_pos: next_pos,
+            total_written: total_written + 1,
+            last_timestamp_us: rec.timestamp_us,
+        )
     }
 }
 
@@ -212,12 +207,32 @@ copperlist_get(cl: CopperList, idx: int[0..]) -> CopperCycleRecord | #outOfBound
     }
 }
 
-/// Computes the canonical 64-bit deterministic digest of [rec].
-copper_cycle_digest(rec: CopperCycleRecord) -> int {
-    h0 = fnv_mix(fnv_mix(CL_C[#fnvOffset], rec.cycle_id), rec.timestamp_us);
-    h1 = fnv_mix(fnv_mix(h0, rec.step_budget_us), rec.sensor_u);
-    fnv_mix(fnv_mix(fnv_mix(h1, rec.estimate_u), rec.control_u), rec.actuator_u)
+/// Computes the canonical 64-bit deterministic digest directly from cycle fields (avoids double struct
+/// alloc).
+copper_cycle_digest_fields(
+    cycle_id: int,
+    timestamp_us: int,
+    step_budget_us: int,
+    sensor_u: int,
+    estimate_u: int,
+    control_u: int,
+    actuator_u: int,
+) -> int {
+    h0 = fnv_mix(fnv_mix(0xCBF29CE484222325, cycle_id), timestamp_us);
+    h1 = fnv_mix(fnv_mix(h0, step_budget_us), sensor_u);
+    fnv_mix(fnv_mix(fnv_mix(h1, estimate_u), control_u), actuator_u)
 }
+
+/// Computes the canonical 64-bit deterministic digest of [rec].
+copper_cycle_digest(rec: CopperCycleRecord) -> int = copper_cycle_digest_fields(
+    rec.cycle_id,
+    rec.timestamp_us,
+    rec.step_budget_us,
+    rec.sensor_u,
+    rec.estimate_u,
+    rec.control_u,
+    rec.actuator_u,
+);
 
 /// Sums incoming parent values for node [u] (commutative sum guarantees branch-order invariance).
 local sum_parent_inputs(edges: [CopperEdge], vals: [int], u: int) -> int = loop i {
@@ -249,8 +264,8 @@ copper_plan_step(
         in_sum = sum_parent_inputs(plan.edges, vals, u);
         out_v = match nd.kind {
             #src -> sensor_u * nd.gain_u,
-            #task -> in_sum * nd.gain_u div CL_C[#slotGainShift] + CL_C[#taskBias],
-            #sink -> in_sum * nd.gain_u + CL_C[#sinkBias],
+            #task -> in_sum * nd.gain_u div 3 + 17,
+            #sink -> in_sum * nd.gain_u + 7,
         };
         vals' = set_i(vals, u, out_v);
         if nd.kind == #task && nd.slot == #pose {
@@ -263,8 +278,9 @@ copper_plan_step(
             act' = act + out_v;
         };
     };
-    budget = clamp_pos(if plan.total_budget_us > 0 then plan.total_budget_us else CL_C[#defaultBudgetUs]);
-    base = CopperCycleRecord(
+    budget = clamp_pos(if plan.total_budget_us > 0 then plan.total_budget_us else 1000);
+    dig = copper_cycle_digest_fields(cycle_id, timestamp_us, budget, sensor_u, ev.est, ev.ctrl, ev.act);
+    CopperCycleRecord(
         cycle_id:,
         timestamp_us:,
         step_budget_us: budget,
@@ -272,9 +288,8 @@ copper_plan_step(
         estimate_u: ev.est,
         control_u: ev.ctrl,
         actuator_u: ev.act,
-        digest: 0,
-    );
-    base with { digest = copper_cycle_digest(base) }
+        digest: dig,
+    )
 }
 
 /// Returns `true` iff ring buffer [cl] has filled its full preallocated capacity.
@@ -293,7 +308,7 @@ copperlist_latest(cl: CopperList) -> CopperCycleRecord | #empty {
 copperlist_digest(cl: CopperList) -> int {
     n = copperlist_len(cl);
     loop i {
-        initial .h = fnv_mix(CL_C[#fnvOffset], n);
+        initial .h = fnv_mix(0xCBF29CE484222325, n);
         while i < n;
         rec = copperlist_get(cl, i) else #outOfBounds -> @sentinel CopperCycleRecord();
         h' = fnv_mix(h, rec.digest);

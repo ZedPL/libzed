@@ -3,8 +3,8 @@
 //! ticks run in O(1) with in-place reuse.
 
 import src.arduino.boards.{BoardId};
-import src.arduino.buses.{MockBoardBus, bus_claim_pin, bus_new};
-import src.arduino.hal.{digital_write};
+import src.arduino.boards.{pin_mask_set};
+import src.arduino.buses.{MockBoardBus, bus_claim_pin, bus_new, bus_require_mode};
 
 /// Ring-buffer capacity bounds.
 RING_CFG = { #minCap -> 1, #maxCap -> 4096 };
@@ -39,7 +39,7 @@ local sentinel_event() -> IrqEvent = #timerIrq(tick_us: 0);
 
 /// Allocates a fixed-capacity bounded `IrqRing` pre-populated with `cap` slots.
 irq_ring_new(cap: int, policy: OverflowPolicy) -> IrqRing | #invalidCapacity {
-    if cap < RING_CFG[#minCap] || cap > RING_CFG[#maxCap] { #invalidCapacity } else {
+    if cap < 1 || cap > 4096 { #invalidCapacity } else {
         slots = loop {
             initial i = 0;
             initial .acc: [IrqEvent] = [];
@@ -67,6 +67,33 @@ irq_push(ring: IrqRing, ev: IrqEvent) -> IrqRing | #ringFull {
     } else {
         match policy {
             #rejectFull -> #ringFull,
+            #dropNewest -> IrqRing(cap:, head:, len: rlen, dropped: dropped + 1, policy:, slots:),
+            #dropOldest -> {
+                next_slots = if head >= 0 && head < slots.len { slots.set(head, ev) } else { [] };
+                next_head = if head + 1 >= cap { 0 } else { head + 1 };
+                IrqRing(cap:, head: next_head, len: rlen, dropped: dropped + 1, policy:, slots: next_slots)
+            },
+        }
+    }
+}
+
+/// Enqueues `ev` into `ring` in place with RC=1 ownership; leaves `ring` unchanged when full under
+/// `#rejectFull`.
+local irq_push_or_keep(ring: IrqRing, ev: IrqEvent) -> IrqRing {
+    cap = ring.cap;
+    head = ring.head;
+    rlen = ring.len;
+    dropped = ring.dropped;
+    policy = ring.policy;
+    slots = ring.slots;
+    if rlen < cap {
+        raw_tail = head + rlen;
+        tail = if raw_tail >= cap { raw_tail - cap } else { raw_tail };
+        next_slots = if tail >= 0 && tail < slots.len { slots.set(tail, ev) } else { [] };
+        IrqRing(cap:, head:, len: rlen + 1, dropped:, policy:, slots: next_slots)
+    } else {
+        match policy {
+            #rejectFull -> IrqRing(cap:, head:, len: rlen, dropped:, policy:, slots:),
             #dropNewest -> IrqRing(cap:, head:, len: rlen, dropped: dropped + 1, policy:, slots:),
             #dropOldest -> {
                 next_slots = if head >= 0 && head < slots.len { slots.set(head, ev) } else { [] };
@@ -120,116 +147,204 @@ sketch_setup(board: BoardId, led_pin: int, ring_cap: int, policy: OverflowPolicy
     },
 };
 
-/// Dispatches a single already-popped `IrqEvent` against `st` and `next_ring`.
-local dispatch_irq_event(st: SketchState, ev: IrqEvent, next_ring: IrqRing) -> SketchState = match ev {
-    #timerIrq(tick_us) -> {
-        next_led = !st.led_state;
-        bus1 = match digital_write(st.bus, st.led_pin, next_led) {
-            #pinNotClaimed -> @sentinel st.bus,
-            #unsupportedMode -> @sentinel st.bus,
-            b -> b,
-        };
-        next_bus = MockBoardBus(
-            board: bus1.board,
-            claims: bus1.claims,
-            digital_out_lo: bus1.digital_out_lo,
-            digital_out_hi: bus1.digital_out_hi,
-            digital_in_lo: bus1.digital_in_lo,
-            digital_in_hi: bus1.digital_in_hi,
-            pwm_duty: bus1.pwm_duty,
-            adc_raw: bus1.adc_raw,
-            uart_tx: bus1.uart_tx,
-            uart_rx: bus1.uart_rx,
-            i2c_devs: bus1.i2c_devs,
-            spi_miso: bus1.spi_miso,
-            spi_mosi: bus1.spi_mosi,
-            tick_us:,
-        );
-        SketchState(
-            bus: next_bus,
-            ring: next_ring,
-            ticks: st.ticks + 1,
-            pin_edges: st.pin_edges,
-            uart_rx_count: st.uart_rx_count,
-            bus_completions: st.bus_completions,
-            led_state: next_led,
-            led_pin: st.led_pin,
-        )
-    },
+/// Handles a `#timerIrq(tick_us)` event in place, toggling the LED output bit and advancing `tick_us`.
+local dispatch_timer_irq(
+    bus: MockBoardBus,
+    ring: IrqRing,
+    ticks: int,
+    pin_edges: int,
+    uart_rx_count: int,
+    bus_completions: int,
+    led_state: bool,
+    led_pin: int,
+    tick_us: int,
+) -> SketchState {
+    next_led = !led_state;
+    (lo, hi) = match bus_require_mode(bus, led_pin, #digitalOut) {
+        #pinNotClaimed -> (bus.digital_out_lo, bus.digital_out_hi),
+        #unsupportedMode -> (bus.digital_out_lo, bus.digital_out_hi),
+        _ -> pin_mask_set(bus.digital_out_lo, bus.digital_out_hi, led_pin, next_led),
+    };
+    next_bus = MockBoardBus(
+        board: bus.board,
+        claims: bus.claims,
+        digital_out_lo: lo,
+        digital_out_hi: hi,
+        digital_in_lo: bus.digital_in_lo,
+        digital_in_hi: bus.digital_in_hi,
+        pwm_duty: bus.pwm_duty,
+        adc_raw: bus.adc_raw,
+        uart_tx: bus.uart_tx,
+        uart_rx: bus.uart_rx,
+        i2c_devs: bus.i2c_devs,
+        spi_miso: bus.spi_miso,
+        spi_mosi: bus.spi_mosi,
+        tick_us:,
+    );
+    SketchState(
+        bus: next_bus,
+        ring:,
+        ticks: ticks + 1,
+        pin_edges:,
+        uart_rx_count:,
+        bus_completions:,
+        led_state: next_led,
+        led_pin:,
+    )
+}
+
+/// Dispatches a single already-popped `IrqEvent` against destructured sketch fields with RC=1 ownership.
+local dispatch_fields(
+    bus: MockBoardBus,
+    ring: IrqRing,
+    ticks: int,
+    pin_edges: int,
+    uart_rx_count: int,
+    bus_completions: int,
+    led_state: bool,
+    led_pin: int,
+    ev: IrqEvent,
+) -> SketchState = match ev {
+    #timerIrq(tick_us) -> dispatch_timer_irq(
+        bus,
+        ring,
+        ticks,
+        pin_edges,
+        uart_rx_count,
+        bus_completions,
+        led_state,
+        led_pin,
+        tick_us,
+    ),
     #pinChangeIrq(_pin, _high) -> SketchState(
-        bus: st.bus,
-        ring: next_ring,
-        ticks: st.ticks,
-        pin_edges: st.pin_edges + 1,
-        uart_rx_count: st.uart_rx_count,
-        bus_completions: st.bus_completions,
-        led_state: st.led_state,
-        led_pin: st.led_pin,
+        bus:,
+        ring:,
+        ticks:,
+        pin_edges: pin_edges + 1,
+        uart_rx_count:,
+        bus_completions:,
+        led_state:,
+        led_pin:,
     ),
     #uartRx(_byte) -> SketchState(
-        bus: st.bus,
-        ring: next_ring,
-        ticks: st.ticks,
-        pin_edges: st.pin_edges,
-        uart_rx_count: st.uart_rx_count + 1,
-        bus_completions: st.bus_completions,
-        led_state: st.led_state,
-        led_pin: st.led_pin,
+        bus:,
+        ring:,
+        ticks:,
+        pin_edges:,
+        uart_rx_count: uart_rx_count + 1,
+        bus_completions:,
+        led_state:,
+        led_pin:,
     ),
     #i2cDone(_addr, _len) -> SketchState(
-        bus: st.bus,
-        ring: next_ring,
-        ticks: st.ticks,
-        pin_edges: st.pin_edges,
-        uart_rx_count: st.uart_rx_count,
-        bus_completions: st.bus_completions + 1,
-        led_state: st.led_state,
-        led_pin: st.led_pin,
+        bus:,
+        ring:,
+        ticks:,
+        pin_edges:,
+        uart_rx_count:,
+        bus_completions: bus_completions + 1,
+        led_state:,
+        led_pin:,
     ),
     #spiDone(_len) -> SketchState(
-        bus: st.bus,
-        ring: next_ring,
-        ticks: st.ticks,
-        pin_edges: st.pin_edges,
-        uart_rx_count: st.uart_rx_count,
-        bus_completions: st.bus_completions + 1,
-        led_state: st.led_state,
-        led_pin: st.led_pin,
+        bus:,
+        ring:,
+        ticks:,
+        pin_edges:,
+        uart_rx_count:,
+        bus_completions: bus_completions + 1,
+        led_state:,
+        led_pin:,
     ),
 };
 
 /// Dispatches a single queued `IrqEvent` (`loop` step) deterministically in `O(1)` time.
-sketch_loop_step(st: SketchState) -> SketchState = match irq_pop(st.ring) {
-    #ringEmpty -> st,
-    (ev, next_ring) -> dispatch_irq_event(st, ev, next_ring),
-};
+sketch_loop_step(st: SketchState) -> SketchState {
+    bus = st.bus;
+    ring = st.ring;
+    ticks = st.ticks;
+    pin_edges = st.pin_edges;
+    uart_rx_count = st.uart_rx_count;
+    bus_completions = st.bus_completions;
+    led_state = st.led_state;
+    led_pin = st.led_pin;
+    match irq_pop(ring) {
+        #ringEmpty -> SketchState(
+            bus:,
+            ring:,
+            ticks:,
+            pin_edges:,
+            uart_rx_count:,
+            bus_completions:,
+            led_state:,
+            led_pin:,
+        ),
+        (ev, next_ring) -> dispatch_fields(
+            bus,
+            next_ring,
+            ticks,
+            pin_edges,
+            uart_rx_count,
+            bus_completions,
+            led_state,
+            led_pin,
+            ev,
+        ),
+    }
+}
 
 /// Runs `n_ticks` deterministic timer-ISR enqueue + reactive `sketch_loop_step` cycles.
 sketch_run_ticks(st: SketchState, n_ticks: int, period_us: int) -> SketchState {
     step_us = if period_us < 1 { 1 } else { period_us };
-    loop {
-        initial i = 0;
-        initial .cur = st;
+    res = loop i {
+        initial .bus = st.bus;
+        initial .ring = st.ring;
+        initial .ticks = st.ticks;
+        initial .pin_edges = st.pin_edges;
+        initial .uart_rx_count = st.uart_rx_count;
+        initial .bus_completions = st.bus_completions;
+        initial .led_state = st.led_state;
+        initial .led_pin = st.led_pin;
         while i < n_ticks;
-        now_us = cur.bus.tick_us + step_us;
-        s1 = if cur.ring.policy == #rejectFull && cur.ring.len >= cur.ring.cap { cur } else {
-            empty_ring = IrqRing(cap: 0, head: 0, len: 0, dropped: 0, policy: #rejectFull, slots: []);
-            r0 = cur.ring;
-            r1 = irq_push(r0, #timerIrq(tick_us: now_us)) else #ringFull -> @sentinel empty_ring;
-            SketchState(
-                bus: cur.bus,
-                ring: r1,
-                ticks: cur.ticks,
-                pin_edges: cur.pin_edges,
-                uart_rx_count: cur.uart_rx_count,
-                bus_completions: cur.bus_completions,
-                led_state: cur.led_state,
-                led_pin: cur.led_pin,
-            )
+        now_us = bus.tick_us + step_us;
+        r1 = irq_push_or_keep(ring, #timerIrq(tick_us: now_us));
+        match irq_pop(r1) {
+            #ringEmpty -> {
+                ring' = r1;
+            },
+            (ev, next_ring) -> {
+                next_st = dispatch_fields(
+                    bus,
+                    next_ring,
+                    ticks,
+                    pin_edges,
+                    uart_rx_count,
+                    bus_completions,
+                    led_state,
+                    led_pin,
+                    ev,
+                );
+                bus' = next_st.bus;
+                ring' = next_st.ring;
+                ticks' = next_st.ticks;
+                pin_edges' = next_st.pin_edges;
+                uart_rx_count' = next_st.uart_rx_count;
+                bus_completions' = next_st.bus_completions;
+                led_state' = next_st.led_state;
+                led_pin' = next_st.led_pin;
+            },
         };
-        cur' = sketch_loop_step(s1);
-        i' = i + 1;
-    }.cur
+    };
+    SketchState(
+        bus: res.bus,
+        ring: res.ring,
+        ticks: res.ticks,
+        pin_edges: res.pin_edges,
+        uart_rx_count: res.uart_rx_count,
+        bus_completions: res.bus_completions,
+        led_state: res.led_state,
+        led_pin: res.led_pin,
+    )
 }
 
 /// Inline verification of IRQ ring overflow policies and deterministic sketch loop ticks.

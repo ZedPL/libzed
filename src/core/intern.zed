@@ -12,7 +12,6 @@ import src.core.ds.{
     bitset_clear,
     bitset_count,
     bitset_new,
-    bitset_ones,
     bitset_set,
     bitset_test,
     dense_map_contains,
@@ -22,6 +21,7 @@ import src.core.ds.{
     dense_map_remove,
     dense_map_set,
 };
+import src.core.ds.bitset.{bs_word_mask, bs_word_popcount};
 import src.core.intern.spelling.{
     damerau_levenshtein_impl,
     rolling_build_arrays,
@@ -50,16 +50,18 @@ interner_lookup(it: StringInterner, s: Utf8String) -> SymIdx | #notFound = match
     raw -> sym_idx(raw),
 };
 
-/// Interns `s`, returning its existing `SymIdx` or appending a fresh sequential ID.
-interner_intern(it: StringInterner, s: Utf8String) -> (StringInterner, SymIdx) = match it.lookup.get(s) {
-    #notFound -> {
-        // Allocate next dense ID at `it.strings.len` and record bidirectional mapping.
-        id = it.strings.len;
-        next = it with { strings = it.strings.push(s), lookup = it.lookup.set(s, id) };
-        (next, sym_idx(id))
-    },
-    raw -> (it, sym_idx(raw)),
-};
+/// Interns `s`, returning its existing `SymIdx` or appending a fresh sequential ID (`RC = 1`).
+interner_intern(it: StringInterner, s: Utf8String) -> (StringInterner, SymIdx) {
+    ss = it.strings;
+    lk = it.lookup;
+    match lk.get(s) {
+        #notFound -> {
+            id = ss.len;
+            (StringInterner(strings: ss.push(s), lookup: lk.set(s, id)), sym_idx(id))
+        },
+        raw -> (StringInterner(strings: ss, lookup: lk), sym_idx(raw)),
+    }
+}
 
 /// Resolves `id` back to its interned `Utf8String`, returning `#outOfBounds` if invalid.
 interner_resolve(it: StringInterner, id: SymIdx) -> Utf8String | #outOfBounds {
@@ -108,15 +110,28 @@ sym_set_contains(s: SymSet, k: SymIdx) -> bool = bitset_test(s.bits, sym_raw(k))
 /// Returns the cardinality of `s`.
 sym_set_len(s: SymSet) -> int[0..] = bitset_count(s.bits);
 
-/// Materializes all members of `s` as `[SymIdx]` in deterministic ascending raw-ID order.
+/// Materializes all members of `s` as `[SymIdx]` in deterministic ascending order in one fused pass.
 sym_set_to_list(s: SymSet) -> [SymIdx] {
-    raw = bitset_ones(s.bits);
+    words = s.bits.words;
+    nw = words.len;
+    mask = bs_word_mask();
     loop {
-        initial i = 0;
-        initial .out = [];
-        while i < raw.len;
-        out' = out.push(sym_idx(raw[i]));
-        i' = i + 1;
+        initial wi = 0;
+        initial .out: [SymIdx] = [];
+        while wi < nw;
+        w = bitAnd(words[wi], mask);
+        if w != 0 {
+            base = wi * 60;
+            out' = loop {
+                initial x = w;
+                initial .acc = out;
+                while x > 0;
+                lsb = bitAnd(x, 0 - x);
+                acc' = acc.push(sym_idx(base + bs_word_popcount(lsb - 1)));
+                x' = bitAnd(x, x - 1);
+            }.acc;
+        };
+        wi' = wi + 1;
     }.out
 }
 
@@ -190,7 +205,6 @@ local bucket_push(buckets: int ->? [int], key: int, entry_id: int[0..]) -> int -
 ) {
     #notFound -> buckets.set(key, [entry_id]),
     cur -> {
-        // Entries are inserted with strictly increasing `entry_id`, so checking the tail suffices.
         already = cur.len > 0 && cur[cur.len - 1] == entry_id;
         if already { buckets } else { buckets.set(key, cur.push(entry_id)) }
     },
@@ -202,12 +216,12 @@ spelling_insert(idx: SpellingIndex, sym: SymIdx, word_bytes: [int]) -> SpellingI
     eid = idx.entries.len;
     rh = rolling_build(word_bytes);
     full_h = rolling_slice(rh, 0, rh.len);
-    // Index exact word hash first, then each 1-character deletion hash.
     b0 = bucket_push(idx.buckets, full_h, eid);
+    wlen = word_bytes.len;
     b1 = loop {
         initial i = 0;
         initial .bk = b0;
-        while i < word_bytes.len;
+        while i < wlen;
         dh = rolling_delete_hash(rh, i);
         bk' = bucket_push(bk, dh, eid);
         i' = i + 1;
@@ -215,22 +229,24 @@ spelling_insert(idx: SpellingIndex, sym: SymIdx, word_bytes: [int]) -> SpellingI
     idx with { entries = idx.entries.push(SpellingEntry(sym:, bytes: word_bytes)), buckets = b1 }
 }
 
-/// Collects unseen entry IDs from hash bucket `key` into `(seen, cands)` without duplicates.
-local collect_bucket_candidates(buckets: int ->? [int], key: int, seen: BitSet, cands: [int]) -> (
-    BitSet,
+/// Collects unseen entry IDs from hash bucket `key` into `(seen, cands)` in `O(|bucket|)` time using a sparse
+/// map (independent of total dictionary size `N`).
+local collect_bucket_candidates(buckets: int ->? [int], key: int, seen: int ->? bool, cands: [int]) -> (
+    int ->? bool,
     [int],
 ) = match buckets.get(key) {
     #notFound -> (seen, cands),
     list -> {
+        n = list.len;
         st = loop {
             initial i = 0;
             initial .sn = seen;
             initial .cs = cands;
-            while i < list.len;
+            while i < n;
             eid = list[i];
-            fresh = eid >= 0 && !bitset_test(sn, eid);
+            fresh = eid >= 0 && match sn.get(eid) { #notFound -> true, _ -> false };
             if fresh {
-                sn' = bitset_set(sn, eid);
+                sn' = sn.set(eid, true);
                 cs' = cs.push(eid);
             };
             i' = i + 1;
@@ -242,35 +258,42 @@ local collect_bucket_candidates(buckets: int ->? [int], key: int, seen: BitSet, 
 /// Inserts `cand` into `ranked` sorted by ascending `(dist, sym)`, deduplicating identical `SymIdx` entries
 /// by keeping the lowest edit distance, and truncates to `limit`.
 local insert_ranked_suggestion(ranked: [Suggestion], cand: Suggestion, limit: int[1..]) -> [Suggestion] {
-    // Check whether `cand.sym` is already present with an equal or smaller distance.
-    dup = loop j {
-        initial .found = false;
-        initial .keep_old = false;
-        while j < ranked.len && !found;
-        cur = ranked[j];
-        if sym_raw(cur.sym) == sym_raw(cand.sym) {
-            found' = true;
-            keep_old' = cur.dist <= cand.dist;
-        };
-    };
-    if dup.found && dup.keep_old { ranked } else {
-        ins = loop {
-            initial j = 0;
-            initial .out = [];
-            initial .placed = false;
-            while j < ranked.len;
+    rlen = ranked.len;
+    cand_sym = sym_raw(cand.sym);
+    // `O(1)` fast-reject when `ranked` is already full and `cand` sorts at or after the tail.
+    tail_reject = if rlen >= limit {
+        last = ranked[limit - 1];
+        cand.dist > last.dist || cand.dist == last.dist && cand_sym >= sym_raw(last.sym)
+    } else { false };
+    if tail_reject { ranked } else {
+        dup = loop j {
+            initial .found = false;
+            initial .keep_old = false;
+            while j < rlen && !found;
             cur = ranked[j];
-            if sym_raw(cur.sym) != sym_raw(cand.sym) {
-                before = !placed
-                    && (cand.dist < cur.dist
-                        || cand.dist == cur.dist && sym_raw(cand.sym) < sym_raw(cur.sym));
-                out' = if before { out.push(cand).push(cur) } else { out.push(cur) };
-                placed' = placed || before;
+            if sym_raw(cur.sym) == cand_sym {
+                found' = true;
+                keep_old' = cur.dist <= cand.dist;
             };
-            j' = j + 1;
         };
-        full = if ins.placed { ins.out } else { ins.out.push(cand) };
-        if full.len > limit { full.slice(0, limit) } else { full }
+        if dup.found && dup.keep_old { ranked } else {
+            ins = loop {
+                initial j = 0;
+                initial .out: [Suggestion] = [];
+                initial .placed = false;
+                while j < rlen;
+                cur = ranked[j];
+                if sym_raw(cur.sym) != cand_sym {
+                    before = !placed
+                        && (cand.dist < cur.dist || cand.dist == cur.dist && cand_sym < sym_raw(cur.sym));
+                    out' = if before { out.push(cand).push(cur) } else { out.push(cur) };
+                    placed' = placed || before;
+                };
+                j' = j + 1;
+            };
+            full = if ins.placed { ins.out } else { ins.out.push(cand) };
+            if full.len > limit { full.slice(0, limit) } else { full }
+        }
     }
 }
 
@@ -281,31 +304,34 @@ spelling_suggest(idx: SpellingIndex, query_bytes: [int], max_dist: int, limit: i
     <= 0
     || max_dist < 0
     || idx.entries.len == 0 { [] } else {
-    // Phase 1: gather deduplicated candidate entry IDs across exact + 1-delete query hashes.
     rh = rolling_build(query_bytes);
     full_h = rolling_slice(rh, 0, rh.len);
-    p0 = collect_bucket_candidates(idx.buckets, full_h, bitset_new(idx.entries.len), []);
+    p0 = collect_bucket_candidates(idx.buckets, full_h, Map(), []);
+    qlen = query_bytes.len;
     p1 = loop {
         initial i = 0;
         initial sn = p0[0];
         initial .cs = p0[1];
-        while i < query_bytes.len;
+        while i < qlen;
         dh = rolling_delete_hash(rh, i);
         step = collect_bucket_candidates(idx.buckets, dh, sn, cs);
         sn' = step[0];
         cs' = step[1];
         i' = i + 1;
     };
-    // Phase 2: verify exact OSA edit distance and maintain sorted top-`limit` suggestions.
+    entries = idx.entries;
+    elen = entries.len;
+    clen = p1.cs.len;
     loop {
         initial i = 0;
-        initial .ranked = [];
-        while i < p1.cs.len;
+        initial .ranked: [Suggestion] = [];
+        while i < clen;
         eid = p1.cs[i];
-        next_ranked = if eid >= 0 && eid < idx.entries.len {
-            entry = idx.entries[eid];
-            d = damerau_levenshtein(query_bytes, entry.bytes, max_dist);
-            if d >= 0 && d <= max_dist && sym_raw(entry.sym) >= 0 {
+        next_ranked = if eid >= 0 && eid < elen {
+            entry = entries[eid];
+            eff_max = if ranked.len >= limit { min(max_dist, ranked[limit - 1].dist) } else { max_dist };
+            d = damerau_levenshtein(query_bytes, entry.bytes, eff_max);
+            if d >= 0 && d <= eff_max && sym_raw(entry.sym) >= 0 {
                 insert_ranked_suggestion(ranked, Suggestion(sym: entry.sym, dist: d), limit)
             } else { ranked }
         } else { ranked };

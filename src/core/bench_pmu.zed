@@ -1,0 +1,303 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmark suite for `libzed::core` (`PortCaps = []`).
+//!
+//! Proves under live Linux `PERF_COUNT_HW_INSTRUCTIONS`
+//! (`taskset -c 0 ZED_BENCH_REQUIRE_PMU=1 zedc bench --dot-assign --require-pmu src/core/bench_pmu.zed`):
+//! 1. `bench_alloc_blake3_u8`: `O(n)` BLAKE3-256 single/multi-chunk hashing (`MustAllocate`).
+//! 2. `bench_alloc_radix_nonneg`: `O(n)` keys-only 8-bit LSD radix sort (`MustAllocate`).
+//! 3. `bench_alloc_radix_pairs`: `O(n)` signed parallel `(keys, vals)` LSD radix sort (`MustAllocate`).
+//! 4. `bench_alloc_bitset_algebra`: `O(n)` 60-bit `BitSet` build, set algebra, popcount, ones
+//!    (`MustAllocate`).
+//! 5. `bench_alloc_dense_uf_undo`: `O(n)` `DenseIntMap`, `UnionFind`, and `UndoLog` (`MustAllocate`).
+//! 6. `bench_alloc_intern_spelling`: `O(n)` `StringInterner`, `SymSet`, `RollingHash`, `damerau_levenshtein`,
+//!    and `SpellingIndex` (`MustAllocate`).
+//! 7. `bench_alloc_prng_stream`: `O(n)` `SplitMix64` PRNG stream (`MustAllocate`).
+//! 8. `bench_o1_brand_bitset_popcount`: `O(1)` zero-alloc brands and `bs_word_popcount` (`0 -> 0 B`,
+//!    `ExpectZero`).
+//! 9. `bench_ologn_zero_popcount_halve`: `O(log n)` zero-alloc halving with `bs_word_popcount`
+//!    (`ExpectZero`).
+//! 10. `test_core_pmu_negative_controls`: fail-closed negative controls proving every check can fail.
+
+import src.core.brand.{brand_tag_code, byte_off, byte_off_add, byte_off_diff, sym_idx, sym_raw};
+import src.core.ds.{
+    UndoLog,
+    bitset_count,
+    bitset_diff,
+    bitset_inter,
+    bitset_new,
+    bitset_ones,
+    bitset_set,
+    bitset_union,
+    dense_map_get,
+    dense_map_new,
+    dense_map_remove,
+    dense_map_set,
+    fill_ints,
+    radix_sort_nonneg,
+    radix_sort_pairs,
+    uf_components,
+    uf_new,
+    uf_union,
+    undo_mark,
+    undo_record,
+    undo_rollback,
+};
+import src.core.ds.bitset.{bs_word_bit, bs_word_popcount};
+import src.core.hash.{
+    blake3_u8,
+    fnv1a_64_u8,
+    hasher_finalize,
+    hasher_new,
+    hasher_write_int,
+    hasher_write_u8_slice,
+    prng_new,
+    prng_next,
+};
+import src.core.intern.{
+    damerau_levenshtein,
+    rolling_build,
+    rolling_delete_hash,
+    spelling_insert,
+    spelling_new,
+    spelling_suggest,
+    sym_set_insert,
+    sym_set_new,
+    sym_set_to_list,
+};
+import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
+
+/// Minimum input size for linear benchmarks.
+local CORE_BENCH_MIN_N: int[1..] = 32;
+
+/// Fixed iteration count for `O(1)` zero-alloc hot-path benchmark.
+local CORE_BENCH_O1_ITERS: int[1..] = 256;
+
+/// Clamps `n` to at least `CORE_BENCH_MIN_N`.
+local clamp_core_n(n: int) -> int[1..] = if n >= CORE_BENCH_MIN_N { n } else { CORE_BENCH_MIN_N };
+
+/// `O(n)` `MustAllocate`: BLAKE3-256 + FNV-1a + framed hashing over `n * 32` bytes (multi-chunk).
+bench_alloc_blake3_u8(n: int) -> int {
+    cnt = clamp_core_n(n) * 32;
+    buf = loop i {
+        initial .out: [int] = [];
+        while i < cnt;
+        out' = out.push(bitAnd(i * 37 + 13, 255));
+    }.out;
+    d = blake3_u8(buf);
+    f = fnv1a_64_u8(buf);
+    h = hasher_finalize(hasher_write_u8_slice(hasher_write_int(hasher_new(#source), cnt), buf));
+    w0 = if d.words.len > 0 { d.words[0] } else { 0 };
+    w1 = if h.words.len > 0 { h.words[0] } else { 0 };
+    bitAnd(w0 + w1 + f, 1073741823)
+}
+
+/// `O(n)` `MustAllocate`: keys-only 8-bit LSD radix sort over `n * 4` pseudo-random non-negative keys.
+bench_alloc_radix_nonneg(n: int) -> int {
+    cnt = clamp_core_n(n) * 4;
+    ks = loop i {
+        initial .out: [int] = [];
+        while i < cnt;
+        out' = out.push((i * 48271 + 17) mod 1048576);
+    }.out;
+    sorted = radix_sort_nonneg(ks);
+    first = if sorted.len > 0 { sorted[0] } else { 0 };
+    last = if sorted.len > 0 { sorted[sorted.len - 1] } else { 0 };
+    first + last + sorted.len
+}
+
+/// `O(n)` `MustAllocate`: signed parallel `(keys, vals)` 8-bit LSD radix sort over `n * 4` pairs.
+bench_alloc_radix_pairs(n: int) -> int {
+    cnt = clamp_core_n(n) * 4;
+    inp = loop i {
+        initial .ks: [int] = [];
+        initial .vs: [int] = [];
+        while i < cnt;
+        ks' = ks.push((i * 1103515245 + 12345) mod 65536 - 32768);
+        vs' = vs.push(i);
+    };
+    res = radix_sort_pairs(inp.ks, inp.vs);
+    sk = res[0];
+    sv = res[1];
+    k0 = if sk.len > 0 { sk[0] } else { 0 };
+    v0 = if sv.len > 0 { sv[0] } else { 0 };
+    k0 + v0 + sk.len
+}
+
+/// `O(n)` `MustAllocate`: 60-bit word-packed `BitSet` construction, algebra, SWAR popcount, and ones scan.
+bench_alloc_bitset_algebra(n: int) -> int {
+    bits = clamp_core_n(n) * 16;
+    built = loop i {
+        initial .a = bitset_new(bits);
+        initial .b = bitset_new(bits);
+        while i < bits;
+        if i mod 3 == 0 {
+            a' = bitset_set(a, i);
+        };
+        if i mod 5 == 0 {
+            b' = bitset_set(b, i);
+        };
+    };
+    u = bitset_union(built.a, built.b);
+    inter = bitset_inter(built.a, built.b);
+    diff = bitset_diff(built.a, built.b);
+    ones = bitset_ones(inter);
+    bitset_count(u) + bitset_count(diff) + ones.len
+}
+
+/// `O(n)` `MustAllocate`: `DenseIntMap` mutations, `UnionFind` chain merge, and `UndoLog` rollback.
+bench_alloc_dense_uf_undo(n: int) -> int {
+    cnt = clamp_core_n(n) * 2;
+    dm_fin = loop i {
+        initial .m = dense_map_new(cnt);
+        while i < cnt;
+        m1 = dense_map_set(m, i, i * 3 + 1);
+        m' = if i mod 4 == 3 { dense_map_remove(m1, i - 1) } else { m1 };
+    }.m;
+    uf_fin = loop i {
+        initial .u = uf_new(cnt);
+        while i + 1 < cnt;
+        step = uf_union(u, i, i + 1);
+        u' = step[0];
+    }.u;
+    mark = undo_mark(UndoLog(entries: []));
+    log_fin = loop i {
+        initial .lg = UndoLog(entries: []);
+        while i < cnt;
+        lg' = undo_record(lg, i, i + 7);
+    }.lg;
+    rb = undo_rollback(log_fin, fill_ints(cnt, 0), mark);
+    v0 = dense_map_get(dm_fin, 0) else #notFound -> @sentinel 0;
+    v0 + uf_components(uf_fin) + rb[1].len
+}
+
+/// `O(n)` `MustAllocate`: `SymSet`, `RollingHash`, bounded `damerau_levenshtein`, and `SpellingIndex`.
+bench_alloc_intern_spelling(n: int) -> int {
+    cnt = clamp_core_n(n);
+    ss_fin = loop i {
+        initial .s = sym_set_new(cnt);
+        while i < cnt;
+        s' = if i mod 2 == 0 { sym_set_insert(s, sym_idx(i)) } else { s };
+    }.s;
+    syms = sym_set_to_list(ss_fin);
+    word_a = loop i {
+        initial .out: [int] = [];
+        while i < cnt;
+        out' = out.push(97 + i mod 26);
+    }.out;
+    rh = rolling_build(word_a);
+    dh = rolling_delete_hash(rh, cnt div 2);
+    dl = damerau_levenshtein(word_a, word_a, 2);
+    sp = loop i {
+        initial .idx = spelling_new();
+        while i < cnt;
+        w = [97 + i mod 26, 98 + i div 26 mod 26, 99, 100, 101];
+        idx' = spelling_insert(idx, sym_idx(i), w);
+    }.idx;
+    sugg = spelling_suggest(sp, [97, 98, 100, 99, 101], 2, 4);
+    syms.len + bitAnd(dh, 1023) + dl + sugg.len
+}
+
+/// `O(n)` `MustAllocate`: `SplitMix64` PRNG stream generation (`n * 4` steps).
+bench_alloc_prng_stream(n: int) -> int {
+    cnt = clamp_core_n(n) * 4;
+    loop i {
+        initial .acc = 0;
+        initial rng = prng_new(cnt + 1);
+        while i < cnt;
+        step = prng_next(rng);
+        rng' = step[0];
+        acc' = bitAnd(acc + step[1], 1073741823);
+    }.acc
+}
+
+/// `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`): brands, `bs_word_bit`, and 60-bit `bs_word_popcount`.
+bench_o1_brand_bitset_popcount(n: int) -> int = loop i {
+    initial .acc = 0;
+    while i < CORE_BENCH_O1_ITERS;
+    w = bitOr(bs_word_bit((n + i) mod 60), bitAnd((n + i) * 2654435761, 1152921504606846975));
+    pc = bs_word_popcount(w);
+    off = byte_off_diff(byte_off_add(byte_off(pc), 7), byte_off(3));
+    acc' = acc + pc + off + brand_tag_code(#arenaIdx) + sym_raw(sym_idx(i));
+}.acc;
+
+/// `O(log n)` `ExpectZero` (`0 -> 0 B`, `<= 2.0x`): halving loop invoking `bs_word_popcount` and
+/// `bs_word_bit`.
+bench_ologn_zero_popcount_halve(n: int) -> int = loop {
+    initial cur = max(1, n);
+    initial .acc = 0;
+    while cur > 0;
+    b = bs_word_bit(max(0, cur));
+    acc' = acc + bs_word_popcount(bitOr(cur, b));
+    cur' = cur div 2;
+}.acc;
+
+/// Fail-closed negative controls proving every scaling and allocation check can fail.
+test_core_pmu_negative_controls() -> bool {
+    ok_lin = bench_verdict_passed(
+        bench_eval_scaling(
+            ScalingInput(
+                small_work: 10000,
+                large_work: 82000,
+                small_bytes: 1024,
+                large_bytes: 8192,
+                live_after: 0,
+            ),
+            #linear,
+            #mustAllocate,
+        ),
+    );
+    bad_quad = !bench_verdict_passed(
+        bench_eval_scaling(
+            ScalingInput(
+                small_work: 10000,
+                large_work: 640000,
+                small_bytes: 1024,
+                large_bytes: 8192,
+                live_after: 0,
+            ),
+            #linear,
+            #mustAllocate,
+        ),
+    );
+    bad_o1_work = !bench_verdict_passed(
+        bench_eval_scaling(
+            ScalingInput(small_work: 1000, large_work: 2200, small_bytes: 0, large_bytes: 0, live_after: 0),
+            #o1,
+            #expectZero,
+        ),
+    );
+    bad_ologn_work = !bench_verdict_passed(
+        bench_eval_scaling(
+            ScalingInput(small_work: 1000, large_work: 3000, small_bytes: 0, large_bytes: 0, live_after: 0),
+            #ologn,
+            #expectZero,
+        ),
+    );
+    bad_zero_alloc = !bench_verdict_passed(
+        bench_eval_scaling(
+            ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 64, live_after: 0),
+            #o1,
+            #expectZero,
+        ),
+    );
+    bad_must_alloc = !bench_verdict_passed(
+        bench_eval_scaling(
+            ScalingInput(small_work: 10000, large_work: 80000, small_bytes: 0, large_bytes: 0, live_after: 0),
+            #linear,
+            #mustAllocate,
+        ),
+    );
+    bad_leak = !bench_verdict_passed(
+        bench_eval_scaling(
+            ScalingInput(
+                small_work: 10000,
+                large_work: 80000,
+                small_bytes: 512,
+                large_bytes: 4096,
+                live_after: 1,
+            ),
+            #linear,
+            #mustAllocate,
+        ),
+    );
+    ok_lin && bad_quad && bad_o1_work && bad_ologn_work && bad_zero_alloc && bad_must_alloc && bad_leak
+}

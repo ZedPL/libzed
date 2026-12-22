@@ -1,40 +1,15 @@
 //! BLAKE3-256 compression, Merkle-tree chunking, and modular bitwise primitives
 //! (`libzed::core::hash::blake3`, `PortCaps = []`).
 //!
-//! Implements the full official BLAKE3 specification: 7-round quarter-round compression, message-word
-//! permutation schedule, single-chunk fast path (`<= 1024` bytes), and streaming Merkle stack collapse
-//! (`> 1024` bytes). Every `.set` inside the hot compression path uses an empty-array unreachable arm
-//! (`-> []`) so Perceus preserves `RC = 1` in-place mutation.
+//! Implements the full official BLAKE3 specification: 7-round quarter-round compression with static
+//! round-schedule indexing (zero `b3_permute_msg` heap allocations), direct 8-word CV extraction, full-block
+//! fast paths for both `[int]` and `Bytes` inputs, and streaming Merkle stack collapse (`> 1024` bytes).
 
-import src.core.ds.arrays.{fill_ints_raw};
+/// Low 32-bit unsigned mask (`0xFFFF_FFFF`).
+local B3_U32_MASK = 4294967295;
 
-/// BLAKE3-256 specification constants: bit masks, rotations, block/chunk sizes, and domain flags.
-local B3_CFG = {
-    #u32Mask -> 4294967295,
-    #u32Bits -> 32,
-    #byteMask -> 255,
-    #shift1 -> 8,
-    #shift2 -> 16,
-    #shift3 -> 24,
-    #bytesPerWord -> 4,
-    #rot0 -> 16,
-    #rot1 -> 12,
-    #rot2 -> 8,
-    #rot3 -> 7,
-    #rounds -> 7,
-    #permLastRound -> 6,
-    #cvWords -> 8,
-    #blockWords -> 16,
-    #blockBytes -> 64,
-    #blockBytesM1 -> 63,
-    #chunkBytes -> 1024,
-    #chunkBytesM1 -> 1023,
-    #flagStart -> 1,
-    #flagEnd -> 2,
-    #flagParent -> 4,
-    #flagEndRoot -> 10,
-    #flagParentRoot -> 12,
-};
+/// Low 64-bit unsigned mask (`0xFFFF_FFFF_FFFF_FFFF`).
+local B3_U64_MASK = 18446744073709551615;
 
 /// Official BLAKE3-256 initialization vector (8 little-endian 32-bit words from SHA-256).
 local B3_IV = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225];
@@ -42,42 +17,38 @@ local B3_IV = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 26008
 // --- 32-Bit and 64-Bit Modular Bitwise Primitives ---
 
 /// Low 32-bit unsigned mask (`0xFFFF_FFFF`).
-u32_mask() -> int = B3_CFG[#u32Mask];
+u32_mask() -> int = B3_U32_MASK;
 
-/// Low 64-bit unsigned mask (`0xFFFF_FFFF_FFFF_FFFF`), built from two 32-bit halves.
-u64_mask() -> int = bitOr(shl(B3_CFG[#u32Mask], B3_CFG[#u32Bits]), B3_CFG[#u32Mask]);
+/// Low 64-bit unsigned mask (`0xFFFF_FFFF_FFFF_FFFF`).
+u64_mask() -> int = B3_U64_MASK;
 
 /// Wrapping 32-bit unsigned addition `(a + b) mod 2^32`.
-u32_add(a: int, b: int) -> int = bitAnd(a + b, u32_mask());
+u32_add(a: int, b: int) -> int = bitAnd(a + b, B3_U32_MASK);
 
 /// Returns `xs[i]` when in bounds, or `0` otherwise.
 local b3_get(xs: [int], i: int) -> int = if i >= 0 && i < xs.len { xs[i] } else { 0 };
 
-/// Updates `xs[i] = v` in-place (`RC = 1`) when in bounds, returning `xs` unchanged otherwise.
-local b3_set(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len { xs.set(i, v) } else { xs };
+/// Updates `xs[i] = v` in-place (`RC = 1`) when in bounds, using unreachable `[]` to prevent `RC = 2`.
+local b3_set(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len { xs.set(i, v) } else { [] };
 
 /// 32-bit unsigned right rotation by `r` bits (`0..=32`).
 local u32_rotr(x: int, r: int[0..=32]) -> int {
-    m = u32_mask();
-    u = bitAnd(x, m);
-    bitAnd(bitOr(shr(u, r), shl(u, B3_CFG[#u32Bits] - r)), m)
+    u = bitAnd(x, B3_U32_MASK);
+    bitAnd(bitOr(shr(u, r), shl(u, 32 - r)), B3_U32_MASK)
 }
 
 /// Wrapping 64-bit unsigned addition `(a + b) mod 2^64`.
-u64_add(a: int, b: int) -> int = bitAnd(a + b, u64_mask());
+u64_add(a: int, b: int) -> int = bitAnd(a + b, B3_U64_MASK);
 
 /// Wrapping 64-bit unsigned multiplication `(a * b) mod 2^64`.
-u64_mul(a: int, b: int) -> int = bitAnd(a * b, u64_mask());
+u64_mul(a: int, b: int) -> int = bitAnd(a * b, B3_U64_MASK);
 
 // --- Official BLAKE3-256 Constants and Compression Function ---
 
 /// Official BLAKE3-256 initialization vector (8 little-endian 32-bit words from SHA-256).
 b3_iv() -> [int] = B3_IV;
 
-/// BLAKE3 quarter-round mixing function `G(st, a, b, c, d, mx, my)`.
-///
-/// Updates state words `a`, `b`, `c`, and `d` (`int[0..=15]`) in-place (`RC = 1`) via ARX additions, XORs,
-/// and right rotations by `(16, 12, 8, 7)` bits.
+/// BLAKE3 quarter-round mixing function `G(st, a, b, c, d, mx, my)` in-place (`RC = 1`).
 local b3_g(
     st: [int],
     a: int[0..=15],
@@ -87,78 +58,61 @@ local b3_g(
     mx: int,
     my: int,
 ) -> [int] {
-    // Load the four participating state words from the 16-word compression matrix.
     va0 = b3_get(st, a);
     vb0 = b3_get(st, b);
     vc0 = b3_get(st, c);
     vd0 = b3_get(st, d);
 
-    // First half-round: mix `mx` with rotations by 16 and 12 bits.
-    va1 = u32_add(u32_add(va0, vb0), mx);
-    vd1 = u32_rotr(bitXor(vd0, va1), B3_CFG[#rot0]);
-    vc1 = u32_add(vc0, vd1);
-    vb1 = u32_rotr(bitXor(vb0, vc1), B3_CFG[#rot1]);
+    va1 = bitAnd(va0 + vb0 + mx, B3_U32_MASK);
+    vd1 = u32_rotr(bitXor(vd0, va1), 16);
+    vc1 = bitAnd(vc0 + vd1, B3_U32_MASK);
+    vb1 = u32_rotr(bitXor(vb0, vc1), 12);
 
-    // Second half-round: mix `my` with rotations by 8 and 7 bits.
-    va2 = u32_add(u32_add(va1, vb1), my);
-    vd2 = u32_rotr(bitXor(vd1, va2), B3_CFG[#rot2]);
-    vc2 = u32_add(vc1, vd2);
-    vb2 = u32_rotr(bitXor(vb1, vc2), B3_CFG[#rot3]);
+    va2 = bitAnd(va1 + vb1 + my, B3_U32_MASK);
+    vd2 = u32_rotr(bitXor(vd1, va2), 8);
+    vc2 = bitAnd(vc1 + vd2, B3_U32_MASK);
+    vb2 = u32_rotr(bitXor(vb1, vc2), 7);
 
-    // Write back in-place; `st.len == 16` and `a..d in 0..=15` guarantee `RC = 1` reuse.
-    s1: [int] = b3_set(st, a, va2);
-    s2: [int] = b3_set(s1, b, vb2);
-    s3: [int] = b3_set(s2, c, vc2);
+    s1 = b3_set(st, a, va2);
+    s2 = b3_set(s1, b, vb2);
+    s3 = b3_set(s2, c, vc2);
     b3_set(s3, d, vd2)
 }
 
-/// Executes one full BLAKE3 round: 4 column quarter-rounds followed by 4 diagonal quarter-rounds.
-local b3_round(st: [int], m: [int]) -> [int] {
-    // Column step mixes each vertical 4-word lane independently.
-    s1 = b3_g(st, 0, 4, 8, 12, b3_get(m, 0), b3_get(m, 1));
-    s2 = b3_g(s1, 1, 5, 9, 13, b3_get(m, 2), b3_get(m, 3));
-    s3 = b3_g(s2, 2, 6, 10, 14, b3_get(m, 4), b3_get(m, 5));
-    s4 = b3_g(s3, 3, 7, 11, 15, b3_get(m, 6), b3_get(m, 7));
-    // Diagonal step diffuses mixed columns across the entire 4x4 state matrix.
-    s5 = b3_g(s4, 0, 5, 10, 15, b3_get(m, 8), b3_get(m, 9));
-    s6 = b3_g(s5, 1, 6, 11, 12, b3_get(m, 10), b3_get(m, 11));
-    s7 = b3_g(s6, 2, 7, 8, 13, b3_get(m, 12), b3_get(m, 13));
-    b3_g(s7, 3, 4, 9, 14, b3_get(m, 14), b3_get(m, 15))
+/// Executes one full BLAKE3 round reading message words at static schedule indices (zero permutation allocs).
+local b3_round_sched(
+    st: [int],
+    m: [int],
+    i0: int[0..=15],
+    i1: int[0..=15],
+    i2: int[0..=15],
+    i3: int[0..=15],
+    i4: int[0..=15],
+    i5: int[0..=15],
+    i6: int[0..=15],
+    i7: int[0..=15],
+    i8: int[0..=15],
+    i9: int[0..=15],
+    i10: int[0..=15],
+    i11: int[0..=15],
+    i12: int[0..=15],
+    i13: int[0..=15],
+    i14: int[0..=15],
+    i15: int[0..=15],
+) -> [int] {
+    s1 = b3_g(st, 0, 4, 8, 12, b3_get(m, i0), b3_get(m, i1));
+    s2 = b3_g(s1, 1, 5, 9, 13, b3_get(m, i2), b3_get(m, i3));
+    s3 = b3_g(s2, 2, 6, 10, 14, b3_get(m, i4), b3_get(m, i5));
+    s4 = b3_g(s3, 3, 7, 11, 15, b3_get(m, i6), b3_get(m, i7));
+    s5 = b3_g(s4, 0, 5, 10, 15, b3_get(m, i8), b3_get(m, i9));
+    s6 = b3_g(s5, 1, 6, 11, 12, b3_get(m, i10), b3_get(m, i11));
+    s7 = b3_g(s6, 2, 7, 8, 13, b3_get(m, i12), b3_get(m, i13));
+    b3_g(s7, 3, 4, 9, 14, b3_get(m, i14), b3_get(m, i15))
 }
 
-/// Permutes the 16 message words between rounds using the official BLAKE3 schedule
-/// `[2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]`.
-local b3_permute_msg(m: [int]) -> [int] = [
-    b3_get(m, 2),
-    b3_get(m, 6),
-    b3_get(m, 3),
-    b3_get(m, 10),
-    b3_get(m, 7),
-    b3_get(m, 0),
-    b3_get(m, 4),
-    b3_get(m, 13),
-    b3_get(m, 1),
-    b3_get(m, 11),
-    b3_get(m, 12),
-    b3_get(m, 5),
-    b3_get(m, 9),
-    b3_get(m, 14),
-    b3_get(m, 15),
-    b3_get(m, 8),
-];
-
-/// Runs the 7-round BLAKE3 compression function over a 16-word message block.
-///
-/// Domain `flags` bitmask: `1 = CHUNK_START`, `2 = CHUNK_END`, `4 = PARENT`, `8 = ROOT`.
-local b3_compress(
-    cv: [int],
-    block_words: [int],
-    counter: int[0..],
-    block_len: int[0..=64],
-    flags: int,
-) -> [int] {
-    iv = b3_iv();
-    // Assemble initial 16-word state: 8 chaining words, 4 IV words, 64-bit counter, len, flags.
+/// Runs the 7-round BLAKE3 compression function and returns the 8-word chaining value directly (zero
+/// permutation arrays, zero `.slice(0, 8)` copy).
+local b3_compress_cv(cv: [int], m: [int], counter: int[0..], block_len: int[0..=64], flags: int) -> [int] {
     st0 = [
         b3_get(cv, 0),
         b3_get(cv, 1),
@@ -168,69 +122,151 @@ local b3_compress(
         b3_get(cv, 5),
         b3_get(cv, 6),
         b3_get(cv, 7),
-        b3_get(iv, 0),
-        b3_get(iv, 1),
-        b3_get(iv, 2),
-        b3_get(iv, 3),
-        bitAnd(counter, u32_mask()),
-        bitAnd(shr(counter, B3_CFG[#u32Bits]), u32_mask()),
+        1779033703,
+        3144134277,
+        1013904242,
+        2773480762,
+        bitAnd(counter, B3_U32_MASK),
+        bitAnd(shr(counter, 32), B3_U32_MASK),
         block_len,
         flags,
     ];
-    // Perform 7 mixing rounds, permuting the message schedule after rounds 0..=5.
-    looped = loop {
-        initial r = 0;
-        initial .st = st0;
-        initial mw = block_words;
-        while r < B3_CFG[#rounds];
-        st' = b3_round(st, mw);
-        if r < B3_CFG[#permLastRound] {
-            mw' = b3_permute_msg(mw);
-        };
-        r' = r + 1;
-    };
-    // Final feedforward XORs upper and lower halves with each other and the input chaining value.
-    loop {
-        initial i = 0;
-        initial .out = looped.st;
-        while i < B3_CFG[#cvWords];
-        a = b3_get(out, i);
-        b = b3_get(out, i + B3_CFG[#cvWords]);
-        c = b3_get(cv, i);
-        o1: [int] = b3_set(out, i, bitXor(a, b));
-        out' = b3_set(o1, i + B3_CFG[#cvWords], bitXor(b, c));
-        i' = i + 1;
-    }.out
+    r0 = b3_round_sched(st0, m, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    r1 = b3_round_sched(r0, m, 2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8);
+    r2 = b3_round_sched(r1, m, 3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1);
+    r3 = b3_round_sched(r2, m, 10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6);
+    r4 = b3_round_sched(r3, m, 12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4);
+    r5 = b3_round_sched(r4, m, 9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7);
+    r6 = b3_round_sched(r5, m, 11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13);
+    [
+        bitXor(b3_get(r6, 0), b3_get(r6, 8)),
+        bitXor(b3_get(r6, 1), b3_get(r6, 9)),
+        bitXor(b3_get(r6, 2), b3_get(r6, 10)),
+        bitXor(b3_get(r6, 3), b3_get(r6, 11)),
+        bitXor(b3_get(r6, 4), b3_get(r6, 12)),
+        bitXor(b3_get(r6, 5), b3_get(r6, 13)),
+        bitXor(b3_get(r6, 6), b3_get(r6, 14)),
+        bitXor(b3_get(r6, 7), b3_get(r6, 15)),
+    ]
 }
 
-/// Packs up to 64 bytes from `bs[start .. start + count]` into 16 little-endian 32-bit words, zero-padding
-/// any trailing bytes beyond `count`.
-local b3_words_from_slice(bs: [int], start: int[0..], count: int[0..]) -> [int] = loop {
-    initial wi = 0;
-    initial .out = fill_ints_raw(B3_CFG[#blockWords], 0);
-    while wi < B3_CFG[#blockWords];
-    // Assemble 4 little-endian bytes for word `wi`; out-of-range lanes pad with zero.
-    base = wi * B3_CFG[#bytesPerWord];
-    b0 = if base < count { bitAnd(b3_get(bs, start + base), B3_CFG[#byteMask]) } else { 0 };
-    b1 = if base + 1 < count { bitAnd(b3_get(bs, start + base + 1), B3_CFG[#byteMask]) } else { 0 };
-    b2 = if base + 2 < count { bitAnd(b3_get(bs, start + base + 2), B3_CFG[#byteMask]) } else { 0 };
-    b3 = if base + 3 < count { bitAnd(b3_get(bs, start + base + 3), B3_CFG[#byteMask]) } else { 0 };
-    w = bitOr(bitOr(b0, shl(b1, B3_CFG[#shift1])), bitOr(shl(b2, B3_CFG[#shift2]), shl(b3, B3_CFG[#shift3])));
-    // `wi` is in `0..=15` and `out.len == 16`; `-> []` retains `RC = 1` in-place write.
-    out' = b3_set(out, wi, w);
-    wi' = wi + 1;
-}.out;
+/// Packs 4 bytes at `bs[off..off+4]` into one little-endian 32-bit word (full-block fast path).
+local b3_u32_le_u8(bs: [int], off: int) -> int {
+    b0 = bitAnd(b3_get(bs, off), 255);
+    b1 = bitAnd(b3_get(bs, off + 1), 255);
+    b2 = bitAnd(b3_get(bs, off + 2), 255);
+    b3 = bitAnd(b3_get(bs, off + 3), 255);
+    bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+}
+
+/// Packs up to 64 bytes from `bs[start .. start + count]` into 16 little-endian 32-bit words.
+local b3_words_from_slice(bs: [int], start: int[0..], count: int[0..]) -> [int] = if count == 64
+    && start + 64 <= bs.len {
+    [
+        b3_u32_le_u8(bs, start),
+        b3_u32_le_u8(bs, start + 4),
+        b3_u32_le_u8(bs, start + 8),
+        b3_u32_le_u8(bs, start + 12),
+        b3_u32_le_u8(bs, start + 16),
+        b3_u32_le_u8(bs, start + 20),
+        b3_u32_le_u8(bs, start + 24),
+        b3_u32_le_u8(bs, start + 28),
+        b3_u32_le_u8(bs, start + 32),
+        b3_u32_le_u8(bs, start + 36),
+        b3_u32_le_u8(bs, start + 40),
+        b3_u32_le_u8(bs, start + 44),
+        b3_u32_le_u8(bs, start + 48),
+        b3_u32_le_u8(bs, start + 52),
+        b3_u32_le_u8(bs, start + 56),
+        b3_u32_le_u8(bs, start + 60),
+    ]
+} else {
+    loop {
+        initial wi = 0;
+        initial .out: [int] = [];
+        while wi < 16;
+        base = wi * 4;
+        b0 = if base < count { bitAnd(b3_get(bs, start + base), 255) } else { 0 };
+        b1 = if base + 1 < count { bitAnd(b3_get(bs, start + base + 1), 255) } else { 0 };
+        b2 = if base + 2 < count { bitAnd(b3_get(bs, start + base + 2), 255) } else { 0 };
+        b3 = if base + 3 < count { bitAnd(b3_get(bs, start + base + 3), 255) } else { 0 };
+        out' = out.push(bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24))));
+        wi' = wi + 1;
+    }.out
+};
+
+/// Reads `bs[i]` from a `Bytes` buffer when in bounds, or `0` otherwise.
+local b3_bget(bs: Bytes, i: int) -> int = if i >= 0 && i < bs.len { bs[i] } else { 0 };
+
+/// Packs 4 bytes at `bs[off..off+4]` from a `Bytes` buffer into one little-endian 32-bit word.
+local b3_u32_le_bytes(bs: Bytes, off: int) -> int {
+    b0 = b3_bget(bs, off);
+    b1 = b3_bget(bs, off + 1);
+    b2 = b3_bget(bs, off + 2);
+    b3 = b3_bget(bs, off + 3);
+    bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+}
+
+/// Packs up to 64 bytes from `Bytes` buffer `bs[start .. start + count]` into 16 little-endian 32-bit words.
+local b3_words_from_bytes(bs: Bytes, start: int[0..], count: int[0..]) -> [int] = if count == 64
+    && start + 64 <= bs.len {
+    [
+        b3_u32_le_bytes(bs, start),
+        b3_u32_le_bytes(bs, start + 4),
+        b3_u32_le_bytes(bs, start + 8),
+        b3_u32_le_bytes(bs, start + 12),
+        b3_u32_le_bytes(bs, start + 16),
+        b3_u32_le_bytes(bs, start + 20),
+        b3_u32_le_bytes(bs, start + 24),
+        b3_u32_le_bytes(bs, start + 28),
+        b3_u32_le_bytes(bs, start + 32),
+        b3_u32_le_bytes(bs, start + 36),
+        b3_u32_le_bytes(bs, start + 40),
+        b3_u32_le_bytes(bs, start + 44),
+        b3_u32_le_bytes(bs, start + 48),
+        b3_u32_le_bytes(bs, start + 52),
+        b3_u32_le_bytes(bs, start + 56),
+        b3_u32_le_bytes(bs, start + 60),
+    ]
+} else {
+    loop {
+        initial wi = 0;
+        initial .out: [int] = [];
+        while wi < 16;
+        base = wi * 4;
+        b0 = if base < count { b3_bget(bs, start + base) } else { 0 };
+        b1 = if base + 1 < count { b3_bget(bs, start + base + 1) } else { 0 };
+        b2 = if base + 2 < count { b3_bget(bs, start + base + 2) } else { 0 };
+        b3 = if base + 3 < count { b3_bget(bs, start + base + 3) } else { 0 };
+        out' = out.push(bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24))));
+        wi' = wi + 1;
+    }.out
+};
 
 /// Merges two 8-word child chaining values into an 8-word parent chaining value (`PARENT = 4`).
 local b3_parent_cv(left_cv: [int], right_cv: [int], key_words: [int], flags: int) -> [int] {
-    block = left_cv.concat(right_cv);
-    b3_compress(key_words, block, 0, B3_CFG[#blockBytes], bitOr(flags, B3_CFG[#flagParent])).slice(
-        0,
-        B3_CFG[#cvWords],
-    )
+    block = [
+        b3_get(left_cv, 0),
+        b3_get(left_cv, 1),
+        b3_get(left_cv, 2),
+        b3_get(left_cv, 3),
+        b3_get(left_cv, 4),
+        b3_get(left_cv, 5),
+        b3_get(left_cv, 6),
+        b3_get(left_cv, 7),
+        b3_get(right_cv, 0),
+        b3_get(right_cv, 1),
+        b3_get(right_cv, 2),
+        b3_get(right_cv, 3),
+        b3_get(right_cv, 4),
+        b3_get(right_cv, 5),
+        b3_get(right_cv, 6),
+        b3_get(right_cv, 7),
+    ];
+    b3_compress_cv(key_words, block, 0, 64, bitOr(flags, 4))
 }
 
-/// Compresses one chunk of `c_len` bytes (`1..=1024`) starting at `c_off` with chunk index `ci`.
+/// Compresses one chunk of `c_len` bytes (`0..=1024`) from `[int]` starting at `c_off`.
 local b3_compress_chunk(
     msg: [int],
     c_off: int[0..],
@@ -240,20 +276,44 @@ local b3_compress_chunk(
     base_flags: int,
     mark_root: bool,
 ) -> [int] {
-    // Even an empty 0-byte single chunk executes one 0-length compression block.
-    nblk = if c_len == 0 { 1 } else { (c_len + B3_CFG[#blockBytesM1]) div B3_CFG[#blockBytes] };
+    nblk = if c_len == 0 { 1 } else { (c_len + 63) div 64 };
+    end_mask = if mark_root { 10 } else { 2 };
     loop {
         initial bi = 0;
         initial .cv = key_words;
         while bi < nblk;
-        boff = max(0, c_off + bi * B3_CFG[#blockBytes]);
-        blen = if c_len == 0 { 0 } else { min(max(c_off + c_len - boff, 0), B3_CFG[#blockBytes]) };
+        boff = max(0, c_off + bi * 64);
+        blen = if c_len == 0 { 0 } else { min(max(c_off + c_len - boff, 0), 64) };
         words = b3_words_from_slice(msg, boff, blen);
-        // Set `CHUNK_START` on block 0, `CHUNK_END` on final block, and `ROOT` if single-chunk.
-        f1 = if bi == 0 { bitOr(base_flags, B3_CFG[#flagStart]) } else { base_flags };
-        end_mask = if mark_root { B3_CFG[#flagEndRoot] } else { B3_CFG[#flagEnd] };
+        f1 = if bi == 0 { bitOr(base_flags, 1) } else { base_flags };
         f2 = if bi + 1 == nblk { bitOr(f1, end_mask) } else { f1 };
-        cv' = b3_compress(cv, words, ci, blen, f2).slice(0, B3_CFG[#cvWords]);
+        cv' = b3_compress_cv(cv, words, ci, blen, f2);
+        bi' = bi + 1;
+    }.cv
+}
+
+/// Compresses one chunk of `c_len` bytes (`0..=1024`) directly from `Bytes` starting at `c_off`.
+local b3_compress_chunk_bytes(
+    bs: Bytes,
+    c_off: int[0..],
+    c_len: int[0..=1024],
+    ci: int[0..],
+    key_words: [int],
+    base_flags: int,
+    mark_root: bool,
+) -> [int] {
+    nblk = if c_len == 0 { 1 } else { (c_len + 63) div 64 };
+    end_mask = if mark_root { 10 } else { 2 };
+    loop {
+        initial bi = 0;
+        initial .cv = key_words;
+        while bi < nblk;
+        boff = max(0, c_off + bi * 64);
+        blen = if c_len == 0 { 0 } else { min(max(c_off + c_len - boff, 0), 64) };
+        words = b3_words_from_bytes(bs, boff, blen);
+        f1 = if bi == 0 { bitOr(base_flags, 1) } else { base_flags };
+        f2 = if bi + 1 == nblk { bitOr(f1, end_mask) } else { f1 };
+        cv' = b3_compress_cv(cv, words, ci, blen, f2);
         bi' = bi + 1;
     }.cv
 }
@@ -266,7 +326,6 @@ local b3_merge_complete_subtrees(
     key_words: [int],
     base_flags: int,
 ) -> [[int]] {
-    // Each trailing zero bit in `total_chunks` corresponds to a completed binary subtree to merge.
     r = loop {
         initial .cur_cv = chunk_cv;
         initial tc = total_chunks;
@@ -280,8 +339,7 @@ local b3_merge_complete_subtrees(
     r.stk.push(r.cur_cv)
 }
 
-/// Collapses the remaining right-leaning Merkle stack top-down, tagging the final root merge with
-/// `PARENT | ROOT` (`12`).
+/// Collapses the remaining right-leaning Merkle stack top-down, tagging the final root merge with `12`.
 local b3_collapse_merkle_stack(final_stk: [[int]], key_words: [int], base_flags: int) -> [int] {
     last_i = final_stk.len - 1;
     right0 = if last_i >= 0 && last_i < final_stk.len { final_stk[last_i] } else { key_words };
@@ -290,12 +348,8 @@ local b3_collapse_merkle_stack(final_stk: [[int]], key_words: [int], base_flags:
         initial .right = right0;
         while idx >= 0;
         left = final_stk[idx];
-        block = left.concat(right);
-        // Mark the very last merge (`idx == 0`) with `ROOT = 8` alongside `PARENT = 4`.
-        fl = if idx == 0 { bitOr(base_flags, B3_CFG[#flagParentRoot]) } else {
-            bitOr(base_flags, B3_CFG[#flagParent])
-        };
-        right' = b3_compress(key_words, block, 0, B3_CFG[#blockBytes], fl).slice(0, B3_CFG[#cvWords]);
+        fl = if idx == 0 { bitOr(base_flags, 12) } else { bitOr(base_flags, 4) };
+        right' = b3_parent_cv(left, right, key_words, bitXor(fl, 4));
         idx' = idx - 1;
     }.right
 }
@@ -303,20 +357,39 @@ local b3_collapse_merkle_stack(final_stk: [[int]], key_words: [int], base_flags:
 /// Computes the 8-word (256-bit) BLAKE3 hash of byte array `msg` under `key_words` and `base_flags`.
 b3_hash_with_key(msg: [int], key_words: [int], base_flags: int) -> [int] {
     total = msg.len;
-    if total <= B3_CFG[#chunkBytes] {
-        // Fast path for messages fitting in a single 1024-byte chunk (sets `ROOT` directly).
-        b3_compress_chunk(msg, 0, min(total, B3_CFG[#chunkBytes]), 0, key_words, base_flags, true)
-    } else {
-        // Multi-chunk Merkle tree: hash each 1024-byte chunk and merge balanced subtrees online.
-        num_chunks = (total + B3_CFG[#chunkBytesM1]) div B3_CFG[#chunkBytes];
+    if total <= 1024 { b3_compress_chunk(msg, 0, min(total, 1024), 0, key_words, base_flags, true) } else {
+        num_chunks = (total + 1023) div 1024;
         st = loop {
             initial ci = 0;
-            initial .stack = [];
+            initial .stack: [[int]] = [];
             while ci < num_chunks;
-            c_off = max(0, ci * B3_CFG[#chunkBytes]);
-            c_len = min(max(total - c_off, 0), B3_CFG[#chunkBytes]);
+            c_off = max(0, ci * 1024);
+            c_len = min(max(total - c_off, 0), 1024);
             chunk_cv = b3_compress_chunk(msg, c_off, c_len, max(0, ci), key_words, base_flags, false);
-            // Keep the final chunk unmerged so `b3_collapse_merkle_stack` sets `ROOT` on the top.
+            next_stack = if ci + 1 == num_chunks { stack.push(chunk_cv) } else {
+                b3_merge_complete_subtrees(stack, chunk_cv, max(1, ci + 1), key_words, base_flags)
+            };
+            stack' = next_stack;
+            ci' = ci + 1;
+        };
+        b3_collapse_merkle_stack(st.stack, key_words, base_flags)
+    }
+}
+
+/// Computes the 8-word (256-bit) BLAKE3 hash directly over a `Bytes` buffer without copying to `[int]`.
+b3_hash_bytes_with_key(bs: Bytes, key_words: [int], base_flags: int) -> [int] {
+    total = bs.len;
+    if total <= 1024 {
+        b3_compress_chunk_bytes(bs, 0, min(total, 1024), 0, key_words, base_flags, true)
+    } else {
+        num_chunks = (total + 1023) div 1024;
+        st = loop {
+            initial ci = 0;
+            initial .stack: [[int]] = [];
+            while ci < num_chunks;
+            c_off = max(0, ci * 1024);
+            c_len = min(max(total - c_off, 0), 1024);
+            chunk_cv = b3_compress_chunk_bytes(bs, c_off, c_len, max(0, ci), key_words, base_flags, false);
             next_stack = if ci + 1 == num_chunks { stack.push(chunk_cv) } else {
                 b3_merge_complete_subtrees(stack, chunk_cv, max(1, ci + 1), key_words, base_flags)
             };
