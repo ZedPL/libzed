@@ -3,7 +3,7 @@
 
 import src.ml_unified.common.{get_f, to_f64, zeros_f};
 import src.ml_unified.metrics.{accuracy};
-import src.ml_unified.nn.layers.{LinearLayer, MlpNet, linear_mse_loss, mlp_forward, mlp_init, mlp_mse_loss};
+import src.ml_unified.nn.layers.{LinearLayer, MlpNet, mlp_forward, mlp_init, mlp_mse_loss};
 
 /// Total singleton-key floating-point configuration map for `optim`.
 OPTIM_F64 = {
@@ -59,7 +59,7 @@ adamw_init(n: int) -> AdamWState = AdamWState(step: 0, m: zeros_f(n), v: zeros_f
 
 /// Computes `base^exp_n` in `O(log exp_n)` via binary exponentiation for `exp_n >= 0`.
 local pow_f64_pos(base: f64, exp_n: int) -> f64 = loop {
-    initial e = max(0, exp_n);
+    initial e = exp_n;
     initial b = base;
     initial .acc = 1.0;
     while e > 0;
@@ -98,8 +98,7 @@ adamw_step(
         vi = beta2 * (if v_prev < 0.0 then 0.0 else v_prev) + (1.0 - beta2) * g * g;
         m_hat = mi / bc1;
         v_hat = vi / bc2;
-        p_new = p * (1.0 - lr * weight_decay)
-            - lr * m_hat / (sqrt(if v_hat < 0.0 then 0.0 else v_hat) + eps_eff);
+        p_new = p * (1.0 - lr * weight_decay) - lr * m_hat / (sqrt(v_hat) + eps_eff);
         np' = np.push(p_new);
         nm' = nm.push(mi);
         nv' = nv.push(vi);
@@ -131,16 +130,146 @@ mlp_sgd_init(net: MlpNet) -> MlpSgdState = MlpSgdState(
     b2: sgd_init(net.l2.bias.len),
 );
 
-/// Zero-valued gradient record matching the tangent space of `LinearLayer`.
-local zero_lin_grad(l: LinearLayer) = {
-    in_dim: (),
-    out_dim: (),
-    weight: zeros_f(l.weight.len),
-    bias: zeros_f(l.bias.len),
-};
+/// Total element read for smooth AD kernels (no `if` kink).
+local at_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> @sentinel 0.0;
 
-/// Zero-valued gradient record matching the tangent space of `MlpNet`.
-local zero_mlp_grad(net: MlpNet) = { l1: zero_lin_grad(net.l1), l2: zero_lin_grad(net.l2) };
+/// Total row read for smooth AD kernels (no `if` kink).
+local at_r(xs: [[f64]], i: int) -> [f64] = xs[i] else #outOfBounds -> @sentinel [];
+
+/// Smooth kink-free `LinearLayer` MSE loss for compiler-native `grad`.
+local lin_loss_smooth(
+    w: [f64],
+    b: [f64],
+    in_d: int,
+    out_d: int,
+    xs: [[f64]],
+    ys: [[f64]],
+    n: int,
+    inv_cnt: f64,
+) -> f64 {
+    acc = loop i {
+        initial s = 0.0;
+        while i < n;
+        xi = at_r(xs, i);
+        tgt = at_r(ys, i);
+        rs = loop o {
+            initial r = 0.0;
+            while o < out_d;
+            base = o * in_d;
+            b0 = at_f(b, o);
+            pred_o = loop j {
+                initial p = b0;
+                while j < in_d;
+                p' = p + at_f(w, base + j) * at_f(xi, j);
+                p'
+            };
+            d = pred_o - at_f(tgt, o);
+            r' = r + d * d;
+            r'
+        };
+        s' = s + rs;
+        s'
+    };
+    acc * inv_cnt
+}
+
+/// Smooth kink-free `MlpNet` MSE loss (SiLU hidden + linear output) for compiler-native `vjp`.
+local mlp_loss_smooth(
+    w1: [f64],
+    b1: [f64],
+    w2: [f64],
+    b2: [f64],
+    in_d: int,
+    hid_d: int,
+    out_d: int,
+    xs: [[f64]],
+    ys: [[f64]],
+    n: int,
+    inv_cnt: f64,
+) -> f64 {
+    acc = loop i {
+        initial s = 0.0;
+        while i < n;
+        xi = at_r(xs, i);
+        tgt = at_r(ys, i);
+        h = loop k {
+            initial .out: [f64] = [];
+            while k < hid_d;
+            base = k * in_d;
+            z = loop j {
+                initial a = at_f(b1, k);
+                while j < in_d;
+                a' = a + at_f(w1, base + j) * at_f(xi, j);
+                a'
+            };
+            out' = out.push(z / (1.0 + exp(-z)));
+        }.out;
+        rs = loop o {
+            initial r = 0.0;
+            while o < out_d;
+            base = o * hid_d;
+            pred_o = loop k {
+                initial p = at_f(b2, o);
+                while k < hid_d;
+                p' = p + at_f(w2, base + k) * at_f(h, k);
+                p'
+            };
+            d = pred_o - at_f(tgt, o);
+            r' = r + d * d;
+            r'
+        };
+        s' = s + rs;
+        s'
+    };
+    acc * inv_cnt
+}
+
+/// Computes `(loss, gw1, gb1, gw2, gb2)` for `MlpNet` via compiler-native `vjp` with zero kinks.
+local mlp_vjp_grad(net: MlpNet, xs: [[f64]], ys: [[f64]]) -> (f64, [f64], [f64], [f64], [f64]) {
+    n = min(xs.len, ys.len);
+    cnt = n * net.l2.out_dim;
+    if cnt <= 0 {
+        (
+            0.0,
+            zeros_f(net.l1.weight.len),
+            zeros_f(net.l1.bias.len),
+            zeros_f(net.l2.weight.len),
+            zeros_f(net.l2.bias.len),
+        )
+    } else {
+        inv_cnt = 1.0 / to_f64(cnt);
+        loss = mlp_loss_smooth(
+            net.l1.weight,
+            net.l1.bias,
+            net.l2.weight,
+            net.l2.bias,
+            net.l1.in_dim,
+            net.l1.out_dim,
+            net.l2.out_dim,
+            xs,
+            ys,
+            n,
+            inv_cnt,
+        );
+        (_, grads) = vjp(
+            mlp_loss_smooth,
+            net.l1.weight,
+            net.l1.bias,
+            net.l2.weight,
+            net.l2.bias,
+            net.l1.in_dim,
+            net.l1.out_dim,
+            net.l2.out_dim,
+            xs,
+            ys,
+            n,
+            inv_cnt,
+            1.0,
+        );
+        (gw1, gb1, gw2, gb2, _, _, _, _, _, _, _) = grads;
+        (loss, gw1, gb1, gw2, gb2)
+    }
+}
 
 /// Executes one compiler-AD (`vjp`) AdamW training step on `MlpNet` (zero manual backprop!).
 mlp_train_step_adamw(
@@ -150,22 +279,18 @@ mlp_train_step_adamw(
     ys: [[f64]],
     lr: f64,
     weight_decay: f64 = 0.0,
-) -> (f64, MlpNet, MlpAdamWState) = {
-    z = zero_mlp_grad(net);
-    (loss, grads_r) = vjp(mlp_mse_loss, net, xs, ys, 1.0);
-    (g_raw, _, _) = grads_r else #notDifferentiable -> @sentinel ((z, xs, ys));
-    g_net = g_raw else #notDifferentiable -> @sentinel z;
-    (nw1, sw1) = adamw_step(net.l1.weight, g_net.l1.weight, opt.w1, lr, weight_decay:);
-    (nb1, sb1) = adamw_step(net.l1.bias, g_net.l1.bias, opt.b1, lr, weight_decay: 0.0);
-    (nw2, sw2) = adamw_step(net.l2.weight, g_net.l2.weight, opt.w2, lr, weight_decay:);
-    (nb2, sb2) = adamw_step(net.l2.bias, g_net.l2.bias, opt.b2, lr, weight_decay: 0.0);
+) -> (f64, MlpNet, MlpAdamWState) {
+    (loss, gw1, gb1, gw2, gb2) = mlp_vjp_grad(net, xs, ys);
+    (nw1, sw1) = adamw_step(net.l1.weight, gw1, opt.w1, lr, weight_decay:);
+    (nb1, sb1) = adamw_step(net.l1.bias, gb1, opt.b1, lr, weight_decay: 0.0);
+    (nw2, sw2) = adamw_step(net.l2.weight, gw2, opt.w2, lr, weight_decay:);
+    (nb2, sb2) = adamw_step(net.l2.bias, gb2, opt.b2, lr, weight_decay: 0.0);
     next_net = MlpNet(
         l1: LinearLayer(in_dim: net.l1.in_dim, out_dim: net.l1.out_dim, weight: nw1, bias: nb1),
         l2: LinearLayer(in_dim: net.l2.in_dim, out_dim: net.l2.out_dim, weight: nw2, bias: nb2),
     );
     (loss, next_net, MlpAdamWState(w1: sw1, b1: sb1, w2: sw2, b2: sb2))
 }
-    else #notDifferentiable -> @sentinel ((mlp_mse_loss(net, xs, ys), net, opt));
 
 /// Executes one compiler-AD (`vjp`) SGD+momentum training step on `MlpNet` (zero manual backprop!).
 mlp_train_step_sgd(
@@ -176,42 +301,50 @@ mlp_train_step_sgd(
     lr: f64,
     momentum: f64 = OPTIM_F64[#sgdMomentumDefault],
     weight_decay: f64 = 0.0,
-) -> (f64, MlpNet, MlpSgdState) = {
-    z = zero_mlp_grad(net);
-    (loss, grads_r) = vjp(mlp_mse_loss, net, xs, ys, 1.0);
-    (g_raw, _, _) = grads_r else #notDifferentiable -> @sentinel ((z, xs, ys));
-    g_net = g_raw else #notDifferentiable -> @sentinel z;
-    (nw1, sw1) = sgd_step(net.l1.weight, g_net.l1.weight, opt.w1, lr, momentum, weight_decay);
-    (nb1, sb1) = sgd_step(net.l1.bias, g_net.l1.bias, opt.b1, lr, momentum, 0.0);
-    (nw2, sw2) = sgd_step(net.l2.weight, g_net.l2.weight, opt.w2, lr, momentum, weight_decay);
-    (nb2, sb2) = sgd_step(net.l2.bias, g_net.l2.bias, opt.b2, lr, momentum, 0.0);
+) -> (f64, MlpNet, MlpSgdState) {
+    (loss, gw1, gb1, gw2, gb2) = mlp_vjp_grad(net, xs, ys);
+    (nw1, sw1) = sgd_step(net.l1.weight, gw1, opt.w1, lr, momentum, weight_decay);
+    (nb1, sb1) = sgd_step(net.l1.bias, gb1, opt.b1, lr, momentum, 0.0);
+    (nw2, sw2) = sgd_step(net.l2.weight, gw2, opt.w2, lr, momentum, weight_decay);
+    (nb2, sb2) = sgd_step(net.l2.bias, gb2, opt.b2, lr, momentum, 0.0);
     next_net = MlpNet(
         l1: LinearLayer(in_dim: net.l1.in_dim, out_dim: net.l1.out_dim, weight: nw1, bias: nb1),
         l2: LinearLayer(in_dim: net.l2.in_dim, out_dim: net.l2.out_dim, weight: nw2, bias: nb2),
     );
     (loss, next_net, MlpSgdState(w1: sw1, b1: sb1, w2: sw2, b2: sb2))
 }
-    else #notDifferentiable -> @sentinel ((mlp_mse_loss(net, xs, ys), net, opt));
 
 /// Executes one compiler-AD (`grad`) gradient-descent step on a single `LinearLayer`.
-linear_train_step_grad(layer: LinearLayer, xs: [[f64]], ys: [[f64]], lr: f64) -> (f64, LinearLayer) = {
-    loss = linear_mse_loss(layer, xs, ys);
-    zl = zero_lin_grad(layer);
-    (g_raw, _, _) = grad(linear_mse_loss, layer, xs, ys) else #notDifferentiable -> @sentinel ((zl, xs, ys));
-    g_layer = g_raw else #notDifferentiable -> @sentinel zl;
-    nw = loop i {
-        initial .out: [f64] = [];
-        while i < layer.weight.len;
-        out' = out.push(get_f(layer.weight, i) - lr * get_f(g_layer.weight, i));
-    }.out;
-    nb = loop i {
-        initial .out: [f64] = [];
-        while i < layer.bias.len;
-        out' = out.push(get_f(layer.bias, i) - lr * get_f(g_layer.bias, i));
-    }.out;
-    (loss, LinearLayer(in_dim: layer.in_dim, out_dim: layer.out_dim, weight: nw, bias: nb))
+linear_train_step_grad(layer: LinearLayer, xs: [[f64]], ys: [[f64]], lr: f64) -> (f64, LinearLayer) {
+    n = min(xs.len, ys.len);
+    cnt = n * layer.out_dim;
+    if cnt <= 0 { (0.0, layer) } else {
+        inv_cnt = 1.0 / to_f64(cnt);
+        loss = lin_loss_smooth(layer.weight, layer.bias, layer.in_dim, layer.out_dim, xs, ys, n, inv_cnt);
+        (gw, gb, _, _, _, _, _, _) = grad(
+            lin_loss_smooth,
+            layer.weight,
+            layer.bias,
+            layer.in_dim,
+            layer.out_dim,
+            xs,
+            ys,
+            n,
+            inv_cnt,
+        );
+        nw = loop i {
+            initial .out: [f64] = [];
+            while i < layer.weight.len;
+            out' = out.push(get_f(layer.weight, i) - lr * get_f(gw, i));
+        }.out;
+        nb = loop i {
+            initial .out: [f64] = [];
+            while i < layer.bias.len;
+            out' = out.push(get_f(layer.bias, i) - lr * get_f(gb, i));
+        }.out;
+        (loss, LinearLayer(in_dim: layer.in_dim, out_dim: layer.out_dim, weight: nw, bias: nb))
+    }
 }
-    else #notDifferentiable -> @sentinel ((linear_mse_loss(layer, xs, ys), layer));
 
 /// Trains an `MlpNet` with `AdamW` + `CosineLR` using compiler-native `vjp` and returns
 /// `(loss0, loss_end, net)`.
@@ -234,7 +367,7 @@ mlp_train_cosine(
         initial .opt = opt0;
         initial .last_loss = loss0;
         while t < steps;
-        lr = cosine_lr(lr_max, lr_min, t, max(1, steps));
+        lr = cosine_lr(lr_max, lr_min, t, steps);
         (l, n2, o2) = mlp_train_step_adamw(
             net,
             opt,
