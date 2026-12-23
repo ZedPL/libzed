@@ -10,12 +10,12 @@
 //! 4. `bench_o1_cross_pkg_scalar`: `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`) cross-package scalar check.
 //! 5. `test_pmu_scaling_negative_controls`: verifies `bench_eval_scaling` fails closed on violations.
 
-import src.backlink.keyed_graph.{graph_add_edge_fast, graph_insert_node, graph_new};
+import src.backlink.keyed_graph.{KeyedGraph, graph_add_edge_fast, graph_insert_node, graph_new};
 import src.cache_abi.handle_table.{handle_pack, handle_validate_o1};
 import src.charting.charting.{quick_lineplot_svg};
 import src.cluster.frontier.{ProgressTime};
 import src.cluster.partition.{ZDelta, cluster_reduce_deltas};
-import src.copper.control_ekf.{pid_step_o1_scalar};
+import src.copper.lie_groups.{Vec3, quat_exp, quat_norm};
 import src.copper.copperlist.{
     CopperCycleRecord,
     CopperEdge,
@@ -25,8 +25,8 @@ import src.copper.copperlist.{
     copper_plan_step,
 };
 import src.copper.flight_log.{flight_log_decode, flight_log_encode};
-import src.dataframe.types.{col_float_dense, col_valid_slot_o1, df_empty, df_new, df_nrows};
-import src.ml_unified.sklearn.linear.{LinearModel, linear_predict};
+import src.dataframe.types.{col_float_dense, col_valid_slot_o1, df_new, df_nrows};
+import src.ml_unified.common.{dot, get_row};
 import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
 
 /// Total singleton-key integer configuration map for `bench_pmu`.
@@ -58,6 +58,103 @@ local PMU_NEG_CFG = {
     #bytes64 -> 64,
 };
 
+/// Converts a boolean predicate into `1` (`true`) or `0` (`false`).
+///
+/// ## Params
+/// - [cond]: Boolean condition to encode.
+///
+/// ## Returns
+/// `1` when `cond` is `true`, else `0`.
+bench_pmu_flag(cond: bool) -> int = if cond { 1 } else { 0 };
+
+/// Builds a dense float DataFrame from `xs` and returns its row count, or `0` on schema error.
+///
+/// ## Params
+/// - [xs]: Dense float column values.
+/// - [duplicate]: When `true`, injects a duplicate `"x"` column to exercise error handling.
+///
+/// ## Returns
+/// Row count of the constructed DataFrame, or `0` on failure.
+bench_ds_df_from_xs(xs: [f64], duplicate: bool) -> int {
+    cols = if duplicate { [col_float_dense("x", xs), col_float_dense("x", xs)] } else {
+        [col_float_dense("x", xs)]
+    };
+    df = df_new(cols);
+    if df is #lengthMismatch | #duplicateColumn { 0 } else { df_nrows(df) }
+}
+
+/// Adds a `#tree` edge `(u, v)` to `g`, keeping `g` unchanged on `#notFound`.
+///
+/// ## Params
+/// - [g]: Target `KeyedGraph`.
+/// - [u]: Source node identifier.
+/// - [v]: Destination node identifier.
+///
+/// ## Returns
+/// Updated graph, or `g` unchanged when either endpoint is missing.
+bench_graph_add_tree_edge(g: KeyedGraph, u: int, v: int) -> KeyedGraph {
+    res = graph_add_edge_fast(g, u, v, #tree);
+    if res is #notFound { g } else { res }
+}
+
+/// Reduces cluster deltas across `workers` partitions, returning `0` on `#invalidWorkers`.
+///
+/// ## Params
+/// - [ds]: Input delta batch.
+/// - [workers]: Partition worker count.
+///
+/// ## Returns
+/// Reduced delta count, or `0` when `workers` is invalid.
+bench_cluster_reduce_or_empty(ds: [ZDelta], workers: int) -> int {
+    r = cluster_reduce_deltas(ds, workers, #consistentHash);
+    if r is #invalidWorkers { 0 } else { r.len }
+}
+
+/// Decodes a binary `flight_log` payload and returns the record count, or `0` on codec error.
+///
+/// ## Params
+/// - [bs]: Encoded `flight_log` byte buffer.
+///
+/// ## Returns
+/// Decoded record count, or `0` on error.
+bench_copper_decode_len(bs: [int]) -> int {
+    dec = flight_log_decode(bs);
+    if dec is #badMagic | #badVersion | #truncated | #badChecksum { 0 } else { dec.len }
+}
+
+/// Compiles `g`, executes `m` CopperList cycles, and returns the decoded `flight_log` record count.
+///
+/// ## Params
+/// - [g]: CopperList task graph.
+/// - [m]: Number of control cycles to execute.
+///
+/// ## Returns
+/// Decoded record count, or `0` when compilation or decoding fails.
+bench_copper_compile_steps(g: CopperGraph, m: int) -> int {
+    plan = copper_plan_compile(g);
+    if plan is #cycleDetected | #invalidEdge { 0 } else {
+        recs = loop i {
+            initial .out: [CopperCycleRecord] = [];
+            while i < m;
+            out' = out.push(copper_plan_step(plan, i, i * BENCH_PMU_CFG[#pmuDtUs], i * 3 + 1));
+        }.out;
+        bench_copper_decode_len(flight_log_encode(recs))
+    }
+}
+
+/// Validates an ABA handle against `cap` and returns its decoded index, or `0` on failure.
+///
+/// ## Params
+/// - [h]: Packed ABA handle.
+/// - [cap]: Handle table capacity.
+///
+/// ## Returns
+/// Validated slot index, or `0` on invalid handle.
+bench_handle_validate_or_zero(h: int, cap: int[1..]) -> int {
+    res = handle_validate_o1(h, 1, cap, true);
+    if res is #nullHandle | #outOfRange | #staleGeneration { 0 } else { res }
+}
+
 /// `O(n)` `MustAllocate` (`<= 9.0x`): builds a length-`n` DataFrame, runs linear scoring, and renders SVG.
 ///
 /// ## Params
@@ -77,10 +174,14 @@ bench_alloc_ds_df_ml_svg(n: int) -> int {
         while i < m;
         rows' = rows.push([f64(i) * 0.1]);
     }.rows;
-    df = df_new([col_float_dense("x", xs)]) else (#lengthMismatch | #duplicateColumn) -> @sentinel df_empty();
-    ys = linear_predict(LinearModel(weights: [1.5], intercept: 0.25), xmat);
+    nrows = bench_ds_df_from_xs(xs, false);
+    ys = loop j {
+        initial .out: [f64] = [];
+        while j < xmat.len;
+        out' = out.push(dot([1.5], get_row(xmat, j)) + 0.25);
+    }.out;
     svg = quick_lineplot_svg(xs, ys, "PMU");
-    df_nrows(df) + svg.len
+    nrows + svg.len
 }
 
 /// `O(n)` `MustAllocate` (`<= 9.0x`): builds an `n`-node `backlink` graph and reduces its deltas across 4
@@ -100,16 +201,13 @@ bench_alloc_backlink_cluster(n: int) -> int {
         initial .ds: [ZDelta] = [];
         while i < m;
         (g1, nid) = graph_insert_node(g, i);
-        g2 = if prev >= 0 { graph_add_edge_fast(g1, prev, nid, #tree) else #notFound -> @sentinel g1 } else {
-            g1
-        };
+        g2 = if prev >= 0 { bench_graph_add_tree_edge(g1, prev, nid) } else { g1 };
         g' = g2;
         prev' = nid;
         ds' = ds.push(ZDelta(key: bitAnd(nid, BENCH_PMU_CFG[#pmuDeltaMask]), weight: 1, time: t0));
     };
-    reduced = cluster_reduce_deltas(st.ds, BENCH_PMU_CFG[#pmuWorkers], #consistentHash)
-        else #invalidWorkers -> @sentinel [];
-    st.g.live_count + reduced.len
+    reduced_len = bench_cluster_reduce_or_empty(st.ds, BENCH_PMU_CFG[#pmuWorkers]);
+    st.g.live_count + reduced_len
 }
 
 /// `O(n)` `MustAllocate` (`<= 9.0x`): executes `n` CopperList control cycles and round-trips them through
@@ -129,25 +227,7 @@ bench_alloc_copper_flight_log(n: int) -> int {
         ],
         edges: [CopperEdge(src: 0, dst: 1, slot: #imu)],
     );
-    match copper_plan_compile(g) {
-        #cycleDetected -> 0,
-        #invalidEdge -> 0,
-        plan -> {
-            recs = loop i {
-                initial .out: [CopperCycleRecord] = [];
-                while i < m;
-                out' = out.push(copper_plan_step(plan, i, i * BENCH_PMU_CFG[#pmuDtUs], i * 3 + 1));
-            }.out;
-            bs = flight_log_encode(recs);
-            match flight_log_decode(bs) {
-                #badMagic -> 0,
-                #badVersion -> 0,
-                #truncated -> 0,
-                #badChecksum -> 0,
-                dec -> dec.len,
-            }
-        },
-    }
+    bench_copper_compile_steps(g, m)
 }
 
 /// `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`): zero-allocation combined scalar check across `dataframe`,
@@ -161,11 +241,10 @@ bench_alloc_copper_flight_log(n: int) -> int {
 bench_o1_cross_pkg_scalar(n: int) -> int {
     k = max(1, n);
     slot = col_valid_slot_o1(k);
-    u = pid_step_o1_scalar(0.25, 0.2, 0.1, 0.01);
+    u = quat_norm(quat_exp(Vec3(x: 0.25, y: 0.2, z: 0.1)));
     h = handle_pack(bitAnd(k, BENCH_PMU_CFG[#pmuHandleMask]), 1);
-    hv = handle_validate_o1(h, 1, BENCH_PMU_CFG[#pmuHandleCap], true)
-        else (#nullHandle | #outOfRange | #staleGeneration) -> @sentinel 0;
-    slot + hv + (if u == u then 1 else 0)
+    hv = bench_handle_validate_or_zero(h, BENCH_PMU_CFG[#pmuHandleCap]);
+    slot + hv + bench_pmu_flag(u == u)
 }
 
 /// Evaluates one linear `MustAllocate` scaling scenario for negative-control testing.
@@ -202,5 +281,5 @@ test_pmu_scaling_negative_controls() -> bool {
     leak_fail = !eval_lin(c[#workSmall], c[#workLinSmall], c[#bytes256], c[#bytes2k], 1);
     lin_ok = eval_lin(c[#workBig], c[#workLinBig], c[#bytes2k], c[#bytes16k], 0);
     o1_ok = eval_o1(c[#workSmall], c[#workSmall], 0, 0);
-    quad_fail && o1_slow_fail && o1_alloc_fail && leak_fail && lin_ok && o1_ok
+    [quad_fail, o1_slow_fail, o1_alloc_fail, leak_fail, lin_ok, o1_ok] == [true, true, true, true, true, true]
 }

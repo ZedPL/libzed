@@ -6,8 +6,8 @@
 //! `cluster` + `cache_abi` + `fuzz_smt` + `ml_ext/gguf` + `compiler_ext/ctor_ban`).
 
 import src.backlink.arena_export.{arena_export, arena_validate};
-import src.backlink.keyed_graph.{graph_add_edge, graph_insert_node, graph_new};
-import src.cache_abi.handle_table.{handle_alloc, handle_free, handle_table_new};
+import src.backlink.keyed_graph.{KeyedGraph, graph_add_edge, graph_insert_node, graph_new};
+import src.cache_abi.handle_table.{HandleTable, handle_alloc, handle_free, handle_table_new};
 import src.cache_abi.zedi_cutoff.{UnitSpec, unit_graph_build, zedi_apply_edit};
 import src.charting.svg.{xml_escape};
 import src.cluster.calm.{DagNode, plan_calm_barriers};
@@ -17,7 +17,7 @@ import src.copper.copperlist.{CopperEdge, CopperGraph, CopperNode, copper_plan_c
 import src.copper.flight_log.{flight_log_encode, flight_log_replay_matches};
 import src.core.hash.{SplitMix64};
 import src.dataframe.codec_csv.{df_from_csv};
-import src.dataframe.types.{df_empty, df_nrows};
+import src.dataframe.types.{df_nrows};
 import src.embedded_synth.fixed_cordic.{FixedQ30, cordic_sincos};
 import src.fuzz_smt.mutator.{FormatSchema, mutate_coherent};
 import src.mcu_emit.firmware_image.{UF2_FAMILY, decode_uf2, emit_uf2};
@@ -47,22 +47,214 @@ PARITY_SPEC = {
     #w10 -> 10,
 };
 
+/// Converts a boolean condition into `1` (`true`) or `0` (`false`).
+///
+/// ## Params
+/// - [cond]: Boolean condition to encode.
+///
+/// ## Returns
+/// `1` when `cond` is `true`, else `0`.
+parity_flag(cond: bool) -> int = if cond { 1 } else { 0 };
+
+/// Parses CSV text into a DataFrame and returns its row count, or `0` on parse error.
+///
+/// ## Params
+/// - [csv]: CSV text payload.
+///
+/// ## Returns
+/// Row count of the parsed DataFrame, or `0` on parse error.
+parity_csv_rows(csv: Utf8String) -> int {
+    df = df_from_csv(csv);
+    if df is #malformedCsv | #lengthMismatch | #duplicateColumn { 0 } else { df_nrows(df) }
+}
+
+/// Builds a tensor from `shape` and `data` and returns `1` iff its sum is within `1.0e-9` of zero.
+///
+/// ## Params
+/// - [shape]: Tensor dimensions.
+/// - [data]: Flat element values.
+///
+/// ## Returns
+/// `1` on valid zero-sum tensor, else `0`.
+parity_tensor_zero_flag(shape: [int], data: [f64]) -> int {
+    t = tensor_from_data(shape, data);
+    if t is #shapeMismatch { 0 } else { parity_flag(fabs(tensor_sum(t)) < 1.0e-9) }
+}
+
+/// Computes `accuracy` and `roc_auc` and returns `1` when both are at least `0.99`.
+///
+/// ## Params
+/// - [yt]: Ground-truth binary labels.
+/// - [yp]: Predicted binary labels.
+/// - [scores]: Continuous classifier scores.
+///
+/// ## Returns
+/// `1` when both metrics meet `>= 0.99`, else `0`.
+parity_ml_pass_flag(yt: [int], yp: [int], scores: [f64]) -> int {
+    acc = accuracy(yt, yp);
+    if acc is #emptyInput | #badShape { 0 } else {
+        auc = roc_auc(yt, scores);
+        if auc is #emptyInput | #badShape | #singleClass { 0 } else {
+            parity_flag([acc >= 0.99, auc >= 0.99] == [true, true])
+        }
+    }
+}
+
+/// Compiles `g`, runs two CopperList cycles, and returns the encoded `flight_log` length on replay match.
+///
+/// ## Params
+/// - [g]: CopperList task graph.
+///
+/// ## Returns
+/// Encoded flight-log byte length on verified replay, else `0`.
+parity_copper_replay_len(g: CopperGraph) -> int {
+    plan = copper_plan_compile(g);
+    if plan is #cycleDetected | #invalidEdge { 0 } else {
+        r0 = copper_plan_step(plan, 0, PARITY_SPEC[#tStep0], PARITY_SPEC[#sig0]);
+        r1 = copper_plan_step(plan, 1, PARITY_SPEC[#tStep1], PARITY_SPEC[#sig1]);
+        bs = flight_log_encode([r0, r1]);
+        parity_flag(flight_log_replay_matches([r0, r1], bs)) * bs.len
+    }
+}
+
+/// Decodes a UF2 firmware image and returns its payload byte count, or `0` on decode failure.
+///
+/// ## Params
+/// - [uf2]: UF2 image bytes.
+///
+/// ## Returns
+/// Decoded firmware payload byte length, or `0` on error.
+parity_uf2_decoded_len(uf2: [int]) -> int {
+    img = decode_uf2(uf2);
+    if img is #flashExceeded
+        | #sramExceeded
+        | #stackExceeded
+        | #cycleInCallGraph
+        | #badChecksum
+        | #badRecord
+        | #badMagic
+        | #badBlockSize { 0 } else { img.bytes.len }
+}
+
+/// Adds an edge `(u, v)` to `g`, keeping `g` unchanged on `#notFound` or `#duplicateEdge`.
+///
+/// ## Params
+/// - [g]: Target `KeyedGraph`.
+/// - [u]: Source node identifier.
+/// - [v]: Destination node identifier.
+///
+/// ## Returns
+/// Updated graph, or `g` unchanged on error.
+parity_graph_add_edge(g: KeyedGraph, u: int, v: int) -> KeyedGraph {
+    res = graph_add_edge(g, u, v);
+    if res is #notFound | #duplicateEdge { g } else { res }
+}
+
+/// Reduces cluster deltas across `workers` partitions and returns the output length.
+///
+/// ## Params
+/// - [deltas]: Input delta batch.
+/// - [workers]: Worker partition count.
+///
+/// ## Returns
+/// Reduced delta count, or `0` on `#invalidWorkers`.
+parity_cluster_len(deltas: [ZDelta], workers: int) -> int {
+    r = cluster_reduce_deltas(deltas, workers, #consistentHash);
+    if r is #invalidWorkers { 0 } else { r.len }
+}
+
+/// Plans CALM barriers for `nodes` and returns `1` when coordination-free, else `0`.
+///
+/// ## Params
+/// - [nodes]: Dataflow DAG nodes.
+///
+/// ## Returns
+/// `1` when coordination-free, else `0`.
+parity_calm_free_flag(nodes: [DagNode]) -> int {
+    bp = plan_calm_barriers(nodes);
+    if bp is #invalidGraph | #unstratifiedCycle { 0 } else { parity_flag(bp.coordination_free) }
+}
+
+/// Applies a `.zedi` edit to a single-unit graph and returns `1` on cutoff hit, else `0`.
+///
+/// ## Params
+/// - [uid]: Target unit identifier.
+/// - [sig]: Updated public signature bytes.
+/// - [body]: Updated private body bytes.
+///
+/// ## Returns
+/// `1` when cutoff is hit, else `0`.
+parity_cutoff_flag(uid: int[0..], sig: [int], body: [int]) -> int {
+    ug = unit_graph_build([UnitSpec(id: 0, pub_sig_bytes: [1], priv_body_bytes: [2], imports: [])]);
+    rp = zedi_apply_edit(ug, uid, sig, body);
+    if rp is #unknownUnit { 0 } else { parity_flag(rp.cutoff_hit) }
+}
+
+/// Frees `h` from `ht`, returning `ht` unchanged on invalid handle.
+///
+/// ## Params
+/// - [ht]: Handle table.
+/// - [h]: Packed ABA handle.
+///
+/// ## Returns
+/// Updated handle table, or `ht` unchanged on error.
+parity_handle_free_or_keep(ht: HandleTable, h: int) -> HandleTable {
+    res = handle_free(ht, h);
+    if res is #nullHandle | #outOfRange | #staleGeneration | #doubleFree { ht } else { res }
+}
+
+/// Allocates and frees one handle in `ht0`, returning `1` when leak-free.
+///
+/// ## Params
+/// - [ht0]: Initial handle table.
+/// - [payload]: Payload value to allocate.
+///
+/// ## Returns
+/// `1` when allocation and free leave zero live handles, else `0`.
+parity_handle_cycle_flag(ht0: HandleTable, payload: int) -> int {
+    res = handle_alloc(ht0, payload);
+    if res is #tableFull { 0 } else {
+        (ht1, h1) = res;
+        ht2 = parity_handle_free_or_keep(ht1, h1);
+        parity_flag(ht2.live_count == 0)
+    }
+}
+
+/// Decodes a GGUF v3 buffer and returns `1` iff its version matches `PARITY_SPEC[#ggufVer]`.
+///
+/// ## Params
+/// - [bs]: Encoded GGUF bytes.
+///
+/// ## Returns
+/// `1` on valid GGUF v3 decode, else `0`.
+parity_gguf_decode_flag(bs: [int]) -> int {
+    dec = gguf_decode(bs);
+    if dec is #badMagic | #unsupportedVersion | #truncated | #alignmentViolation | #duplicateTensor {
+        0
+    } else { parity_flag(dec.version == PARITY_SPEC[#ggufVer]) }
+}
+
+/// Encodes and decodes `gf`, returning `1` on valid GGUF v3 round-trip, else `0`.
+///
+/// ## Params
+/// - [gf]: GGUF file structure.
+///
+/// ## Returns
+/// `1` on valid round-trip, else `0`.
+parity_gguf_roundtrip_flag(gf: GgufFile) -> int {
+    bs = gguf_encode(gf);
+    if bs is #badMagic | #unsupportedVersion | #truncated | #alignmentViolation | #duplicateTensor {
+        0
+    } else { parity_gguf_decode_flag(bs) }
+}
+
 /// Stage 1: Data Science (`dataframe` -> `tensor` -> `ml_unified` -> `charting`).
 local run_ds_stage() -> int {
-    df = df_from_csv("x,y\n-2.0,0\n-1.0,0\n1.0,1\n2.0,1\n")
-        else #malformedCsv -> @sentinel df_empty(),
-            #lengthMismatch -> @sentinel df_empty(),
-            #duplicateColumn -> @sentinel df_empty();
-    t_ok = match tensor_from_data([4], [-2.0, -1.0, 1.0, 2.0]) {
-        #shapeMismatch -> 0,
-        t -> if fabs(tensor_sum(t)) < 1.0e-9 then 1 else 0,
-    };
-    acc = accuracy([0, 0, 1, 1], [0, 0, 1, 1]) else #emptyInput -> @sentinel 0.0, #badShape -> @sentinel 0.0;
-    auc = roc_auc([0, 0, 1, 1], [0.1, 0.2, 0.8, 0.9])
-        else #emptyInput -> @sentinel 0.0, #badShape -> @sentinel 0.0, #singleClass -> @sentinel 0.0;
-    ml_ok = if acc >= 0.99 && auc >= 0.99 then 1 else 0;
+    nrows = parity_csv_rows("x,y\n-2.0,0\n-1.0,0\n1.0,1\n2.0,1\n");
+    t_ok = parity_tensor_zero_flag([4], [-2.0, -1.0, 1.0, 2.0]);
+    ml_ok = parity_ml_pass_flag([0, 0, 1, 1], [0, 0, 1, 1], [0.1, 0.2, 0.8, 0.9]);
     esc = xml_escape("<svg&parity>");
-    df_nrows(df) * PARITY_SPEC[#w100] + t_ok * PARITY_SPEC[#w10] + ml_ok + esc.len
+    nrows * PARITY_SPEC[#w100] + t_ok * PARITY_SPEC[#w10] + ml_ok + esc.len
 }
 
 /// Stage 2: Robotics & Embedded MCU (`copper` -> `embedded_synth` -> `mcu_emit`).
@@ -74,29 +266,10 @@ local run_robotics_mcu_stage() -> int {
         ],
         edges: [CopperEdge(src: 0, dst: 1, slot: #imu)],
     );
-    cu_ok = match copper_plan_compile(g) {
-        #cycleDetected -> 0,
-        #invalidEdge -> 0,
-        plan -> {
-            r0 = copper_plan_step(plan, 0, PARITY_SPEC[#tStep0], PARITY_SPEC[#sig0]);
-            r1 = copper_plan_step(plan, 1, PARITY_SPEC[#tStep1], PARITY_SPEC[#sig1]);
-            bs = flight_log_encode([r0, r1]);
-            if flight_log_replay_matches([r0, r1], bs) then bs.len else 0
-        },
-    };
+    cu_ok = parity_copper_replay_len(g);
     (sn, _) = cordic_sincos(FixedQ30(raw: PARITY_SPEC[#q30Angle]));
     uf2 = emit_uf2(PARITY_SPEC[#uf2Base], [5, 32, 3, 48], UF2_FAMILY[#stm32f4]);
-    uf2_ok = match decode_uf2(uf2) {
-        #flashExceeded -> 0,
-        #sramExceeded -> 0,
-        #stackExceeded -> 0,
-        #cycleInCallGraph -> 0,
-        #badChecksum -> 0,
-        #badRecord -> 0,
-        #badMagic -> 0,
-        #badBlockSize -> 0,
-        img -> img.bytes.len,
-    };
+    uf2_ok = parity_uf2_decoded_len(uf2);
     cu_ok + sn.raw div PARITY_SPEC[#q30Div] + uf2_ok
 }
 
@@ -105,41 +278,16 @@ local run_robotics_mcu_stage() -> int {
 local run_systems_stage() -> int {
     (g1, n0) = graph_insert_node(graph_new(), 1);
     (g2, n1) = graph_insert_node(g1, 2);
-    g = match graph_add_edge(g2, n0, n1) {
-        #notFound -> @sentinel g2,
-        #duplicateEdge -> @sentinel g2,
-        ng -> ng,
-    };
-    ar_ok = if arena_validate(arena_export(g)) then 1 else 0;
+    g = parity_graph_add_edge(g2, n0, n1);
+    ar_ok = parity_flag(arena_validate(arena_export(g)));
     t0 = ProgressTime(epoch: 0, loop_iter: 0);
-    r4 = cluster_reduce_deltas(
+    r4_len = parity_cluster_len(
         [ZDelta(key: n0, weight: 3, time: t0), ZDelta(key: n1, weight: 4, time: t0)],
         PARITY_SPEC[#workers4],
-        #consistentHash,
-    )
-        else #invalidWorkers -> @sentinel [];
-    calm_ok = match plan_calm_barriers([DagNode(id: 0, op: #map, inputs: [])]) {
-        #invalidGraph -> 0,
-        #unstratifiedCycle -> 0,
-        bp -> if bp.coordination_free then 1 else 0,
-    };
-    ug = unit_graph_build([UnitSpec(id: 0, pub_sig_bytes: [1], priv_body_bytes: [2], imports: [])]);
-    cut_ok = match zedi_apply_edit(ug, 0, [1], [9]) {
-        #unknownUnit -> 0,
-        rp -> if rp.cutoff_hit then 1 else 0,
-    };
-    ht_ok = match handle_alloc(handle_table_new(PARITY_SPEC[#handleCap]), PARITY_SPEC[#handlePayload]) {
-        #tableFull -> 0,
-        res -> {
-            (ht1, h1) = res;
-            ht2 = handle_free(ht1, h1)
-                else #nullHandle -> @sentinel ht1,
-                    #outOfRange -> @sentinel ht1,
-                    #staleGeneration -> @sentinel ht1,
-                    #doubleFree -> @sentinel ht1;
-            if ht2.live_count == 0 then 1 else 0
-        },
-    };
+    );
+    calm_ok = parity_calm_free_flag([DagNode(id: 0, op: #map, inputs: [])]);
+    cut_ok = parity_cutoff_flag(0, [1], [9]);
+    ht_ok = parity_handle_cycle_flag(handle_table_new(PARITY_SPEC[#handleCap]), PARITY_SPEC[#handlePayload]);
     (mut_b, _) = mutate_coherent(
         [0, 1, 2, 3, 4, 5, 6, 7],
         FormatSchema(fields: [], payload_start: 0, payload_end_pad: 0),
@@ -147,7 +295,7 @@ local run_systems_stage() -> int {
         SplitMix64(state: PARITY_SPEC[#fuzzSeed]),
         [0, 1, 2, 3],
     );
-    mut_ok = match gguf_decode(mut_b) { #badMagic -> 1, #truncated -> 1, _ -> 0 };
+    mut_ok = 1 - parity_gguf_decode_flag(mut_b);
     gf = GgufFile(
         version: PARITY_SPEC[#ggufVer],
         alignment: PARITY_SPEC[#ggufAlign],
@@ -155,22 +303,8 @@ local run_systems_stage() -> int {
         tensors: [GgufTensorInfo(name: [119], dims: [2], ggml_type: #f32, offset: 0)],
         tensor_data: [0, 0, 128, 63, 0, 0, 0, 64],
     );
-    gguf_ok = match gguf_encode(gf) {
-        #badMagic -> 0,
-        #unsupportedVersion -> 0,
-        #truncated -> 0,
-        #alignmentViolation -> 0,
-        #duplicateTensor -> 0,
-        bs -> match gguf_decode(bs) {
-            #badMagic -> 0,
-            #unsupportedVersion -> 0,
-            #truncated -> 0,
-            #alignmentViolation -> 0,
-            #duplicateTensor -> 0,
-            dec -> if dec.version == PARITY_SPEC[#ggufVer] then 1 else 0,
-        },
-    };
-    ar_ok * PARITY_SPEC[#w100] + r4.len * PARITY_SPEC[#w10] + calm_ok + cut_ok + ht_ok + mut_ok + gguf_ok
+    gguf_ok = parity_gguf_roundtrip_flag(gf);
+    ar_ok * PARITY_SPEC[#w100] + r4_len * PARITY_SPEC[#w10] + calm_ok + cut_ok + ht_ok + mut_ok + gguf_ok
 }
 
 /// Entrypoint returning deterministic combined checksum across all 3 cross-package integration pipelines.
