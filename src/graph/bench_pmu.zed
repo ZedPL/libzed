@@ -13,11 +13,47 @@ import src.graph.csr.{CsrGraph, csr_build, csr_degree};
 import src.graph.mst.{kruskal_mst};
 import src.graph.scc_topo.{kahn_topo_sort, tarjan_scc};
 import src.graph.traversal.{bfs};
-import src.graph.types.{UNIT_WEIGHT};
+import src.graph.types.{UNIT_WEIGHT, all_true};
 import src.sys.pmu.{PmuSample, ScalingInput, bench_eval_samples, bench_eval_scaling};
 
 /// Number of vertices in the virtual regular CSR graph used for zero-allocation `O(1)` degree benchmarking.
 GRAPH_PMU_CFG = { #fixedNodes -> 16, #degreeStride -> 2 };
+
+/// Fallback empty CSR graph for fail-closed negative controls.
+local empty_csr() -> CsrGraph = CsrGraph(
+    node_count: 0,
+    directed: true,
+    offsets: [0],
+    targets: [],
+    weights: [],
+);
+
+/// Unwraps a CSR build result, falling back to `empty_csr()` on `#invalidNode`.
+local unwrap_csr(res: CsrGraph | #invalidNode) -> CsrGraph = res else #invalidNode -> @sentinel empty_csr();
+
+/// Runs BFS from vertex `0` and returns the visited count, or `0` on failure.
+local bfs_len(g: CsrGraph) -> int = match bfs(g, 0) {
+    (#invalidNode | #emptyGraph) -> 0,
+    res -> res.order.len,
+};
+
+/// Runs Tarjan SCC and returns the component count, or `0` on `#emptyGraph`.
+local scc_count(g: CsrGraph) -> int = match tarjan_scc(g) { #emptyGraph -> 0, scc -> scc.comp_count };
+
+/// Runs Kahn topological sort and returns the ordering length, or `0` on cycle/empty.
+local topo_len(g: CsrGraph) -> int = match kahn_topo_sort(g) {
+    (#hasCycle | #emptyGraph) -> 0,
+    ord -> ord.len,
+};
+
+/// Runs Kruskal MST and returns the tree edge count, or `0` on failure.
+local mst_len(g: CsrGraph) -> int = match kruskal_mst(g) {
+    (#emptyGraph | #disconnected) -> 0,
+    res -> res.edges.len,
+};
+
+/// Returns `csr_degree(g, u)` or `-1` on `#invalidNode`.
+local deg_or_neg(g: CsrGraph, u: int) -> int = csr_degree(g, u) else #invalidNode -> @sentinel -1;
 
 /// Builds a deterministic directed chain-plus-chord DAG of `n` vertices (`2n - 3` edges) in `O(n)` time.
 local build_chain_dag(n: int) -> CsrGraph {
@@ -40,14 +76,7 @@ local build_chain_dag(n: int) -> CsrGraph {
             ws' = ws1;
         };
     };
-    csr_build(vn, edges.ss, edges.ds, edges.ws, true)
-        else #invalidNode -> @sentinel CsrGraph(
-            node_count: 0,
-            directed: true,
-            offsets: [0],
-            targets: [],
-            weights: [],
-        )
+    unwrap_csr(csr_build(vn, edges.ss, edges.ds, edges.ws, true))
 }
 
 /// `O(1)` `ExpectZero` hardware-PMU benchmark for CSR offset-range degree lookup (`<= 1.5x`, `0 -> 0 B`).
@@ -59,22 +88,13 @@ bench_o1_csr_degree(n: int) -> int {
 }
 
 /// `O(V + E)` `MustAllocate` hardware-PMU benchmark for CSR build + iterative BFS (`<= 9.0x`).
-bench_alloc_bfs_linear(n: int) -> int {
-    g = build_chain_dag(n);
-    match bfs(g, 0) { #invalidNode -> 0, #emptyGraph -> 0, res -> res.order.len }
-}
+bench_alloc_bfs_linear(n: int) -> int = bfs_len(build_chain_dag(n));
 
 /// `O(V + E)` `MustAllocate` hardware-PMU benchmark for CSR build + iterative Tarjan SCC (`<= 9.0x`).
-bench_alloc_tarjan_scc(n: int) -> int {
-    g = build_chain_dag(n);
-    match tarjan_scc(g) { #emptyGraph -> 0, scc -> scc.comp_count }
-}
+bench_alloc_tarjan_scc(n: int) -> int = scc_count(build_chain_dag(n));
 
 /// `O(V + E)` `MustAllocate` hardware-PMU benchmark for CSR build + Kahn topological sort (`<= 9.0x`).
-bench_alloc_kahn_topo(n: int) -> int {
-    g = build_chain_dag(n);
-    match kahn_topo_sort(g) { #hasCycle -> 0, #emptyGraph -> 0, ord -> ord.len }
-}
+bench_alloc_kahn_topo(n: int) -> int = topo_len(build_chain_dag(n));
 
 /// `O(E log E)` `MustAllocate` hardware-PMU benchmark for undirected CSR build + Kruskal MST (`< 10.5x`).
 bench_alloc_kruskal_mst(n: int) -> int {
@@ -88,15 +108,7 @@ bench_alloc_kruskal_mst(n: int) -> int {
         ds' = ds.push(i + 1);
         ws' = ws.push((vn - i) mod 17 + 1);
     };
-    g = csr_build(vn, edges.ss, edges.ds, edges.ws, false)
-        else #invalidNode -> @sentinel CsrGraph(
-            node_count: 0,
-            directed: false,
-            offsets: [0],
-            targets: [],
-            weights: [],
-        );
-    match kruskal_mst(g) { #emptyGraph -> 0, #disconnected -> 0, res -> res.edges.len }
+    mst_len(unwrap_csr(csr_build(vn, edges.ss, edges.ds, edges.ws, false)))
 }
 
 /// Negative-control test proving PMU scaling checks fail closed on quadratic work, `O(1)` regression,
@@ -137,19 +149,32 @@ test_pmu_negative_controls() -> bool {
         #mustAllocate,
     );
     g = build_chain_dag(8);
-    deg0 = csr_degree(g, 0) else #invalidNode -> @sentinel -1;
-    v_quad is #failWorkRegression
-        && v_o1_fail is #failWorkRegression
-        && v_alloc_fail is #failUnexpectedAlloc
-        && v_zero_alloc is #failZeroAlloc
-        && v_leak is #failHeapLeak
-        && v_mux is #failPmuMultiplexed
-        && deg0 == 2
+    e = unwrap_csr(csr_build(-1, [], [], [], true));
+    all_true(
+        [
+            v_quad is #failWorkRegression,
+            v_o1_fail is #failWorkRegression,
+            v_alloc_fail is #failUnexpectedAlloc,
+            v_zero_alloc is #failZeroAlloc,
+            v_leak is #failHeapLeak,
+            v_mux is #failPmuMultiplexed,
+            deg_or_neg(g, 0) == 2,
+            deg_or_neg(e, 0) == -1,
+            bfs_len(e) == 0,
+            scc_count(e) == 0,
+            topo_len(e) == 0,
+            mst_len(e) == 0,
+        ],
+    )
 }
 
 /// Entry point verifying PMU negative controls and benchmark kernel sanity.
-main() -> bool = test_pmu_negative_controls()
-    && bench_o1_csr_degree(5) == 2
-    && bench_alloc_bfs_linear(16) == 16
-    && bench_alloc_tarjan_scc(16) == 16
-    && bench_alloc_kahn_topo(16) == 16;
+main() -> bool = all_true(
+    [
+        test_pmu_negative_controls(),
+        bench_o1_csr_degree(5) == 2,
+        bench_alloc_bfs_linear(16) == 16,
+        bench_alloc_tarjan_scc(16) == 16,
+        bench_alloc_kahn_topo(16) == 16,
+    ],
+);
