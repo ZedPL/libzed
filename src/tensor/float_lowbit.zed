@@ -59,6 +59,9 @@ FP4_E2M1_FMT = { #signBit -> 8, #magMask -> 7 };
 /// Positive magnitude lookup table for OCP FP4 E2M1 codes `0..=7`.
 FP4_E2M1_MAGS = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
 
+/// Total singleton-key floating-point configuration map for `float_lowbit`.
+FLOAT_LOWBIT_F64 = { #fp4E2m1MaxMag -> 6.0 };
+
 /// Exact power of two `2^e` for integer exponent [e] via iterative squaring.
 local pow2_f64(e: int) -> f64 {
     if e == 0 { 1.0 } else {
@@ -73,7 +76,7 @@ local pow2_f64(e: int) -> f64 {
                 acc' = acc * base;
             };
             base' = base * base;
-            rem' = shr(rem, 1);
+            rem' = rem div 2;
         }.acc;
         if neg then 1.0 / val else val
     }
@@ -81,7 +84,7 @@ local pow2_f64(e: int) -> f64 {
 
 /// Rounds non-negative finite `x` to nearest integer in `[0..=hi]` (ties to even).
 local round_to_even_nonneg(x: f64, hi: int) -> int {
-    if x <= 0.0 { 0 } else if x >= f64(hi) { hi } else {
+    if x <= 0.0 { 0 } else {
         fl = loop {
             initial .lo = 0;
             initial .up = hi;
@@ -118,108 +121,129 @@ local frexp_pos(ax: f64) -> (int, f64) {
 }
 
 /// Clamps raw bit pattern into `int[0..=65535]`.
-local clamp_u16(v: int) -> int[0..=65535] = if v >= 0 && v <= 65535 then v else if v < 0 then 0 else 65535;
+local clamp_u16(v: int) -> int[0..=65535] = if v >= 0 && v <= 65535 then v else 0;
 
 /// Clamps raw bit pattern into `int[0..=255]`.
-local clamp_u8(v: int) -> int[0..=255] = if v >= 0 && v <= 255 then v else if v < 0 then 0 else 255;
+local clamp_u8(v: int) -> int[0..=255] = if v >= 0 && v <= 255 then v else 0;
 
 /// Clamps raw bit pattern into `int[0..=15]`.
-local clamp_u4(v: int) -> int[0..=15] = if v >= 0 && v <= 15 then v else if v < 0 then 0 else 15;
+local clamp_u4(v: int) -> int[0..=15] = if v >= 0 && v <= 15 then v else 0;
+
+/// Shared IEEE-style low-bit float decoder for `f16`, `bf16`, and `FP8 E5M2`.
+local ieee_decode(
+    bits: int,
+    sign_div: int[1..],
+    exp_div: int[1..],
+    exp_mask: int,
+    mant_mask: int,
+    bias: int,
+    max_exp: int,
+    exp_shift: int,
+) -> f64 {
+    sign = if bits div sign_div != 0 then -1.0 else 1.0;
+    exp_f = bitAnd(bits div exp_div, exp_mask);
+    mant = bitAnd(bits, mant_mask);
+    if exp_f == max_exp { if mant == 0 then sign * (1.0 / 0.0) else 0.0 / 0.0 } else if exp_f == 0 {
+        if mant == 0 then sign * 0.0 else sign * f64(mant) * pow2_f64(1 - bias - exp_shift)
+    } else {
+        sig = 1.0 + f64(mant) / pow2_f64(exp_shift);
+        sign * sig * pow2_f64(exp_f - bias)
+    }
+}
+
+/// Shared IEEE-style low-bit float encoder for `f16`, `bf16`, and `FP8 E5M2` (round-to-nearest-even).
+local ieee_encode(
+    x: f64,
+    sign_bit_val: int,
+    exp_mul: int,
+    mant_mask: int,
+    bias: int,
+    max_exp: int,
+    exp_shift: int,
+    nan_bits: int,
+    inf_bits: int,
+) -> int {
+    if x != x { nan_bits } else {
+        sign_bit = if x < 0.0 || x == 0.0 && 1.0 / x < 0.0 then sign_bit_val else 0;
+        ax = fabs(x);
+        if !is_finite_f64(ax) { bitOr(sign_bit, inf_bits) } else if ax == 0.0 { sign_bit } else {
+            (e, sig) = frexp_pos(ax);
+            biased = e + bias;
+            if biased >= max_exp { bitOr(sign_bit, inf_bits) } else if biased <= 0 {
+                sub_scaled = ax * pow2_f64(bias - 1 + exp_shift);
+                m = round_to_even_nonneg(sub_scaled, mant_mask + 1);
+                if m > mant_mask { bitOr(sign_bit, exp_mul) } else { bitOr(sign_bit, m) }
+            } else {
+                m_raw = round_to_even_nonneg((sig - 1.0) * pow2_f64(exp_shift), mant_mask + 1);
+                if m_raw > mant_mask {
+                    next_e = biased + 1;
+                    if next_e >= max_exp { bitOr(sign_bit, inf_bits) } else {
+                        bitOr(sign_bit, next_e * exp_mul)
+                    }
+                } else { bitOr(sign_bit, bitOr(biased * exp_mul, m_raw)) }
+            }
+        }
+    }
+}
 
 /// Decodes an IEEE-754 binary16 (`f16`) 16-bit pattern into `f64`.
-f16_decode(bits: int[0..=65535]) -> f64 {
-    sign = if shr(bits, F16_FMT[#signShift]) != 0 then -1.0 else 1.0;
-    exp_f = bitAnd(shr(bits, F16_FMT[#expShift]), F16_FMT[#expMask]);
-    mant = bitAnd(bits, F16_FMT[#mantMask]);
-    if exp_f == F16_FMT[#maxExp] { if mant == 0 then sign * (1.0 / 0.0) else 0.0 / 0.0 } else if exp_f == 0 {
-        if mant == 0 then sign * 0.0 else sign * f64(mant) * pow2_f64(1 - F16_FMT[#bias] - F16_FMT[#expShift])
-    } else {
-        sig = 1.0 + f64(mant) / pow2_f64(F16_FMT[#expShift]);
-        sign * sig * pow2_f64(exp_f - F16_FMT[#bias])
-    }
-}
+f16_decode(bits: int[0..=65535]) -> f64 = ieee_decode(
+    bits,
+    32768,
+    1024,
+    F16_FMT[#expMask],
+    F16_FMT[#mantMask],
+    F16_FMT[#bias],
+    F16_FMT[#maxExp],
+    F16_FMT[#expShift],
+);
 
 /// Encodes an `f64` into an IEEE-754 binary16 (`f16`) 16-bit integer (round-to-nearest-even).
-f16_encode(x: f64) -> int[0..=65535] {
-    raw = if x != x { F16_FMT[#nanBits] } else {
-        sign_bit = if x < 0.0 || x == 0.0 && 1.0 / x < 0.0 then shl(1, F16_FMT[#signShift]) else 0;
-        ax = fabs(x);
-        if !is_finite_f64(ax) { bitOr(sign_bit, F16_FMT[#infBits]) } else if ax == 0.0 { sign_bit } else {
-            (e, sig) = frexp_pos(ax);
-            biased = e + F16_FMT[#bias];
-            if biased >= F16_FMT[#maxExp] { bitOr(sign_bit, F16_FMT[#infBits]) } else if biased <= 0 {
-                sub_scaled = ax * pow2_f64(F16_FMT[#bias] - 1 + F16_FMT[#expShift]);
-                m = round_to_even_nonneg(sub_scaled, F16_FMT[#mantMask] + 1);
-                if m > F16_FMT[#mantMask] { bitOr(sign_bit, shl(1, F16_FMT[#expShift])) } else {
-                    bitOr(sign_bit, m)
-                }
-            } else {
-                m_raw = round_to_even_nonneg(
-                    (sig - 1.0) * pow2_f64(F16_FMT[#expShift]),
-                    F16_FMT[#mantMask] + 1,
-                );
-                if m_raw > F16_FMT[#mantMask] {
-                    next_e = biased + 1;
-                    if next_e >= F16_FMT[#maxExp] { bitOr(sign_bit, F16_FMT[#infBits]) } else {
-                        bitOr(sign_bit, shl(next_e, F16_FMT[#expShift]))
-                    }
-                } else { bitOr(sign_bit, bitOr(shl(biased, F16_FMT[#expShift]), m_raw)) }
-            }
-        }
-    };
-    clamp_u16(raw)
-}
+f16_encode(x: f64) -> int[0..=65535] = clamp_u16(
+    ieee_encode(
+        x,
+        32768,
+        1024,
+        F16_FMT[#mantMask],
+        F16_FMT[#bias],
+        F16_FMT[#maxExp],
+        F16_FMT[#expShift],
+        F16_FMT[#nanBits],
+        F16_FMT[#infBits],
+    ),
+);
 
 /// Decodes a `bf16` 16-bit pattern into `f64`.
-bf16_decode(bits: int[0..=65535]) -> f64 {
-    sign = if shr(bits, BF16_FMT[#signShift]) != 0 then -1.0 else 1.0;
-    exp_f = bitAnd(shr(bits, BF16_FMT[#expShift]), BF16_FMT[#expMask]);
-    mant = bitAnd(bits, BF16_FMT[#mantMask]);
-    if exp_f == BF16_FMT[#maxExp] { if mant == 0 then sign * (1.0 / 0.0) else 0.0 / 0.0 } else if exp_f == 0 {
-        if mant == 0 then sign * 0.0 else sign
-            * f64(mant)
-            * pow2_f64(1 - BF16_FMT[#bias] - BF16_FMT[#expShift])
-    } else {
-        sig = 1.0 + f64(mant) / pow2_f64(BF16_FMT[#expShift]);
-        sign * sig * pow2_f64(exp_f - BF16_FMT[#bias])
-    }
-}
+bf16_decode(bits: int[0..=65535]) -> f64 = ieee_decode(
+    bits,
+    32768,
+    128,
+    BF16_FMT[#expMask],
+    BF16_FMT[#mantMask],
+    BF16_FMT[#bias],
+    BF16_FMT[#maxExp],
+    BF16_FMT[#expShift],
+);
 
 /// Encodes an `f64` into a `bf16` 16-bit integer (round-to-nearest-even).
-bf16_encode(x: f64) -> int[0..=65535] {
-    raw = if x != x { BF16_FMT[#nanBits] } else {
-        sign_bit = if x < 0.0 || x == 0.0 && 1.0 / x < 0.0 then shl(1, BF16_FMT[#signShift]) else 0;
-        ax = fabs(x);
-        if !is_finite_f64(ax) { bitOr(sign_bit, BF16_FMT[#infBits]) } else if ax == 0.0 { sign_bit } else {
-            (e, sig) = frexp_pos(ax);
-            biased = e + BF16_FMT[#bias];
-            if biased >= BF16_FMT[#maxExp] { bitOr(sign_bit, BF16_FMT[#infBits]) } else if biased <= 0 {
-                sub_scaled = ax * pow2_f64(BF16_FMT[#bias] - 1 + BF16_FMT[#expShift]);
-                m = round_to_even_nonneg(sub_scaled, BF16_FMT[#mantMask] + 1);
-                if m > BF16_FMT[#mantMask] { bitOr(sign_bit, shl(1, BF16_FMT[#expShift])) } else {
-                    bitOr(sign_bit, m)
-                }
-            } else {
-                m_raw = round_to_even_nonneg(
-                    (sig - 1.0) * pow2_f64(BF16_FMT[#expShift]),
-                    BF16_FMT[#mantMask] + 1,
-                );
-                if m_raw > BF16_FMT[#mantMask] {
-                    next_e = biased + 1;
-                    if next_e >= BF16_FMT[#maxExp] { bitOr(sign_bit, BF16_FMT[#infBits]) } else {
-                        bitOr(sign_bit, shl(next_e, BF16_FMT[#expShift]))
-                    }
-                } else { bitOr(sign_bit, bitOr(shl(biased, BF16_FMT[#expShift]), m_raw)) }
-            }
-        }
-    };
-    clamp_u16(raw)
-}
+bf16_encode(x: f64) -> int[0..=65535] = clamp_u16(
+    ieee_encode(
+        x,
+        32768,
+        128,
+        BF16_FMT[#mantMask],
+        BF16_FMT[#bias],
+        BF16_FMT[#maxExp],
+        BF16_FMT[#expShift],
+        BF16_FMT[#nanBits],
+        BF16_FMT[#infBits],
+    ),
+);
 
 /// Decodes an OCP `FP8 E4M3` byte (`0..=255`) into `f64`.
 fp8_e4m3_decode(bits: int[0..=255]) -> f64 {
-    sign = if shr(bits, FP8_E4M3_FMT[#signShift]) != 0 then -1.0 else 1.0;
-    exp_f = bitAnd(shr(bits, FP8_E4M3_FMT[#expShift]), FP8_E4M3_FMT[#expMask]);
+    sign = if bits div 128 != 0 then -1.0 else 1.0;
+    exp_f = bitAnd(bits div 8, FP8_E4M3_FMT[#expMask]);
     mant = bitAnd(bits, FP8_E4M3_FMT[#mantMask]);
     if exp_f == FP8_E4M3_FMT[#maxExp] && mant == FP8_E4M3_FMT[#mantMask] { 0.0 / 0.0 } else if exp_f == 0 {
         if mant == 0 { sign * 0.0 } else {
@@ -234,7 +258,7 @@ fp8_e4m3_decode(bits: int[0..=255]) -> f64 {
 /// Encodes an `f64` into an OCP `FP8 E4M3` byte (saturating finite overflow at `448.0`).
 fp8_e4m3_encode(x: f64) -> int[0..=255] {
     raw = if x != x { FP8_E4M3_FMT[#nanBits] } else {
-        sign_bit = if x < 0.0 || x == 0.0 && 1.0 / x < 0.0 then shl(1, FP8_E4M3_FMT[#signShift]) else 0;
+        sign_bit = if x < 0.0 || x == 0.0 && 1.0 / x < 0.0 then 128 else 0;
         ax = fabs(x);
         if !is_finite_f64(ax) { bitOr(sign_bit, FP8_E4M3_FMT[#nanBits]) } else if ax == 0.0 {
             sign_bit
@@ -245,9 +269,7 @@ fp8_e4m3_encode(x: f64) -> int[0..=255] {
                 <= 0 {
                 sub_s = ax * pow2_f64(FP8_E4M3_FMT[#bias] - 1 + FP8_E4M3_FMT[#expShift]);
                 m = round_to_even_nonneg(sub_s, FP8_E4M3_FMT[#mantMask] + 1);
-                if m > FP8_E4M3_FMT[#mantMask] { bitOr(sign_bit, shl(1, FP8_E4M3_FMT[#expShift])) } else {
-                    bitOr(sign_bit, m)
-                }
+                if m > FP8_E4M3_FMT[#mantMask] { bitOr(sign_bit, 8) } else { bitOr(sign_bit, m) }
             } else {
                 m_raw = round_to_even_nonneg(
                     (sig - 1.0) * pow2_f64(FP8_E4M3_FMT[#expShift]),
@@ -256,11 +278,11 @@ fp8_e4m3_encode(x: f64) -> int[0..=255] {
                 if m_raw > FP8_E4M3_FMT[#mantMask] {
                     next_e = biased + 1;
                     if next_e > FP8_E4M3_FMT[#maxExp] { bitOr(sign_bit, FP8_E4M3_FMT[#maxNormalBits]) } else {
-                        bitOr(sign_bit, shl(next_e, FP8_E4M3_FMT[#expShift]))
+                        bitOr(sign_bit, next_e * 8)
                     }
                 } else if biased == FP8_E4M3_FMT[#maxExp] && m_raw == FP8_E4M3_FMT[#mantMask] {
                     bitOr(sign_bit, FP8_E4M3_FMT[#maxNormalBits])
-                } else { bitOr(sign_bit, bitOr(shl(biased, FP8_E4M3_FMT[#expShift]), m_raw)) }
+                } else { bitOr(sign_bit, bitOr(biased * 8, m_raw)) }
             }
         }
     };
@@ -268,59 +290,31 @@ fp8_e4m3_encode(x: f64) -> int[0..=255] {
 }
 
 /// Decodes an OCP `FP8 E5M2` byte (`0..=255`) into `f64`.
-fp8_e5m2_decode(bits: int[0..=255]) -> f64 {
-    sign = if shr(bits, FP8_E5M2_FMT[#signShift]) != 0 then -1.0 else 1.0;
-    exp_f = bitAnd(shr(bits, FP8_E5M2_FMT[#expShift]), FP8_E5M2_FMT[#expMask]);
-    mant = bitAnd(bits, FP8_E5M2_FMT[#mantMask]);
-    if exp_f == FP8_E5M2_FMT[#maxExp] { if mant == 0 then sign * (1.0 / 0.0) else 0.0 / 0.0 } else if exp_f
-        == 0 {
-        if mant == 0 { sign * 0.0 } else {
-            sign * f64(mant) * pow2_f64(1 - FP8_E5M2_FMT[#bias] - FP8_E5M2_FMT[#expShift])
-        }
-    } else {
-        sig = 1.0 + f64(mant) / pow2_f64(FP8_E5M2_FMT[#expShift]);
-        sign * sig * pow2_f64(exp_f - FP8_E5M2_FMT[#bias])
-    }
-}
+fp8_e5m2_decode(bits: int[0..=255]) -> f64 = ieee_decode(
+    bits,
+    128,
+    4,
+    FP8_E5M2_FMT[#expMask],
+    FP8_E5M2_FMT[#mantMask],
+    FP8_E5M2_FMT[#bias],
+    FP8_E5M2_FMT[#maxExp],
+    FP8_E5M2_FMT[#expShift],
+);
 
 /// Encodes an `f64` into an OCP `FP8 E5M2` byte (IEEE-style Inf/NaN).
-fp8_e5m2_encode(x: f64) -> int[0..=255] {
-    raw = if x != x { FP8_E5M2_FMT[#nanBits] } else {
-        sign_bit = if x < 0.0 || x == 0.0 && 1.0 / x < 0.0 then shl(1, FP8_E5M2_FMT[#signShift]) else 0;
-        ax = fabs(x);
-        if !is_finite_f64(ax) { bitOr(sign_bit, FP8_E5M2_FMT[#infBits]) } else if ax == 0.0 {
-            sign_bit
-        } else {
-            (e, sig) = frexp_pos(ax);
-            biased = e + FP8_E5M2_FMT[#bias];
-            if biased >= FP8_E5M2_FMT[#maxExp] { bitOr(sign_bit, FP8_E5M2_FMT[#infBits]) } else if biased
-                <= 0 {
-                sub_s = ax * pow2_f64(FP8_E5M2_FMT[#bias] - 1 + FP8_E5M2_FMT[#expShift]);
-                m = round_to_even_nonneg(sub_s, FP8_E5M2_FMT[#mantMask] + 1);
-                if m > FP8_E5M2_FMT[#mantMask] { bitOr(sign_bit, shl(1, FP8_E5M2_FMT[#expShift])) } else {
-                    bitOr(sign_bit, m)
-                }
-            } else {
-                m_raw = round_to_even_nonneg(
-                    (sig - 1.0) * pow2_f64(FP8_E5M2_FMT[#expShift]),
-                    FP8_E5M2_FMT[#mantMask] + 1,
-                );
-                if m_raw > FP8_E5M2_FMT[#mantMask] {
-                    next_e = biased + 1;
-                    if next_e >= FP8_E5M2_FMT[#maxExp] { bitOr(sign_bit, FP8_E5M2_FMT[#infBits]) } else {
-                        bitOr(sign_bit, shl(next_e, FP8_E5M2_FMT[#expShift]))
-                    }
-                } else { bitOr(sign_bit, bitOr(shl(biased, FP8_E5M2_FMT[#expShift]), m_raw)) }
-            }
-        }
-    };
-    clamp_u8(raw)
-}
-
-/// 3-bit magnitude mask (`0..=7`) for OCP MXFP4 `FP4 E2M1` codes.
-
-/// Total singleton-key floating-point configuration map for `float_lowbit`.
-FLOAT_LOWBIT_F64 = { #fp4E2m1MaxMag -> 6.0 };
+fp8_e5m2_encode(x: f64) -> int[0..=255] = clamp_u8(
+    ieee_encode(
+        x,
+        128,
+        4,
+        FP8_E5M2_FMT[#mantMask],
+        FP8_E5M2_FMT[#bias],
+        FP8_E5M2_FMT[#maxExp],
+        FP8_E5M2_FMT[#expShift],
+        FP8_E5M2_FMT[#nanBits],
+        FP8_E5M2_FMT[#infBits],
+    ),
+);
 
 /// Decodes an OCP MXFP4 `FP4 E2M1` 4-bit code (`0..=15`) into `f64`.
 fp4_e2m1_decode(code: int[0..=15]) -> f64 {

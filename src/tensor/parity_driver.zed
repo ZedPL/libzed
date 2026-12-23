@@ -5,20 +5,12 @@
 //! and low-bit/quantized kernels (`f16`, `bf16`, `FP8`, `FP4`, `Q8_0`, `Q4_0`, `Q4_K`), returning `1111111`
 //! on full pass.
 
-import src.tensor.core.{
-    get_f64,
-    tensor_arange,
-    tensor_at,
-    tensor_eye,
-    tensor_from_data,
-    tensor_reshape,
-    tensor_transpose_2d,
-};
+import src.tensor.core.{Tensor, get_f64, tensor_arange, tensor_at, tensor_reshape, tensor_transpose_2d};
 import src.tensor.ops.{tensor_add, tensor_logsumexp, tensor_sum};
 import src.tensor.contract.{tensor_einsum, tensor_matmul};
 import src.tensor.linalg.{cholesky_solve, lu_det, lu_solve, norm_l2};
-import src.tensor.qr.{qr_householder};
-import src.tensor.eigen.{eigh_jacobi, svd_jacobi};
+import src.tensor.qr.{QrResult, qr_householder};
+import src.tensor.eigen.{EigResult, SvdResult, eigh_jacobi, svd_jacobi};
 import src.tensor.ad.{
     ad_grad_l1_strict,
     ad_grad_l1_zero_kink,
@@ -60,54 +52,54 @@ PARITY_WEIGHT = {
 /// Returns `true` iff `|a - b| <= tol`.
 local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
 
+/// Converts subsystem check [ok] into weighted checksum contribution [weight], or `0` on failure.
+parity_weight_if(ok: bool, weight: int) -> int = if ok { weight } else { 0 };
+
+/// Evaluates views, elementwise add, logsumexp, and einsum parity checks on [base] and [lse_in].
+parity_eval_views_ops(base: Tensor, mat_shape: [int], at_idx: [int], pat: Utf8String, lse_in: Tensor) -> int {
+    m = tensor_reshape(base, mat_shape) else _ -> @sentinel base;
+    mt = tensor_transpose_2d(m) else _ -> @sentinel m;
+    mt21 = tensor_at(mt, at_idx) else _ -> @sentinel -1.0;
+    v_ok = close(mt21, 6.0, PARITY_TOL);
+    mm = tensor_matmul(m, mt) else _ -> @sentinel m;
+    ein = tensor_einsum(pat, m, mt) else _ -> @sentinel m;
+    add_t = tensor_add(mm, ein) else _ -> @sentinel mm;
+    lse = tensor_logsumexp(lse_in) else _ -> @sentinel 0.0;
+    o_score = parity_weight_if(close(tensor_sum(add_t), 2.0 * tensor_sum(mm), PARITY_TOL), 1)
+        + parity_weight_if(close(lse, 10.0 + log(2.0), PARITY_TOL), 1);
+    parity_weight_if(v_ok, PARITY_WEIGHT[#views]) + parity_weight_if(o_score == 2, PARITY_WEIGHT[#ops])
+}
+
 /// Checks views, elementwise ops, reductions, and einsum contractions.
 local check_views_and_ops() -> int {
     base = tensor_arange(6, 1.0, 1.0);
-    m = tensor_reshape(base, [2, 3]) else #shapeMismatch -> @sentinel base;
-    mt = tensor_transpose_2d(m) else #shapeMismatch -> @sentinel m;
-    v_ok = match tensor_at(mt, [2, 1]) {
-        #outOfBounds -> false,
-        #shapeMismatch -> false,
-        mt21 -> close(mt21, 6.0, PARITY_TOL),
-    };
-    mm = tensor_matmul(m, mt) else #shapeMismatch -> @sentinel m;
-    ein = tensor_einsum("ij,jk->ik", m, mt)
-        else #shapeMismatch -> @sentinel m, #invalidPattern -> @sentinel m;
-    add_t = tensor_add(mm, ein) else #shapeMismatch -> @sentinel mm, #nonFinite -> @sentinel mm;
-    lse = tensor_logsumexp(tensor_from_data([2], [10.0, 10.0]) else #shapeMismatch -> @sentinel base)
-        else #shapeMismatch -> @sentinel 0.0;
-    o_ok = close(tensor_sum(add_t), 2.0 * tensor_sum(mm), PARITY_TOL)
-        && close(lse, 10.0 + log(2.0), PARITY_TOL);
-    (if v_ok then PARITY_WEIGHT[#views] else 0) + (if o_ok then PARITY_WEIGHT[#ops] else 0)
+    lse_in = Tensor(shape: [2], strides: [1], offset: 0, data: [10.0, 10.0]);
+    parity_eval_views_ops(base, [2, 3], [2, 1], "ij,jk->ik", lse_in)
+}
+
+/// Evaluates LU, Cholesky, QR, Jacobi eigh, and Jacobi SVD parity checks on [spd] and [rhs].
+parity_eval_linalg_eigen(spd: Tensor, rhs: Tensor) -> int {
+    det_v = lu_det(spd) else _ -> @sentinel 0.0;
+    x_lu = lu_solve(spd, rhs) else _ -> @sentinel rhs;
+    x_ch = cholesky_solve(spd, rhs) else _ -> @sentinel rhs;
+    qr = qr_householder(spd) else _ -> @sentinel QrResult(q: spd, r: spd);
+    lcq_score = parity_weight_if(close(det_v, 8.0, PARITY_TOL), 1)
+        + parity_weight_if(close(get_f64(x_lu.data, 0), 1.25, PARITY_TOL), 1)
+        + parity_weight_if(close(get_f64(x_ch.data, 1), 1.5, PARITY_TOL), 1)
+        + parity_weight_if(close(norm_l2(qr.q), sqrt(2.0), PARITY_TOL), 1);
+    eig = eigh_jacobi(spd) else _ -> @sentinel EigResult(values: [], vectors: spd);
+    svd = svd_jacobi(spd) else _ -> @sentinel SvdResult(u: spd, s: [], vt: spd);
+    es_score = parity_weight_if(close(get_f64(eig.values, 0) + get_f64(eig.values, 1), 7.0, PARITY_TOL), 1)
+        + parity_weight_if(close(get_f64(svd.s, 0) * get_f64(svd.s, 1), 8.0, PARITY_TOL), 1);
+    parity_weight_if(lcq_score == 4, PARITY_WEIGHT[#luCholQr])
+        + parity_weight_if(es_score == 2, PARITY_WEIGHT[#eigSvd])
 }
 
 /// Checks LU, Cholesky, QR, Jacobi eigh, and Jacobi SVD decompositions.
 local check_linalg_and_eigen() -> int {
-    spd = tensor_from_data([2, 2], [4.0, 2.0, 2.0, 3.0]) else #shapeMismatch -> @sentinel tensor_eye(2);
-    rhs = tensor_from_data([2], [8.0, 7.0]) else #shapeMismatch -> @sentinel tensor_eye(1);
-    det_v = lu_det(spd) else #shapeMismatch -> @sentinel 0.0;
-    x_lu = lu_solve(spd, rhs) else #shapeMismatch -> @sentinel rhs, #singularMatrix -> @sentinel rhs;
-    x_ch = cholesky_solve(spd, rhs)
-        else #shapeMismatch -> @sentinel rhs, #notPositiveDefinite -> @sentinel rhs;
-    qr_ok = match qr_householder(spd) {
-        #shapeMismatch -> false,
-        qr -> close(norm_l2(qr.q), sqrt(2.0), PARITY_TOL),
-    };
-    lcq_ok = close(det_v, 8.0, PARITY_TOL)
-        && close(get_f64(x_lu.data, 0), 1.25, PARITY_TOL)
-        && close(get_f64(x_ch.data, 1), 1.5, PARITY_TOL)
-        && qr_ok;
-    eig_ok = match eigh_jacobi(spd) {
-        #shapeMismatch -> false,
-        #notSymmetric -> false,
-        e -> close(get_f64(e.values, 0) + get_f64(e.values, 1), 7.0, PARITY_TOL),
-    };
-    svd_ok = match svd_jacobi(spd) {
-        #shapeMismatch -> false,
-        s -> close(get_f64(s.s, 0) * get_f64(s.s, 1), 8.0, PARITY_TOL),
-    };
-    (if lcq_ok then PARITY_WEIGHT[#luCholQr] else 0)
-        + (if eig_ok && svd_ok then PARITY_WEIGHT[#eigSvd] else 0)
+    spd = Tensor(shape: [2, 2], strides: [2, 1], offset: 0, data: [4.0, 2.0, 2.0, 3.0]);
+    rhs = Tensor(shape: [2], strides: [1], offset: 0, data: [8.0, 7.0]);
+    parity_eval_linalg_eigen(spd, rhs)
 }
 
 /// Checks 100% built-in compiler AD (`jvp`, `vjp`, `grad`, `hvp`, Revolve, kinks).
@@ -119,25 +111,39 @@ local check_native_ad() -> int {
     (gl, _) = ad_grad_recurrence_linear(0.35);
     (gr, _) = ad_grad_recurrence_revolve(0.35);
     (go, _) = ad_grad_recurrence_online(0.35);
-    kink_nd = match ad_grad_l1_strict(0.0) { #notDifferentiable -> true, _ -> false };
+    kink_nd = ad_grad_l1_strict(0.0) is #notDifferentiable;
     kink_z = close(ad_grad_l1_zero_kink(0.0), 0.0, PARITY_TOL);
-    ok = close(jy, vy, PARITY_TOL)
-        && close(jdy, g, PARITY_TOL)
-        && close(vg, g, PARITY_TOL)
-        && h == h
-        && close(gl, gr, PARITY_TOL)
-        && close(gl, go, PARITY_TOL)
-        && kink_nd
-        && kink_z;
-    if ok then PARITY_WEIGHT[#nativeAd] else 0
+    ad_score = parity_weight_if(close(jy, vy, PARITY_TOL), 1)
+        + parity_weight_if(close(jdy, g, PARITY_TOL), 1)
+        + parity_weight_if(close(vg, g, PARITY_TOL), 1)
+        + parity_weight_if(h == h, 1)
+        + parity_weight_if(close(gl, gr, PARITY_TOL), 1)
+        + parity_weight_if(close(gl, go, PARITY_TOL), 1)
+        + parity_weight_if(kink_nd, 1)
+        + parity_weight_if(kink_z, 1);
+    parity_weight_if(ad_score == 8, PARITY_WEIGHT[#nativeAd])
+}
+
+/// Evaluates `Q8_0`, `Q4_0`, and `Q4_K` quantized dot parity checks on [row32], [x32], and [row256].
+parity_eval_quant(row32: [f64], x32: [f64], row256: [f64]) -> int {
+    q8 = q8_0_quantize(row32) else _ -> @sentinel [];
+    q4 = q4_0_quantize(row32) else _ -> @sentinel [];
+    d8 = q8_0_dot(q8, x32) else _ -> @sentinel 0.0;
+    d4 = q4_0_dot(q4, x32) else _ -> @sentinel 0.0;
+    q4k = q4_k_quantize(row256) else _ -> @sentinel [];
+    d4k = q4_k_dot(q4k, row256) else _ -> @sentinel 0.0;
+    q_score = parity_weight_if(fabs(d8 - -4.0) < 0.25, 1)
+        + parity_weight_if(fabs(d4 - -4.0) < 1.5, 1)
+        + parity_weight_if(fabs(d4k - 256.0) < 2.0, 1);
+    parity_weight_if(q_score == 3, PARITY_WEIGHT[#quant])
 }
 
 /// Checks IEEE/OCP low-bit encodings and `Q8_0`/`Q4_0`/`Q4_K` quantized dot kernels.
 local check_lowbit_and_quant() -> int {
-    lb_ok = close(f16_decode(f16_encode(-2.5)), -2.5, PARITY_TOL)
-        && close(bf16_decode(bf16_encode(3.25)), 3.25, PARITY_TOL)
-        && close(fp8_e4m3_decode(fp8_e4m3_encode(1.5)), 1.5, PARITY_TOL)
-        && close(fp4_e2m1_decode(fp4_e2m1_encode(-4.0)), -4.0, PARITY_TOL);
+    lb_score = parity_weight_if(close(f16_decode(f16_encode(-2.5)), -2.5, PARITY_TOL), 1)
+        + parity_weight_if(close(bf16_decode(bf16_encode(3.25)), 3.25, PARITY_TOL), 1)
+        + parity_weight_if(close(fp8_e4m3_decode(fp8_e4m3_encode(1.5)), 1.5, PARITY_TOL), 1)
+        + parity_weight_if(close(fp4_e2m1_decode(fp4_e2m1_encode(-4.0)), -4.0, PARITY_TOL), 1);
     row32 = loop i {
         initial .out: [f64] = [];
         while i < 32;
@@ -148,19 +154,12 @@ local check_lowbit_and_quant() -> int {
         while i < 32;
         out' = out.push(1.0);
     }.out;
-    q8 = q8_0_quantize(row32) else #shapeMismatch -> @sentinel [], #nonFinite -> @sentinel [];
-    q4 = q4_0_quantize(row32) else #shapeMismatch -> @sentinel [], #nonFinite -> @sentinel [];
-    d8 = q8_0_dot(q8, x32) else #shapeMismatch -> @sentinel 0.0, #nonFinite -> @sentinel 0.0;
-    d4 = q4_0_dot(q4, x32) else #shapeMismatch -> @sentinel 0.0, #nonFinite -> @sentinel 0.0;
     row256 = loop i {
         initial .out: [f64] = [];
         while i < 256;
         out' = out.push(1.0);
     }.out;
-    q4k = q4_k_quantize(row256) else #shapeMismatch -> @sentinel [], #nonFinite -> @sentinel [];
-    d4k = q4_k_dot(q4k, row256) else #shapeMismatch -> @sentinel 0.0, #nonFinite -> @sentinel 0.0;
-    q_ok = fabs(d8 - -4.0) < 0.25 && fabs(d4 - -4.0) < 1.5 && fabs(d4k - 256.0) < 2.0;
-    (if lb_ok then PARITY_WEIGHT[#lowbit] else 0) + (if q_ok then PARITY_WEIGHT[#quant] else 0)
+    parity_weight_if(lb_score == 4, PARITY_WEIGHT[#lowbit]) + parity_eval_quant(row32, x32, row256)
 }
 
 /// Entrypoint returning deterministic checksum `1111111` across all 4 execution tiers.

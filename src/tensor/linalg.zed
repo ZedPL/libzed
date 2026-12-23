@@ -12,7 +12,6 @@ import src.tensor.core.{
     tensor_contiguous,
     tensor_flat_offset,
     tensor_numel,
-    tensor_transpose_2d,
 };
 
 /// Relative pivot singularity tolerance for LU and triangular solves.
@@ -219,16 +218,20 @@ local lu_elim_col(work: [f64], n: int, k: int, piv: f64) -> [f64] = loop r {
 
 /// Splits packed LU buffer [work] into explicit unit-lower `L` and upper `U` tensors.
 local lu_split(work: [f64], n: int) -> (Tensor, Tensor) {
-    total = n * n;
-    res = loop idx {
+    res = loop r {
         initial .lb: [f64] = [];
         initial .ub: [f64] = [];
-        while idx < total;
-        r = if n > 0 { idx div n } else { 0 };
-        c = if n > 0 { idx mod n } else { 0 };
-        v = get_f64(work, idx);
-        lb' = lb.push(if r == c then 1.0 else if r > c then v else 0.0);
-        ub' = ub.push(if r <= c then v else 0.0);
+        while r < n;
+        row = loop c {
+            initial .rl = lb;
+            initial .ru = ub;
+            while c < n;
+            v = mat_get(work, n, r, c);
+            rl' = rl.push(if r == c then 1.0 else if r > c then v else 0.0);
+            ru' = ru.push(if r <= c then v else 0.0);
+        };
+        lb' = row.rl;
+        ub' = row.ru;
     };
     (
         Tensor(shape: [n, n], strides: [n, 1], offset: 0, data: res.lb),
@@ -278,6 +281,18 @@ lu_factor(a: Tensor) -> LuResult | #shapeMismatch | #singularMatrix {
     }
 }
 
+/// Forward-substitutes unit-lower `L y = pb` over flat `[n, n]` buffer [l_buf].
+local forward_sub_unit(l_buf: [f64], pb: [f64], n: int) -> [f64] = loop i {
+    initial .y: [f64] = [];
+    while i < n;
+    dot = loop j {
+        initial .s = 0.0;
+        while j < i;
+        s' = s + mat_get(l_buf, n, i, j) * get_f64(y, j);
+    }.s;
+    y' = y.push(get_f64(pb, i) - dot);
+}.y;
+
 /// Solves `A x = b` using an already-computed [LuResult].
 local lu_solve_factored(lu: LuResult, b: Tensor) -> Tensor | #shapeMismatch | #singularMatrix {
     n = lu.perm.len;
@@ -286,42 +301,34 @@ local lu_solve_factored(lu: LuResult, b: Tensor) -> Tensor | #shapeMismatch | #s
         while i < n;
         out' = out.push(get_f64(b.data, tensor_flat_offset(b, get_int(lu.perm, i))));
     }.out;
-    pb_t = Tensor(shape: [n], strides: [1], offset: 0, data: pb);
-    match solve_lower_triangular(lu.l, pb_t) {
-        #shapeMismatch -> #shapeMismatch,
-        #singularMatrix -> #singularMatrix,
-        y -> solve_upper_triangular(lu.u, y),
-    }
+    y = Tensor(shape: [n], strides: [1], offset: 0, data: forward_sub_unit(lu.l.data, pb, n));
+    solve_upper_triangular(lu.u, y)
 }
 
 /// Solves dense linear system `A x = b` via LU factorization with partial pivoting.
 lu_solve(a: Tensor, b: Tensor) -> Tensor | #shapeMismatch | #singularMatrix {
-    if !is_square_2d(a) || b.shape.len != TENSOR_RANK[#vec] || get_int(a.shape, 0) != get_int(b.shape, 0) {
-        #shapeMismatch
-    } else {
+    if b.shape.len != TENSOR_RANK[#vec] { #shapeMismatch } else {
         match lu_factor(a) {
             #shapeMismatch -> #shapeMismatch,
             #singularMatrix -> #singularMatrix,
-            lu -> lu_solve_factored(lu, b),
+            lu -> if lu.perm.len != get_int(b.shape, 0) { #shapeMismatch } else { lu_solve_factored(lu, b) },
         }
     }
 }
 
 /// Computes determinant `det(A)` via LU factorization with partial pivoting.
 lu_det(a: Tensor) -> f64 | #shapeMismatch {
-    if !is_square_2d(a) { #shapeMismatch } else if !is_finite_f64(norm_inf(a)) { 0.0 / 0.0 } else {
-        match lu_factor(a) {
-            #shapeMismatch -> #shapeMismatch,
-            #singularMatrix -> 0.0,
-            lu -> {
-                n = get_int(a.shape, 0);
-                loop i {
-                    initial .prod = lu.sign;
-                    while i < n;
-                    prod' = prod * mat_get(lu.u.data, n, i, i);
-                }.prod
-            },
-        }
+    match lu_factor(a) {
+        #shapeMismatch -> #shapeMismatch,
+        #singularMatrix -> if !is_finite_f64(norm_inf(a)) then 0.0 / 0.0 else 0.0,
+        lu -> {
+            n = get_int(a.shape, 0);
+            loop i {
+                initial .prod = lu.sign;
+                while i < n;
+                prod' = prod * mat_get(lu.u.data, n, i, i);
+            }.prod
+        },
     }
 }
 
@@ -421,25 +428,49 @@ cholesky_factor(a: Tensor) -> Tensor | #shapeMismatch | #notPositiveDefinite {
     }
 }
 
+/// Forward-substitutes `L y = b` and back-substitutes `L^T x = y` for verified Cholesky factor [l_buf].
+local cholesky_solve_buf(l_buf: [f64], b_buf: [f64], n: int) -> [f64] {
+    y = loop i {
+        initial .out: [f64] = [];
+        while i < n;
+        dot = loop j {
+            initial .s = 0.0;
+            while j < i;
+            s' = s + mat_get(l_buf, n, i, j) * get_f64(out, j);
+        }.s;
+        out' = out.push((get_f64(b_buf, i) - dot) / mat_get(l_buf, n, i, i));
+    }.out;
+    loop step {
+        initial .x = zeros_buf(n);
+        while step < n;
+        i = n - 1 - step;
+        dot = loop j {
+            initial .s = 0.0;
+            while j < n - 1 - i;
+            col = i + 1 + j;
+            s' = s + mat_get(l_buf, n, col, i) * get_f64(x, col);
+        }.s;
+        x' = set_f64(x, i, (get_f64(y, i) - dot) / mat_get(l_buf, n, i, i));
+    }.x
+}
+
 /// Solves SPD linear system `A x = b` via Cholesky factorization `L L^T x = b`.
 cholesky_solve(a: Tensor, b: Tensor) -> Tensor | #shapeMismatch | #notPositiveDefinite {
-    if !is_square_2d(a) || b.shape.len != TENSOR_RANK[#vec] || get_int(a.shape, 0) != get_int(b.shape, 0) {
-        #shapeMismatch
-    } else {
+    if b.shape.len != TENSOR_RANK[#vec] { #shapeMismatch } else {
         match cholesky_factor(a) {
             #shapeMismatch -> #shapeMismatch,
             #notPositiveDefinite -> #notPositiveDefinite,
-            l_mat -> match solve_lower_triangular(l_mat, b) {
-                #shapeMismatch -> #shapeMismatch,
-                #singularMatrix -> #notPositiveDefinite,
-                y -> match tensor_transpose_2d(l_mat) {
-                    #shapeMismatch -> #shapeMismatch,
-                    lt -> match solve_upper_triangular(lt, y) {
-                        #shapeMismatch -> #shapeMismatch,
-                        #singularMatrix -> #notPositiveDefinite,
-                        x -> x,
-                    },
-                },
+            l_mat -> {
+                n = get_int(l_mat.shape, 0);
+                if n != get_int(b.shape, 0) { #shapeMismatch } else {
+                    bc = tensor_contiguous(b);
+                    Tensor(
+                        shape: [n],
+                        strides: [1],
+                        offset: 0,
+                        data: cholesky_solve_buf(l_mat.data, bc.data, n),
+                    )
+                }
             },
         }
     }
@@ -452,40 +483,18 @@ cholesky_inv(a: Tensor) -> Tensor | #shapeMismatch | #notPositiveDefinite {
         #notPositiveDefinite -> #notPositiveDefinite,
         l_mat -> {
             n = get_int(a.shape, 0);
-            lt_view = tensor_transpose_2d(l_mat) else #shapeMismatch -> @sentinel l_mat;
-            lt = tensor_contiguous(lt_view);
-            res = loop c {
-                initial .inv_buf = zeros_buf(n * n);
-                initial .ok = true;
-                while c < n && ok;
-                e_vec = Tensor(shape: [n], strides: [1], offset: 0, data: set_f64(zeros_buf(n), c, 1.0));
-                match solve_lower_triangular(l_mat, e_vec) {
-                    #shapeMismatch -> {
-                        ok' = false;
-                    },
-                    #singularMatrix -> {
-                        ok' = false;
-                    },
-                    y -> match solve_upper_triangular(lt, y) {
-                        #shapeMismatch -> {
-                            ok' = false;
-                        },
-                        #singularMatrix -> {
-                            ok' = false;
-                        },
-                        x -> {
-                            inv_buf' = loop r {
-                                initial .cur = inv_buf;
-                                while r < n;
-                                cur' = mat_set(cur, n, r, c, get_f64(x.data, r));
-                            }.cur;
-                        },
-                    },
-                };
-            };
-            if !res.ok { #notPositiveDefinite } else {
-                Tensor(shape: [n, n], strides: [n, 1], offset: 0, data: res.inv_buf)
-            }
+            inv_buf = loop c {
+                initial .cur = zeros_buf(n * n);
+                while c < n;
+                e_buf = set_f64(zeros_buf(n), c, 1.0);
+                x_buf = cholesky_solve_buf(l_mat.data, e_buf, n);
+                cur' = loop r {
+                    initial .w = cur;
+                    while r < n;
+                    w' = mat_set(w, n, r, c, get_f64(x_buf, r));
+                }.w;
+            }.cur;
+            Tensor(shape: [n, n], strides: [n, 1], offset: 0, data: inv_buf)
         },
     }
 }

@@ -8,13 +8,20 @@
 //! 4. `bench_o1_view_metadata`: `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`) view offset metadata.
 //! 5. `test_pmu_scaling_negative_controls`: verifies `bench_eval_scaling` fails closed on violations.
 
-import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
-import src.tensor.core.{Tensor, get_f64, tensor_arange, view_offset_o1};
+import src.tensor.core.{Tensor, tensor_arange, view_offset_o1};
 import src.tensor.ops.{tensor_add, tensor_sum};
 import src.tensor.quant.{Q4_0Block, Q8_0Block, q4_0_gemv, q4_0_quantize, q8_0_gemv, q8_0_quantize};
+import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
 
 /// Quantized block width (`32`) for PMU scaling row alignment.
 TENSOR_PMU_CFG = { #blockWidth -> 32, #minN -> 64 };
+
+/// Adds [a] and [b] and returns the element count when their global sum is positive, or `0` on error.
+bench_elemwise_add_reduce(a: Tensor, b: Tensor) -> int = match tensor_add(a, b) {
+    #shapeMismatch -> 0,
+    #nonFinite -> 0,
+    c -> if tensor_sum(c) > 0.0 then c.data.len else 0,
+};
 
 /// `O(n)` `MustAllocate` (`<= 9.0x`): constructs two length-`n` tensors, adds them elementwise, and computes
 /// their global sum reduction.
@@ -22,10 +29,22 @@ bench_alloc_tensor_elemwise_reduce(n: int) -> int {
     cnt = max(TENSOR_PMU_CFG[#minN], n);
     a = tensor_arange(cnt, 1.0, 0.25);
     b = tensor_arange(cnt, 0.5, 0.125);
-    c = tensor_add(a, b) else #shapeMismatch -> @sentinel a, #nonFinite -> @sentinel a;
-    s = tensor_sum(c);
-    if s > 0.0 then c.data.len else 0
+    bench_elemwise_add_reduce(a, b)
 }
+
+/// Quantizes [row32] to `Q8_0`, replicates `nrows` times, and runs `q8_0_gemv` against [x32].
+bench_q8_gemv_kernel(row32: [f64], x32: [f64], nrows: int) -> int = match q8_0_quantize(row32) {
+    #shapeMismatch -> 0,
+    #nonFinite -> 0,
+    qrow -> {
+        mat = loop r {
+            initial .rows: [[Q8_0Block]] = [];
+            while r < nrows;
+            rows' = rows.push(qrow);
+        }.rows;
+        match q8_0_gemv(mat, x32) { #shapeMismatch -> 0, #nonFinite -> 0, y -> y.len }
+    },
+};
 
 /// `O(n)` `MustAllocate` (`<= 9.0x`): quantizes `rows = max(2, n div 32)` rows of width `32` into `Q8_0`
 /// blocks and runs fused `q8_0_gemv`.
@@ -41,15 +60,22 @@ bench_alloc_quant_q8_gemv(n: int) -> int {
         while j < TENSOR_PMU_CFG[#blockWidth];
         out' = out.push(1.0 + f64(j) * 0.05);
     }.out;
-    qrow = q8_0_quantize(row32) else #shapeMismatch -> @sentinel [], #nonFinite -> @sentinel [];
-    mat = loop r {
-        initial .rows: [[Q8_0Block]] = [];
-        while r < nrows;
-        rows' = rows.push(qrow);
-    }.rows;
-    y = q8_0_gemv(mat, x32) else #shapeMismatch -> @sentinel [], #nonFinite -> @sentinel [];
-    if y.len == nrows && get_f64(y, 0) == get_f64(y, 0) then y.len else 0
+    bench_q8_gemv_kernel(row32, x32, nrows)
 }
+
+/// Quantizes [row32] to `Q4_0`, replicates `nrows` times, and runs `q4_0_gemv` against [x32].
+bench_q4_gemv_kernel(row32: [f64], x32: [f64], nrows: int) -> int = match q4_0_quantize(row32) {
+    #shapeMismatch -> 0,
+    #nonFinite -> 0,
+    qrow -> {
+        mat = loop r {
+            initial .rows: [[Q4_0Block]] = [];
+            while r < nrows;
+            rows' = rows.push(qrow);
+        }.rows;
+        match q4_0_gemv(mat, x32) { #shapeMismatch -> 0, #nonFinite -> 0, y -> y.len }
+    },
+};
 
 /// `O(n)` `MustAllocate` (`<= 9.0x`): quantizes `rows = max(2, n div 32)` rows of width `32` into `Q4_0`
 /// nibble-packed blocks and runs fused `q4_0_gemv`.
@@ -65,18 +91,11 @@ bench_alloc_quant_q4_gemv(n: int) -> int {
         while j < TENSOR_PMU_CFG[#blockWidth];
         out' = out.push(1.0 + f64(j) * 0.05);
     }.out;
-    qrow = q4_0_quantize(row32) else #shapeMismatch -> @sentinel [], #nonFinite -> @sentinel [];
-    mat = loop r {
-        initial .rows: [[Q4_0Block]] = [];
-        while r < nrows;
-        rows' = rows.push(qrow);
-    }.rows;
-    y = q4_0_gemv(mat, x32) else #shapeMismatch -> @sentinel [], #nonFinite -> @sentinel [];
-    if y.len == nrows && get_f64(y, 0) == get_f64(y, 0) then y.len else 0
+    bench_q4_gemv_kernel(row32, x32, nrows)
 }
 
 /// Geometry constants for the `O(1)` strided view metadata benchmark.
-VIEW_BENCH_CFG = { #stride -> 64, #mask31 -> 31, #mask63 -> 63, #shift5 -> 5, #shift6 -> 6 };
+VIEW_BENCH_CFG = { #stride -> 64, #mask31 -> 31, #mask63 -> 63, #div32 -> 32, #div64 -> 64 };
 
 /// `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`): constant-time zero-allocation strided view offset calculation
 /// (`offset + i * stride0 + j * stride1`) using live `n`-dependent inputs.
@@ -85,8 +104,8 @@ bench_o1_view_metadata(n: int) -> int {
     st = VIEW_BENCH_CFG[#stride];
     m31 = VIEW_BENCH_CFG[#mask31];
     m63 = VIEW_BENCH_CFG[#mask63];
-    off1 = view_offset_o1(k, st, 1, bitAnd(k, m31), bitAnd(shr(k, VIEW_BENCH_CFG[#shift5]), m63));
-    off2 = view_offset_o1(off1, 1, st, bitAnd(k, m63), bitAnd(shr(k, VIEW_BENCH_CFG[#shift6]), m31));
+    off1 = view_offset_o1(k, st, 1, bitAnd(k, m31), bitAnd(k div VIEW_BENCH_CFG[#div32], m63));
+    off2 = view_offset_o1(off1, 1, st, bitAnd(k, m63), bitAnd(k div VIEW_BENCH_CFG[#div64], m31));
     off1 + off2
 }
 
@@ -153,5 +172,8 @@ test_pmu_scaling_negative_controls() -> bool {
             #expectZero,
         ),
     );
-    quad_fail && o1_slow_fail && o1_alloc_fail && leak_fail && lin_ok && o1_ok
+    match (quad_fail, o1_slow_fail, o1_alloc_fail, leak_fail, lin_ok, o1_ok) {
+        (true, true, true, true, true, true) -> true,
+        _ -> false,
+    }
 }
