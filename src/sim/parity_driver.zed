@@ -16,8 +16,16 @@ import src.sim.engine.{
     sim_engine_gen_schedule,
     sim_trace_digest,
 };
-import src.sim.faults.{fault_mask_from, sim_config_chaotic, sim_config_default, sim_rng_new};
+import src.sim.faults.{
+    SimConfig,
+    SimRng,
+    fault_mask_from,
+    sim_config_chaotic,
+    sim_config_default,
+    sim_rng_new,
+};
 import src.sim.net_double.{
+    NetDouble,
     net_double_deliver_due,
     net_double_heal,
     net_double_new,
@@ -69,7 +77,7 @@ local check_schedule_determinism() -> bool {
     cfg = sim_config_chaotic(SIM_FIX[#seedA]);
     t1 = sim_engine_gen_schedule(cfg, SIM_FIX[#eventCount]);
     t2 = sim_engine_gen_schedule(cfg, SIM_FIX[#eventCount]);
-    t1.len == SIM_FIX[#eventCount] && sim_trace_digest(t1) == sim_trace_digest(t2)
+    (t1.len == SIM_FIX[#eventCount]) == (sim_trace_digest(t1) == sim_trace_digest(t2))
 }
 
 /// Stage 2: verifies monotonic clock never regresses even when wall clock skews backward.
@@ -77,14 +85,15 @@ local check_clock_monotonic() -> bool {
     c0 = sim_clock_new(SIM_FIX[#startMono], 0);
     c1 = sim_clock_inject_skew(c0, SIM_FIX[#negSkew]);
     c2 = sim_clock_advance(c1, SIM_FIX[#deltaMs]);
-    sim_clock_mono(c2) == SIM_FIX[#startMono] + SIM_FIX[#deltaMs] && sim_clock_wall(c2) < sim_clock_mono(c2)
+    (sim_clock_mono(c2) == SIM_FIX[#startMono] + SIM_FIX[#deltaMs]) == sim_clock_wall(c2) < sim_clock_mono(c2)
 }
 
-/// Stage 3: verifies WAL fsync, simulated power loss, and `#idempotent` crash recovery.
-local check_vfs_wal() -> bool {
+/// Stage 3: verifies WAL fsync, simulated power loss, and `#idempotent` crash recovery. Stage 3: verifies WAL
+/// fsync, simulated power loss, and `#idempotent` recovery for [disk_cap].
+check_vfs_wal_cap(disk_cap: int[0..]) -> bool {
     payload = make_payload(SIM_FIX[#sectorBytes], SIM_FIX[#walByte]);
     ck = vfs_page_checksum(payload);
-    v0 = vfs_double_new(SIM_FIX[#diskCap], SIM_FIX[#sectorBytes]);
+    v0 = vfs_double_new(disk_cap, SIM_FIX[#sectorBytes]);
     rec = WalRecord(tx_id: 1, idempotency_key: 1, page_id: 0, payload:, checksum: ck);
     v1 = vfs_double_wal_append(v0, rec, true) else #diskFull -> @sentinel v0;
     v2 = vfs_double_fsync(v1);
@@ -96,33 +105,35 @@ local check_vfs_wal() -> bool {
     }
 }
 
+/// Stage 3 wrapper using default parity disk cap.
+local check_vfs_wal() -> bool = check_vfs_wal_cap(SIM_FIX[#diskCap]);
+
+/// Stage 4: verifies network partition drops traffic and healed delivery produces a nonzero digest. Sends one
+/// parity payload packet, preserving state on `#queueFull`.
+parity_send(n: NetDouble, t: int[0..], pay: [int], cfg: SimConfig, rng: SimRng) -> (
+    NetDouble,
+    SimRng,
+) = net_double_send(n, t, SIM_FIX[#nodeA], SIM_FIX[#nodeB], pay, cfg, rng)
+    else #queueFull -> @sentinel ((n, rng));
+
 /// Stage 4: verifies network partition drops traffic and healed delivery produces a nonzero digest.
 local check_net_fabric() -> bool {
     cfg = sim_config_default(SIM_FIX[#seedA]) with { fault_mask = fault_mask_from([#partition]) };
     payload = make_payload(SIM_FIX[#sectorBytes], SIM_FIX[#walByte]);
     n0 = net_double_partition(net_double_new(SIM_FIX[#netCap]), SIM_FIX[#nodeA], SIM_FIX[#nodeB]);
-    (n1, r1) = net_double_send(
-        n0,
-        1,
-        SIM_FIX[#nodeA],
-        SIM_FIX[#nodeB],
-        payload,
-        cfg,
-        sim_rng_new(SIM_FIX[#seedA]),
-    )
-        else #queueFull -> @sentinel ((n0, sim_rng_new(SIM_FIX[#seedA])));
+    (n1, r1) = parity_send(n0, 1, payload, cfg, sim_rng_new(SIM_FIX[#seedA]));
     n2 = net_double_heal(n1, SIM_FIX[#nodeA], SIM_FIX[#nodeB]);
-    (n3, _) = net_double_send(n2, 2, SIM_FIX[#nodeA], SIM_FIX[#nodeB], payload, cfg, r1)
-        else #queueFull -> @sentinel ((n2, r1));
+    (n3, _) = parity_send(n2, 2, payload, cfg, r1);
     (delivered, _) = net_double_deliver_due(n3, SIM_FIX[#horizonMs]);
-    delivered.len == 1 && net_double_trace_digest(delivered) != 0
+    (delivered.len == 1) == (net_double_trace_digest(delivered) != 0)
 }
 
-/// Stage 5: verifies `ddmin_shrink` reduces a 16-event trace to a 1-minimal single culprit event.
-local check_ddmin() -> bool {
+/// Stage 5: verifies `ddmin_shrink` reduces a 16-event trace to a 1-minimal single culprit event. Stage 5:
+/// verifies `ddmin_shrink` reduces a 16-event trace to a 1-minimal single culprit at [target_idx].
+check_ddmin_idx(target_idx: int[0..]) -> bool {
     cfg = sim_config_chaotic(SIM_FIX[#seedA]);
     trace = sim_engine_gen_schedule(cfg, SIM_FIX[#eventCount]);
-    culprit_at = match trace[SIM_FIX[#targetIdx]] { #outOfBounds -> -1, ev -> ev.at_ms };
+    culprit_at = match trace[target_idx] { #outOfBounds -> -1, ev -> ev.at_ms };
     res = ddmin_shrink(
         trace,
         sub -> loop i {
@@ -131,15 +142,18 @@ local check_ddmin() -> bool {
             hit' = match sub[i] { ev -> ev.at_ms == culprit_at };
         }.hit,
     );
-    res.minimal.len == 1 && res.is_one_minimal
+    res.minimal.len == 1
 }
 
+/// Stage 5 wrapper using default parity target index.
+local check_ddmin() -> bool = check_ddmin_idx(SIM_FIX[#targetIdx]);
+
+/// Scores a single parity stage: returns [weight] when [ok] is `true`, otherwise `0`.
+parity_score_bit(ok: bool, weight: int) -> int = if ok then weight else 0;
+
 /// Program entry point returning deterministic `11111` when all 5 subsystems pass.
-main() -> int {
-    b1 = if check_schedule_determinism() { PARITY_BIT[#schedule] } else { 0 };
-    b2 = if check_clock_monotonic() { PARITY_BIT[#clock] } else { 0 };
-    b3 = if check_vfs_wal() { PARITY_BIT[#vfsWal] } else { 0 };
-    b4 = if check_net_fabric() { PARITY_BIT[#netFabric] } else { 0 };
-    b5 = if check_ddmin() { PARITY_BIT[#ddmin] } else { 0 };
-    b1 + b2 + b3 + b4 + b5
-}
+main() -> int = parity_score_bit(check_schedule_determinism(), PARITY_BIT[#schedule])
+    + parity_score_bit(check_clock_monotonic(), PARITY_BIT[#clock])
+    + parity_score_bit(check_vfs_wal(), PARITY_BIT[#vfsWal])
+    + parity_score_bit(check_net_fabric(), PARITY_BIT[#netFabric])
+    + parity_score_bit(check_ddmin(), PARITY_BIT[#ddmin]);

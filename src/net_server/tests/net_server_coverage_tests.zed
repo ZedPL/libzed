@@ -1,0 +1,424 @@
+//! Strict branch & function coverage tests for `src.net_server` (`conn`, `router_static`,
+//! `http_arena_server`, `server_driver`, `bench_pmu`, `parity_driver`).
+
+import src.net_server.bench_pmu.{
+    bench_alloc_http1_pipeline,
+    bench_multipart_digest_one,
+    bench_parse_http1_count,
+    bench_alloc_multipart_digest,
+    bench_alloc_sharded_dispatch,
+    bench_o1_route_status_lookup,
+    test_pmu_scaling_negative_controls,
+};
+import src.net_server.conn.{
+    HttpHeader,
+    HttpRequest,
+    HttpResponse,
+    conn_feed_bytes,
+    conn_new,
+    conn_parse_pipeline,
+    conn_tick,
+    decode_chunked_body,
+    format_http1_response,
+    header_get,
+    status_class_scalar,
+    status_reason,
+};
+import src.net_server.http_arena_server.{
+    BackpressureState,
+    adler32_bytes,
+    arena_handle_request,
+    arena_init_state,
+    bp_admit,
+    bp_release,
+    crc32_ieee_bytes,
+    str_to_byte_arr,
+    wrap_deflate_rfc1950,
+    wrap_gzip_rfc1952,
+};
+import src.net_server.parity_driver;
+import src.net_server.router_static.{
+    RouteDef,
+    StaticAsset,
+    confine_static_path,
+    fnv1a_32,
+    infer_content_type,
+    parse_multipart_upload,
+    route_lookup,
+    route_lookup_scalar,
+    serve_static_asset,
+};
+import src.net_server.server_driver.{ReactorConfig, ShardWorkItem, run_sharded_reactor};
+
+/// Doubles string [s] [k] times in O(k) steps.
+local dup_s(s: Utf8String, k: int) -> Utf8String = loop i {
+    initial .acc = s;
+    while i < k;
+    acc' = acc ++ acc;
+}.acc;
+
+/// Builds a GET HTTP/1.1 request for [path] with [headers].
+local mk_get(path: Utf8String, headers: [HttpHeader]) -> HttpRequest = HttpRequest(
+    method: "GET",
+    path:,
+    version: "HTTP/1.1",
+    headers:,
+    body: "",
+    keep_alive: true,
+);
+
+/// Tests `conn.zed` chunked decoding, headers, HTTP/1.0 keep-alive, error paths, and response formatting.
+@test
+test_conn_full_branches() -> bool {
+    c0 = conn_new(1);
+    t_idle = match conn_tick(c0, 0) { #requestTimeout -> false, c1 -> c1.ticks_elapsed == 1 };
+    c_fed = conn_feed_bytes(conn_feed_bytes(c0, "GET / HTTP/1.1\r\n"), "Host: a\r\n\r\n");
+    t_ok = match conn_tick(c_fed, 5) { #requestTimeout -> false, _ -> true };
+    t_to = match conn_tick(c_fed, 0) { #requestTimeout -> true, _ -> false };
+    ch_hex = match decode_chunked_body("A\r\n0123456789\r\nb\r\n0123456789a\r\n0\r\n\r\n", 0, 64) {
+        (body, _) -> body.byte_len == 21,
+        _ -> false,
+    };
+    ch_bad1 = match decode_chunked_body("5", 0, 64) { #malformedRequest -> true, _ -> false };
+    ch_bad2 = match decode_chunked_body("zz\r\n", 0, 64) { #malformedRequest -> true, _ -> false };
+    ch_bad3 = match decode_chunked_body("0\r\nXX", 0, 64) { #malformedRequest -> true, _ -> false };
+    ch_big = match decode_chunked_body("10\r\n0123456789abcdef\r\n0\r\n\r\n", 0, 8) {
+        #bodyTooLarge -> true,
+        _ -> false,
+    };
+    ch_bad4 = match decode_chunked_body("2\r\nabXX0\r\n\r\n", 0, 64) {
+        #malformedRequest -> true,
+        _ -> false,
+    };
+    h_miss = header_get([HttpHeader(name: "Host", value: "x")], "Accept") == "";
+    p_10_ka = match conn_parse_pipeline(
+        conn_feed_bytes(c0, "GET / HTTP/1.0\r\nConnection:   keep-alive  \r\nX-Sp:    \r\n\r\n"),
+    ) {
+        (_, reqs) -> reqs.len == 1 && reqs[0].keep_alive,
+        _ -> false,
+    };
+    p_10_cl = match conn_parse_pipeline(
+        conn_feed_bytes(c0, "GET / HTTP/1.0\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\n"),
+    ) {
+        (c_rem, reqs) -> reqs.len == 1 && !c_rem.keep_alive && c_rem.rx_buf.byte_len > 0,
+        _ -> false,
+    };
+    p_bad_noeol = match conn_parse_pipeline(conn_feed_bytes(c0, "GET / HTTP/1.1")) {
+        #malformedRequest -> true,
+        _ -> false,
+    };
+    p_bad_sp = match conn_parse_pipeline(conn_feed_bytes(c0, "GET\r\n\r\n")) {
+        #malformedRequest -> true,
+        _ -> false,
+    };
+    p_bad_col = match conn_parse_pipeline(conn_feed_bytes(c0, "GET / HTTP/1.1\r\nBadHeader\r\n\r\n")) {
+        #malformedRequest -> true,
+        _ -> false,
+    };
+    p_bad_hname = match conn_parse_pipeline(conn_feed_bytes(c0, "GET / HTTP/1.1\r\n: v\r\n\r\n")) {
+        #malformedRequest -> true,
+        _ -> false,
+    };
+    p_bad_hsp = match conn_parse_pipeline(conn_feed_bytes(c0, "GET / HTTP/1.1\r\nBad Name: v\r\n\r\n")) {
+        #malformedRequest -> true,
+        _ -> false,
+    };
+    p_bad_heol = match conn_parse_pipeline(conn_feed_bytes(c0, "GET / HTTP/1.1\r\nHost: a")) {
+        #malformedRequest -> true,
+        _ -> false,
+    };
+    p_bad_cl = match conn_parse_pipeline(
+        conn_feed_bytes(c0, "POST / HTTP/1.1\r\nContent-Length: 50\r\n\r\nhi"),
+    ) {
+        #malformedRequest -> true,
+        _ -> false,
+    };
+    p_bad_te = match conn_parse_pipeline(
+        conn_feed_bytes(c0, "POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n"),
+    ) {
+        #malformedRequest -> true,
+        _ -> false,
+    };
+    p_emp = match conn_parse_pipeline(c0) { (_, rs) -> rs.len == 0, _ -> false };
+    w_ka = format_http1_response(HttpResponse(status: 200, headers: [], body: "", keep_alive: true));
+    p_bad_cl2 = match conn_parse_pipeline(
+        conn_feed_bytes(c0, "POST / HTTP/1.1\r\nContent-Length: abc\r\n\r\n"),
+    ) {
+        #malformedRequest -> true,
+        _ -> false,
+    };
+    p_rxbig = match conn_parse_pipeline(conn_feed_bytes(c0, dup_s("a", 21))) {
+        #bodyTooLarge -> true,
+        _ -> false,
+    };
+    sr_ok = status_reason(999) == "Internal Server Error"
+        && status_class_scalar(50) == 0
+        && status_class_scalar(700) == 0
+        && status_class_scalar(200) == 2;
+    w_resp = format_http1_response(
+        HttpResponse(
+            status: 200,
+            headers: [
+                HttpHeader(name: "X-Ok", value: "1"),
+                HttpHeader(name: "Bad Name", value: "2"),
+                HttpHeader(name: "X-Cr", value: "a\r\nb"),
+            ],
+            body: "ok",
+            keep_alive: false,
+        ),
+    );
+    t_idle
+        && t_ok
+        && t_to
+        && ch_hex
+        && ch_bad1
+        && ch_bad2
+        && ch_bad3
+        && ch_big
+        && ch_bad4
+        && h_miss
+        && p_10_ka
+        && p_10_cl
+        && p_bad_noeol
+        && p_bad_sp
+        && p_bad_col
+        && p_bad_hname
+        && p_bad_hsp
+        && p_bad_heol
+        && p_bad_cl
+        && p_bad_te
+        && p_emp
+        && w_ka.byte_len > 0
+        && p_bad_cl2
+        && p_rxbig
+        && sr_ok
+        && w_resp.byte_len > 0
+}
+
+/// Tests `router_static.zed` scalar/wildcard/param routing, confinement, MIME types, static assets, and
+/// multipart.
+@test
+test_router_static_full_branches() -> bool {
+    sc_ok = route_lookup_scalar(1, 0) > 0
+        && route_lookup_scalar(1, 1) > 0
+        && route_lookup_scalar(1, 2) > 0
+        && route_lookup_scalar(1, 9) == 0
+        && route_lookup_scalar(2, 3) > 0
+        && route_lookup_scalar(2, 9) == 0
+        && route_lookup_scalar(9, 0) == 0;
+    routes = [
+        RouteDef(method: "GET", pattern: "/exact", handler_id: 1),
+        RouteDef(method: "GET", pattern: "/files/*", handler_id: 2),
+        RouteDef(method: "GET", pattern: "/users/:id", handler_id: 3),
+    ];
+    r_wild = match route_lookup(routes, "GET", "/files/a/b.txt") {
+        #notFound -> false,
+        m -> m.handler_id == 2 && m.param_val == "a/b.txt",
+    };
+    r_wild_miss = match route_lookup(routes, "GET", "/other/x") { #notFound -> true, _ -> false };
+    r_par_bad = match route_lookup(routes, "GET", "/users/1/extra") { #notFound -> true, _ -> false };
+    r_par_ok = match route_lookup(routes, "GET", "/users/42") {
+        #notFound -> false,
+        m -> m.handler_id == 3 && m.param_val == "42",
+    };
+    c_bad = match confine_static_path("") { #pathTraversal -> true, _ -> false }
+        && match confine_static_path("a%2eb") { #pathTraversal -> true, _ -> false }
+        && match confine_static_path("a%2Eb") { #pathTraversal -> true, _ -> false }
+        && match confine_static_path("a%2fb") { #pathTraversal -> true, _ -> false }
+        && match confine_static_path("a%2Fb") { #pathTraversal -> true, _ -> false }
+        && match confine_static_path("a%5cb") { #pathTraversal -> true, _ -> false }
+        && match confine_static_path("a%5Cb") { #pathTraversal -> true, _ -> false }
+        && match confine_static_path("a%00b") { #pathTraversal -> true, _ -> false }
+        && match confine_static_path("a\\b") { #pathTraversal -> true, _ -> false }
+        && match confine_static_path("a//b") { #pathTraversal -> true, _ -> false }
+        && match confine_static_path(".") { #pathTraversal -> true, _ -> false }
+        && match confine_static_path("./a") { #pathTraversal -> true, _ -> false }
+        && match confine_static_path("a/..") { #pathTraversal -> true, _ -> false };
+    c_lead = match confine_static_path("/ok.txt") { #pathTraversal -> false, p -> p == "ok.txt" };
+    ct_ok = infer_content_type("a.js") == "application/javascript; charset=utf-8"
+        && infer_content_type("a.json") == "application/json"
+        && infer_content_type("a.txt") == "text/plain; charset=utf-8"
+        && infer_content_type("a.svg") == "image/svg+xml"
+        && infer_content_type("a.bin") == "application/octet-stream"
+        && infer_content_type("x") == "application/octet-stream";
+    assets = [
+        StaticAsset(rel_path: "a.txt", content_type: "text/plain; charset=utf-8", body: "hi", etag: "\"e1\""),
+    ];
+    sa_trav = match serve_static_asset(assets, "../x", "", true) { #pathTraversal -> true, _ -> false };
+    sa_nf = match serve_static_asset(assets, "missing.txt", "", true) { #notFound -> true, _ -> false };
+    sa_mna = match serve_static_asset(assets, "a.txt", "", false) {
+        (#pathTraversal | #notFound | #methodNotAllowed) -> false,
+        r -> r.status == 200,
+    };
+    sa_304 = match serve_static_asset(assets, "a.txt", "\"e1\"", true) {
+        (#pathTraversal | #notFound | #methodNotAllowed) -> false,
+        r -> r.status == 304,
+    };
+    sa_head = match serve_static_asset(assets, "a.txt", "\"other\"", true) {
+        (#pathTraversal | #notFound | #methodNotAllowed) -> false,
+        r -> r.status == 200 && r.body == "hi",
+    };
+    mp_eb = match parse_multipart_upload("x", "") {
+        (#pathTraversal | #notFound | #methodNotAllowed) -> false,
+        ps -> ps.len == 0,
+    };
+    mp_nocr = match parse_multipart_upload(
+        "--bndContent-Disposition: form-data; filename=\"unclosed\r\n\r\nx--bnd--",
+        "bnd",
+    ) {
+        (#pathTraversal | #notFound | #methodNotAllowed) -> false,
+        ps -> ps.len == 1,
+    };
+    mp_none = match parse_multipart_upload("no boundary here", "bnd") {
+        (#pathTraversal | #notFound | #methodNotAllowed) -> false,
+        ps -> ps.len == 0,
+    };
+    mp_trunc = match parse_multipart_upload("--bnd\r\nno end", "bnd") {
+        (#pathTraversal | #notFound | #methodNotAllowed) -> false,
+        ps -> ps.len == 0,
+    };
+    mp_nohdr = match parse_multipart_upload("--bnd\r\nbad\r\n--bnd--\r\n", "bnd") {
+        (#pathTraversal | #notFound | #methodNotAllowed) -> false,
+        ps -> ps.len == 0,
+    };
+    mp_noname = match parse_multipart_upload(
+        "--bnd\r\nContent-Type: text/plain\r\n\r\nhi--bnd--\r\n",
+        "bnd",
+    ) {
+        (#pathTraversal | #notFound | #methodNotAllowed) -> false,
+        ps -> ps.len == 1 && ps[0].filename == "",
+    };
+    mp_trav = match parse_multipart_upload(
+        "--bnd\r\nContent-Disposition: form-data; name=\"f\"; filename=\"../p\"\r\n\r\nhi\r\n--bnd--\r\n",
+        "bnd",
+    ) {
+        #pathTraversal -> true,
+        _ -> false,
+    };
+    sc_ok
+        && r_wild
+        && r_wild_miss
+        && r_par_bad
+        && r_par_ok
+        && c_bad
+        && c_lead
+        && ct_ok
+        && sa_trav
+        && sa_nf
+        && sa_mna
+        && sa_304
+        && sa_head
+        && mp_eb
+        && mp_nocr
+        && mp_none
+        && mp_trunc
+        && mp_nohdr
+        && mp_noname
+        && mp_trav
+        && fnv1a_32("") != 0
+}
+
+/// Tests `http_arena_server.zed` checksums, backpressure hysteresis, `/mixed`, `/static/`, and 404 routes.
+@test
+test_http_arena_full_branches() -> bool {
+    bs = str_to_byte_arr("hello world");
+    ck_ok = adler32_bytes(bs) != 0
+        && crc32_ieee_bytes(bs) != 0
+        && wrap_deflate_rfc1950(bs).len > bs.len
+        && wrap_gzip_rfc1952(bs).len > bs.len
+        && wrap_deflate_rfc1950([]).len > 0
+        && wrap_gzip_rfc1952([]).len > 0
+        && str_to_byte_arr("").len == 0;
+    bp_p = BackpressureState(inflight: 2, high_water: 4, low_water: 2, paused: true);
+    bp_hi = BackpressureState(inflight: 3, high_water: 4, low_water: 2, paused: true);
+    (_, ok_res) = bp_admit(bp_p);
+    (_, ok_shed) = bp_admit(bp_hi);
+    bp_z = bp_release(BackpressureState(inflight: 0, high_water: 4, low_water: 2, paused: false));
+    st0 = arena_init_state(4, 4, 2);
+    st_empty = arena_init_state(0, 4, 2);
+    (_, r_eupd) = arena_handle_request(st_empty, mk_get("/updates", []));
+    (_, r_ebase) = arena_handle_request(st_empty, mk_get("/baseline", []));
+    st_paused = st0 with { bp = bp_hi };
+    (_, r_503) = arena_handle_request(st_paused, mk_get("/plaintext", []));
+    mix_ok = loop i {
+        initial .st = st0;
+        initial .ok = true;
+        while i < 4 && ok;
+        (st2, resp) = arena_handle_request(st, mk_get("/mixed", []));
+        st' = st2;
+        ok' = resp.status == 200;
+    }.ok;
+    (_, r_trav) = arena_handle_request(st0, mk_get("/static/../etc", []));
+    (_, r_mna) = arena_handle_request(st0, mk_get("/static/missing.html", []));
+    st_big = st0 with {
+        assets = [
+            StaticAsset(rel_path: "app.css", content_type: "text/css", body: dup_s("a", 8), etag: "\"b\""),
+        ],
+    };
+    (_, r_gz) = arena_handle_request(
+        st_big,
+        mk_get("/static/app.css", [HttpHeader(name: "Accept-Encoding", value: "gzip, deflate")]),
+    );
+    (_, r_df) = arena_handle_request(
+        st_big,
+        mk_get("/static/app.css", [HttpHeader(name: "Accept-Encoding", value: "deflate")]),
+    );
+    (_, r_q0) = arena_handle_request(
+        st_big,
+        mk_get("/static/app.css", [HttpHeader(name: "Accept-Encoding", value: "gzip;q=0, deflate")]),
+    );
+    (_, r_id) = arena_handle_request(
+        st_big,
+        mk_get("/static/app.css", [HttpHeader(name: "Accept-Encoding", value: "br")]),
+    );
+    (_, r_404) = arena_handle_request(
+        st0,
+        HttpRequest(method: "GET", path: "/x", version: "HTTP/1.1", headers: [], body: "", keep_alive: true),
+    );
+    ck_ok
+        && ok_res
+        && !ok_shed
+        && bp_z.inflight == 0
+        && r_503.status == 503
+        && mix_ok
+        && r_trav.status == 400
+        && r_mna.status == 404
+        && r_gz.status == 200
+        && r_df.status == 200
+        && r_q0.status == 200
+        && r_id.status == 200
+        && r_eupd.status == 200
+        && r_ebase.status == 200
+        && r_404.status == 404
+}
+
+/// Tests `server_driver.zed` error shards, `bench_pmu.zed` benchmarks, and `parity_driver.zed`.
+@test
+test_driver_bench_and_parity() -> bool {
+    st0 = arena_init_state(4, 16, 4);
+    many_hdrs = "GET /plaintext HTTP/1.1\r\n" ++ dup_s("X-H: 1\r\n", 7) ++ "\r\n";
+    long_line = "GET /" ++ dup_s("a", 13) ++ " HTTP/1.1\r\nHost: a\r\n\r\n";
+    big_body = "POST /upload HTTP/1.1\r\nContent-Length: 2000000\r\n\r\n";
+    items = [
+        ShardWorkItem(conn_id: 1, raw_http: long_line),
+        ShardWorkItem(conn_id: 2, raw_http: many_hdrs),
+        ShardWorkItem(conn_id: 3, raw_http: big_body),
+        ShardWorkItem(conn_id: 4, raw_http: "BADREQUEST"),
+        ShardWorkItem(conn_id: 5, raw_http: "GET /plaintext HTTP/1.1\r\nConnection: close\r\n\r\n"),
+    ];
+    (_, outs) = run_sharded_reactor(ReactorConfig(num_shards: 2, drain_on_shutdown: false), st0, items);
+    (_, outs_emp) = run_sharded_reactor(ReactorConfig(num_shards: 2, drain_on_shutdown: true), st0, []);
+    pmu_ok = bench_alloc_http1_pipeline(32) > 0
+        && bench_alloc_multipart_digest(32) > 0
+        && bench_alloc_sharded_dispatch(32) > 0
+        && bench_o1_route_status_lookup(32) > 0
+        && bench_parse_http1_count(0, "BAD") == 0
+        && bench_multipart_digest_one(
+            "--b\r\nContent-Disposition: form-data; filename=\"../x\"\r\n\r\na\r\n--b--",
+            "b",
+        )
+            == 0
+        && test_pmu_scaling_negative_controls();
+    par_ok = parity_driver.main() == 11111 && parity_driver.b2i(false) == 0;
+    outs.len == 5 && outs_emp.len == 0 && pmu_ok && par_ok
+}

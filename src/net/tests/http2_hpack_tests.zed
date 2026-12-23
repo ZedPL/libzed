@@ -1,0 +1,215 @@
+//! Comprehensive unit and fail-closed boundary tests for `src.net.http2_hpack`.
+
+import src.net.http2_hpack.{
+    HpackHeader,
+    hpack_decode_header_block,
+    hpack_decode_int,
+    hpack_decode_string,
+    hpack_encode_int,
+    hpack_entry_size,
+    hpack_huffman_decode,
+    hpack_huffman_encode,
+    hpack_lookup,
+    hpack_static_entry,
+    hpack_table_insert,
+    hpack_table_new,
+    hpack_table_set_max_size,
+};
+
+/// Repeats byte [b] [n] times into a byte array.
+local rep_byte(b: int, n: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(b);
+}.out;
+
+/// Appends [src] onto [dst].
+local cat_bytes(dst: [int], src: [int]) -> [int] = loop i {
+    initial .out = dst;
+    while i < src.len;
+    out' = out.push(src[i]);
+}.out;
+
+/// Checks exact byte-array equality.
+local bytes_eq(a: [int], b: [int]) -> bool {
+    if a.len != b.len { false } else {
+        loop i {
+            initial .ok = true;
+            while i < a.len && ok;
+            if a[i] != b[i] {
+                ok' = false;
+            };
+        }.ok
+    }
+}
+
+/// Tests dynamic table creation clamping, size updates, FIFO eviction, max-entry cap, and static/dynamic
+/// lookups.
+@test
+test_hpack_table_and_static_lookup() -> bool {
+    t_neg = hpack_table_new(-10, -5);
+    t_big = hpack_table_new(999999, 999999);
+    t0 = hpack_table_new(100, 200);
+    h1 = HpackHeader(name: [97, 98], val: [99, 100]);
+    h2 = HpackHeader(name: [101, 102], val: [103, 104]);
+    h_huge = HpackHeader(name: rep_byte(97, 80), val: rep_byte(98, 80));
+    sz_ok = hpack_entry_size(h1) == 36
+        && t_neg.max_size == 0
+        && t_neg.hard_cap_bytes == 4096
+        && t_big.max_size == 65536;
+    t1 = hpack_table_insert(hpack_table_insert(t0, h1), h2);
+    t_ev = hpack_table_insert(t1, h1);
+    t_clr = hpack_table_insert(t_ev, h_huge);
+    ev_ok = t1.entries.len == 2 && t_ev.entries.len == 2 && t_clr.entries.len == 0;
+    set_err1 = match hpack_table_set_max_size(t1, -1) { #tableSizeLimitExceeded -> true, _ -> false };
+    set_err2 = match hpack_table_set_max_size(t1, 201) { #tableSizeLimitExceeded -> true, _ -> false };
+    set_ok = match hpack_table_set_max_size(t1, 40) {
+        #tableSizeLimitExceeded -> false,
+        t_shrunk -> t_shrunk.entries.len == 1,
+    };
+    t_many = loop i {
+        initial .t = hpack_table_new(16384, 16384);
+        while i < 130;
+        t' = hpack_table_insert(t, HpackHeader(name: [97], val: [98]));
+    }.t;
+    cap_ok = t_many.entries.len == 128;
+    s_idxs = [1, 2, 3, 4, 5, 6, 7, 8, 24, 31, 38, 46, 54, 58];
+    stat_ok = loop i {
+        initial .ok = true;
+        while i < s_idxs.len && ok;
+        ok' = match hpack_static_entry(s_idxs[i]) { #invalidIndex -> false, h -> h.name.len > 0 };
+    }.ok;
+    stat_bad = match hpack_static_entry(9) { #invalidIndex -> true, _ -> false };
+    lk_ok = match hpack_lookup(t1, 0) { #invalidIndex -> true, _ -> false }
+        && match hpack_lookup(t1, 2) { #invalidIndex -> false, h -> bytes_eq(h.val, [71, 69, 84]) }
+        && match hpack_lookup(t1, 62) { #invalidIndex -> false, h -> bytes_eq(h.name, [101, 102]) }
+        && match hpack_lookup(t1, 99) { #invalidIndex -> true, _ -> false };
+    sz_ok && ev_ok && set_err1 && set_err2 && set_ok && cap_ok && stat_ok && stat_bad && lk_ok
+}
+
+/// Tests RFC 7541 prefix integer encoding/decoding across all prefix bit widths and overflow/truncation
+/// guards.
+@test
+test_hpack_prefix_int_codec() -> bool {
+    bits_ok = loop b {
+        initial .ok = true;
+        while b < 8 && ok;
+        pb = b + 1;
+        e_sm = hpack_encode_int(0, pb, 0);
+        d_sm = hpack_decode_int(e_sm, 0, pb);
+        e_lg = hpack_encode_int(1337, pb, 0);
+        d_lg = hpack_decode_int(e_lg, 0, pb);
+        ok' = d_sm.ok && d_sm.val == 0 && d_lg.ok && d_lg.val == 1337;
+    }.ok;
+    e_big = hpack_encode_int(100000, 5, 32);
+    d_big = hpack_decode_int(e_big, 0, 5);
+    d_oob = hpack_decode_int([10], -1, 5);
+    d_oob2 = hpack_decode_int([10], 1, 5);
+    d_trunc = hpack_decode_int([31, 128], 0, 5);
+    d_ov1 = hpack_decode_int([31, 128, 128, 128, 128, 128], 0, 5);
+    d_ov2 = hpack_decode_int([31, 255, 255, 255, 127], 0, 5);
+    bits_ok
+        && d_big.ok
+        && d_big.val == 100000
+        && !d_oob.ok
+        && d_oob.err == #truncated
+        && !d_oob2.ok
+        && d_oob2.err == #truncated
+        && !d_trunc.ok
+        && d_trunc.err == #truncated
+        && !d_ov1.ok
+        && d_ov1.err == #intOverflow
+        && d_ov2.ok
+}
+
+/// Tests RFC 7541 Huffman encoding, decoding, all symbol groups, exact byte boundaries, and strict EOS
+/// padding.
+@test
+test_hpack_huffman_and_strings() -> bool {
+    sample = [48, 97, 32, 47, 65, 98, 58, 66, 81, 122];
+    exact8 = [48, 49, 50, 97, 99, 101, 105, 111];
+    enc1 = match hpack_huffman_encode(sample) { #invalidHuffman -> @sentinel [], xs -> xs };
+    dec1 = hpack_huffman_decode(enc1, 64);
+    enc2 = match hpack_huffman_encode(exact8) { #invalidHuffman -> @sentinel [], xs -> xs };
+    dec2 = hpack_huffman_decode(enc2, 64);
+    enc_bad = match hpack_huffman_encode([1]) { #invalidHuffman -> true, _ -> false };
+    dec_lim = hpack_huffman_decode(enc1, 2);
+    dec_8ones = hpack_huffman_decode([255], 64);
+    dec_badpad = hpack_huffman_decode([0], 64);
+    raw_str = cat_bytes([3], [97, 98, 99]);
+    huf_str = cat_bytes([bitOr(128, enc1.len)], enc1);
+    s_raw = hpack_decode_string(raw_str, 0);
+    s_huf = hpack_decode_string(huf_str, 0);
+    s_oob = hpack_decode_string([], 0);
+    s_badlen = hpack_decode_string([127], 0);
+    s_toobig = hpack_decode_string(hpack_encode_int(2000, 7, 0), 0);
+    s_trunc = hpack_decode_string([10, 97, 98], 0);
+    dec1.ok
+        && bytes_eq(dec1.bytes, sample)
+        && dec2.ok
+        && bytes_eq(dec2.bytes, exact8)
+        && enc_bad
+        && !dec_lim.ok
+        && dec_lim.err == #stringLimitExceeded
+        && !dec_8ones.ok
+        && dec_8ones.err == #invalidHuffmanPadding
+        && !dec_badpad.ok
+        && dec_badpad.err == #invalidHuffmanPadding
+        && s_raw.ok
+        && bytes_eq(s_raw.bytes, [97, 98, 99])
+        && s_huf.ok
+        && bytes_eq(s_huf.bytes, sample)
+        && !s_oob.ok
+        && !s_badlen.ok
+        && !s_toobig.ok
+        && s_toobig.err == #stringLimitExceeded
+        && !s_trunc.ok
+        && s_trunc.err == #truncated
+}
+
+/// Tests RFC 7541 header-block decoding across indexed, incremental, size-update, literal, and DoS error
+/// paths.
+@test
+test_hpack_header_block_decode() -> bool {
+    t0 = hpack_table_new(256, 512);
+    blk = cat_bytes(
+        [63, 97, 63, 97],
+        cat_bytes(
+            [128 + 2],
+            cat_bytes(
+                [64, 1, 120, 1, 121],
+                cat_bytes([64 + 4, 1, 47], cat_bytes([0, 1, 110, 1, 118], [4, 1, 47])),
+            ),
+        ),
+    );
+    r_ok = hpack_decode_header_block(t0, blk);
+    ok_main = r_ok.ok && r_ok.headers.len == 5 && r_ok.table.entries.len == 2;
+    r_idx_badint = hpack_decode_header_block(t0, [255]);
+    r_idx_bad = hpack_decode_header_block(t0, [128]);
+    r_inc_badint = hpack_decode_header_block(t0, [64 + 63]);
+    r_inc_badname = hpack_decode_header_block(t0, [64, 5, 97]);
+    r_inc_badidx = hpack_decode_header_block(t0, [64 + 62, 1, 97]);
+    r_upd_many = hpack_decode_header_block(t0, [32, 32, 32]);
+    r_upd_late = hpack_decode_header_block(t0, [128 + 2, 32]);
+    r_upd_badint = hpack_decode_header_block(t0, [32 + 31]);
+    r_upd_big = hpack_decode_header_block(t0, hpack_encode_int(1000, 5, 32));
+    r_lit_bad = hpack_decode_header_block(t0, [15]);
+    hdr64 = rep_byte(128 + 2, 64);
+    r_lim_idx = hpack_decode_header_block(t0, cat_bytes(hdr64, [128 + 2]));
+    r_lim_inc = hpack_decode_header_block(t0, cat_bytes(hdr64, [64, 1, 97, 1, 98]));
+    r_lim_lit = hpack_decode_header_block(t0, cat_bytes(hdr64, [0, 1, 97, 1, 98]));
+    ok_main
+        && !r_idx_badint.ok
+        && r_idx_bad.err == #invalidIndex
+        && !r_inc_badint.ok
+        && !r_inc_badname.ok
+        && r_inc_badidx.err == #invalidIndex
+        && r_upd_many.err == #tooManySizeUpdates
+        && r_upd_late.err == #tooManySizeUpdates
+        && !r_upd_badint.ok
+        && r_upd_big.err == #tableSizeLimitExceeded
+        && !r_lit_bad.ok
+        && r_lim_idx.err == #headerLimitExceeded
+        && r_lim_inc.err == #headerLimitExceeded
+        && r_lim_lit.err == #headerLimitExceeded
+}

@@ -1,0 +1,401 @@
+//! Strict branch & function coverage tests for `src.sim` (`engine`, `faults`, `net_double`, `shrink`,
+//! `vfs_double`, `parity_driver`).
+
+import src.sim.engine.{
+    sim_clock_advance,
+    sim_engine_gen_schedule,
+    sim_engine_new,
+    sim_engine_schedule,
+    sim_engine_step,
+    sim_queue_is_empty,
+    sim_queue_len,
+    sim_queue_new,
+    sim_queue_pop,
+    sim_queue_push,
+    sim_run_multi_seed,
+    sim_trace_digest,
+};
+import src.sim.faults.{
+    fault_kind_from_index,
+    fault_mask_all,
+    fault_mask_empty,
+    fault_mask_from,
+    fault_mask_has,
+    fault_mask_without,
+    sim_config_chaotic,
+    sim_config_default,
+    sim_rng_chance_ppm,
+    sim_rng_new,
+    sim_rng_range,
+};
+import src.sim.net_double.{
+    net_double_deliver_due,
+    net_double_new,
+    net_double_partition,
+    net_double_pending_len,
+    net_double_send,
+    net_double_trace_digest,
+};
+import src.sim.parity_driver;
+import src.sim.shrink.{ddmin_shrink, ddmin_shrink_with_budget, ddmin_verify_one_minimal};
+import src.sim.vfs_double.{
+    WalRecord,
+    vfs_double_close,
+    vfs_double_crash_power_loss,
+    vfs_double_fsync,
+    vfs_double_new,
+    vfs_double_open,
+    vfs_double_recover_wal,
+    vfs_double_wal_append,
+    vfs_double_write_buffered,
+    vfs_page_checksum,
+};
+
+/// Tests `faults` mask removal, empty mask construction, index 9 (`#eintr`), and PRNG edge bounds.
+@test
+test_faults_and_rng_edges() -> bool {
+    m_all = fault_mask_all();
+    m_no_drop = fault_mask_without(m_all, #drop);
+    m_emp = fault_mask_from([]);
+    k9 = fault_kind_from_index(9);
+    r0 = sim_rng_new(77);
+    (c0, r1) = sim_rng_chance_ppm(r0, 0);
+    (c1, r2) = sim_rng_chance_ppm(r1, 1000000);
+    (_, r3) = sim_rng_chance_ppm(r2, 500000);
+    (v1, r4) = sim_rng_range(r3, 1);
+    rej_ok = loop i {
+        initial .rr = r4;
+        initial .ok = true;
+        while i < 16 && ok;
+        (dv, rn) = sim_rng_range(rr, 4611686018427387904);
+        rr' = rn;
+        ok' = dv >= 0;
+    }.ok;
+    !fault_mask_has(m_no_drop, #drop)
+        && fault_mask_has(m_no_drop, #delay)
+        && m_emp.bits == 0
+        && k9 == #eintr
+        && !c0
+        && c1
+        && v1 == 0
+        && rej_ok
+}
+
+/// Tests `engine` queue helpers, empty/single pop, sift-up, stepLimit, empty schedule, and multi-seed.
+@test
+test_engine_queue_and_limits() -> bool {
+    q0 = sim_queue_new();
+    emp_pop = match sim_queue_pop(q0) { #empty -> true, _sub -> false };
+    q1 = sim_queue_push(q0, 50, 1, #drop, 2, 0);
+    q2 = sim_queue_push(q1, 10, 1, #delay, 2, 0);
+    q3 = sim_queue_push(q2, 30, 1, #corrupt, 2, 0);
+    q4 = sim_queue_push(q3, 5, 1, #reorder, 2, 0);
+    pop_ok = match sim_queue_pop(q4) { #empty -> false, (ev, _) -> ev.due_ms == 5 };
+    pop1_ok = match sim_queue_pop(q1) {
+        #empty -> false,
+        (ev, qr) -> ev.due_ms == 50 && sim_queue_is_empty(qr),
+    };
+    cfg = sim_config_default(42) with { max_steps = 1 };
+    e0 = sim_engine_new(cfg);
+    step_emp = match sim_engine_step(e0) { #empty -> true, _sub -> false };
+    e_past = sim_engine_schedule(e0, 5, 1, #drop, 2, 0) with { clock = sim_clock_advance(e0.clock, 50) };
+    _past_ok = match sim_engine_step(e_past) { (#empty | #stepLimit) -> false, _ -> true };
+    e1 = sim_engine_schedule(e0, 10, 1, #drop, 2, 0);
+    e2 = sim_engine_schedule(e1, 20, 1, #delay, 2, 0);
+    step_lim = match sim_engine_step(e2) {
+        (#empty | #stepLimit) -> false,
+        (_, e3) -> match sim_engine_step(e3) { #stepLimit -> true, _sub -> false },
+    };
+    cfg_none = sim_config_default(1) with { fault_mask = fault_mask_empty() };
+    cfg_lim = sim_config_chaotic(7) with { max_steps = 3 };
+    g_empty1 = sim_engine_gen_schedule(cfg_none, 5);
+    g_empty2 = sim_engine_gen_schedule(sim_config_chaotic(7), 0);
+    g_lim = sim_engine_gen_schedule(cfg_lim, 10);
+    g_one = sim_engine_gen_schedule(sim_config_default(9) with { fault_mask = fault_mask_from([#drop]) }, 4);
+    d_emp = sim_trace_digest([]);
+    ms0 = sim_run_multi_seed(1, 2, 4, cfg_lim);
+    sim_queue_is_empty(q0)
+        && sim_queue_len(q4) == 4
+        && emp_pop
+        && pop_ok
+        && pop1_ok
+        && step_emp
+        && step_lim
+        && _past_ok
+        && g_empty1.len == 0
+        && g_empty2.len == 0
+        && g_lim.len == 10
+        && g_one.len == 4
+        && d_emp != 0
+        && ms0.len == 2
+}
+
+/// Tests `net_double` all fault branches (drop, delay, reorder, corrupt, empty payload, queueFull,
+/// tie-break).
+@test
+test_net_double_all_faults() -> bool {
+    cfg_drop = sim_config_default(1) with { fault_mask = fault_mask_from([#drop]), fault_rate_ppm = 1000000 };
+    cfg_all = sim_config_default(2) with {
+        fault_mask = fault_mask_from([#delay, #reorder, #corrupt]),
+        fault_rate_ppm = 1000000,
+        max_delay_ms = 5,
+    };
+    cfg_clean = sim_config_default(3) with { fault_mask = fault_mask_empty(), fault_rate_ppm = 0 };
+    r0 = sim_rng_new(99);
+    n0 = net_double_new(2);
+    (nd, r1) = net_double_send(n0, 10, 1, 2, [1, 2], cfg_drop, r0) else #queueFull -> @sentinel ((n0, r0));
+    (na, r2) = net_double_send(n0, 10, 1, 2, [1, 2], cfg_all, r1) else #queueFull -> @sentinel ((n0, r1));
+    qfull_ok = match net_double_send(na, 10, 1, 2, [3], cfg_clean, r2) { #queueFull -> true, _sub -> false };
+    n_emp = net_double_new(1);
+    (ne1, r3) = net_double_send(n_emp, 10, 1, 2, [], cfg_all, r2) else #queueFull -> @sentinel ((n_emp, r2));
+    n_tie = net_double_new(8);
+    (nt1, r4) = net_double_send(n_tie, 50, 1, 2, [9], cfg_clean, r3)
+        else #queueFull -> @sentinel ((n_tie, r3));
+    (nt2, r5) = net_double_send(nt1, 20, 1, 2, [8], cfg_clean, r4) else #queueFull -> @sentinel ((nt1, r4));
+    (nt3, r6) = net_double_send(nt2, 20, 1, 2, [7], cfg_clean, r5) else #queueFull -> @sentinel ((nt2, r5));
+    (nt4, _) = net_double_send(nt3, 10, 1, 2, [6], cfg_clean, r6) else #queueFull -> @sentinel ((nt3, r6));
+    (d_early, nt_rem) = net_double_deliver_due(nt4, 20);
+    (d_rest, nt_end) = net_double_deliver_due(nt_rem, 100);
+    (d_none, _) = net_double_deliver_due(nt_end, 100);
+    (d_all, _) = net_double_deliver_due(na, 1000);
+    cfg_re0 = sim_config_default(4) with {
+        fault_mask = fault_mask_from([#reorder]),
+        fault_rate_ppm = 1000000,
+        max_delay_ms = 0,
+    };
+    (nr0, rr0) = net_double_send(net_double_new(4), 10, 1, 2, [5], cfg_re0, r6)
+        else #queueFull -> @sentinel ((net_double_new(4), r6));
+    np_part = net_double_partition(nr0, 1, 2);
+    (dp_part, _) = net_double_deliver_due(np_part, 1000);
+    nh0 = net_double_new(8);
+    (nh1, rh1) = net_double_send(nh0, 40, 1, 2, [1], cfg_clean, rr0)
+        else #queueFull -> @sentinel ((nh0, rr0));
+    (nh2, rh2) = net_double_send(nh1, 30, 1, 2, [2], cfg_clean, rh1)
+        else #queueFull -> @sentinel ((nh1, rh1));
+    (nh3, rh3) = net_double_send(nh2, 20, 1, 2, [3], cfg_clean, rh2)
+        else #queueFull -> @sentinel ((nh2, rh2));
+    (nh4, rh4) = net_double_send(nh3, 10, 1, 2, [4], cfg_clean, rh3)
+        else #queueFull -> @sentinel ((nh3, rh3));
+    (nh5, rh5) = net_double_send(nh4, 25, 1, 2, [5], cfg_clean, rh4)
+        else #queueFull -> @sentinel ((nh4, rh4));
+    (nh6, _) = net_double_send(nh5, 15, 1, 2, [6], cfg_clean, rh5) else #queueFull -> @sentinel ((nh5, rh5));
+    (dh_all, _) = net_double_deliver_due(nh6, 100);
+    nd.dropped_count == 1
+        && qfull_ok
+        && net_double_pending_len(ne1) == 1
+        && d_early.len == 3
+        && d_rest.len == 1
+        && d_none.len == 0
+        && d_all.len == 2
+        && dp_part.len == 0
+        && dh_all.len == 6
+        && net_double_trace_digest([]) != 0
+        && net_double_trace_digest(d_all) != 0
+}
+
+/// Tests `shrink` non-failing input, chunk reduction, complement reduction, single-pass, and verifier.
+@test
+test_shrink_paths_and_verifier() -> bool {
+    trace = sim_engine_gen_schedule(sim_config_chaotic(55), 7);
+    r_none = ddmin_shrink(trace, _sub -> false);
+    r_always = ddmin_shrink(trace, _sub -> true);
+    a0 = match trace[0] { #outOfBounds -> -1, e -> e.at_ms };
+    a3 = match trace[3] { #outOfBounds -> -1, e -> e.at_ms };
+    a6 = match trace[6] { #outOfBounds -> -1, e -> e.at_ms };
+    r_chunk = ddmin_shrink(
+        trace,
+        sub -> loop i {
+            initial .ok = false;
+            while i < sub.len && !ok;
+            ok' = match sub[i] { e -> e.at_ms == a0 };
+        }.ok,
+    );
+    r_pair = ddmin_shrink(
+        trace,
+        sub -> {
+            st = loop i {
+                initial .h0 = false;
+                initial .h6 = false;
+                while i < sub.len;
+                ev_at = match sub[i] { e -> e.at_ms };
+                h0' = h0 || ev_at == a0;
+                h6' = h6 || ev_at == a6;
+            };
+            st.h0 && st.h6
+        },
+    );
+    r_tri = ddmin_shrink(
+        trace,
+        sub -> {
+            st = loop i {
+                initial .h0 = false;
+                initial .h3 = false;
+                initial .h6 = false;
+                while i < sub.len;
+                ev_at = match sub[i] { e -> e.at_ms };
+                h0' = h0 || ev_at == a0;
+                h3' = h3 || ev_at == a3;
+                h6' = h6 || ev_at == a6;
+            };
+            st.h0 && st.h3 && st.h6
+        },
+    );
+    tr3 = sim_engine_gen_schedule(sim_config_chaotic(56), 3);
+    r_all3 = ddmin_shrink(tr3, sub -> sub.len == 3);
+    tr6 = sim_engine_gen_schedule(sim_config_chaotic(57), 6);
+    r_need4 = ddmin_shrink(tr6, sub -> sub.len >= 4);
+    r_budg = ddmin_shrink_with_budget(tr6, sub -> sub.len >= 4, 2);
+    (v_false, _) = ddmin_verify_one_minimal(trace, _sub -> false);
+    (v_nonmin, _) = ddmin_verify_one_minimal(trace, sub -> sub.len >= 1);
+    !r_none.reproduces
+        && r_always.minimal.len == 0
+        && r_chunk.minimal.len == 1
+        && r_pair.minimal.len == 2
+        && r_pair.is_one_minimal
+        && r_tri.minimal.len == 3
+        && !v_false
+        && !v_nonmin
+        && r_all3.minimal.len == 3
+        && r_need4.minimal.len == 4
+        && r_budg.reproduces
+}
+
+/// Tests `vfs_double` close `#badFd`, buffered overwrite/eintr/diskFull, torn writes, and WAL recovery edges.
+@test
+test_vfs_double_faults_and_torn_writes() -> bool {
+    v0 = vfs_double_new(64, 16);
+    bad_cls = match vfs_double_close(v0, 99) { #badFd -> true, _sub -> false };
+    (fd1, v1) = vfs_double_open(v0, 1);
+    v2 = vfs_double_close(v1, fd1) else #badFd -> @sentinel v1;
+    eintr_ok = match vfs_double_write_buffered(v2, 1, [1, 2, 3, 4], false, true) {
+        #eintr -> true,
+        _sub -> false,
+    };
+    df_ok = match vfs_double_write_buffered(v2, 1, [1, 2, 3, 4], true, false) {
+        #diskFull -> true,
+        _sub -> false,
+    };
+    v3 = vfs_double_write_buffered(
+        v2,
+        1,
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        false,
+        false,
+    )
+        else (#eintr | #diskFull) -> @sentinel v2;
+    v4 = vfs_double_write_buffered(
+        v3,
+        1,
+        [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9],
+        false,
+        false,
+    )
+        else (#eintr | #diskFull) -> @sentinel v3;
+    v5 = vfs_double_fsync(v4);
+    v6 = vfs_double_write_buffered(v5, 1, [7, 7, 7, 7, 7, 7, 7, 7], false, false)
+        else (#eintr | #diskFull) -> @sentinel v5;
+    (notorn_v, r0b) = vfs_double_crash_power_loss(v6, sim_rng_new(3), true);
+    v6b = vfs_double_write_buffered(
+        v5,
+        1,
+        [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
+        false,
+        false,
+    )
+        else (#eintr | #diskFull) -> @sentinel v5;
+    (torn_v, r1) = vfs_double_crash_power_loss(v6b, r0b, true);
+    (clean_torn, _) = vfs_double_crash_power_loss(torn_v, r1, true);
+    v_fs = vfs_double_fsync(v6);
+    v_tiny = vfs_double_new(4, 4);
+    wal_full = match vfs_double_wal_append(
+        v_tiny,
+        WalRecord(tx_id: 1, idempotency_key: 1, page_id: 0, payload: [1, 2, 3, 4, 5], checksum: 0),
+        false,
+    ) {
+        #diskFull -> true,
+        _sub -> false,
+    };
+    p = [10, 20];
+    ck = vfs_page_checksum(p);
+    w0 = vfs_double_new(128, 8);
+    w1 = vfs_double_wal_append(
+        w0,
+        WalRecord(tx_id: 1, idempotency_key: 7, page_id: 2, payload: p, checksum: ck),
+        true,
+    )
+        else #diskFull -> @sentinel w0;
+    w2 = vfs_double_wal_append(
+        w1,
+        WalRecord(tx_id: 2, idempotency_key: 7, page_id: 2, payload: p, checksum: ck),
+        true,
+    )
+        else #diskFull -> @sentinel w1;
+    w3 = vfs_double_wal_append(
+        w2,
+        WalRecord(tx_id: 3, idempotency_key: 8, page_id: 3, payload: p, checksum: 123),
+        true,
+    )
+        else #diskFull -> @sentinel w2;
+    w4 = vfs_double_wal_append(
+        w3,
+        WalRecord(tx_id: 4, idempotency_key: 9, page_id: 4, payload: p, checksum: ck),
+        false,
+    )
+        else #diskFull -> @sentinel w3;
+    (_, app_idem) = vfs_double_recover_wal(w4, #idempotent);
+    (_, app_non) = vfs_double_recover_wal(w4, #transactional);
+    w4_fs = vfs_double_fsync(w4);
+    w4_sync = vfs_double_wal_append(
+        w4,
+        WalRecord(tx_id: 5, idempotency_key: 10, page_id: 5, payload: p, checksum: ck),
+        true,
+    )
+        else #diskFull -> @sentinel w4;
+    (w4_cr, _) = vfs_double_crash_power_loss(w4, sim_rng_new(5), false);
+    vt0 = vfs_double_new(256, 16);
+    big40 = loop i {
+        initial .a: [int] = [];
+        while i < 40;
+        a' = a.push(1);
+    }.a;
+    med32 = loop i {
+        initial .a: [int] = [];
+        while i < 32;
+        a' = a.push(2);
+    }.a;
+    vt1 = vfs_double_write_buffered(vt0, 1, big40, false, false) else (#eintr | #diskFull) -> @sentinel vt0;
+    vt2 = vfs_double_fsync(vt1);
+    vt3 = vfs_double_write_buffered(vt2, 1, med32, false, false) else (#eintr | #diskFull) -> @sentinel vt2;
+    (vt4, _) = vfs_double_crash_power_loss(vt3, sim_rng_new(11), true);
+    vn1 = vfs_double_write_buffered(vt0, 9, med32, false, false) else (#eintr | #diskFull) -> @sentinel vt0;
+    (vn2, _) = vfs_double_crash_power_loss(vn1, sim_rng_new(13), true);
+    bad_cls
+        && eintr_ok
+        && df_ok
+        && notorn_v.torn_writes_injected == 0
+        && torn_v.torn_writes_injected == 1
+        && clean_torn.torn_writes_injected == 1
+        && v_fs.pending_ids.len == 0
+        && wal_full
+        && vfs_page_checksum([]) != 0
+        && app_idem == 1
+        && app_non >= 1
+        && w4_fs.wal_pending.len == 0
+        && w4_sync.wal_pending.len == 0
+        && w4_cr.wal_pending.len == 0
+        && vt4.torn_writes_injected == 1
+        && vn2.torn_writes_injected == 1
+}
+
+/// Smoke-tests `src.sim.parity_driver.main()` returning `11111`.
+@test
+test_sim_parity_driver() -> bool = parity_driver.main() == 11111
+    && parity_driver.parity_score_bit(false, 10) == 0
+    && !parity_driver.check_vfs_wal_cap(0)
+    && !parity_driver.check_ddmin_idx(99)
+    && {
+        c0 = sim_config_default(1) with { fault_mask = fault_mask_empty(), fault_rate_ppm = 0 };
+        (pn1, pr1) = parity_driver.parity_send(net_double_new(1), 1, [1], c0, sim_rng_new(1));
+        (pn2, _) = parity_driver.parity_send(pn1, 2, [2], c0, pr1);
+        net_double_pending_len(pn2) == 1
+    };

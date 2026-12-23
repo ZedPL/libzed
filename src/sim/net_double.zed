@@ -56,18 +56,18 @@ local pkt_before(a: NetPacket, b: NetPacket) -> bool = a.deliver_ms < b.deliver_
     || a.deliver_ms == b.deliver_ms && a.seq < b.seq;
 
 /// Bounds-checked read of [h] at [i], returning a default [NetPacket] if out of range.
-local pkt_at(h: [NetPacket], i: int) -> NetPacket = if i >= 0 && i < h.len { h[i] } else { NetPacket() };
+local pkt_at(h: [NetPacket], i: int) -> NetPacket = h[i] else #outOfBounds -> @sentinel NetPacket();
+
+/// Swaps elements at indices [i] and [j] in [heap]. Bounds-checked write of [p] at [i] in [h].
+local set_pkt(h: [NetPacket], i: int, p: NetPacket) -> [NetPacket] = h.set(i, p)
+    else #outOfBounds -> @sentinel h;
 
 /// Swaps elements at indices [i] and [j] in [heap].
-local net_heap_swap(heap: [NetPacket], i: int, j: int) -> [NetPacket] = if i >= 0
-    && i < heap.len
-    && j >= 0
-    && j < heap.len {
-    ai = heap[i];
-    aj = heap[j];
-    h1 = heap.set(i, aj);
-    if j < h1.len { h1.set(j, ai) } else { h1 }
-} else { heap };
+local net_heap_swap(heap: [NetPacket], i: int, j: int) -> [NetPacket] {
+    ai = pkt_at(heap, i);
+    aj = pkt_at(heap, j);
+    set_pkt(set_pkt(heap, i, aj), j, ai)
+}
 
 /// Restores min-heap invariant upward from [start_idx] in O(log N) time.
 local net_heap_sift_up(heap: [NetPacket], start_idx: int) -> [NetPacket] = loop {
@@ -129,23 +129,20 @@ local net_heap_pop(heap: [NetPacket]) -> (NetPacket, [NetPacket]) | #empty {
         top = pkt_at(heap, 0);
         if n == 1 { (top, []) } else {
             last = pkt_at(heap, n - 1);
-            trimmed: [NetPacket] = match heap.pop() { #empty -> [], pair -> pair[0] };
-            placed: [NetPacket] = if trimmed.len > 0 { trimmed.set(0, last) } else { trimmed };
+            placed: [NetPacket] = for i in 0..<n - 1 { if i == 0 then last else pkt_at(heap, i) };
             (top, net_heap_sift_down(placed))
         }
     }
 }
 
 /// Deterministically flips one byte in [payload] using [rng] to simulate wire corruption.
-local corrupt_payload(payload: [int], rng: SimRng) -> ([int], SimRng) {
-    plen = payload.len;
-    if plen is int[1..] {
-        (idx, r1) = sim_rng_range(rng, plen);
-        orig = bitAnd(if idx >= 0 && idx < payload.len { payload[idx] } else { 0 }, NET_C[#byteMask]);
-        flipped = bitXor(orig, NET_C[#corruptXor]);
-        mutated: [int] = if idx >= 0 && idx < payload.len { payload.set(idx, flipped) } else { payload };
-        (mutated, r1)
-    } else { (payload, rng) }
+local corrupt_payload(payload: [int], plen: int[1..], rng: SimRng) -> ([int], SimRng) {
+    (idx, r1) = sim_rng_range(rng, plen);
+    mutated: [int] = for i in 0..<plen {
+        b = payload[i] else #outOfBounds -> @sentinel 0;
+        if i == idx then bitXor(bitAnd(b, NET_C[#byteMask]), NET_C[#corruptXor]) else b
+    };
+    (mutated, r1)
 }
 
 /// Creates an empty `NetDouble` with bounded in-flight capacity [max_queue].
@@ -195,8 +192,9 @@ local sample_delivery_faults(payload: [int], cfg: SimConfig, r1: SimRng) -> (
     (do_corrupt, r6) = if fault_mask_has(cfg.fault_mask, #corrupt) {
         sim_rng_chance_ppm(r5, cfg.fault_rate_ppm)
     } else { (false, r5) };
-    did_corrupt = do_corrupt && payload.len > 0;
-    (body, r7) = if did_corrupt then corrupt_payload(payload, r6) else (payload, r6);
+    plen = payload.len;
+    did_corrupt = do_corrupt && plen > 0;
+    (body, r7) = if do_corrupt && plen is int[1..] then corrupt_payload(payload, plen, r6) else (payload, r6);
     (delay_ms, jitter_ms, do_reorder, did_corrupt, body, r7)
 }
 
@@ -274,26 +272,17 @@ net_double_deliver_due(net: NetDouble, up_to_ms: int[0..]) -> ([NetPacket], NetD
         initial .blocked: int[0..] = 0;
         initial done = false;
         while !done;
-        if q.len == 0 {
-            done' = true;
-        } else {
-            peek = pkt_at(q, 0);
-            if peek.deliver_ms > up_to_ms {
-                done' = true;
-            } else {
-                (next_q, next_b, next_d, add_blk, is_done) = match net_heap_pop(q) {
-                    #empty -> ([], batch, deliv, 0, true),
-                    (pkt, q2) -> if parts.contains(pair_key(pkt.src_node, pkt.dst_node)) {
-                        (q2, batch, deliv, 1, false)
-                    } else { (q2, batch.push(pkt), deliv.push(pkt), 0, false) },
-                };
-                q' = next_q;
-                batch' = next_b;
-                deliv' = next_d;
-                blocked' = blocked + add_blk;
-                done' = is_done;
-            };
+        (next_q, next_b, next_d, add_blk, is_done) = match net_heap_pop(q) {
+            #empty -> ([], batch, deliv, 0, true),
+            (pkt, q2) -> if pkt.deliver_ms > up_to_ms { (q, batch, deliv, 0, true) } else if parts.contains(
+                pair_key(pkt.src_node, pkt.dst_node),
+            ) { (q2, batch, deliv, 1, false) } else { (q2, batch.push(pkt), deliv.push(pkt), 0, false) },
         };
+        q' = next_q;
+        batch' = next_b;
+        deliv' = next_d;
+        blocked' = blocked + add_blk;
+        done' = is_done;
     };
     next_net = NetDouble(
         max_queue: max_q,

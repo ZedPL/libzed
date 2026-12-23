@@ -1,0 +1,205 @@
+//! Comprehensive unit and fail-closed boundary tests for `src.net.quic_v1_frames`.
+
+import src.net.quic_v1_frames.{
+    quic_decode_frame,
+    quic_encode_ack_frame,
+    quic_encode_stream_frame,
+    quic_stream_new,
+    quic_stream_on_data,
+    quic_stream_on_reset,
+    quic_varint_decode,
+    quic_varint_encode,
+    quic_varint_len,
+};
+
+/// Repeats byte [b] [n] times into a byte array.
+local rep_byte(b: int, n: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(b);
+}.out;
+
+/// Tests RFC 9000 varint length, 1/2/4/8-byte encoding/decoding, truncation, and canonicality checks.
+@test
+test_quic_varint_codec() -> bool {
+    v8_max = 4611686018427387903;
+    len_ok = quic_varint_len(-1) == 0
+        && quic_varint_len(v8_max + 1) == 0
+        && quic_varint_len(63) == 1
+        && quic_varint_len(64) == 2
+        && quic_varint_len(16384) == 4
+        && quic_varint_len(1073741824) == 8;
+    enc_bad1 = match quic_varint_encode(-1) { #varintOutOfRange -> true, _ -> false };
+    enc_bad2 = match quic_varint_encode(v8_max + 1) { #varintOutOfRange -> true, _ -> false };
+    vals = [0, 63, 64, 16383, 16384, 1073741823, 1073741824, v8_max];
+    rt_ok = loop i {
+        initial .ok = true;
+        while i < vals.len && ok;
+        v = vals[i];
+        ok' = match quic_varint_encode(v) {
+            #varintOutOfRange -> false,
+            enc -> {
+                dec = quic_varint_decode(enc, 0, true);
+                dec.ok && dec.val == v && dec.next_pos == enc.len
+            },
+        };
+    }.ok;
+    d_oob = quic_varint_decode([], 0, true);
+    d_neg = quic_varint_decode([1], -1, true);
+    d_trunc = quic_varint_decode([64], 0, true);
+    d_over_strict = quic_varint_decode([64, 5], 0, true);
+    d_over_lax = quic_varint_decode([64, 5], 0, false);
+    len_ok
+        && enc_bad1
+        && enc_bad2
+        && rt_ok
+        && !d_oob.ok
+        && d_oob.err == #truncated
+        && !d_neg.ok
+        && !d_trunc.ok
+        && d_trunc.err == #truncated
+        && !d_over_strict.ok
+        && d_over_strict.err == #overlongVarint
+        && d_over_lax.ok
+        && d_over_lax.val == 5
+}
+
+/// Tests STREAM and ACK frame encoders and all frame decoder branches (PADDING, PING, ACK, RESET, STREAM,
+/// MAX_DATA).
+@test
+test_quic_frame_encode_decode() -> bool {
+    big_pay = rep_byte(65, 1201);
+    s_too_big = match quic_encode_stream_frame(4, 0, false, big_pay) { #frameTooLarge -> true, _ -> false };
+    s_neg_off = match quic_encode_stream_frame(4, -1, false, [1]) { #varintOutOfRange -> true, _ -> false };
+    s_neg_id = match quic_encode_stream_frame(-1, 0, false, [1]) { #varintOutOfRange -> true, _ -> false };
+    s_big_off = match quic_encode_stream_frame(4, 4611686018427387904, false, [1]) {
+        #varintOutOfRange -> true,
+        _ -> false,
+    };
+    s_enc1 = match quic_encode_stream_frame(4, 0, false, [10, 20]) {
+        (#frameTooLarge | #varintOutOfRange) -> @sentinel [],
+        bs -> bs,
+    };
+    s_enc2 = match quic_encode_stream_frame(8, 12, true, [30]) {
+        (#frameTooLarge | #varintOutOfRange) -> @sentinel [],
+        bs -> bs,
+    };
+    sd1 = quic_decode_frame(s_enc1, 0);
+    sd2 = quic_decode_frame(s_enc2, 0);
+    sd_nolen = quic_decode_frame([8, 4, 7, 8], 0);
+    sd_bad_id = quic_decode_frame([10], 0);
+    sd_bad_off = quic_decode_frame([14, 4], 0);
+    sd_bad_len = quic_decode_frame([10, 4], 0);
+    sd_big_len = quic_decode_frame([10, 4, 68, 177], 0);
+    sd_trunc_pay = quic_decode_frame([10, 4, 5, 1], 0);
+    a_bad1 = match quic_encode_ack_frame(-1, 0, 0) { #varintOutOfRange -> true, _ -> false };
+    a_bad2 = match quic_encode_ack_frame(1, -1, 0) { #varintOutOfRange -> true, _ -> false };
+    a_bad3 = match quic_encode_ack_frame(1, 0, -1) { #varintOutOfRange -> true, _ -> false };
+    a_enc = match quic_encode_ack_frame(10, 2, 3) { #varintOutOfRange -> @sentinel [], bs -> bs };
+    ad_ok = quic_decode_frame(a_enc, 0);
+    ad_multi = quic_decode_frame([2, 10, 1, 1, 2, 0, 1], 0);
+    ad_bad1 = quic_decode_frame([2], 0);
+    ad_bad2 = quic_decode_frame([2, 1], 0);
+    ad_bad3 = quic_decode_frame([2, 1, 1], 0);
+    ad_lim = quic_decode_frame([2, 1, 1, 33, 0], 0);
+    ad_bad4 = quic_decode_frame([2, 1, 1, 0], 0);
+    ad_badg = quic_decode_frame([2, 1, 1, 1, 0], 0);
+    ad_badar = quic_decode_frame([2, 1, 1, 1, 0, 1], 0);
+    r_pad = quic_decode_frame([0], 0);
+    r_ping = quic_decode_frame([1], 0);
+    r_rst = quic_decode_frame([4, 4, 7, 10], 0);
+    r_rst1 = quic_decode_frame([4], 0);
+    r_rst2 = quic_decode_frame([4, 4], 0);
+    r_rst3 = quic_decode_frame([4, 4, 7], 0);
+    r_md = quic_decode_frame([16, 40], 0);
+    r_md_bad = quic_decode_frame([16], 0);
+    r_unk = quic_decode_frame([99], 0);
+    r_oob = quic_decode_frame([], 0);
+    s_too_big
+        && s_neg_off
+        && s_neg_id
+        && s_big_off
+        && sd1.ok
+        && sd1.frame.stream_id == 4
+        && sd2.ok
+        && sd2.frame.fin
+        && sd2.frame.offset == 12
+        && sd_nolen.ok
+        && sd_nolen.frame.payload.len == 2
+        && !sd_bad_id.ok
+        && !sd_bad_off.ok
+        && !sd_bad_len.ok
+        && sd_big_len.err == #frameTooLarge
+        && sd_trunc_pay.err == #truncated
+        && a_bad1
+        && a_bad2
+        && a_bad3
+        && ad_ok.ok
+        && ad_ok.frame.largest_ack == 10
+        && ad_multi.ok
+        && ad_multi.frame.ack_range_count == 1
+        && !ad_bad1.ok
+        && !ad_bad2.ok
+        && !ad_bad3.ok
+        && ad_lim.err == #ackRangeLimitExceeded
+        && !ad_bad4.ok
+        && !ad_badg.ok
+        && !ad_badar.ok
+        && r_pad.ok
+        && r_ping.ok
+        && r_rst.ok
+        && r_rst.frame.final_size == 10
+        && !r_rst1.ok
+        && !r_rst2.ok
+        && !r_rst3.ok
+        && r_md.ok
+        && r_md.frame.max_data == 40
+        && !r_md_bad.ok
+        && r_unk.err == #unknownFrameType
+        && r_oob.err == #truncated
+}
+
+/// Tests RFC 9000 receive-side stream state transitions, flow-control limits, and final-size immutability.
+@test
+test_quic_stream_state_machine() -> bool {
+    s_neg = quic_stream_new(0, -5);
+    s0 = quic_stream_new(4, 100);
+    fc1 = quic_stream_on_data(s0, -1, 5, false);
+    fc2 = quic_stream_on_data(s0, 0, -1, false);
+    fc3 = quic_stream_on_data(s0, 90, 20, false);
+    d1 = quic_stream_on_data(s0, 10, 10, false);
+    d_low = quic_stream_on_data(d1.stream, 0, 5, false);
+    fs_low = quic_stream_on_data(d1.stream, 0, 5, true);
+    d_fin = quic_stream_on_data(d1.stream, 20, 10, true);
+    fs_over = quic_stream_on_data(d_fin.stream, 25, 10, false);
+    fs_mismatch = quic_stream_on_data(d_fin.stream, 0, 10, true);
+    d_done = quic_stream_on_data(d_fin.stream, 0, 10, false);
+    rst_fc1 = quic_stream_on_reset(s0, 1, -1);
+    rst_fc2 = quic_stream_on_reset(s0, 1, 101);
+    rst_low = quic_stream_on_reset(d1.stream, 1, 15);
+    rst_mis = quic_stream_on_reset(d_fin.stream, 1, 25);
+    rst_ok = quic_stream_on_reset(d_fin.stream, 9, 30);
+    after_rst = quic_stream_on_data(rst_ok.stream, 0, 5, false);
+    s_neg.max_stream_data == 0
+        && fc1.err == #flowControlViolation
+        && fc2.err == #flowControlViolation
+        && fc3.err == #flowControlViolation
+        && d1.ok
+        && d1.stream.state == #recv
+        && d_low.ok
+        && fs_low.err == #finalSizeViolation
+        && d_fin.ok
+        && d_fin.stream.state == #sizeKnown
+        && fs_over.err == #finalSizeViolation
+        && fs_mismatch.err == #finalSizeViolation
+        && d_done.ok
+        && d_done.stream.state == #dataRecvd
+        && rst_fc1.err == #flowControlViolation
+        && rst_fc2.err == #flowControlViolation
+        && rst_low.err == #finalSizeViolation
+        && rst_mis.err == #finalSizeViolation
+        && rst_ok.ok
+        && rst_ok.stream.state == #resetRecvd
+        && after_rst.ok
+        && after_rst.stream.state == #resetRecvd
+}

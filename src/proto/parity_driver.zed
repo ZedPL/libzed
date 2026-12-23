@@ -40,6 +40,8 @@ local PROTO_FIX = {
     #internalClass -> 5,
     #customCode -> -31000,
     #customClass -> 7,
+    #pbSubChecks -> 4,
+    #errSubChecks -> 3,
 };
 
 /// Packed varint fixture `[100, 200, 300]` summing to `600`.
@@ -48,66 +50,104 @@ local PACKED_VALS: [int] = [100, 200, 300];
 /// Minimal valid RFC 8259 JSON-RPC body `{"a":1}` in UTF-8 bytes.
 local JSON_BODY: [int] = [123, 34, 97, 34, 58, 49, 125];
 
-/// Stage 1: verifies Protobuf ZigZag, varint round-trip, and Wolaz reverse == Buffa fused decode.
-local check_pb_codec() -> bool {
-    zz_ok = pb_zigzag_decode(pb_zigzag_encode(PROTO_FIX[#zzNeg])) == PROTO_FIX[#zzNeg];
-    tag_ok = match pb_make_tag(PROTO_FIX[#fieldNum], 2) {
-        (#protoInvalidTag | #protoInvalidWireType) -> false,
-        t -> t > 0,
-    };
-    empty: [int] = [];
-    vi_ok = match pb_encode_varint_into(empty, PROTO_FIX[#varVal]) {
-        #protoVarintOverflow -> false,
-        enc -> match pb_decode_varint(enc, 0) {
-            (#protoTruncated | #protoVarintOverflow) -> false,
-            dec -> dec.value == PROTO_FIX[#varVal] && dec.next_off == enc.len,
-        },
-    };
-    fused_ok = match pb_rev_packed_varints(empty, PROTO_FIX[#fieldNum], PACKED_VALS) {
-        (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> false,
-        rev -> {
-            wire = pb_rev_finish(rev);
-            match pb_sum_repeated_varint_fused(wire, PROTO_FIX[#fieldNum]) {
-                (#protoTruncated | #protoVarintOverflow | #protoInvalidTag | #protoInvalidWireType) -> false,
-                tot -> tot == PROTO_FIX[#packedSum],
-            }
-        },
-    };
-    zz_ok && tag_ok && vi_ok && fused_ok
-}
+/// Returns [w] when [ok] is true, otherwise `0`.
+parity_score_bit(ok: bool, w: int) -> int = if ok { w } else { 0 };
 
-/// Stage 2: verifies JSON-RPC 2.0 `Content-Length` frame encode and decode round-trip.
-local check_rpc_frame() -> bool {
-    framed = rpc_encode_frame(JSON_BODY);
-    match rpc_decode_frame(framed, PROTO_FIX[#maxFrame], PROTO_FIX[#maxDepth]) {
-        (#malformedHeader | #frameTooLarge | #truncatedFrame | #invalidJson | #nestingTooDeep) -> false,
-        fr -> fr.content_length == JSON_BODY.len && fr.summary.root_kind == PROTO_FIX[#expectedRootObj],
+/// Validates Protobuf tag creation for `(fnum, wt)`.
+parity_pb_tag_ok(fnum: int, wt: int) -> bool = match pb_make_tag(fnum, wt) {
+    (#protoInvalidTag | #protoInvalidWireType) -> false,
+    t -> t > 0,
+};
+
+/// Validates decoded Protobuf varint in [enc] equals [val] and consumes all bytes.
+parity_pb_decode_varint_ok(enc: [int], val: int) -> bool = match pb_decode_varint(enc, 0) {
+    (#protoTruncated | #protoVarintOverflow) -> false,
+    dec -> dec.value == val && dec.next_off == enc.len,
+};
+
+/// Validates Protobuf varint encode/decode round-trip for [val].
+parity_pb_varint_ok(val: int) -> bool {
+    empty: [int] = [];
+    match pb_encode_varint_into(empty, val) {
+        #protoVarintOverflow -> false,
+        enc -> parity_pb_decode_varint_ok(enc, val),
     }
 }
 
-/// Stage 3: verifies strict RFC 8259 JSON parsing and NDJSON line decoding.
-local check_json_strict() -> bool {
-    j_ok = match json_parse_strict(JSON_BODY, PROTO_FIX[#maxDepth]) {
+/// Validates Buffa fused repeated varint sum on wire bytes [wire] for [fnum].
+parity_pb_sum_ok(wire: [int], fnum: int, expected_sum: int) -> bool = match pb_sum_repeated_varint_fused(
+    wire,
+    fnum,
+) {
+    (#protoTruncated | #protoVarintOverflow | #protoInvalidTag | #protoInvalidWireType) -> false,
+    tot -> tot == expected_sum,
+};
+
+/// Validates Wolaz reverse packed-varint encoding against Buffa fused decoding.
+parity_pb_fused_ok(fnum: int, vals: [int], expected_sum: int) -> bool {
+    empty: [int] = [];
+    match pb_rev_packed_varints(empty, fnum, vals) {
+        (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> false,
+        rev -> parity_pb_sum_ok(pb_rev_finish(rev), fnum, expected_sum),
+    }
+}
+
+/// Validates JSON-RPC `Content-Length` frame decode against expected length [exp_len].
+parity_rpc_frame_ok(framed: [int], exp_len: int, max_f: int, max_d: int) -> bool = match rpc_decode_frame(
+    framed,
+    max_f,
+    max_d,
+) {
+    (#malformedHeader | #frameTooLarge | #truncatedFrame | #invalidJson | #nestingTooDeep) -> false,
+    fr -> fr.content_length == exp_len && fr.summary.root_kind == PROTO_FIX[#expectedRootObj],
+};
+
+/// Validates strict RFC 8259 JSON parsing and single-line NDJSON decoding on [body].
+parity_json_strict_ok(body: [int], max_f: int, max_d: int) -> bool {
+    j_ok = match json_parse_strict(body, max_d) {
         (#invalidJson | #nestingTooDeep) -> false,
         sum -> sum.root_kind == PROTO_FIX[#expectedRootObj] && sum.max_depth_seen == 1,
     };
-    nd_ok = match rpc_decode_ndjson_line(JSON_BODY, PROTO_FIX[#maxFrame], PROTO_FIX[#maxDepth]) {
+    nd_ok = match rpc_decode_ndjson_line(body, max_f, max_d) {
         (#frameTooLarge | #invalidJson | #nestingTooDeep) -> false,
         sum -> sum.root_kind == PROTO_FIX[#expectedRootObj],
     };
     j_ok && nd_ok
 }
 
+/// Stage 1: verifies Protobuf ZigZag, varint round-trip, and Wolaz reverse == Buffa fused decode.
+local check_pb_codec() -> bool = parity_score_bit(
+    pb_zigzag_decode(pb_zigzag_encode(PROTO_FIX[#zzNeg])) == PROTO_FIX[#zzNeg],
+    1,
+)
+    + parity_score_bit(parity_pb_tag_ok(PROTO_FIX[#fieldNum], 2), 1)
+    + parity_score_bit(parity_pb_varint_ok(PROTO_FIX[#varVal]), 1)
+    + parity_score_bit(parity_pb_fused_ok(PROTO_FIX[#fieldNum], PACKED_VALS, PROTO_FIX[#packedSum]), 1)
+    == PROTO_FIX[#pbSubChecks];
+
+/// Stage 2: verifies JSON-RPC 2.0 `Content-Length` frame encode and decode round-trip.
+local check_rpc_frame() -> bool = parity_rpc_frame_ok(
+    rpc_encode_frame(JSON_BODY),
+    JSON_BODY.len,
+    PROTO_FIX[#maxFrame],
+    PROTO_FIX[#maxDepth],
+);
+
+/// Stage 3: verifies strict RFC 8259 JSON parsing and NDJSON line decoding.
+local check_json_strict() -> bool = parity_json_strict_ok(
+    JSON_BODY,
+    PROTO_FIX[#maxFrame],
+    PROTO_FIX[#maxDepth],
+);
+
 /// Stage 4: verifies `O(1)` JSON-RPC error-code classification.
-local check_rpc_err_class() -> bool = rpc_err_code_lookup_o1(rpc_err_parse()) == 1
-    && rpc_err_code_lookup_o1(rpc_err_internal()) == PROTO_FIX[#internalClass]
-    && rpc_err_code_lookup_o1(PROTO_FIX[#customCode]) == PROTO_FIX[#customClass];
+local check_rpc_err_class() -> bool = parity_score_bit(rpc_err_code_lookup_o1(rpc_err_parse()) == 1, 1)
+    + parity_score_bit(rpc_err_code_lookup_o1(rpc_err_internal()) == PROTO_FIX[#internalClass], 1)
+    + parity_score_bit(rpc_err_code_lookup_o1(PROTO_FIX[#customCode]) == PROTO_FIX[#customClass], 1)
+    == PROTO_FIX[#errSubChecks];
 
 /// Program entry point returning deterministic `1111` when all 4 subsystems pass.
-main() -> int {
-    b1 = if check_pb_codec() { PARITY_BIT[#pbCodec] } else { 0 };
-    b2 = if check_rpc_frame() { PARITY_BIT[#rpcFrame] } else { 0 };
-    b3 = if check_json_strict() { PARITY_BIT[#jsonStrict] } else { 0 };
-    b4 = if check_rpc_err_class() { PARITY_BIT[#rpcErrClass] } else { 0 };
-    b1 + b2 + b3 + b4
-}
+main() -> int = parity_score_bit(check_pb_codec(), PARITY_BIT[#pbCodec])
+    + parity_score_bit(check_rpc_frame(), PARITY_BIT[#rpcFrame])
+    + parity_score_bit(check_json_strict(), PARITY_BIT[#jsonStrict])
+    + parity_score_bit(check_rpc_err_class(), PARITY_BIT[#rpcErrClass]);

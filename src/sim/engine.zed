@@ -5,12 +5,12 @@
 //! for bit-identical replay verification.
 
 import src.sim.faults.{
+    FAULT_KIND_TABLE,
     FaultEvent,
     FaultKind,
     SimConfig,
     SimRng,
     fault_kind_code,
-    fault_kind_from_index,
     fault_mask_has,
     sim_rng_derive,
     sim_rng_new,
@@ -85,16 +85,18 @@ local ev_before(a: SimScheduledEvent, b: SimScheduledEvent) -> bool = a.due_ms <
     || a.due_ms == b.due_ms && a.seq < b.seq;
 
 /// Bounds-checked read of [h] at [i], returning a default [SimScheduledEvent] if out of range.
-local get_ev(h: [SimScheduledEvent], i: int) -> SimScheduledEvent = if i >= 0 && i < h.len { h[i] } else {
-    SimScheduledEvent()
-};
+local get_ev(h: [SimScheduledEvent], i: int) -> SimScheduledEvent = h[i]
+    else #outOfBounds -> @sentinel SimScheduledEvent();
 
-/// Swaps elements at [i] and [j] in [heap].
+/// Swaps elements at [i] and [j] in [heap]. Bounds-checked write of [ev] at [i] in [h].
+local set_ev(h: [SimScheduledEvent], i: int, ev: SimScheduledEvent) -> [SimScheduledEvent] = h.set(i, ev)
+    else #outOfBounds -> @sentinel [];
+
+/// Swaps elements at indices [i] and [j] in [heap].
 local heap_swap(heap: [SimScheduledEvent], i: int, j: int) -> [SimScheduledEvent] {
     ai = get_ev(heap, i);
     aj = get_ev(heap, j);
-    h1: [SimScheduledEvent] = if i >= 0 && i < heap.len { heap.set(i, aj) } else { [] };
-    if j >= 0 && j < h1.len { h1.set(j, ai) } else { [] }
+    set_ev(set_ev(heap, i, aj), j, ai)
 }
 
 /// Restores min-heap invariant upward from [start_idx] in O(log N) steps.
@@ -179,8 +181,7 @@ sim_queue_pop(q: SimQueue) -> (SimScheduledEvent, SimQueue) | #empty {
         top = get_ev(h0, 0);
         if n == 1 { (top, SimQueue(heap: [], next_seq: nseq)) } else {
             last = get_ev(h0, n - 1);
-            trimmed: [SimScheduledEvent] = match h0.pop() { #empty -> [], pair -> pair[0] };
-            placed: [SimScheduledEvent] = if trimmed.len > 0 { trimmed.set(0, last) } else { [] };
+            placed: [SimScheduledEvent] = for i in 0..<n - 1 { if i == 0 then last else get_ev(h0, i) };
             (top, SimQueue(heap: heap_sift_down(placed), next_seq: nseq))
         }
     }
@@ -248,46 +249,35 @@ sim_engine_step(eng: SimEngine) -> (FaultEvent, SimEngine) | #empty | #stepLimit
 }
 
 /// Picks an enabled `FaultKind` uniformly at random from [cfg] using [rng] (defaults to `#drop` if empty).
-local pick_enabled_fault(cfg: SimConfig, rng: SimRng) -> (FaultKind, SimRng) {
-    enabled_count = loop i {
-        initial .cnt: int[0..] = 0;
-        while i < ENG_C[#faultCount];
-        idx: int[0..=9] = if i is int[0..=9] then i else 0;
-        if fault_mask_has(cfg.fault_mask, fault_kind_from_index(idx)) {
-            cnt' = cnt + 1;
-        };
-    }.cnt;
-    if enabled_count == 0 { (#drop, rng) } else {
-        bound: int[1..] = if enabled_count is int[1..] then enabled_count else 1;
-        (pick_k, r1) = sim_rng_range(rng, bound);
-        chosen = loop i {
-            initial .seen: int[0..] = 0;
-            initial .found = #drop;
-            initial .hit = false;
-            while i < ENG_C[#faultCount] && !hit;
-            idx: int[0..=9] = if i is int[0..=9] then i else 0;
-            cand = fault_kind_from_index(idx);
-            if fault_mask_has(cfg.fault_mask, cand) {
-                if seen == pick_k {
-                    found' = cand;
-                    hit' = true;
-                };
-                seen' = seen + 1;
-            };
-        }.found;
-        (chosen, r1)
-    }
+/// Selects a uniformly distributed enabled `FaultKind` from non-empty [enabled].
+local pick_enabled_fault(enabled: [FaultKind], n: int[1..], rng: SimRng) -> (FaultKind, SimRng) {
+    (target, r1) = sim_rng_range(rng, n);
+    (enabled[target] else #outOfBounds -> @sentinel #drop, r1)
 }
 
 /// Deterministically generates [event_count] chronologically ordered fault events from [cfg].
 sim_engine_gen_schedule(cfg: SimConfig, event_count: int[0..]) -> [FaultEvent] {
-    if cfg.fault_mask.bits == 0 || event_count == 0 { [] } else {
-        sim_engine_gen_schedule_nonempty(cfg, event_count)
+    if event_count == 0 { [] } else {
+        enabled: [FaultKind] = loop i {
+            initial .xs: [FaultKind] = [];
+            while i < FAULT_KIND_TABLE.len;
+            cand = FAULT_KIND_TABLE[i];
+            if fault_mask_has(cfg.fault_mask, cand) {
+                xs' = xs.push(cand);
+            };
+        }.xs;
+        n = enabled.len;
+        if n is int[1..] { sim_engine_gen_schedule_nonempty(cfg, event_count, enabled, n) } else { [] }
     }
 }
 
 /// Internal schedule generator assuming at least one fault bit is enabled in [cfg].
-local sim_engine_gen_schedule_nonempty(cfg: SimConfig, event_count: int[0..]) -> [FaultEvent] {
+local sim_engine_gen_schedule_nonempty(
+    cfg: SimConfig,
+    event_count: int[0..],
+    enabled: [FaultKind],
+    n: int[1..],
+) -> [FaultEvent] {
     delay_span = cfg.max_delay_ms + 1;
     skew_span = cfg.clock_skew_max_ms * 2 + 1;
     enq = loop i {
@@ -297,7 +287,7 @@ local sim_engine_gen_schedule_nonempty(cfg: SimConfig, event_count: int[0..]) ->
         while i < event_count;
         (d, r1) = sim_rng_range(rng, delay_span);
         (node, r2) = sim_rng_range(r1, ENG_C[#nodeCount]);
-        (kind, r3) = pick_enabled_fault(cfg, r2);
+        (kind, r3) = pick_enabled_fault(enabled, n, r2);
         (target, r4) = sim_rng_range(r3, ENG_C[#nodeCount]);
         (raw_arg, r5) = if kind == #clockSkew { sim_rng_range(r4, skew_span) } else {
             sim_rng_range(r4, ENG_C[#argMod])
@@ -312,9 +302,9 @@ local sim_engine_gen_schedule_nonempty(cfg: SimConfig, event_count: int[0..]) ->
     loop {
         initial .e = eng0;
         initial done = false;
-        while !done && e.queue.heap.len > 0 && e.steps < e.cfg.max_steps;
+        while !done;
         (next_e, is_done) = match sim_engine_step(e) {
-            (#empty | #stepLimit) -> (sim_engine_new(cfg), true),
+            (#empty | #stepLimit) -> (e, true),
             (_, e2) -> (e2, false),
         };
         e' = next_e;
