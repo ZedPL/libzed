@@ -1,0 +1,392 @@
+//! Comprehensive unit test suite for `src.vfs.zip_view.headers` and `src.vfs.zip_view` (`PortCaps = []`).
+
+import src.codec.crc.{codec_append, codec_zeros, crc32_ieee};
+import src.vfs.slice.{vfs_slice_from_bytes};
+import src.vfs.tests.vfs_base_suite.{suite_vfs_cache, suite_vfs_policy, suite_vfs_slice};
+import src.vfs.zip_view;
+import src.vfs.zip_view.headers;
+
+/// Appends a 16-bit little-endian integer to `out`.
+local pu16(out: [int], v: int) -> [int] = out.push(bitAnd(v, 255)).push(bitAnd(v div 256, 255));
+
+/// Appends a 32-bit little-endian integer to `out`.
+local pu32(out: [int], v: int) -> [int] = pu16(pu16(out, bitAnd(v, 65535)), bitAnd(v div 65536, 65535));
+
+/// Appends a 64-bit little-endian non-negative integer to `out`.
+local pu64(out: [int], v: int) -> [int] = pu32(pu32(out, bitAnd(v, 4294967295)), v div 4294967296);
+
+/// Builds a PKZIP Local File Header followed by `payload`.
+local mk_lfh(
+    name: [int],
+    payload: [int],
+    method: int,
+    flags: int,
+    crc: int,
+    csz: int,
+    usz: int,
+    extra: [int],
+) -> [int] {
+    b0 = pu16(pu16(pu16(pu32([], 67324752), 20), flags), method);
+    b1 = pu32(pu32(pu32(pu32(b0, 0), crc), csz), usz);
+    b2 = pu16(pu16(b1, name.len), extra.len);
+    codec_append(codec_append(codec_append(b2, name), extra), payload)
+}
+
+/// Builds a PKZIP Central Directory File Header.
+local mk_cd(
+    name: [int],
+    method: int,
+    flags: int,
+    crc: int,
+    csz: int,
+    usz: int,
+    lfh_off: int,
+    extra: [int],
+    cmt: [int],
+) -> [int] {
+    b0 = pu16(pu16(pu16(pu16(pu32([], 33639248), 20), 20), flags), method);
+    b1 = pu32(pu32(pu32(pu32(b0, 0), crc), csz), usz);
+    b2 = pu16(pu16(pu16(b1, name.len), extra.len), cmt.len);
+    b3 = pu32(pu32(pu16(pu16(b2, 0), 0), 0), lfh_off);
+    codec_append(codec_append(codec_append(b3, name), extra), cmt)
+}
+
+/// Builds a classic 22-byte PKZIP EOCD record with optional `cmt`.
+local mk_eocd(disk: int, cd_disk: int, d_ent: int, tot: int, cd_sz: int, cd_off: int, cmt: [int]) -> [int] {
+    b0 = pu16(pu16(pu16(pu16(pu32([], 101010256), disk), cd_disk), d_ent), tot);
+    codec_append(pu16(pu32(pu32(b0, cd_sz), cd_off), cmt.len), cmt)
+}
+
+/// Builds a 56-byte ZIP64 EOCD record + 20-byte ZIP64 EOCD locator.
+local mk_z64_tail(z64_off: int, tot: int, cd_sz: int, cd_off: int) -> [int] {
+    r0 = pu32(pu32(pu16(pu16(pu64(pu32([], 101075792), 44), 45), 45), 0), 0);
+    rec = pu64(pu64(pu64(pu64(r0, tot), tot), cd_sz), cd_off);
+    loc = pu32(pu64(pu32(pu32([], 117853008), 0), z64_off), 1);
+    codec_append(rec, loc)
+}
+
+/// Builds a minimal valid 1-entry stored ZIP archive for `name` and `payload`.
+local mk_simple_zip(name: [int], payload: [int]) -> [int] {
+    c = crc32_ieee(payload);
+    lfh = mk_lfh(name, payload, 0, 0, c, payload.len, payload.len, []);
+    cd = mk_cd(name, 0, 0, c, payload.len, payload.len, 0, [], []);
+    eocd = mk_eocd(0, 0, 1, 1, cd.len, lfh.len, []);
+    codec_append(codec_append(lfh, cd), eocd)
+}
+
+/// Covers `zip_view/headers.zed` u64, EOCD, ZIP64 CD/extra, and LFH verification paths.
+suite_vfs_zip_headers() -> bool {
+    // vz_u64_checked: neg, OOB, bit63 set, valid.
+    u64_ok = headers.vz_u64_checked([1, 2], -1) is #badZip
+        && headers.vz_u64_checked([1, 2], 0) is #badZip
+        && headers.vz_u64_checked([0, 0, 0, 0, 0, 0, 0, 128], 0) is #badZip
+        && headers.vz_u64_checked([1, 0, 0, 0, 1, 0, 0, 0], 0) == 4294967297;
+    // vz_find_eocd: short, missing, valid with comment, wrong comment len.
+    e_cmt = mk_eocd(0, 0, 0, 0, 0, 0, [65, 66]);
+    e_bad_cmt = mk_eocd(0, 0, 0, 0, 0, 0, [65]);
+    eocd_ok = headers.vz_find_eocd(vfs_slice_from_bytes([1, 2])) is #badZip
+        && headers.vz_find_eocd(vfs_slice_from_bytes(codec_zeros(30))) is #badZip
+        && headers.vz_find_eocd(vfs_slice_from_bytes(e_cmt)) == 0
+        && headers.vz_find_eocd(vfs_slice_from_bytes(e_bad_cmt.push(66))) is #badZip;
+    // vz_resolve_cd: multi-disk, bad classic bounds, valid classic, ZIP64 error & success paths.
+    md1 = headers.vz_resolve_cd(vfs_slice_from_bytes(mk_eocd(1, 0, 0, 0, 0, 0, [])), 0) is #badZip;
+    md2 = headers.vz_resolve_cd(vfs_slice_from_bytes(mk_eocd(0, 1, 0, 0, 0, 0, [])), 0) is #badZip;
+    md3 = headers.vz_resolve_cd(vfs_slice_from_bytes(mk_eocd(0, 0, 1, 2, 0, 0, [])), 0) is #badZip;
+    bc1 = headers.vz_resolve_cd(vfs_slice_from_bytes(mk_eocd(0, 0, 0, 0, 0, 10, [])), 0) is #badZip;
+    bc2 = headers.vz_resolve_cd(vfs_slice_from_bytes(mk_eocd(0, 0, 0, 0, 10, 0, [])), 0) is #badZip;
+    // ZIP64 valid (all 3 sentinels + partial sentinel) and malformed (no loc, bad z64 sig, bad u64, OOB cd).
+    z64_no_loc = headers.vz_resolve_cd(
+        vfs_slice_from_bytes(mk_eocd(0, 0, 65535, 65535, 0, 0, [])),
+        0,
+    ) is #badZip;
+    z64_good_buf = codec_append(
+        mk_z64_tail(0, 0, 0, 0),
+        mk_eocd(0, 0, 65535, 65535, 4294967295, 4294967295, []),
+    );
+    z64_part_buf = codec_append(mk_z64_tail(0, 0, 0, 0), mk_eocd(0, 0, 65535, 65535, 0, 0, []));
+    z64_bad_off = codec_append(
+        mk_z64_tail(0, 0, 0, 999),
+        mk_eocd(0, 0, 65535, 65535, 4294967295, 4294967295, []),
+    );
+    z64_bad_rec = codec_append(
+        codec_append(codec_zeros(56), pu32(pu64(pu32(pu32([], 117853008), 0), 0), 1)),
+        mk_eocd(0, 0, 65535, 65535, 0, 0, []),
+    );
+    z64_bad_loc_u64 = codec_append(
+        codec_append(
+            codec_zeros(56),
+            pu32(codec_append(pu32(pu32([], 117853008), 0), [0, 0, 0, 0, 0, 0, 0, 128]), 1),
+        ),
+        mk_eocd(0, 0, 65535, 65535, 0, 0, []),
+    );
+    z64_ok = headers.vz_resolve_cd(vfs_slice_from_bytes(z64_good_buf), 76) == (0, 0, 0)
+        && headers.vz_resolve_cd(vfs_slice_from_bytes(z64_part_buf), 76) == (0, 0, 0)
+        && headers.vz_resolve_cd(vfs_slice_from_bytes(z64_bad_off), 76) is #badZip
+        && headers.vz_resolve_cd(vfs_slice_from_bytes(z64_bad_rec), 76) is #badZip
+        && headers.vz_resolve_cd(vfs_slice_from_bytes(z64_bad_loc_u64), 76) is #badZip;
+    // vz_z64_extra: bad bounds, fast path, skip unrelated block, valid 3-slot, truncated sub-block, missing
+    // tag.
+    ex_other = pu16(pu16([], 21589), 2).push(1).push(2);
+    ex_z64 = pu64(pu64(pu64(pu16(pu16([], 1), 24), 10), 10), 0);
+    ex_comb = codec_append(ex_other, ex_z64);
+    ex_trunc_hdr = pu16(pu16([], 1), 20);
+    ex_trunc_u = pu16(pu16([], 1), 4).push(0).push(0).push(0).push(0);
+    ex_trunc_c = pu64(pu16(pu16([], 1), 8), 10);
+    ex_trunc_o = pu64(pu64(pu16(pu16([], 1), 16), 10), 10);
+    ex_ok = headers.vz_z64_extra([], -1, 0, 0, 0, 0) is #badZip
+        && headers.vz_z64_extra([], 0, 1, 0, 0, 0) is #badZip
+        && headers.vz_z64_extra([], 0, 0, 5, 5, 0) == (5, 5, 0)
+        && headers.vz_z64_extra(ex_comb, 0, ex_comb.len, 4294967295, 4294967295, 4294967295) == (10, 10, 0)
+        && headers.vz_z64_extra(ex_other, 0, ex_other.len, 4294967295, 0, 0) is #badZip
+        && headers.vz_z64_extra(ex_trunc_hdr, 0, ex_trunc_hdr.len, 4294967295, 0, 0) is #badZip
+        && headers.vz_z64_extra(ex_trunc_u, 0, ex_trunc_u.len, 4294967295, 0, 0) is #badZip
+        && headers.vz_z64_extra(ex_trunc_c, 0, ex_trunc_c.len, 4294967295, 4294967295, 0) is #badZip
+        && headers.vz_z64_extra(ex_trunc_o, 0, ex_trunc_o.len, 4294967295, 4294967295, 4294967295) is #badZip;
+    // vz_verify_lfh: neg, stored mismatch, short/bad sig, enc, method/dd/size/hlen/crc/payload errors, DD +
+    // Z64 ok.
+    pay = [104, 105];
+    crc = crc32_ieee(pay);
+    lfh_good = vfs_slice_from_bytes(mk_lfh([97], pay, 0, 0, crc, 2, 2, []));
+    lfh_enc = vfs_slice_from_bytes(mk_lfh([97], pay, 0, 1, crc, 2, 2, []));
+    lfh_dd = vfs_slice_from_bytes(mk_lfh([97], pay, 0, 8, 0, 0, 0, []));
+    lfh_z64_ex = pu64(pu64(pu16(pu16([], 1), 16), 2), 2);
+    lfh_z64 = vfs_slice_from_bytes(mk_lfh([97], pay, 0, 0, crc, 4294967295, 4294967295, lfh_z64_ex));
+    lfh_short_pay = vfs_slice_from_bytes(mk_lfh([97], [104], 0, 0, crc, 2, 2, []));
+    lfh_ok = headers.vz_verify_lfh(lfh_good, -1, 0, 0, crc, 2, 2) is #badZip
+        && headers.vz_verify_lfh(lfh_good, 0, 0, 0, crc, 1, 2) is #badZip
+        && headers.vz_verify_lfh(vfs_slice_from_bytes([1, 2]), 0, 0, 0, 0, 0, 0) is #badZip
+        && headers.vz_verify_lfh(lfh_enc, 0, 0, 0, crc, 2, 2) is #encryptedArchive
+        && headers.vz_verify_lfh(lfh_good, 0, 8, 0, crc, 2, 2) is #badZip
+        && headers.vz_verify_lfh(lfh_good, 0, 0, 8, crc, 2, 2) is #badZip
+        && headers.vz_verify_lfh(lfh_good, 0, 0, 0, crc, 3, 3) is #badZip
+        && headers.vz_verify_lfh(lfh_good, 0, 0, 0, crc + 1, 2, 2) is #corruptChecksum
+        && headers.vz_verify_lfh(lfh_short_pay, 0, 0, 0, crc, 2, 2) is #badZip
+        && headers.vz_verify_lfh(lfh_good, 0, 0, 0, crc, 2, 2) == 31
+        && headers.vz_verify_lfh(lfh_dd, 0, 0, 8, crc, 2, 2) == 31
+        && headers.vz_verify_lfh(lfh_z64, 0, 0, 0, crc, 2, 2) == 51;
+    // Extra ZIP64 CD, unknown extra ID, and truncated slot edge cases.
+    eocd_bad_off = mk_eocd(0, 0, 1, 1, 10, 999, []);
+    cd_bad_off = headers.vz_resolve_cd(vfs_slice_from_bytes(eocd_bad_off), 0) is #badZip
+        && headers.vz_resolve_cd(vfs_slice_from_bytes(mk_eocd(0, 0, 1, 1, 999, 0, [])), 0) is #badZip
+        && headers.vz_z64_extra([1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 128], 0, 12, 4294967295, 1, 0) is #badZip;
+    z64_unk_ex = headers.vz_z64_extra(
+        [2, 0, 2, 0, 0, 0, 1, 0, 4, 0, 0, 0, 0, 0],
+        0,
+        14,
+        4294967295,
+        1,
+        0,
+    ) is #badZip;
+    z64_loc_bad = codec_append(
+        codec_append(pu32([], 117853008), pu32([], 0)),
+        codec_append(pu64([], 999), pu32([], 1)),
+    );
+    z64_eocd_bad = codec_append(z64_loc_bad, mk_eocd(0, 0, 1, 1, 4294967295, 4294967295, []));
+    cd_z64_bad = headers.vz_resolve_cd(vfs_slice_from_bytes(z64_eocd_bad), z64_loc_bad.len) is #badZip;
+    z64_rec_cnt = codec_append(
+        codec_append(codec_append(pu32([], 101075792), pu64([], 44)), codec_zeros(12)),
+        codec_append(codec_append(pu64([], 1), pu64([], 1)), codec_append(pu64([], 0), pu64([], 0))),
+    );
+    z64_loc_ok = codec_append(
+        codec_append(pu32([], 117853008), pu32([], 0)),
+        codec_append(pu64([], 0), pu32([], 1)),
+    );
+    z64_buf_cnt = codec_append(codec_append(z64_rec_cnt, z64_loc_ok), mk_eocd(0, 0, 1, 1, 4294967295, 0, []));
+    cd_z64_cnt = headers.vz_resolve_cd(
+        vfs_slice_from_bytes(z64_buf_cnt),
+        z64_rec_cnt.len + z64_loc_ok.len,
+    ) is (int, int, int);
+    z64_rec_oob = codec_append(
+        codec_append(codec_append(pu32([], 101075792), pu64([], 44)), codec_zeros(12)),
+        codec_append(codec_append(pu64([], 1), pu64([], 1)), codec_append(pu64([], 999), pu64([], 999))),
+    );
+    z64_buf_oob = codec_append(
+        codec_append(z64_rec_oob, z64_loc_ok),
+        mk_eocd(0, 0, 1, 1, 4294967295, 4294967295, []),
+    );
+    cd_z64_oob = headers.vz_resolve_cd(
+        vfs_slice_from_bytes(z64_buf_oob),
+        z64_rec_oob.len + z64_loc_ok.len,
+    ) is #badZip
+        && headers.vz_resolve_cd(
+            vfs_slice_from_bytes(
+                codec_append(
+                    codec_append(z64_rec_cnt.set(39, 128), z64_loc_ok),
+                    mk_eocd(0, 0, 65535, 65535, 4294967295, 4294967295, []),
+                ),
+            ),
+            z64_rec_cnt.len + z64_loc_ok.len,
+        ) is #badZip
+        && headers.vz_resolve_cd(
+            vfs_slice_from_bytes(
+                codec_append(
+                    codec_append(z64_rec_cnt.set(47, 128), z64_loc_ok),
+                    mk_eocd(0, 0, 65535, 65535, 4294967295, 4294967295, []),
+                ),
+            ),
+            z64_rec_cnt.len + z64_loc_ok.len,
+        ) is #badZip
+        && headers.vz_resolve_cd(
+            vfs_slice_from_bytes(
+                codec_append(
+                    codec_append(z64_rec_cnt.set(55, 128), z64_loc_ok),
+                    mk_eocd(0, 0, 65535, 65535, 4294967295, 4294967295, []),
+                ),
+            ),
+            z64_rec_cnt.len + z64_loc_ok.len,
+        ) is #badZip;
+    u64_ok
+        && eocd_ok
+        && md1
+        && md2
+        && md3
+        && bc1
+        && bc2
+        && z64_no_loc
+        && z64_ok
+        && ex_ok
+        && lfh_ok
+        && cd_bad_off
+        && z64_unk_ex
+        && cd_z64_bad
+        && cd_z64_cnt
+        && cd_z64_oob
+}
+
+/// Covers `zip_view.zed` format IDs, open-addressed mount index, and `vfs_mount_zip` success/error paths.
+suite_vfs_zip_view() -> bool {
+    fmts = zip_view.vfs_fmt_to_id(#unknown) == 0
+        && zip_view.vfs_fmt_to_id(#zip) == 1
+        && zip_view.vfs_fmt_to_id(#tar) == 2
+        && zip_view.vfs_fmt_to_id(#rar5) == 3
+        && zip_view.vfs_fmt_to_id(#gzip) == 4
+        && zip_view.vfs_fmt_to_id(#bzip2) == 5
+        && zip_view.vfs_fmt_to_id(#xz) == 6
+        && zip_view.vfs_fmt_from_id(0) == #unknown
+        && zip_view.vfs_fmt_from_id(1) == #zip
+        && zip_view.vfs_fmt_from_id(2) == #tar
+        && zip_view.vfs_fmt_from_id(3) == #rar5
+        && zip_view.vfs_fmt_from_id(4) == #gzip
+        && zip_view.vfs_fmt_from_id(5) == #bzip2
+        && zip_view.vfs_fmt_from_id(6) == #xz
+        && zip_view.vfs_fmt_from_id(9) == #invalidFmt
+        && zip_view.VFS_FMT_UNKNOWN() == 0
+        && zip_view.VFS_FMT_ZIP() == 1
+        && zip_view.VFS_FMT_TAR() == 2
+        && zip_view.VFS_FMT_RAR5() == 3
+        && zip_view.VFS_FMT_GZIP() == 4
+        && zip_view.VFS_FMT_BZIP2() == 5
+        && zip_view.VFS_FMT_XZ() == 6;
+    // Build a multi-entry ZIP with stored file, dir "d/", root dir "./" (skipped), and verify lookup.
+    pay = [65, 66, 67];
+    crc = crc32_ieee(pay);
+    lfh = mk_lfh([97, 46, 116], pay, 0, 0, crc, 3, 3, []);
+    cd1 = mk_cd([97, 46, 116], 0, 0, crc, 3, 3, 0, [], []);
+    cd2 = mk_cd([100, 47], 0, 0, 0, 0, 0, 0, [], []);
+    cd3 = mk_cd([46, 47], 0, 0, 0, 0, 0, 0, [], []);
+    cds = codec_append(codec_append(cd1, cd2), cd3);
+    z_ok_buf = codec_append(codec_append(lfh, cds), mk_eocd(0, 0, 3, 3, cds.len, lfh.len, []));
+    mnt_ok = match zip_view.vfs_mount_zip_bytes(z_ok_buf, 16) {
+        #badZip -> false,
+        #encryptedArchive -> false,
+        #unsupportedMethod -> false,
+        #unsafeArchivePath -> false,
+        #corruptChecksum -> false,
+        #limitExceeded -> false,
+        m -> zip_view.vfs_mount_lookup(m, [97, 46, 116]) == 0
+            && zip_view.vfs_mount_lookup(m, [100]) == 1
+            && zip_view.vfs_mount_lookup(m, [122]) == -1,
+    };
+    // Trigger table growth (> 8 entries) and duplicate path rejection in vfs_build_mount.
+    recs10 = loop i {
+        initial .rs: [zip_view.VfsEntryRec] = [];
+        while i < 10;
+        rs' = rs.push(zip_view.vfs_empty_entry_rec() with { path = [97 + i], path_hash = i });
+    }.rs;
+    col_m = zip_view.vfs_build_mount(
+        1,
+        vfs_slice_from_bytes([]),
+        [
+            zip_view.vfs_empty_entry_rec() with { path = [97], path_hash = 5 },
+            zip_view.vfs_empty_entry_rec() with { path = [98], path_hash = 5 },
+        ],
+    );
+    col_ok = match col_m {
+        zip_view.VfsMount(format:, backing:, entries:, buckets:, mask:) -> zip_view.vfs_mount_lookup(
+            zip_view.VfsMount(format:, backing:, entries:, buckets:, mask:),
+            [98],
+        )
+            == -1,
+        #duplicatePath -> false,
+    };
+    bm_ok = col_ok
+        && zip_view.vfs_build_mount(1, vfs_slice_from_bytes([]), recs10) is zip_view.VfsMount
+        && zip_view.vfs_build_mount(
+            1,
+            vfs_slice_from_bytes([]),
+            [
+                zip_view.vfs_empty_entry_rec() with { path = [97], path_hash = 1 },
+                zip_view.vfs_empty_entry_rec() with { path = [97], path_hash = 1 },
+            ],
+        ) is #duplicatePath;
+    // Error paths on vfs_mount_zip_bytes: limit, bad EOCD, bad CD sig, enc, unsup method, unsafe, empty name,
+    // bad CRC, overlap, dup.
+    z_lim = zip_view.vfs_mount_zip_bytes(z_ok_buf, 1) is #limitExceeded;
+    z_noeocd = zip_view.vfs_mount_zip_bytes([1, 2, 3], 10) is #badZip;
+    z_enc = codec_append(mk_cd([97], 0, 1, 0, 0, 0, 0, [], []), mk_eocd(0, 0, 1, 1, 47, 0, []));
+    z_meth = codec_append(mk_cd([97], 9, 0, 0, 0, 0, 0, [], []), mk_eocd(0, 0, 1, 1, 47, 0, []));
+    z_uns = codec_append(mk_cd([46, 46, 47, 97], 0, 0, 0, 0, 0, 0, [], []), mk_eocd(0, 0, 1, 1, 50, 0, []));
+    z_emp = codec_append(mk_cd([], 0, 0, 0, 0, 0, 0, [], []), mk_eocd(0, 0, 1, 1, 46, 0, []));
+    z_crc = codec_append(
+        codec_append(lfh, mk_cd([97, 46, 116], 0, 0, crc + 1, 3, 3, 0, [], [])),
+        mk_eocd(0, 0, 1, 1, cd1.len, lfh.len, []),
+    );
+    z_ovl = codec_append(
+        codec_append(lfh, codec_append(cd1, mk_cd([98], 0, 0, crc, 3, 3, 0, [], []))),
+        mk_eocd(0, 0, 2, 2, cd1.len + 47, lfh.len, []),
+    );
+    z_dup = codec_append(
+        codec_append(
+            codec_append(lfh, lfh),
+            codec_append(cd1, mk_cd([97, 46, 116], 0, 0, crc, 3, 3, lfh.len, [], [])),
+        ),
+        mk_eocd(0, 0, 2, 2, cd1.len * 2, lfh.len * 2, []),
+    );
+    z_badcd = codec_append(codec_zeros(46), mk_eocd(0, 0, 1, 1, 46, 0, []));
+    z_trail = codec_append(codec_append(lfh, cd1.push(0)), mk_eocd(0, 0, 1, 1, cd1.len + 1, lfh.len, []));
+    errs_ok = z_lim
+        && z_noeocd
+        && zip_view.vfs_mount_zip_bytes(z_enc, 10) is #encryptedArchive
+        && zip_view.vfs_mount_zip_bytes(z_meth, 10) is #unsupportedMethod
+        && zip_view.vfs_mount_zip_bytes(z_uns, 10) is #unsafeArchivePath
+        && zip_view.vfs_mount_zip_bytes(z_emp, 10) is #unsafeArchivePath
+        && zip_view.vfs_mount_zip_bytes(z_crc, 10) is #corruptChecksum
+        && zip_view.vfs_mount_zip_bytes(z_ovl, 10) is #badZip
+        && zip_view.vfs_mount_zip_bytes(z_dup, 10) is #badZip
+        && zip_view.vfs_mount_zip_bytes(z_badcd, 10) is #badZip
+        && zip_view.vfs_mount_zip_bytes(z_trail, 10) is #badZip
+        && zip_view.vfs_mount_zip_bytes(mk_eocd(0, 0, 1, 1, 10, 999, []), 10) is #badZip
+        && zip_view.vfs_mount_zip_bytes(
+            codec_append(codec_zeros(10), mk_eocd(0, 0, 1, 1, 10, 0, [])),
+            10,
+        ) is #badZip
+        && zip_view.vfs_mount_zip_bytes(
+            codec_append(
+                mk_cd([97, 98], 0, 0, 0, 0, 0, 0, [], []).slice(0, 47),
+                mk_eocd(0, 0, 1, 1, 47, 0, []),
+            ),
+            10,
+        ) is #badZip
+        && zip_view.vfs_mount_zip_bytes(
+            codec_append(mk_cd([97], 0, 0, 0, 0, 4294967295, 0, [], []), mk_eocd(0, 0, 1, 1, 47, 0, [])),
+            10,
+        ) is #badZip;
+    fmts && mnt_ok && bm_ok && errs_ok && mk_simple_zip([97], [1]).len > 0
+}
+
+/// Runs all ZIP view and transitive slice unit tests.
+test_vfs_zip_suite() -> bool = suite_vfs_slice()
+    && suite_vfs_policy()
+    && suite_vfs_cache()
+    && suite_vfs_zip_headers()
+    && suite_vfs_zip_view();

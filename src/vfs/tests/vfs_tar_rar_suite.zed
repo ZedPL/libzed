@@ -1,0 +1,381 @@
+//! Comprehensive unit test suite for `src.vfs.tar_view.*` and `src.vfs.rar_view.*` (`PortCaps = []`).
+
+import src.codec.crc.{codec_append, codec_set_i, codec_zeros, crc32_ieee};
+import src.vfs.rar_view;
+import src.vfs.rar_view.blocks;
+import src.vfs.slice.{vfs_slice_from_bytes};
+import src.vfs.tests.vfs_base_suite.{suite_vfs_cache, suite_vfs_policy, suite_vfs_slice};
+import src.vfs.tests.vfs_zip_suite.{suite_vfs_zip_headers, suite_vfs_zip_view};
+import src.vfs.tar_view;
+import src.vfs.zip_view.{VfsMount};
+import src.vfs.tar_view.header;
+
+/// Copies `src` bytes into `dst` starting at `off`.
+local put_bytes(dst: [int], off: int, src: [int]) -> [int] = loop i {
+    initial .b = dst;
+    while i < src.len;
+    b' = codec_set_i(b, off + i, src[i]);
+}.b;
+
+/// Encodes `v` as `width - 1` ASCII octal digits + NUL into `dst[off..]`.
+local put_octal(dst: [int], off: int, width: int, v: int) -> [int] = loop {
+    initial i = width - 2;
+    initial cur = v;
+    initial .b = codec_set_i(dst, off + width - 1, 0);
+    while i >= 0;
+    b' = codec_set_i(b, off + i, 48 + bitAnd(cur, 7));
+    cur' = cur div 8;
+    i' = i - 1;
+}.b;
+
+/// Builds a 512-byte TAR header block with real checksum (or corrupted if `bad_csum`).
+local mk_tar_hdr(name: [int], sz: int, tf: int, pref: [int], ustar: bool, bad_csum: bool) -> [int] {
+    b0 = put_bytes(codec_zeros(512), 0, name);
+    b1 = codec_set_i(put_octal(b0, 124, 12, sz), 156, tf);
+    b2 = if ustar { put_bytes(put_bytes(b1, 257, [117, 115, 116, 97, 114, 0]), 345, pref) } else { b1 };
+    b3 = put_bytes(b2, 148, [32, 32, 32, 32, 32, 32, 32, 32]);
+    sm = loop i {
+        initial .acc = 0;
+        while i < b3.len;
+        acc' = acc + b3[i];
+    }.acc;
+    put_octal(b3, 148, 8, if bad_csum { sm + 7 } else { sm })
+}
+
+/// Pads `payload` to a 512-byte TAR block boundary.
+local pad_tar(payload: [int]) -> [int] {
+    rem = payload.len mod 512;
+    if rem == 0 { payload } else { codec_append(payload, codec_zeros(512 - rem)) }
+}
+
+/// Appends a 32-bit little-endian integer to `out`.
+local r_pu32(out: [int], v: int) -> [int] = out
+    .push(bitAnd(v, 255))
+    .push(bitAnd(v div 256, 255))
+    .push(bitAnd(v div 65536, 255))
+    .push(bitAnd(v div 16777216, 255));
+
+/// Encodes a non-negative integer as a RAR5 vint.
+local r_vint(v: int) -> [int] = if v < 128 { [v] } else {
+    loop {
+        initial cur = v;
+        initial .out: [int] = [];
+        while cur > 0;
+        lo = bitAnd(cur, 127);
+        nxt = cur div 128;
+        out' = out.push(if nxt > 0 { lo + 128 } else { lo });
+        cur' = nxt;
+    }.out
+};
+
+/// Builds a CRC-checked RAR5 header block (`[crc32][hsize_vint][htype][hflags][body]`).
+local mk_rar_blk(htype: int, hflags: int, body: [int], bad_crc: bool) -> [int] {
+    inner = codec_append(codec_append(r_vint(htype), r_vint(hflags)), body);
+    framed = codec_append(r_vint(inner.len), inner);
+    c = crc32_ieee(framed);
+    codec_append(r_pu32([], if bad_crc { c + 1 } else { c }), framed)
+}
+
+/// Standard 8-byte RAR5 signature `Rar!\x1a\x07\x01\x00`.
+local RAR5_SIG: [int] = [82, 97, 114, 33, 26, 7, 1, 0];
+
+/// Covers `tar_view/header.zed` and `tar_view.zed` parsing, PAX, GNU `'L'`, base-256, and error paths.
+suite_vfs_tar_view() -> bool {
+    // header.zed: vt_block_zero, vt_parse_num (octal + base256 + errors), vt_verify_csum, vt_parse_pax,
+    // vt_ustar_name.
+    zb = codec_zeros(512);
+    nzb = codec_set_i(zb, 10, 1);
+    num_ok = header.vt_block_zero(zb, 0)
+        && !header.vt_block_zero(nzb, 0)
+        && header.vt_parse_num([48], -1, 1) is #badTar
+        && header.vt_parse_num([48], 0, 0) is #badTar
+        && header.vt_parse_num([48], 0, 2) is #badTar
+        && header.vt_parse_num([32, 49, 48, 0], 0, 4) == 8
+        && header.vt_parse_num([56], 0, 1) is #badTar
+        && header.vt_parse_num([128, 0, 0, 1, 2], 0, 5) == 258
+        && header.vt_parse_num([255, 0, 0, 1], 0, 4) is #badTar
+        && header.vt_parse_num([128, 1, 0, 0, 0, 0, 0, 0, 0, 0], 0, 10) is #badTar;
+    // Signed checksum with high-bit byte (200) and blank checksum -> false.
+    h_hi = mk_tar_hdr([200], 0, 48, [], true, false);
+    h_blank = codec_set_i(zb, 0, 97);
+    cs_ok = header.vt_verify_csum(h_hi, 0)
+        && !header.vt_verify_csum(h_blank, 0)
+        && !header.vt_verify_csum(mk_tar_hdr([97], 0, 48, [], true, true), 0);
+    // PAX records: valid path+size+other, plus malformed length/eq/LF/size/empty-path.
+    pax_ok_b = [
+        49,
+        48,
+        32,
+        112,
+        97,
+        116,
+        104,
+        61,
+        97,
+        10,  // "10 path=a\n"
+        49,
+        48,
+        32,
+        115,
+        105,
+        122,
+        101,
+        61,
+        51,
+        10,  // "10 size=3\n"
+        56,
+        32,
+        107,
+        61,
+        118,
+        118,
+        118,
+        10,  // "8 k=vvv\n"
+    ];
+    pax_ok = header.vt_parse_pax([], -1, 0) is #badTar
+        && header.vt_parse_pax(pax_ok_b, 0, pax_ok_b.len) == ([97], 3)
+        && header.vt_parse_pax([32, 97, 61, 98, 10], 0, 5) is #badTar
+        && header.vt_parse_pax([97, 32, 98, 10], 0, 4) is #badTar
+        && header.vt_parse_pax([57, 57, 32, 97, 61, 98, 10], 0, 7) is #badTar
+        && header.vt_parse_pax([54, 32, 97, 61, 98, 32], 0, 6) is #badTar
+        && header.vt_parse_pax([54, 32, 61, 98, 99, 10], 0, 6) is #badTar
+        && header.vt_parse_pax([54, 32, 97, 98, 99, 10], 0, 6) is #badTar
+        && header.vt_parse_pax([49, 48, 32, 115, 105, 122, 101, 61, 97, 10], 0, 10) is #badTar
+        && header.vt_parse_pax([57, 32, 112, 97, 116, 104, 61, 10, 10], 0, 8) is #badTar;
+    un_ok = header.vt_ustar_name(mk_tar_hdr([97], 0, 48, [100], true, false), 0) == [100, 47, 97]
+        && header.vt_ustar_name(mk_tar_hdr([97], 0, 48, [], true, false), 0) == [97]
+        && header.vt_ustar_name(mk_tar_hdr([97], 0, 48, [100], false, false), 0) == [97];
+    // tar_view.zed: full archive with regular file, dir, root "./" dir, symlink (skipped), GNU 'L', PAX
+    // 'x'/'g'.
+    f_hdr = mk_tar_hdr([102, 46, 116], 3, 48, [], true, false);
+    f_pay = pad_tar([65, 66, 67]);
+    d_hdr = mk_tar_hdr([100, 47], 0, 53, [], true, false);
+    r_hdr = mk_tar_hdr([46, 47], 0, 53, [], true, false);
+    s_hdr = mk_tar_hdr([115], 0, 50, [], true, false);
+    l_hdr = mk_tar_hdr([76], 4, 76, [], true, false);
+    l_pay = pad_tar([108, 111, 110, 103]);
+    l_ent = mk_tar_hdr([120], 0, 0, [], false, false);
+    px_g_b = [56, 32, 107, 61, 118, 118, 118, 10];
+    pg_hdr = mk_tar_hdr([103], px_g_b.len, 103, [], true, false);
+    px_x_b = [49, 48, 32, 112, 97, 116, 104, 61, 112, 10, 49, 48, 32, 115, 105, 122, 101, 61, 48, 10];
+    px_hdr = mk_tar_hdr([120], px_x_b.len, 120, [], true, false);
+    px_ent = mk_tar_hdr([121], 0, 48, [], true, false);
+    t_arc = codec_append(
+        codec_append(
+            codec_append(codec_append(f_hdr, f_pay), codec_append(d_hdr, r_hdr)),
+            codec_append(codec_append(s_hdr, l_hdr), codec_append(l_pay, l_ent)),
+        ),
+        codec_append(
+            codec_append(codec_append(pg_hdr, pad_tar(px_g_b)), codec_append(px_hdr, pad_tar(px_x_b))),
+            codec_append(px_ent, zb),
+        ),
+    );
+    hv_ok = tar_view.vfs_tar_header_valid(vfs_slice_from_bytes(f_hdr))
+        && !tar_view.vfs_tar_header_valid(vfs_slice_from_bytes([1, 2]))
+        && !tar_view.vfs_tar_header_valid(vfs_slice_from_bytes(zb));
+    tm_ok = tar_view.vfs_mount_tar_bytes(t_arc, 16) is VfsMount
+        && tar_view.vfs_mount_tar_bytes(t_arc, 1) is #limitExceeded
+        && tar_view.vfs_mount_tar_bytes([], 10) is #badTar
+        && tar_view.vfs_mount_tar_bytes([1, 2, 3], 10) is #badTar
+        && tar_view.vfs_mount_tar_bytes(mk_tar_hdr([97], 0, 48, [], true, true), 10) is #corruptChecksum
+        && tar_view.vfs_mount_tar_bytes(
+            mk_tar_hdr([46, 46, 47, 97], 0, 48, [], true, false),
+            10,
+        ) is #unsafeArchivePath
+        && tar_view.vfs_mount_tar_bytes(mk_tar_hdr([], 0, 48, [], true, false), 10) is #unsafeArchivePath
+        && tar_view.vfs_mount_tar_bytes(f_hdr, 10) is #badTar
+        && tar_view.vfs_mount_tar_bytes(codec_append(px_hdr, pad_tar(px_x_b)), 10) is #badTar
+        && tar_view.vfs_mount_tar_bytes(
+            codec_append(codec_append(px_hdr, pad_tar(px_x_b)), zb),
+            10,
+        ) is #badTar
+        && tar_view.vfs_mount_tar_bytes(mk_tar_hdr([76], 2000000, 76, [], true, false), 10) is #limitExceeded
+        && tar_view.vfs_mount_tar_bytes(
+            codec_append(mk_tar_hdr([76], 1, 76, [], true, false), zb),
+            10,
+        ) is #badTar
+        && tar_view.vfs_mount_tar_bytes(
+            codec_append(mk_tar_hdr([120], 4, 120, [], true, false), pad_tar([1, 2, 3, 4])),
+            10,
+        ) is #badTar
+        && tar_view.vfs_mount_tar_bytes(codec_append(l_ent, l_ent), 10) is #badTar
+        && tar_view.vfs_mount_tar_bytes(
+            codec_append(
+                codec_append(
+                    mk_tar_hdr([120], 11, 120, [], true, false),
+                    pad_tar([49, 49, 32, 109, 116, 105, 109, 101, 61, 49, 10]),
+                ),
+                codec_append(mk_tar_hdr([113], 0, 48, [], true, false), zb),
+            ),
+            10,
+        ) is VfsMount
+        && tar_view.vfs_mount_tar_bytes(mk_tar_hdr([76], 5, 76, [], true, false), 10) is #badTar
+        && tar_view.vfs_mount_tar_bytes(
+            {
+                h0 = codec_set_i(mk_tar_hdr([97], 0, 48, [], true, false), 124, 57);
+                cs = loop k {
+                    initial .sum = 0;
+                    while k < 512;
+                    sum' = sum + if k >= 148 && k < 156 { 32 } else if k < h0.len { h0[k] } else { 0 };
+                }.sum;
+                loop k {
+                    initial .b = codec_set_i(codec_set_i(h0, 154, 0), 155, 32);
+                    initial .v = cs;
+                    while k < 6;
+                    b' = codec_set_i(b, 153 - k, 48 + bitAnd(v, 7));
+                    v' = v div 8;
+                }.b
+            },
+            10,
+        ) is #badTar;
+    num_ok && cs_ok && pax_ok && un_ok && hv_ok && tm_ok
+}
+
+/// Covers `rar_view/blocks.zed` and `rar_view.zed` varints, extra crypt, file headers, and errors.
+suite_vfs_rar_view() -> bool {
+    // blocks.zed: vr_read_vint, vr_extra_has_crypt, vr_read_file_tail, vr_skip_block.
+    v_ok = blocks.vr_read_vint([1], -1, 1) is #badRar
+        && blocks.vr_read_vint([1], 0, 0) is #badRar
+        && blocks.vr_read_vint([129, 1], 0, 2) == (2, 129)
+        && blocks.vr_read_vint([128, 128, 128, 128, 128, 128, 128, 128, 128, 1], 0, 10) is #badRar;
+    ec_ok = blocks.vr_extra_has_crypt([1, 2], 0, 2) == false
+        && blocks.vr_extra_has_crypt([1, 1], 0, 2) == true
+        && blocks.vr_extra_has_crypt([0], 0, 1) is #badRar
+        && blocks.vr_extra_has_crypt([5, 1], 0, 2) is #badRar
+        && blocks.vr_extra_has_crypt([128], 0, 1) is #badRar
+        && blocks.vr_extra_has_crypt([2, 128, 128], 0, 3) is #badRar
+        && blocks.vr_skip_block(vfs_slice_from_bytes([128]), 3, 0, 1, 1) is #badRar
+        && blocks.vr_skip_block(vfs_slice_from_bytes([50]), 3, 0, 1, 1) is #badRar
+        && blocks.vr_skip_block(vfs_slice_from_bytes([1, 0]), 3, 0, 2, 1) is int
+        && blocks.vr_skip_block(vfs_slice_from_bytes([128]), 3, 0, 2, 1) is #badRar
+        && blocks.vr_skip_block(vfs_slice_from_bytes([99]), 3, 0, 2, 1) is #badRar
+        && blocks.vr_skip_block(vfs_slice_from_bytes([1, 0]), 3, 0, 1, 2) is #badRar
+        && blocks.vr_skip_block(vfs_slice_from_bytes([128]), 1, 0, 0, 1) is #badRar;
+    ft_s = vfs_slice_from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 1, 97]);
+    ft_ok = blocks.vr_read_file_tail(ft_s, 0, 12, 6) is (int, int, bool, int, int)
+        && blocks.vr_read_file_tail(ft_s, 0, 2, 2) is #badRar
+        && blocks.vr_read_file_tail(ft_s, 0, 2, 4) is #badRar
+        && blocks.vr_read_file_tail(ft_s, 0, 0, 0) is #badRar
+        && blocks.vr_read_file_tail(vfs_slice_from_bytes([0]), 0, 1, 0) is #badRar
+        && blocks.vr_read_file_tail(vfs_slice_from_bytes([0, 0]), 0, 2, 0) is #badRar;
+    // Build valid RAR5 archive: Main (htype=1), Service (htype=3), Stored File (htype=2), Dir, EOA (htype=5).
+    b_main = mk_rar_blk(1, 0, [0], false);
+    b_svc = mk_rar_blk(3, 0, [], false);
+    pay = [72, 105];
+    pcrc = crc32_ieee(pay);
+    // File header: hflags=2 (has data area), data_sz=2, fflags=6 (mtime+crc), unp_sz=2, attr=0, mtime(4),
+    // crc(4), ci=0, os=0, nlen=1, "a"
+    f_body = codec_append(codec_append([2, 6, 2, 0, 1, 0, 0, 0], r_pu32([], pcrc)), [0, 0, 1, 97]);
+    b_file = codec_append(mk_rar_blk(2, 2, f_body, false), pay);
+    d_body = [1, 0, 0, 0, 0, 1, 100];
+    b_dir = mk_rar_blk(2, 0, d_body, false);
+    b_eoa = mk_rar_blk(5, 0, [0], false);
+    r_ok_buf = codec_append(
+        codec_append(codec_append(RAR5_SIG, b_main), codec_append(b_svc, b_file)),
+        codec_append(b_dir, b_eoa),
+    );
+    // Error RAR5 archives: bad magic, short, bad crc, crypt block (htype=4), missing EOA, limit, split, solid
+    // main, encrypted extra, solid file, bad method, stored size mismatch, unsafe path, duplicate path.
+    r_badcrc = codec_append(RAR5_SIG, mk_rar_blk(5, 0, [0], true));
+    r_crypt = codec_append(RAR5_SIG, mk_rar_blk(4, 0, [0], false));
+    r_noeoa = codec_append(RAR5_SIG, b_main);
+    r_split_m = codec_append(RAR5_SIG, mk_rar_blk(1, 8, [0], false));
+    r_solid_m = codec_append(RAR5_SIG, mk_rar_blk(1, 0, [4], false));
+    r_enc_m = codec_append(RAR5_SIG, mk_rar_blk(1, 1, [2, 0, 1, 1], false));
+    r_split_f = codec_append(RAR5_SIG, mk_rar_blk(2, 8, f_body, false));
+    r_solid_f = codec_append(RAR5_SIG, mk_rar_blk(2, 0, [0, 0, 0, 64, 0, 1, 97], false));
+    r_bad_m = codec_append(RAR5_SIG, mk_rar_blk(2, 0, [0, 0, 0, 128, 7, 0, 1, 97], false));
+    r_sz_mis = codec_append(codec_append(RAR5_SIG, mk_rar_blk(2, 2, [1, 0, 2, 0, 0, 0, 1, 97], false)), [0]);
+    r_enc_f = codec_append(RAR5_SIG, mk_rar_blk(2, 1, [2, 0, 0, 0, 0, 0, 1, 97, 1, 1], false));
+    r_uns_f = codec_append(RAR5_SIG, mk_rar_blk(2, 0, [0, 0, 0, 0, 0, 4, 46, 46, 47, 97], false));
+    r_dup = codec_append(codec_append(RAR5_SIG, b_file), codec_append(b_file, b_eoa));
+    rm_ok = rar_view.vfs_rar5_has_magic(vfs_slice_from_bytes(RAR5_SIG))
+        && !rar_view.vfs_rar5_has_magic(vfs_slice_from_bytes([82, 97, 114]))
+        && rar_view.vfs_mount_rar5_bytes(r_ok_buf, 16) is VfsMount
+        && rar_view.vfs_mount_rar5_bytes(r_ok_buf, 1) is #limitExceeded
+        && rar_view.vfs_mount_rar5_bytes([1, 2, 3], 10) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(codec_append(RAR5_SIG, [1, 2]), 10) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(r_badcrc, 10) is #corruptChecksum
+        && rar_view.vfs_mount_rar5_bytes(r_crypt, 10) is #encryptedArchive
+        && rar_view.vfs_mount_rar5_bytes(r_noeoa, 10) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(r_split_m, 10) is #unsupportedRarMethod
+        && rar_view.vfs_mount_rar5_bytes(r_solid_m, 10) is #unsupportedRarMethod
+        && rar_view.vfs_mount_rar5_bytes(r_enc_m, 10) is #encryptedArchive
+        && rar_view.vfs_mount_rar5_bytes(r_split_f, 10) is #unsupportedRarMethod
+        && rar_view.vfs_mount_rar5_bytes(r_solid_f, 10) is #unsupportedRarMethod
+        && rar_view.vfs_mount_rar5_bytes(r_bad_m, 10) is #unsupportedRarMethod
+        && rar_view.vfs_mount_rar5_bytes(r_sz_mis, 10) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(r_enc_f, 10) is #encryptedArchive
+        && rar_view.vfs_mount_rar5_bytes(r_uns_f, 10) is #unsafeArchivePath
+        && rar_view.vfs_mount_rar5_bytes(r_dup, 10) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(
+            codec_append(RAR5_SIG, mk_rar_blk(2, 1, [128], false)),
+            10,
+        ) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(codec_append(RAR5_SIG, mk_rar_blk(2, 1, [50], false)), 10) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(
+            codec_append(RAR5_SIG, mk_rar_blk(2, 2, [128], false)),
+            10,
+        ) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(
+            codec_append(RAR5_SIG, mk_rar_blk(2, 0, [128], false)),
+            10,
+        ) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(
+            codec_append(RAR5_SIG, mk_rar_blk(2, 0, [0, 128], false)),
+            10,
+        ) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(
+            codec_append(RAR5_SIG, mk_rar_blk(2, 0, [0, 0, 128], false)),
+            10,
+        ) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(
+            codec_append(RAR5_SIG, mk_rar_blk(2, 0, [0, 0, 0, 128], false)),
+            10,
+        ) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(
+            codec_append(RAR5_SIG, mk_rar_blk(2, 0, [0, 0, 0, 0, 0, 50, 97], false)),
+            10,
+        ) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(
+            codec_append(RAR5_SIG, mk_rar_blk(2, 1, [1, 0, 0, 0, 0, 0, 1, 97, 0], false)),
+            10,
+        ) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(
+            codec_append(RAR5_SIG, mk_rar_blk(2, 0, [0, 0, 0, 1, 0, 1, 97], false)),
+            10,
+        ) is #unsupportedRarMethod
+        && rar_view.vfs_mount_rar5_bytes(codec_append(RAR5_SIG, [0, 0, 0, 0, 128, 128]), 10) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(codec_append(RAR5_SIG, [0, 0, 0, 0, 50, 0]), 10) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(codec_append(RAR5_SIG, [0, 0, 0, 0, 0, 0]), 10) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(
+            codec_append(RAR5_SIG, mk_rar_blk(3, 1, [128], false)),
+            10,
+        ) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(
+            codec_append(RAR5_SIG, mk_rar_blk(2, 1, [6, 0, 0, 0, 0, 0, 1, 97], false)),
+            10,
+        ) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(
+            codec_append(RAR5_SIG, mk_rar_blk(2, 2, [50, 0, 0, 0, 0, 0, 1, 97], false)),
+            10,
+        ) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(
+            codec_append(RAR5_SIG, codec_append(r_pu32([], crc32_ieee([1, 128])), [1, 128])),
+            10,
+        ) is #badRar
+        && rar_view.vfs_mount_rar5_bytes(
+            codec_append(RAR5_SIG, codec_append(r_pu32([], crc32_ieee([2, 1, 128])), [2, 1, 128])),
+            10,
+        ) is #badRar;
+    v_ok && ec_ok && ft_ok && rm_ok
+}
+
+/// Runs all TAR/RAR view and transitive ZIP/slice unit tests.
+test_vfs_tar_rar_suite() -> bool = suite_vfs_slice()
+    && suite_vfs_policy()
+    && suite_vfs_cache()
+    && suite_vfs_zip_headers()
+    && suite_vfs_zip_view()
+    && suite_vfs_tar_view()
+    && suite_vfs_rar_view();

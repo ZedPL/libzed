@@ -1,0 +1,200 @@
+//! Comprehensive unit test suite for `src.vfs.resource`, `src.vfs.resource.dag_drop`, and
+//! `src.vfs.resource.policy` (`PortCaps = []`).
+
+import src.vfs.resource;
+import src.vfs.resource.dag_drop;
+import src.vfs.resource.policy;
+
+/// Covers `resource/policy.zed`: constant/linear/exp backoff, retry loop, and all 4 hedge branches.
+suite_vfs_resource_policy() -> bool {
+    // Backoff schedules: const, linear (b>=mx, st==0, ri==0, overflow-cap, normal), exp (b>=mx, overflow-cap,
+    // normal).
+    bo = policy.res_backoff_delay_ns_core(0, 100, 50, 500, 3) == 100
+        && policy.res_backoff_delay_ns_core(1, 600, 50, 500, 3) == 500
+        && policy.res_backoff_delay_ns_core(1, 100, 0, 500, 3) == 100
+        && policy.res_backoff_delay_ns_core(1, 100, 50, 500, 0) == 100
+        && policy.res_backoff_delay_ns_core(1, 100, 200, 500, 10) == 500
+        && policy.res_backoff_delay_ns_core(1, 100, 50, 500, 2) == 200
+        && policy.res_backoff_delay_ns_core(2, 600, 0, 500, 2) == 500
+        && policy.res_backoff_delay_ns_core(2, 100, 0, 500, 10) == 500
+        && policy.res_backoff_delay_ns_core(2, 100, 0, 500, 1) == 200;
+    // Retry run: pre-attempt timeout, ok on retry, op hits deadline, fatal err, exhausted, backoff hits
+    // deadline, OOB arrays.
+    rt = policy.res_retry_run(2, 0, 10, 0, 100, 100, 100, [5], [0]) is #timeout
+        && policy.res_retry_run(2, 0, 10, 0, 100, 0, 50, [5, 5], [1, 0]) == (2, 10, 20)
+        && policy.res_retry_run(2, 0, 10, 0, 100, 0, 10, [15], [0]) is #timeout
+        && policy.res_retry_run(2, 0, 10, 0, 100, 0, -1, [5], [2]) is #nonRetryableErr
+        && policy.res_retry_run(1, 0, 10, 0, 100, 0, -1, [5, 5], [1, 1]) is #retryExhausted
+        && policy.res_retry_run(2, 0, 50, 0, 100, 0, 20, [5, 5], [1, 0]) is #timeout
+        && policy.res_retry_run(2, 0, 10, 0, 100, 0, -1, [], []) is #nonRetryableErr;
+    // Hedge run: start>=dl, primary fast ok/timeout, primary fast non-retryable/timeout, launch-dl timeout,
+    // both ok (p wins, s wins, timeout), only p ok (cancelled/not/timeout), only s ok
+    // (cancelled/not/timeout), both fail (hedgeFailed/timeout).
+    hg = policy.res_hedge_run(10, 50, 50, 5, true, true, 1, 5, true, 2) is #timeout
+        && policy.res_hedge_run(10, 0, 20, 5, true, true, 11, 5, true, 22) == (11, 1, false, false, 5)
+        && policy.res_hedge_run(10, 0, 4, 5, true, true, 11, 5, true, 22) is #timeout
+        && policy.res_hedge_run(10, 0, 20, 5, false, false, 0, 5, true, 22) is #hedgeFailed
+        && policy.res_hedge_run(10, 0, 4, 5, false, false, 0, 5, true, 22) is #timeout
+        && policy.res_hedge_run(10, 0, 8, 20, true, true, 11, 5, true, 22) is #timeout
+        && policy.res_hedge_run(10, 0, 50, 15, true, true, 11, 10, true, 22) == (11, 1, true, true, 15)
+        && policy.res_hedge_run(10, 0, 50, 25, true, true, 11, 5, true, 22) == (22, 2, true, true, 15)
+        && policy.res_hedge_run(10, 0, 14, 25, true, true, 11, 5, true, 22) is #timeout
+        && policy.res_hedge_run(10, 0, 50, 15, true, true, 11, 10, false, 0) == (11, 1, true, true, 15)
+        && policy.res_hedge_run(10, 0, 50, 25, true, true, 11, 2, false, 0) == (11, 1, true, false, 25)
+        && policy.res_hedge_run(10, 0, 14, 15, true, true, 11, 10, false, 0) is #timeout
+        && policy.res_hedge_run(10, 0, 50, 25, false, true, 0, 5, true, 22) == (22, 2, true, true, 15)
+        && policy.res_hedge_run(10, 0, 50, 5, false, true, 0, 5, true, 22) == (22, 2, true, false, 10)
+        && policy.res_hedge_run(10, 0, 12, 25, false, true, 0, 5, true, 22) is #timeout
+        && policy.res_hedge_run(10, 0, 50, 25, false, true, 0, 5, false, 0) is #hedgeFailed
+        && policy.res_hedge_run(10, 0, 20, 25, false, true, 0, 5, false, 0) is #timeout;
+    bo && rt && hg
+}
+
+/// Covers `resource/dag_drop.zed` and `resource.zed` pool lifecycle, borrows, DAG release, and checked
+/// wrappers.
+suite_vfs_resource_pool() -> bool {
+    bi = resource.backoff_kind_to_id(#const) == 0
+        && resource.backoff_kind_to_id(#linear) == 1
+        && resource.backoff_kind_to_id(#exp) == 2
+        && resource.backoff_kind_from_id(0) == #const
+        && resource.backoff_kind_from_id(1) == #linear
+        && resource.backoff_kind_from_id(2) == #exp
+        && resource.backoff_kind_from_id(9) == #invalidBackoff
+        && resource.hedge_win_to_id(#primary) == 1
+        && resource.hedge_win_to_id(#secondary) == 2
+        && resource.hedge_win_from_id(1) == #primary
+        && resource.hedge_win_from_id(2) == #secondary
+        && resource.hedge_win_from_id(9) == #invalidHedgeWinner
+        && resource.BACKOFF_CONST() == 0
+        && resource.BACKOFF_LINEAR() == 1
+        && resource.BACKOFF_EXP() == 2
+        && resource.HEDGE_WIN_PRIMARY() == 1
+        && resource.HEDGE_WIN_SECONDARY() == 2;
+    // Direct dag_drop edge cases: invalid dep (<0, >=len, rc==0) and valid retain.
+    dd = dag_drop.res_retain_deps([1], [], [-1]) is #invalidResource
+        && dag_drop.res_retain_deps([1], [], [5]) is #invalidResource
+        && dag_drop.res_retain_deps([0], [], [0]) is #invalidResource;
+    // Pool lifecycle: acquire default, close-on-error, spill; deps; clone; borrow; notify_error; close_once;
+    // release.
+    p0 = resource.res_pool_new(true);
+    p_norec = resource.res_pool_new(false);
+    (p1, r0) = resource.res_acquire(p0, resource.res_spec_default(1));
+    (p2, r1) = resource.res_acquire(p1, resource.res_spec_spill_file(2, 64));
+    (p3, r2) = resource.res_acquire(p2, resource.res_spec_closing_on_error(3));
+    // Acquire child depending on r0 and r1; also test invalid dep.
+    bad_dep = resource.res_acquire_with_deps(p3, resource.res_spec_default(4), [99]) is #invalidResource;
+    (p4, r3) = match resource.res_acquire_with_deps(p3, resource.res_spec_default(4), [r0, r1]) {
+        #invalidResource -> @sentinel ((p3, -1)),
+        pair -> pair,
+    };
+    // Clone r1 (so r1 has rc > 1 when r3 drops), test invalid clone.
+    p5 = match resource.res_clone(p4, r1) { #invalidResource -> @sentinel p4, np -> np };
+    bad_cl = resource.res_clone(p5, -1) is #invalidResource && resource.res_clone(p5, 99) is #invalidResource;
+    // Borrow r0, close_once while borrowed (defers physical close), then release & end_borrow.
+    p6 = match resource.res_begin_borrow(p5, r0) { #resourceClosed -> @sentinel p5, np -> np };
+    bad_br = resource.res_begin_borrow(p6, -1) is #resourceClosed
+        && resource.res_begin_borrow(p6, 99) is #resourceClosed;
+    (p7, cl0) = resource.res_close_once(p6, r0);
+    (p8, cl0_again) = resource.res_close_once(p7, r0);
+    bad_cl_once = !resource.res_close_once(p8, -1)[1] && !resource.res_close_once(p8, 99)[1];
+    br_closed = resource.res_begin_borrow(p8, r0) is #resourceClosed;
+    // Notify error on r2 (closes on error), on r1 (does not close on error), and OOB.
+    (p9, ne_r2) = resource.res_notify_error(p8, r2, 1);
+    (p10, ne_r1) = resource.res_notify_error(p9, r1, 1);
+    ne_oob = !resource.res_notify_error(p10, -1, 1)[1] && !resource.res_notify_error(p10, 99, 1)[1];
+    // End borrow on OOB and on r0 (triggers deferred physical close).
+    p11 = resource.res_end_borrow(resource.res_end_borrow(p10, -1), r0);
+    // Release r3 (cascades to r0 and decrements r1), release r2, r1 twice, r0, and OOB/already-zero.
+    p12 = resource.res_release(p11, r3);
+    p13 = resource.res_release(resource.res_release(resource.res_release(p12, r2), r1), r1);
+    p14 = resource.res_release(resource.res_release(resource.res_release(p13, r0), -1), 99);
+    // Also exercise record_order=false pool.
+    (pn1, rn0) = resource.res_acquire(p_norec, resource.res_spec_default(1));
+    (pn1b, rn1) = match resource.res_acquire_with_deps(pn1, resource.res_spec_default(2), [rn0]) {
+        #invalidResource -> @sentinel ((pn1, -1)),
+        pr -> pr,
+    };
+    pn2 = resource.res_release(resource.res_release(pn1b, rn0), rn1);
+    // O(1) queries.
+    q_ok = resource.res_is_closed_o1(p14, -1) == -1
+        && resource.res_is_closed_o1(p14, 99) == -1
+        && resource.res_is_closed_o1(p14, r0) == 1
+        && resource.res_idemp_close_noop_o1(p14, -1) == -1
+        && resource.res_idemp_close_noop_o1(p14, 99) == -1
+        && resource.res_idemp_close_noop_o1(p14, r0) == 1
+        && resource.res_idemp_close_noop_o1(pn1, rn0) == 0
+        && resource.res_is_conserved(p14)
+        && resource.res_is_conserved(pn2);
+    // Cover negative spill_bytes (res_acquire + res_acquire_with_deps), res_is_conserved false paths,
+    // end_borrow triggering deferred DAG cascade on rc==0, and borrowed release in dag_drop.
+    bad_sp = resource.res_acquire_with_deps(p0, resource.res_spec_spill_file(9, -1), []) is #invalidResource
+        && resource.res_acquire(p0, resource.res_spec_spill_file(9, -1))[1] == -1;
+    (pd0, d_par2) = resource.res_acquire(p0, resource.res_spec_default(13));
+    (pd1, d_par) = resource.res_acquire(pd0, resource.res_spec_default(10));
+    (pd2, d_ch) = match resource.res_acquire_with_deps(pd1, resource.res_spec_default(11), [d_par, d_par2]) {
+        #invalidResource -> @sentinel ((pd1, -1)),
+        pair -> pair,
+    };
+    pd3 = match resource.res_begin_borrow(pd2, d_ch) { #resourceClosed -> @sentinel pd2, np -> np };
+    pd4 = match resource.res_begin_borrow(pd3, d_ch) { #resourceClosed -> @sentinel pd3, np -> np };
+    // Release d_ch while borrowed (defers physical close & DAG drop), then end_borrow twice.
+    pd5 = resource.res_release(resource.res_release(pd4, d_par), d_ch);
+    pd6 = resource.res_end_borrow(resource.res_end_borrow(pd5, d_ch), d_ch);
+    pd7 = resource.res_release(pd6, d_par2);
+    // Non-closed end_borrow on live handle.
+    (pb1, b_h) = resource.res_acquire(p0, resource.res_spec_default(12));
+    pb2 = match resource.res_begin_borrow(pb1, b_h) { #resourceClosed -> @sentinel pb1, np -> np };
+    pb3 = resource.res_release(resource.res_end_borrow(pb2, b_h), b_h);
+    // Cover all res_is_conserved false branches + notify_error on already-closed handle.
+    cons_f = !resource.res_is_conserved(p1)
+        && !resource.res_is_conserved(p0 with { init_count = 1 })
+        && !resource.res_is_conserved(p0 with { open_fds = 1 })
+        && !resource.res_is_conserved(p0 with { live_spill_files = 1 })
+        && !resource.res_is_conserved(p0 with { live_spill_bytes = 1 })
+        && !resource.res_notify_error(p14, r2, 1)[1]
+        && resource.res_is_conserved(pd7)
+        && resource.res_is_conserved(pb3);
+    // WriteIdempPolicy & checked retry/hedge wrappers.
+    pol_p = resource.res_policy_pure();
+    pol_i = resource.res_policy_idempotent();
+    pol_n = resource.res_policy_non_idempotent();
+    pol_k = resource.res_policy_with_key(pol_n);
+    pol_ok = resource.res_policy_allows_retry_o1(pol_p) == 1
+        && resource.res_policy_allows_retry_o1(pol_i) == 1
+        && resource.res_policy_allows_retry_o1(pol_n) == 0
+        && resource.res_policy_allows_retry_o1(pol_k) == 1
+        && resource.res_backoff_delay_ns(0, 10, 0, 50, 1) == 10;
+    rc_ok = resource.res_retry_checked(pol_n, 1, 0, 10, 0, 50, 0, -1, [1], [0], 7) is #nonIdempotentRetry
+        && resource.res_retry_checked(pol_p, 1, 0, 10, 0, 50, 50, 50, [1], [0], 7) is #timeout
+        && resource.res_retry_checked(pol_p, 0, 0, 10, 0, 50, 0, -1, [1], [1], 7) is #retryExhausted
+        && resource.res_retry_checked(pol_p, 1, 0, 10, 0, 50, 0, -1, [1], [2], 7) is #nonRetryableErr
+        && resource.res_retry_checked(pol_p, 1, 0, 10, 0, 50, 0, -1, [1], [0], 7) is resource.RetryOut;
+    hc_ok = resource.res_hedge_checked(pol_p, 0, 0, -1, 5, true, true, 1, 5, true, 2) is #invalidLimit
+        && resource.res_hedge_checked(pol_n, 10, 0, -1, 5, true, true, 1, 5, true, 2) is #nonIdempotentRetry
+        && resource.res_hedge_checked(pol_p, 10, 50, 50, 5, true, true, 1, 5, true, 2) is #timeout
+        && resource.res_hedge_checked(pol_p, 10, 0, -1, 5, false, false, 0, 5, true, 2) is #hedgeFailed
+        && resource.res_hedge_checked(pol_p, 10, 0, -1, 5, true, true, 1, 5, true, 2) is resource.HedgeOut;
+    bi
+        && dd
+        && bad_dep
+        && bad_cl
+        && bad_br
+        && cl0
+        && !cl0_again
+        && bad_cl_once
+        && br_closed
+        && ne_r2
+        && !ne_r1
+        && ne_oob
+        && q_ok
+        && pol_ok
+        && rc_ok
+        && hc_ok
+        && bad_sp
+        && cons_f
+}
+
+/// Runs all VFS resource policy and DAG pool unit tests.
+test_vfs_res_suite() -> bool {
+    suite_vfs_resource_policy() && suite_vfs_resource_pool()
+}
