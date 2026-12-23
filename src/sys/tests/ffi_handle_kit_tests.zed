@@ -1,0 +1,205 @@
+//! Comprehensive unit tests covering `src/sys/ffi_handle_kit.zed` (`PortCaps = []`): packing, generation
+//! wrap, freelist reuse, ABA/double-free/forged-handle rejections, OOB fallbacks, and invariant auditing.
+
+import src.sys.ffi_handle_kit.{
+    AllocResult,
+    HandleSlot,
+    HandleTable,
+    ht_alloc,
+    ht_capacity,
+    ht_free,
+    ht_gen,
+    ht_live_count,
+    ht_lookup,
+    ht_lookup_typed,
+    ht_new,
+    ht_next_gen,
+    ht_pack,
+    ht_slot,
+    ht_stale_rejects,
+    ht_update,
+    ht_verify_invariants,
+};
+
+/// Helper unpacking `ht_alloc` into `AllocResult`, yielding handle `0` on `#tableFull`.
+local alloc_or_nil(t: HandleTable, payload: int, tag: int) -> AllocResult = ht_alloc(t, payload, tag)
+    else #tableFull -> @sentinel AllocResult(table: t, handle: 0);
+
+/// Exercises `ht_next_gen`, `ht_pack`, `ht_slot`, `ht_gen`, `ht_new`, and table counters.
+test_ht_pack_gen_and_new() -> bool {
+    // Generation wrap skips 0 on underflow and max-gen overflow.
+    gen_ok = ht_next_gen(0) == 1
+        && ht_next_gen(-4) == 1
+        && ht_next_gen(1) == 2
+        && ht_next_gen(1073741823) == 1
+        && ht_next_gen(1073741824) == 1;
+    // Packing rejects negative slots and zero generations with null handle `0`.
+    h = ht_pack(5, 3);
+    pack_ok = ht_pack(-1, 1) == 0 && ht_pack(0, 0) == 0 && ht_slot(h) == 5 && ht_gen(h) == 3;
+    // `ht_new` clamps `max_cap < 1` to default `65536` while honoring positive bounds.
+    t_def = ht_new(0);
+    t_cap = ht_new(4);
+    new_ok = t_def.max_cap == 65536
+        && t_cap.max_cap == 4
+        && ht_capacity(t_cap) == 0
+        && ht_live_count(t_cap) == 0
+        && ht_stale_rejects(t_cap) == 0
+        && ht_verify_invariants(t_cap);
+    gen_ok && pack_ok && new_ok
+} test { test_ht_pack_gen_and_new() -> true }
+
+/// Exercises alloc, freelist reuse, `#tableFull`, typed lookup, update, ABA stale handles, forged-gen
+/// `#notAlive`/`#doubleFree`, and corrupted OOB `free_head` fallback paths.
+test_ht_lifecycle_aba_and_errors() -> bool {
+    t0 = ht_new(2);
+    a1 = alloc_or_nil(t0, 100, 7);
+    a2 = alloc_or_nil(a1.table, 200, 8);
+    full_ok = ht_alloc(a2.table, 300, 9) is #tableFull;
+
+    // Lookup paths: valid, null (0 and negative), positive handle with gen=0, and OOB slot.
+    lk_ok = ht_lookup(a2.table, a1.handle);
+    lk_zero = ht_lookup(a2.table, 0);
+    lk_neg = ht_lookup(a2.table, -7);
+    lk_gen0 = ht_lookup(a2.table, 1);
+    lk_oob = ht_lookup(a2.table, ht_pack(99, 1));
+    lookups_ok = lk_ok.ok
+        && lk_ok.payload == 100
+        && lk_ok.tag == 7
+        && lk_ok.err is #ok
+        && !lk_zero.ok
+        && lk_zero.err is #nullHandle
+        && !lk_neg.ok
+        && lk_neg.err is #nullHandle
+        && !lk_gen0.ok
+        && lk_gen0.err is #nullHandle
+        && !lk_oob.ok
+        && lk_oob.err is #outOfRange;
+
+    // Typed lookup: hit, `#wrongTag`, and `#invalidHandle`.
+    typed_ok = match ht_lookup_typed(a2.table, a1.handle, 7) {
+        #invalidHandle -> false,
+        #wrongTag -> false,
+        v -> v == 100,
+    }
+        && ht_lookup_typed(a2.table, a1.handle, 9) is #wrongTag
+        && ht_lookup_typed(a2.table, 0, 7) is #invalidHandle;
+
+    // In-place update: valid handle and invalid handle.
+    t_upd = ht_update(a2.table, a1.handle, 555) else #invalidHandle -> @sentinel a2.table;
+    upd_ok = ht_lookup(t_upd, a1.handle).payload == 555 && ht_update(t_upd, 0, 999) is #invalidHandle;
+
+    // Free rejections: null (`0`), OOB (`ht_pack(99, 1)`), valid free, stale free, forged `#doubleFree`.
+    f_null = ht_free(t_upd, 0);
+    f_oob = ht_free(f_null.table, ht_pack(99, 1));
+    f_ok = ht_free(f_oob.table, a1.handle);
+    f_stale = ht_free(f_ok.table, a1.handle);
+    // Forged handle matching bumped gen=2 of dead slot 0 exercises `#notAlive` and `#doubleFree`.
+    forged_h = ht_pack(0, 2);
+    lk_dead = ht_lookup(f_stale.table, forged_h);
+    f_dbl = ht_free(f_stale.table, forged_h);
+    free_ok = !f_null.ok
+        && f_null.err is #nullHandle
+        && !f_oob.ok
+        && f_oob.err is #outOfRange
+        && f_ok.ok
+        && f_ok.err is #ok
+        && !f_stale.ok
+        && f_stale.err is #staleGeneration
+        && !lk_dead.ok
+        && lk_dead.err is #notAlive
+        && !f_dbl.ok
+        && f_dbl.err is #doubleFree
+        && ht_stale_rejects(f_dbl.table) == 4;
+
+    // Reuse slot 0 from freelist (`gen == 2`), confirm stale handle rejected, fresh handle live.
+    a3 = alloc_or_nil(f_dbl.table, 777, 11);
+    reuse_ok = ht_slot(a3.handle) == 0
+        && ht_gen(a3.handle) == 2
+        && ht_lookup(a3.table, a1.handle).err is #staleGeneration
+        && ht_lookup(a3.table, a3.handle).payload == 777
+        && ht_verify_invariants(a3.table);
+
+    // Corrupted OOB `free_head` (< 0 and >= cap) exercises fail-closed `get_slot`/`set_slot`/`empty_slot`.
+    corrupt_lo = a3.table with { free_head = -2 };
+    corrupt_hi = a3.table with { free_head = 5 };
+    c_lo_res = alloc_or_nil(corrupt_lo, 1, 1);
+    c_hi_res = alloc_or_nil(corrupt_hi, 2, 2);
+    oob_slot_ok = c_lo_res.handle == 0 && c_hi_res.handle == 0;
+
+    full_ok && lookups_ok && typed_ok && upd_ok && free_ok && reuse_ok && oob_slot_ok
+} test { test_ht_lifecycle_aba_and_errors() -> true }
+
+/// Exercises every invariant check branch in `ht_verify_invariants` with targeted corrupted tables.
+test_ht_verify_invariants_branches() -> bool {
+    live_s = HandleSlot(gen: 1, alive: true, payload: 10, tag: 1, next_free: -1);
+    dead_s = HandleSlot(gen: 2, alive: false, payload: 0, tag: 0, next_free: -1);
+    // Base valid 1-slot live table.
+    valid_t = HandleTable(
+        slots: [live_s],
+        free_head: -1,
+        cap: 1,
+        live_count: 1,
+        max_cap: 4,
+        alloc_total: 1,
+        free_total: 0,
+        stale_rejects: 0,
+    );
+    // 1. `cap != slots.len`, 2. `cap > max_cap`, 3. `live_count < 0`, 4. `live_count > cap`, 5. totals
+    //    mismatch.
+    b_cap_len = !ht_verify_invariants(valid_t with { cap = 2 });
+    b_cap_max = !ht_verify_invariants(valid_t with { max_cap = 0 });
+    b_live_neg = !ht_verify_invariants(valid_t with { live_count = -1 });
+    b_live_cap = !ht_verify_invariants(valid_t with { live_count = 2 });
+    b_totals = !ht_verify_invariants(valid_t with { alloc_total = 5 });
+    // 6. Slot generation < minGen (0), 7. Slot generation > maxGen (1073741824).
+    b_gen_lo = !ht_verify_invariants(valid_t with { slots = [live_s with { gen = 0 }] });
+    b_gen_hi = !ht_verify_invariants(valid_t with { slots = [live_s with { gen = 1073741824 }] });
+    // 8. Live count disagrees with scanned alive slots (`scan.live != t.live_count`).
+    b_live_scan = !ht_verify_invariants(valid_t with { slots = [dead_s] });
+    // 9. Out-of-bounds `free_head` (< 0 and >= cap) triggers `empty_slot()` fallback and fails.
+    dead_t = HandleTable(
+        slots: [dead_s],
+        free_head: 0,
+        cap: 1,
+        live_count: 0,
+        max_cap: 4,
+        alloc_total: 1,
+        free_total: 1,
+        stale_rejects: 0,
+    );
+    b_fh_lo = !ht_verify_invariants(dead_t with { free_head = -2 });
+    b_fh_hi = !ht_verify_invariants(dead_t with { free_head = 5 });
+    // 10. Freelist points to an alive slot (`in_bounds && !s.alive` false).
+    b_fh_alive = !ht_verify_invariants(valid_t with { free_head = 0 });
+    // 11. Cyclic freelist (`0 -> 1 -> 0`) hits step cap (`free_walk.cur != nil`).
+    cyc_t = HandleTable(
+        slots: [dead_s with { next_free = 1 }, dead_s with { next_free = 0 }],
+        free_head: 0,
+        cap: 2,
+        live_count: 0,
+        max_cap: 4,
+        alloc_total: 2,
+        free_total: 2,
+        stale_rejects: 0,
+    );
+    b_cycle = !ht_verify_invariants(cyc_t);
+    // 12. Truncated freelist (2 dead slots, only 1 linked -> `steps != cap - live_count`).
+    trunc_t = cyc_t with { slots = [dead_s, dead_s] };
+    b_trunc = !ht_verify_invariants(trunc_t);
+
+    ht_verify_invariants(valid_t)
+        && ht_verify_invariants(dead_t)
+        && b_cap_len
+        && b_cap_max
+        && b_live_neg
+        && b_live_cap
+        && b_totals
+        && b_gen_lo
+        && b_gen_hi
+        && b_live_scan
+        && b_fh_lo
+        && b_fh_hi
+        && b_fh_alive
+        && b_cycle
+        && b_trunc
+} test { test_ht_verify_invariants_branches() -> true }

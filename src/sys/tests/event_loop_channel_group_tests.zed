@@ -1,0 +1,339 @@
+//! Comprehensive unit tests for bounded `Channel`, `channel_ops`, duplex `BiChannel`, Kosaraju SCC
+//! `loop_group_topo`, and structured `LoopGroup` supervision (`channel`, `channel_ops`, `bichannel`,
+//! `loop_group`, `loop_group_topo`).
+
+import src.sys.event_loop.bichannel.{
+    bichan_attach_a,
+    bichan_attach_b,
+    bichan_close_b_write,
+    bichan_close_both,
+    bichan_new,
+    bichan_recv_a,
+    bichan_recv_b,
+    bichan_send_a_to_b,
+    bichan_send_b_to_a,
+};
+import src.sys.event_loop.channel.{
+    Channel,
+    ChannelItem,
+    ChannelPolicy,
+    chan_abort_writer,
+    chan_attach_reader,
+    chan_attach_writer,
+    chan_check_timeout,
+    chan_clone_writer,
+    chan_close_reader,
+    chan_close_writer,
+    chan_len,
+    chan_new,
+    chan_recv,
+    chan_send,
+    default_channel_policy,
+};
+import src.sys.event_loop.channel_ops.{ch_clamp_cursors, ch_min_cursor, ch_set_int};
+import src.sys.event_loop.loop_group.{
+    ChannelEdge,
+    LoopNodeSpec,
+    lg_add_edge,
+    lg_add_loop,
+    lg_new,
+    lg_on_loop_crash,
+    lg_tick_restarts,
+    lg_verify_topology,
+};
+import src.sys.event_loop.loop_group_topo.{kosaraju_assign_sccs, kosaraju_finish_order, lg_set_b, lg_set_i};
+import src.sys.event_loop.types.{OverflowPolicy, QueueBounds, ReopenFrequencyCap, ReopenPolicy};
+
+/// Builds a small bounded `ChannelPolicy` for channel and bichannel tests.
+local mk_cpol(
+    hi: int[1..],
+    lo: int[0..],
+    mb: int[1..],
+    lb: int[0..],
+    ov: OverflowPolicy,
+) -> ChannelPolicy = ChannelPolicy(
+    topology: #spsc,
+    queue: QueueBounds(high_water: hi, low_water: lo, max_bytes: mb, low_water_bytes: lb, overflow: ov),
+    start: #buffer(connect_timeout_ms: #none),
+    close_drain: #drainBuffered,
+    liveness: #availability,
+);
+
+/// Sends an item on `ch` and returns the updated channel after consuming its `SendOutcome`.
+local send_ch(ch: Channel, vid: int, bytes: int[0..], ts: int[0..]) -> Channel {
+    (ch2, out) = chan_send(ch, ChannelItem(value_id: vid, bytes:, sent_at_ms: ts), ts);
+    _ = out is #ok;
+    ch2
+}
+
+/// Receives one item from `ch` on subscriber `sub` and returns the updated channel.
+local recv_ch(ch: Channel, sub: int[0..] = 0) -> Channel {
+    (ch2, out) = chan_recv(ch, sub);
+    _ = out is #item(_, _);
+    ch2
+}
+
+/// Verifies `channel_ops.zed` bounds helpers, empty/non-empty min cursor, and cursor clamping.
+test_channel_ops_helpers() -> bool {
+    set_ok = ch_set_int([1, 2], 1, 9) == [1, 9]
+        && ch_set_int([1, 2], -1, 9) == [1, 2]
+        && ch_set_int([1, 2], 5, 9) == [1, 2];
+    min_ok = ch_min_cursor([], 42) == 42 && ch_min_cursor([7, 3, 9], 0) == 3;
+    clamp_ok = ch_clamp_cursors([1, 5, 2], 4) == [4, 5, 4] && ch_clamp_cursors([], 4) == [];
+    set_ok && min_ok && clamp_ok
+} test { test_channel_ops_helpers() -> true }
+
+/// Verifies `channel.zed` validation, FSM attachments, ring growth, all 5 overflow policies, recv & close.
+test_channel_full_fsm_and_overflow() -> bool {
+    // 1. Invalid bounds rejections in chan_new.
+    bad_lo = chan_new(mk_cpol(4, 4, 100, 50, #block), 0) is #invalidQueueBounds;
+    bad_by = chan_new(mk_cpol(4, 2, 100, 100, #block), 0) is #invalidQueueBounds;
+    // 2. MPSC clone writer, double-attach in #halfAttached and #active, multi-writer close, #drained #eof,
+    //    #active #empty, OOB sub_idx, and #drainBuffered chan_abort_writer.
+    pol_mpsc = mk_cpol(12, 4, 512, 128, #block) with { topology = #mpsc };
+    fsm_ok = match chan_new(pol_mpsc, 0) {
+        #invalidQueueBounds -> false,
+        c0 -> {
+            c1 = chan_clone_writer(c0) else _ -> @sentinel c0;
+            // Double writer attach in #halfAttached, then reader attach to #active, then redundant attaches.
+            c2 = chan_attach_writer(chan_attach_writer(c1));
+            c3 = chan_attach_reader(chan_attach_reader(c2));
+            c4 = chan_attach_writer(c3);
+            // Active empty recv and OOB sub_idx recv.
+            (_, r_emp) = chan_recv(c4, 0);
+            (_, r_oob) = chan_recv(c4, 9);
+            // Send 10 items to force ring growth (8 -> 16) with live items copied.
+            c_grow = loop i {
+                initial .ch = c4;
+                while i < 10;
+                ch' = send_ch(ch, i, 10, i);
+            }.ch;
+            // Close one of two writers (rem > 0 stays #active), then abort_writer (#drainBuffered ->
+            // #halfClosed).
+            c_cw1 = chan_close_writer(c_grow);
+            c_ab = chan_abort_writer(c_cw1);
+            // Sending on #halfClosed returns #peerClosed, closing writer again is a no-op.
+            (_, s_hc) = chan_send(c_ab, ChannelItem(value_id: 99, bytes: 8, sent_at_ms: 20), 20);
+            c_cw2 = chan_close_writer(c_ab);
+            // Drain all 10 items, then recv twice (#halfClosed -> #drained #eof, then #drained #eof).
+            c_dr = loop i {
+                initial .ch = c_cw2;
+                while i < 10;
+                ch' = recv_ch(ch, 0);
+            }.ch;
+            (c_eof1, r_eof1) = chan_recv(c_dr, 0);
+            (_, r_eof2) = chan_recv(c_eof1, 0);
+            // Also test reader-first double attach in #halfAttached.
+            rf_ok = chan_attach_reader(chan_attach_reader(c0)).state is #halfAttached;
+            c1.writer_count == 2
+                && r_emp is #empty
+                && r_oob is #empty
+                && chan_len(c_grow) == 10
+                && c_cw1.writer_count == 1
+                && s_hc is #peerClosed
+                && r_eof1 is #eof
+                && r_eof2 is #eof
+                && rf_ok
+        },
+    };
+    // 3. All 5 overflow policies plus backpressure writer_resumed false -> true hysteresis.
+    ov_blk_ok = match chan_new(mk_cpol(3, 1, 100, 30, #block), 0) {
+        #invalidQueueBounds -> false,
+        c0 -> {
+            c1 = chan_attach_reader(chan_attach_writer(c0));
+            c3 = send_ch(send_ch(c1, 1, 20, 1), 2, 20, 2);
+            (c4, o3) = chan_send(c3, ChannelItem(value_id: 3, bytes: 20, sent_at_ms: 3), 3);
+            (c5, o_blk) = chan_send(c4, ChannelItem(value_id: 4, bytes: 20, sent_at_ms: 4), 4);
+            // First recv leaves len=2 > low_water=1 (writer_resumed=false); second leaves len=1, bytes=20
+            // (true).
+            (c6, r1) = chan_recv(c5, 0);
+            (_, r2) = chan_recv(c6, 0);
+            res1 = match r1 { #item(_, wr) -> wr, _ -> true };
+            res2 = match r2 { #item(_, wr) -> wr, _ -> false };
+            o3 is #backpressured && o_blk is #backpressured && !res1 && res2
+        },
+    };
+    ov_other_ok = match chan_new(mk_cpol(2, 1, 50, 20, #reject), 0) {
+        #invalidQueueBounds -> false,
+        cr0 -> {
+            cr2 = send_ch(chan_attach_reader(chan_attach_writer(cr0)), 1, 40, 1);
+            (_, o_rej) = chan_send(cr2, ChannelItem(value_id: 2, bytes: 20, sent_at_ms: 2), 2);
+            dn_ok = match chan_new(mk_cpol(2, 1, 50, 20, #dropNewest), 0) {
+                #invalidQueueBounds -> false,
+                cd0 -> {
+                    cd2 = send_ch(chan_attach_reader(chan_attach_writer(cd0)), 1, 40, 1);
+                    (cd3, o_dn) = chan_send(cd2, ChannelItem(value_id: 2, bytes: 20, sent_at_ms: 2), 2);
+                    o_dn is #droppedNewest && cd3.dropped_count == 1
+                },
+            };
+            // #dropOldest with #broadcast(2): oversized #rejected, count/byte eviction, and cursor clamping.
+            do_pol = mk_cpol(2, 1, 50, 20, #dropOldest) with { topology = #broadcast(subscribers: 2) };
+            do_ok = match chan_new(do_pol, 0) {
+                #invalidQueueBounds -> false,
+                cb0 -> {
+                    cb3 = send_ch(send_ch(chan_attach_reader(chan_attach_writer(cb0)), 1, 20, 1), 2, 20, 2);
+                    (cb4, o_big) = chan_send(cb3, ChannelItem(value_id: 3, bytes: 60, sent_at_ms: 3), 3);
+                    (cb5, o_ev) = chan_send(cb4, ChannelItem(value_id: 4, bytes: 45, sent_at_ms: 4), 4);
+                    (_, r_sub0) = chan_recv(cb5, 0);
+                    v0 = match r_sub0 { #item(it, _) -> it.value_id, _ -> -1 };
+                    o_big is #rejected && o_ev is #droppedOldest && v0 == 4
+                },
+            };
+            // #coalesce: oversized #rejected, rem_bytes > max_bytes #rejected, and valid #coalesced.
+            co_ok = match chan_new(mk_cpol(2, 1, 50, 20, #coalesce), 0) {
+                #invalidQueueBounds -> false,
+                cc0 -> {
+                    cc3 = send_ch(send_ch(chan_attach_reader(chan_attach_writer(cc0)), 1, 35, 1), 2, 10, 2);
+                    (cc4, o_cbig) = chan_send(cc3, ChannelItem(value_id: 3, bytes: 60, sent_at_ms: 3), 3);
+                    (cc5, o_crem) = chan_send(cc4, ChannelItem(value_id: 4, bytes: 20, sent_at_ms: 4), 4);
+                    (cc6, o_cok) = chan_send(cc5, ChannelItem(value_id: 5, bytes: 15, sent_at_ms: 5), 5);
+                    (_, r_co) = chan_recv(recv_ch(cc6, 0), 0);
+                    v_co = match r_co { #item(it, _) -> it.value_id, _ -> -1 };
+                    o_cbig is #rejected && o_crem is #rejected && o_cok is #coalesced && v_co == 5
+                },
+            };
+            o_rej is #rejected && dn_ok && do_ok && co_ok
+        },
+    };
+    bad_lo && bad_by && fsm_ok && ov_blk_ok && ov_other_ok
+} test { test_channel_full_fsm_and_overflow() -> true }
+
+/// Verifies `bichannel.zed` error paths and half-close / full-close helpers.
+test_bichannel_errors_and_close() -> bool {
+    good = default_channel_policy(#spsc);
+    bad = mk_cpol(4, 4, 100, 50, #block);
+    e1 = bichan_new(bad, good, 0) is #invalidQueueBounds;
+    e2 = bichan_new(good, bad, 0) is #invalidQueueBounds;
+    close_ok = match bichan_new(good, good, 0) {
+        #invalidQueueBounds -> false,
+        bc0 -> {
+            bc1 = bichan_attach_b(bichan_attach_a(bc0));
+            bc2 = bichan_close_b_write(bc1);
+            (bc3, ra) = bichan_recv_a(bc2);
+            (bc4, sab) = bichan_send_a_to_b(bc3, ChannelItem(value_id: 7, bytes: 8, sent_at_ms: 1), 1);
+            bc5 = bichan_close_both(bc4);
+            (_, sba) = bichan_send_b_to_a(bc5, ChannelItem(value_id: 8, bytes: 8, sent_at_ms: 2), 2);
+            (_, rb) = bichan_recv_b(bc5);
+            ra is #eof && sab is #ok && sba is #peerClosed && rb is #item(_, _)
+        },
+    };
+    e1 && e2 && close_ok
+} test { test_bichannel_errors_and_close() -> true }
+
+/// Verifies `loop_group_topo.zed` helpers and `loop_group.zed` ownership, cycles, crashes, and restarts.
+test_loop_group_topo_and_supervision() -> bool {
+    // 1. Direct loop_group_topo helper bounds & defensive CSR OOB safety.
+    topo_h = lg_set_i([1, 2], 0, 5) == [5, 2]
+        && lg_set_i([1, 2], -1, 5) == [1, 2]
+        && lg_set_i([1, 2], 9, 5) == [1, 2]
+        && lg_set_b([false, false], 1, true) == [false, true]
+        && lg_set_b([false], -1, true) == [false]
+        && lg_set_b([false], 9, true) == [false]
+        && kosaraju_finish_order(2, [0, 1], [5]).len == 2
+        && kosaraju_assign_sccs(2, [0, 1], [0, 1], [5]).len == 2;
+    // 2. Topology verification: unowned channel, empty group, no-edge group, self-loop safe/deadlock, OOB
+    //    edge.
+    g_unowned = lg_new(#waitAll, 1_000, 1);
+    unowned_ok = lg_verify_topology(g_unowned) is #channelUnownedEndpoint;
+    empty_ok = lg_verify_topology(lg_new(#waitAll, 1_000, 0)) is #acyclic;
+    sp_plain = LoopNodeSpec(
+        name: "n",
+        restart: #never,
+        drain_grace_ms: 500,
+        owned_read_channels: [0],
+        owned_write_channels: [0],
+    );
+    (g_one, n0) = lg_add_loop(lg_new(#waitAll, 1_000, 1), sp_plain, 1, 0);
+    no_edge_ok = lg_verify_topology(g_one) is #acyclic;
+    g_oob_e = lg_add_edge(
+        lg_add_edge(g_one, ChannelEdge(from_loop: 0, to_loop: 9, channel_id: 0, blocking_send: true)),
+        ChannelEdge(from_loop: 9, to_loop: 0, channel_id: 0, blocking_send: true),
+    );
+    oob_e_ok = lg_verify_topology(g_oob_e) is #acyclic;
+    g_self_safe = lg_add_edge(
+        g_one,
+        ChannelEdge(from_loop: n0, to_loop: n0, channel_id: 0, blocking_send: false),
+    );
+    g_self_dead = lg_add_edge(
+        g_one,
+        ChannelEdge(from_loop: n0, to_loop: n0, channel_id: 0, blocking_send: true),
+    );
+    self_ok = lg_verify_topology(g_self_safe) is #cyclicSafe
+        && lg_verify_topology(g_self_dead) is #channelDeadlockCycle;
+    // 3. Crash handling: OOB loop_idx, #never with #waitAll & #cancelAllOnAnyExit, #always with
+    //    #dropOnRestart, #waitWindow (#keepChannels and #dropOnRestart), #exhausted, and lg_tick_restarts.
+    match chan_new(default_channel_policy(#spsc), 0) {
+        #invalidQueueBounds -> false,
+        ch_raw -> {
+            ch0 = chan_attach_reader(chan_attach_writer(ch_raw));
+            // Test OOB crash no-op and #never crash under #waitAll vs #cancelAllOnAnyExit.
+            (g_oob_c, _) = lg_on_loop_crash(g_one, 9, #eof, 1, 10, [ch0]);
+            (g_wait_c, ch_wait) = lg_on_loop_crash(g_one, 0, #eof, 3, 10, [ch0]);
+            (g_ca0, _) = lg_add_loop(lg_new(#cancelAllOnAnyExit, 1_000, 0), sp_plain, 2, 0);
+            (g_ca1, _) = lg_on_loop_crash(g_ca0, 0, #eof, 4, 10, [ch0]);
+            // Test #always with #dropOnRestart + freq cap (#schedule then #waitWindow) & #keepChannels.
+            rp_cap = ReopenPolicy(
+                max_attempts: #forever,
+                backoff: #fixed(delay_ms: 50),
+                frequency_cap: ReopenFrequencyCap(max_reopens: 1, window_ms: 500),
+                reset_after_ms: 100,
+                retry_on: #all,
+                on_exhausted: #removePort,
+            );
+            sp_drop = LoopNodeSpec(
+                name: "drop",
+                restart: #always(reopen: rp_cap, handover: #dropOnRestart),
+                drain_grace_ms: 500,
+                owned_read_channels: [-1, 0, 9],
+                owned_write_channels: [-1, 0, 9],
+            );
+            sp_keep = sp_drop with {
+                name = "keep",
+                restart = #onError(reopen: rp_cap, handover: #keepChannels),
+                owned_read_channels = [],
+                owned_write_channels = [],
+            };
+            rp_exh = rp_cap with { max_attempts = #count(n: 0), frequency_cap = #none };
+            sp_exh = sp_keep with {
+                name = "exh",
+                restart = #onError(reopen: rp_exh, handover: #keepChannels),
+            };
+            (gm1, id_d) = lg_add_loop(lg_new(#cancelSiblingsOnError, 1_000, 0), sp_drop, 3, 0);
+            (gm2, id_k) = lg_add_loop(gm1, sp_keep, 3, 0);
+            (gm3, id_e) = lg_add_loop(gm2, sp_exh, 3, 0);
+            (gm4, _) = lg_add_loop(
+                gm3,
+                sp_plain with { owned_read_channels = [], owned_write_channels = [] },
+                3,
+                0,
+            );
+            // Crash id_d once (#schedule + #dropOnRestart), tick before retry_at, crash again (#waitWindow).
+            (gm5, ch_d1) = lg_on_loop_crash(gm4, id_d, #eof, 1, 10, [ch0]);
+            gm6 = lg_tick_restarts(gm5, 20);
+            (gm7, _) = lg_on_loop_crash(gm6, id_d, #eof, 1, 30, ch_d1);
+            // Crash id_k twice (#schedule then #waitWindow + #keepChannels), tick past window ->
+            // running/reset.
+            (gm8, _) = lg_on_loop_crash(gm7, id_k, #eof, 1, 10, [ch0]);
+            (gm9, _) = lg_on_loop_crash(gm8, id_k, #eof, 1, 20, [ch0]);
+            gm10 = lg_tick_restarts(gm9, 600);
+            gm11 = lg_tick_restarts(gm10, 800);
+            // Crash id_e (#exhausted -> failed + group_cancelled), then tick (#failed branch skipped).
+            (gm12, _) = lg_on_loop_crash(gm11, id_e, #eof, 5, 810, [ch0]);
+            gm13 = lg_tick_restarts(gm12, 900);
+            ch_wait_ab = match ch_wait[0] { #outOfBounds -> false, c -> c.state is #aborted };
+            topo_h
+                && unowned_ok
+                && empty_ok
+                && no_edge_ok
+                && oob_e_ok
+                && self_ok
+                && !g_oob_c.group_cancelled
+                && !g_wait_c.group_cancelled
+                && ch_wait_ab
+                && g_ca1.group_cancelled
+                && g_ca1.exit_code == 4
+                && gm13.group_cancelled
+                && gm13.exit_code == 5
+        },
+    }
+} test { test_loop_group_topo_and_supervision() -> true }

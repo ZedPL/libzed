@@ -1,0 +1,171 @@
+//! Unit tests covering Windows console/argument, filesystem, and networking adapters under
+//! `src/sys/arch/os/windows/{console_args,fs,net}.zed`.
+//!
+//! Exercises `CommandLineToArgvW` splitting, UTF-16LE console vs pipe encoding, hidden drive env filtering,
+//! DOS device names, `\\?\` / UNC extended paths, Win32 errno mapping, and `WSAPoll` / IOCP readiness.
+
+import src.sys.arch.os.contract.{fs_root_deny, fs_root_grant};
+import src.sys.arch.os.text16.{str_to_utf16, utf16_to_le_bytes};
+import src.sys.arch.os.windows.console_args as w_con;
+import src.sys.arch.os.windows.fs as w_fs;
+import src.sys.arch.os.windows.net as w_net;
+import src.sys.arch.spec.{target_x86_64_windows};
+
+/// Verifies Windows console plans, UTF-16LE vs UTF-8 output encoding, and `GetStdHandle` selectors.
+test_windows_console_and_env() -> bool {
+    win = target_x86_64_windows();
+    // Standard handles (-10..-12) select wide console APIs on TTYs and byte file APIs on pipes.
+    tty_in = w_con.console_plan(win, #stdin, true);
+    tty_out = w_con.console_plan(win, #stdout, true);
+    pipe_in = w_con.console_plan(win, #stdin, false);
+    pipe_err = w_con.console_plan(win, #stderr, false);
+    plan_ok = w_con.win_std_handle(#stdin) == -10
+        && w_con.win_std_handle(#stdout) == -11
+        && w_con.win_std_handle(#stderr) == -12
+        && tty_in.call == "ReadConsoleW"
+        && tty_in.encoding is #utf16le
+        && tty_out.call == "WriteConsoleW"
+        && pipe_in.call == "ReadFile"
+        && pipe_in.encoding is #utf8
+        && pipe_err.call == "WriteFile"
+        && pipe_err.handle == -12;
+    // Console output encodes UTF-16LE; pipe output encodes UTF-8.
+    enc_ok = w_con.console_encode(true, "a😀") == utf16_to_le_bytes(str_to_utf16("a😀"))
+        && w_con.console_encode(false, "a😀") == [97, 0xF0, 0x9F, 0x98, 0x80];
+    // Environment block skips empty entries and `=`-prefixed per-drive entries, and fails on surrogates.
+    blk = str_to_utf16("=C:=C:\\w")
+        .push(0)
+        .push(0)
+        .concat(str_to_utf16("A=1"))
+        .push(0)
+        .concat(str_to_utf16("B=2"))
+        .push(0)
+        .push(0);
+    env_ok = w_con.env_decode([]) == []
+        && w_con.env_decode(blk) == ["A=1", "B=2"]
+        && w_con.env_decode([65, 61, 0xD800, 0, 0]) is #badEncoding;
+    plan_ok && enc_ok && env_ok
+} test { test_windows_console_and_env() -> true }
+
+/// Verifies `win_split_command_line` and `args_decode` across every `CommandLineToArgvW` quoting branch.
+test_windows_command_line_splitting() -> bool {
+    // Empty and NUL-truncated inputs yield `[]` or stop strictly at the first NUL unit.
+    empty_ok = w_con.win_split_command_line([]) == []
+        && w_con.win_split_command_line([0, 65]) == []
+        && w_con.args_decode([65, 0, 66]) == ["A"];
+    // `argv[0]` drops quotes, keeps backslashes literal, and splits on unquoted space or tab.
+    a0_ok = w_con.win_split_command_line(str_to_utf16("\"C:\\Program Files\\z.exe\""))
+        == ["C:\\Program Files\\z.exe"]
+        && w_con.win_split_command_line(str_to_utf16("app.exe\targ1   ")) == ["app.exe", "arg1"];
+    // Following args exercise literal backslashes, even/odd backslashes before `"`, and `""` in quotes.
+    line = "app.exe a\\\\b c\\\\\\\\\"d e\" f\\\\\\\"g \"h\"\"i\" \"j\tk\"";
+    args_ok = w_con.args_decode(str_to_utf16(line))
+        == ["app.exe", "a\\\\b", "c\\\\d e", "f\\\"g", "h\"i", "j\tk"];
+    // Lone surrogates in either `argv[0]` or a later argument fail closed with `#badEncoding`.
+    bad_ok = w_con.args_decode([0xD800]) is #badEncoding
+        && w_con.args_decode([97, 32, 0xDC00]) is #badEncoding;
+    empty_ok && a0_ok && args_ok && bad_ok
+} test { test_windows_command_line_splitting() -> true }
+
+/// Verifies DOS device-name detection, Win32 component rules, and extended-length path formatting.
+test_windows_fs_names_and_paths() -> bool {
+    // Exercise every length bucket (0..2, 3, 4, 5, 6, 7, 8+) and non-matching cases of DOS device names.
+    dev_ok = !w_fs.win_reserved_device_name("")
+        && !w_fs.win_reserved_device_name("ab")
+        && !w_fs.win_reserved_device_name("longname")
+        && w_fs.win_reserved_device_name("CON")
+        && w_fs.win_reserved_device_name("prn")
+        && w_fs.win_reserved_device_name("Aux.h")
+        && w_fs.win_reserved_device_name("nul   .txt")
+        && !w_fs.win_reserved_device_name("foo")
+        && w_fs.win_reserved_device_name("COM0")
+        && w_fs.win_reserved_device_name("lpt9.log")
+        && !w_fs.win_reserved_device_name("COMa")
+        && !w_fs.win_reserved_device_name("FOO1")
+        && w_fs.win_reserved_device_name("COM\u{B9}")
+        && w_fs.win_reserved_device_name("LPT\u{B2}")
+        && w_fs.win_reserved_device_name("com\u{B3}")
+        && !w_fs.win_reserved_device_name("COM\u{B4}")
+        && !w_fs.win_reserved_device_name("COMab")
+        && !w_fs.win_reserved_device_name("FOO\u{B9}")
+        && w_fs.win_reserved_device_name("CONIN$")
+        && !w_fs.win_reserved_device_name("CONINx")
+        && !w_fs.win_reserved_device_name("FOOIN$")
+        && w_fs.win_reserved_device_name("conout$.txt")
+        && !w_fs.win_reserved_device_name("CONOUTx")
+        && !w_fs.win_reserved_device_name("FOOOUT$")
+        && !w_fs.win_reserved_device_name("CONSOLE");
+    // Component checks reject empty, reserved/control bytes, trailing `.`/space, and DOS devices.
+    comp_ok = w_fs.win_component_check("") is #badName
+        && w_fs.win_component_check("a\nb") is #badName
+        && w_fs.win_component_check("a:b") is #badName
+        && w_fs.win_component_check("a|b") is #badName
+        && w_fs.win_component_check("a.") is #badName
+        && w_fs.win_component_check("a ") is #badName
+        && w_fs.win_component_check("NUL") is #badName
+        && w_fs.win_component_check("report.txt") is #ok;
+    // Extended-length paths preserve `\\?\` and `\\.\`, convert UNC to `\\?\UNC\`, and rewrite `/` to `\`.
+    ext_ok = w_fs.win_extended_path("x", []) == "\\\\?\\x"
+        && w_fs.win_extended_path("C:/data", []) == "\\\\?\\C:\\data"
+        && w_fs.win_extended_path("C:/data", ["a", "b"]) == "\\\\?\\C:\\data\\a\\b"
+        && w_fs.win_extended_path("\\\\?\\C:\\data", ["x"]) == "\\\\?\\C:\\data\\x"
+        && w_fs.win_extended_path("\\\\.\\pipe", ["p"]) == "\\\\.\\pipe\\p"
+        && w_fs.win_extended_path("\\\\srv\\sh", []) == "\\\\?\\UNC\\srv\\sh"
+        && w_fs.win_extended_path("\\\\srv\\sh", ["f"]) == "\\\\?\\UNC\\srv\\sh\\f";
+    dev_ok && comp_ok && ext_ok
+} test { test_windows_fs_names_and_paths() -> true }
+
+/// Verifies Windows confined filesystem open plans, Win32 error mapping, and Winsock2 networking.
+test_windows_fs_open_and_net() -> bool {
+    win = target_x86_64_windows();
+    root = fs_root_grant("C:/data", false);
+    // Open plans cover denied root, invalid path, Win32-bad component, `.`, and valid subpath.
+    p_ok = w_fs.fs_open_plan(win, root, "a/b.txt", false);
+    p_dot = w_fs.fs_open_plan(win, root, ".", true);
+    open_ok = w_fs.fs_open_plan(win, fs_root_deny(), "a", false) is #denied
+        && w_fs.fs_open_plan(win, root, "../a", false) is #denied
+        && w_fs.fs_open_plan(win, root, "ok/CON", false) is #badName
+        && match p_dot {
+            (_e is #notFound | #notADirectory | #denied | #badName | #unsupported) -> false,
+            p -> p.components == [] && p.native_path == "\\\\?\\C:\\data",
+        }
+        && match p_ok {
+            (_e is #notFound | #notADirectory | #denied | #badName | #unsupported) -> false,
+            p -> p.native_path == "\\\\?\\C:\\data\\a\\b.txt" && p.verify_containment,
+        };
+    // Exercise every Win32 error normalization arm and fallback.
+    err_ok = w_fs.fs_map_error(2, false) is #notFound
+        && w_fs.fs_map_error(3, false) is #notFound
+        && w_fs.fs_map_error(267, false) is #notADirectory
+        && w_fs.fs_map_error(267, true) is #denied
+        && w_fs.fs_map_error(5, false) is #denied
+        && w_fs.fs_map_error(681, false) is #denied
+        && w_fs.fs_map_error(1920, false) is #denied
+        && w_fs.fs_map_error(1921, false) is #denied
+        && w_fs.fs_map_error(123, false) is #badName
+        && w_fs.fs_map_error(161, false) is #badName
+        && w_fs.fs_map_error(206, false) is #badName
+        && w_fs.fs_map_error(50, false) is #unsupported
+        && w_fs.fs_map_error(120, false) is #unsupported
+        && w_fs.fs_map_error(999, false) is #denied;
+    // Networking: IOCP vs WSAPoll, registration masks, and revents decoding.
+    net_ok = match w_net.net_poller_plan(win, true, 64) { #unsupported -> false, p -> p.backend is #iocp }
+        && match w_net.net_poller_plan(win, false, 32) { #unsupported -> false, p -> p.backend is #wsaPoll }
+        && w_net.net_register_ops(#readable) == [0x100]
+        && w_net.net_register_ops(#writable) == [0x10]
+        && w_net.net_register_ops(#both) == [0x110];
+    r0 = w_net.net_decode_ready(0, 0);
+    r1 = w_net.net_decode_ready(0, 0x200);
+    r2 = w_net.net_decode_ready(0, 0x117);
+    dec_ok = !r0.readable
+        && !r0.writable
+        && !r0.hangup
+        && !r0.error
+        && r1.readable
+        && !r1.writable
+        && r2.readable
+        && r2.writable
+        && r2.hangup
+        && r2.error;
+    open_ok && err_ok && net_ok && dec_ok
+} test { test_windows_fs_open_and_net() -> true }

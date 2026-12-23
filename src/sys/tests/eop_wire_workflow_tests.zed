@@ -1,0 +1,252 @@
+//! Unit tests covering `src/sys/eop/workflow.zed` and `src/sys/eop/wire.zed` (`PortCaps = []`).
+//!
+//! Exercises every `EopError` variant across retry/repeat/timeout/timed/fallback/tap/fan-out combinators,
+//! `WireGraph` Kahn resolution & ASCII tree rendering, and typed config parsing/binding/getters.
+
+import src.sys.eop.schedule.{sched_both, sched_exponential, sched_recurs, sched_spaced};
+import src.sys.eop.wire.{
+    bind_config,
+    cfg_field,
+    cfg_get_bool,
+    cfg_get_int,
+    cfg_get_str,
+    parse_config_env,
+    parse_config_lines,
+    wire_add_layer,
+    wire_graph_new,
+    wire_layer,
+    wire_render_tree,
+    wire_resolve,
+};
+import src.sys.eop.workflow.{
+    EopError,
+    TimedResult,
+    WorkflowRun,
+    WorkflowThunk,
+    collect_all_successes,
+    contract_allows_retry,
+    ffi_attempt,
+    or_else,
+    or_else_fail,
+    repeat_attempts,
+    repeat_with,
+    retry_attempts,
+    retry_with,
+    retry_with_contract,
+    tap_error,
+    tap_error_observe,
+    timed,
+    timeout_check,
+};
+import src.text.text.{u8_eq};
+
+/// Returns one of all 8 `EopError` variants for `idx` in `0..=7`.
+local err_variant(idx: int) -> EopError = if idx == 0 { #timeout } else if idx == 1 {
+    #notIdempotent
+} else if idx == 2 { #retryExhausted } else if idx == 3 { #rateLimited(retry_after_ms: 4) } else if idx == 4 {
+    #bulkheadFull
+} else if idx == 5 { #circuitOpen(retry_after_ms: 8) } else if idx == 6 { #cancelled } else {
+    #err(msg: "boom")
+};
+
+/// Checks whether `res` is a `WorkflowRun` with exact `(val, att, el)`.
+local run_eq(res: WorkflowRun | EopError, val: int, att: int, el: int) -> bool = if res is WorkflowRun {
+    res.value == val && res.attempts == att && res.elapsed_ms == el
+} else { false };
+
+/// Checks whether `res` is an `int` equal to `want`.
+local int_eq(res: int | EopError, want: int) -> bool = if res is int { res == want } else { false };
+
+/// Exercises workflow contracts, retry recovery/exhaustion, and all 8 `EopError` retryability
+/// classifications.
+test_workflow_retry_and_all_errors() -> bool {
+    exp3 = sched_both(sched_exponential(10, 2, 100), sched_recurs(3));
+    c_ok = contract_allows_retry(#pureRead)
+        && contract_allows_retry(#idempotentWrite)
+        && !contract_allows_retry(#nonIdempotentWrite);
+    // `retry_with`, `retry_with_contract` (reject & allow), and `retry_attempts` contract rejection.
+    rw_ok = run_eq(retry_with(exp3, () -> 42, d -> d), 42, 1, 0);
+    rwc_rej = retry_with_contract(exp3, #nonIdempotentWrite, () -> #timeout, d -> d) is #notIdempotent;
+    rwc_ok = run_eq(retry_with_contract(exp3, #pureRead, () -> 55, d -> d), 55, 1, 0);
+    ra_rej = retry_attempts(exp3, #nonIdempotentWrite, _a -> 1, d -> d) is #notIdempotent;
+    // Recover on attempt 2 (delays 10 + 20 = 30 ms).
+    ra_rec = run_eq(
+        retry_attempts(exp3, #idempotentWrite, a -> if a < 2 { #timeout } else { 77 }, d -> d),
+        77,
+        3,
+        30,
+    );
+    // Drive every single `EopError` variant through `retry_attempts` with `recurs(1)`: fatal
+    // (`#notIdempotent`, `#cancelled`) stop at attempt 0; all 6 retryable variants retry once and stop.
+    all_err_ok = loop i {
+        initial .ok = true;
+        while i < 8;
+        res = retry_attempts(sched_recurs(1), #pureRead, _a -> err_variant(i), d -> d);
+        ok' = ok && !(res is WorkflowRun);
+    }.ok;
+    c_ok && rw_ok && rwc_rej && rwc_ok && ra_rej && ra_rec && all_err_ok
+} test { test_workflow_retry_and_all_errors() -> true }
+
+/// Exercises `repeat_with`, `repeat_attempts`, `timeout_check`, `timed`, `or_else*`, `tap_error*`, fan-out.
+test_workflow_repeat_and_combinators() -> bool {
+    rep_ok = run_eq(repeat_with(sched_both(sched_spaced(15), sched_recurs(2)), () -> 9, d -> d), 9, 3, 30);
+    rep_err = repeat_attempts(
+        sched_recurs(4),
+        a -> if a == 2 { #bulkheadFull } else { a },
+        d -> d,
+    ) is #bulkheadFull;
+    to_ok = timeout_check(100, 100, () -> 5) is #timeout && int_eq(timeout_check(100, 50, () -> 5), 5);
+    // `timed`: success and error paths.
+    tm_res = timed(() -> 120, () -> 11);
+    tm_ok = if tm_res is TimedResult { tm_res.value == 11 && tm_res.duration_ms == 0 } else { false };
+    tm_err = timed(() -> 120, () -> #timeout) is #timeout;
+    // `or_else` and `or_else_fail`: both success and failure arms.
+    oe_ok = int_eq(or_else(() -> 10, () -> 20), 10)
+        && int_eq(or_else(() -> #timeout, () -> 20), 20)
+        && int_eq(or_else_fail(() -> 14, #cancelled), 14)
+        && match or_else_fail(() -> #timeout, #err(msg: "mapped")) { #err(m) -> m == "mapped", _ -> false };
+    // `tap_error` and `tap_error_observe`: both success and failure arms.
+    te_ok = int_eq(tap_error(() -> 33, _e -> 99), 33) && tap_error(() -> #timeout, _e -> 99) is #timeout;
+    obs_ok = tap_error_observe(() -> 44, _e -> 7)[1] == 0
+        && tap_error_observe(() -> #bulkheadFull, e -> if e is #bulkheadFull then 7 else 0)[1] == 7;
+    // `collect_all_successes` (empty & mixed) and `ffi_attempt` (ok, timeout, err).
+    t1: WorkflowThunk = () -> 10;
+    t2: WorkflowThunk = () -> #timeout;
+    t3: WorkflowThunk = () -> 20;
+    t4: WorkflowThunk = () -> #err(msg: "bad");
+    empty_ts: [WorkflowThunk] = [];
+    col_empty = collect_all_successes(empty_ts);
+    col = collect_all_successes([t1, t2, t3, t4]);
+    ffi_ok = int_eq(ffi_attempt(0, 88, "ok"), 88)
+        && ffi_attempt(-1, 0, "to") is #timeout
+        && match ffi_attempt(5, 0, "eio") { #err(m) -> m == "eio", _ -> false };
+    rep_ok
+        && rep_err
+        && to_ok
+        && tm_ok
+        && tm_err
+        && oe_ok
+        && te_ok
+        && obs_ok
+        && col_empty.successes.len == 0
+        && col_empty.failures.len == 0
+        && u8_eq(col.successes, [10, 20])
+        && col.failures.len == 2
+        && ffi_ok
+} test { test_workflow_repeat_and_combinators() -> true }
+
+/// Exercises `WireGraph` empty/diamond/multi-root resolution, tree rendering, and all 3 error diagnostics.
+test_wire_graph_resolution_and_tree() -> bool {
+    // Empty graph resolves cleanly and renders `""`.
+    empty_ok = match wire_resolve(wire_graph_new()) {
+        (#missingProvider(_) | #ambiguousProvider(_) | #cyclicDependency(_)) -> false,
+        plan -> plan.order.len == 0 && wire_render_tree(plan) == "",
+    };
+    // Multi-root diamond DAG (`app1`, `app2` both depend on `{db, cache} -> config`) tests `[shared]` nodes.
+    g0 = wire_add_layer(wire_graph_new(), wire_layer("app1", "App1", ["Db", "Cache"]));
+    g1 = wire_add_layer(g0, wire_layer("app2", "", ["Cache"]));
+    g2 = wire_add_layer(g1, wire_layer("db", "Db", ["Config"]));
+    g3 = wire_add_layer(g2, wire_layer("cache", "Cache", ["Config"]));
+    g4 = wire_add_layer(g3, wire_layer("config", "Config", []));
+    dag_ok = match wire_resolve(g4) {
+        (#missingProvider(_) | #ambiguousProvider(_) | #cyclicDependency(_)) -> false,
+        plan -> {
+            tree = wire_render_tree(plan);
+            plan.order.len == 5 && plan.roots.len == 2 && len(tree) > 40
+        },
+    };
+    // Missing provider (both normal and empty-provides root), ambiguous provider, and 3-node cycle.
+    g_miss = wire_add_layer(wire_graph_new(), wire_layer("root", "", ["Missing"]));
+    miss_ok = match wire_resolve(g_miss) { #missingProvider(k) -> k == "Missing", _ -> false };
+    g_amb = wire_add_layer(
+        wire_add_layer(wire_graph_new(), wire_layer("db1", "Db", [])),
+        wire_layer("db2", "Db", []),
+    );
+    amb_ok = match wire_resolve(g_amb) { #ambiguousProvider(k) -> k == "Db", _ -> false };
+    g_c0 = wire_add_layer(wire_graph_new(), wire_layer("a", "A", ["B"]));
+    g_c1 = wire_add_layer(g_c0, wire_layer("b", "B", ["C"]));
+    g_c2 = wire_add_layer(g_c1, wire_layer("c", "C", ["A"]));
+    cyc_ok = match wire_resolve(g_c2) { #cyclicDependency(p) -> p.len == 4, _ -> false };
+    empty_ok && dag_ok && miss_ok && amb_ok && cyc_ok
+} test { test_wire_graph_resolution_and_tree() -> true }
+
+/// Exercises `parse_config_env`, `parse_config_lines`, `bind_config`, all bool/int forms, and getter errors.
+test_wire_config_parsing_binding_and_getters() -> bool {
+    // Cover blank lines, comments, missing `=`, empty key `=val`, multi-`=`, UTF-8, and empty env key.
+    env_lines = parse_config_lines(
+        [
+            "",
+            "   ",
+            "# comment",
+            "MALFORMED_NO_EQUALS",
+            "=empty_key_ignored",
+            "  HOST = localhost ",
+            "PORT=+8080",
+            "OFFSET=-17",
+            "B1=true",
+            "B2=1",
+            "B3=yes",
+            "B4=false",
+            "B5=0",
+            "B6=no",
+            "URL=https://a?x=1&y=2",
+            "CITY=Zürich",
+        ],
+    );
+    env_pairs = parse_config_env([("", "skip"), ("K", "V")]);
+    specs = [
+        cfg_field("HOST", #cfgStr, true, ""),
+        cfg_field("HOST", #cfgStr, true, ""),
+        cfg_field("PORT", #cfgInt(min_val: 1, max_val: 65535), true, "80"),
+        cfg_field("OFFSET", #cfgInt(min_val: -100, max_val: 100), true, "0"),
+        cfg_field("WORKERS", #cfgInt(min_val: 1, max_val: 64), false, "4"),
+        cfg_field("B1", #cfgBool, true, "false"),
+        cfg_field("B2", #cfgBool, true, "false"),
+        cfg_field("B3", #cfgBool, true, "false"),
+        cfg_field("B4", #cfgBool, true, "true"),
+        cfg_field("B5", #cfgBool, true, "true"),
+        cfg_field("B6", #cfgBool, true, "true"),
+        cfg_field("URL", #cfgStr, true, ""),
+        cfg_field("CITY", #cfgStr, true, ""),
+    ];
+    cfg_ok = match bind_config(specs, env_lines) {
+        (#missingConfig(_) | #invalidBool(_, _) | #invalidInt(_, _) | #intOutOfRange(_, _, _, _)) -> false,
+        cfg -> cfg.bound_count == 12
+            && (cfg_get_str(cfg, "HOST") else (#notFound | #typeMismatch) -> @sentinel "") == "localhost"
+            && (cfg_get_str(cfg, "URL") else (#notFound | #typeMismatch) -> @sentinel "")
+                == "https://a?x=1&y=2"
+            && (cfg_get_str(cfg, "CITY") else (#notFound | #typeMismatch) -> @sentinel "") == "Zürich"
+            && (cfg_get_int(cfg, "PORT") else (#notFound | #typeMismatch) -> @sentinel 0) == 8080
+            && (cfg_get_int(cfg, "OFFSET") else (#notFound | #typeMismatch) -> @sentinel 0) == -17
+            && (cfg_get_int(cfg, "WORKERS") else (#notFound | #typeMismatch) -> @sentinel 0) == 4
+            && (cfg_get_bool(cfg, "B1") else (#notFound | #typeMismatch) -> @sentinel false)
+            && (cfg_get_bool(cfg, "B2") else (#notFound | #typeMismatch) -> @sentinel false)
+            && (cfg_get_bool(cfg, "B3") else (#notFound | #typeMismatch) -> @sentinel false)
+            && !(cfg_get_bool(cfg, "B4") else (#notFound | #typeMismatch) -> @sentinel true)
+            && !(cfg_get_bool(cfg, "B5") else (#notFound | #typeMismatch) -> @sentinel true)
+            && !(cfg_get_bool(cfg, "B6") else (#notFound | #typeMismatch) -> @sentinel true)
+            // Cover `#notFound` and both `#typeMismatch` arms on all 3 getters.
+            && cfg_get_str(cfg, "NOPE") is #notFound
+            && cfg_get_str(cfg, "B1") is #typeMismatch
+            && cfg_get_str(cfg, "PORT") is #typeMismatch
+            && cfg_get_int(cfg, "NOPE") is #notFound
+            && cfg_get_int(cfg, "HOST") is #typeMismatch
+            && cfg_get_int(cfg, "B1") is #typeMismatch
+            && cfg_get_bool(cfg, "NOPE") is #notFound
+            && cfg_get_bool(cfg, "HOST") is #typeMismatch
+            && cfg_get_bool(cfg, "PORT") is #typeMismatch,
+    };
+    // Cover every binding error path: missing, invalidBool, empty/sign-only/low-byte/high-byte int, range.
+    int_sp = [cfg_field("P", #cfgInt(min_val: 1, max_val: 100), true, "1")];
+    bool_sp = [cfg_field("B", #cfgBool, true, "false")];
+    errs_ok = bind_config(int_sp, parse_config_env([])) is #missingConfig(_)
+        && bind_config(bool_sp, parse_config_env([("B", "maybe")])) is #invalidBool(_, _)
+        && bind_config(int_sp, parse_config_env([("P", "")])) is #invalidInt(_, _)
+        && bind_config(int_sp, parse_config_env([("P", "-")])) is #invalidInt(_, _)
+        && bind_config(int_sp, parse_config_env([("P", "+")])) is #invalidInt(_, _)
+        && bind_config(int_sp, parse_config_env([("P", "1/2")])) is #invalidInt(_, _)
+        && bind_config(int_sp, parse_config_env([("P", "abc")])) is #invalidInt(_, _)
+        && bind_config(int_sp, parse_config_env([("P", "0")])) is #intOutOfRange(_, _, _, _)
+        && bind_config(int_sp, parse_config_env([("P", "500")])) is #intOutOfRange(_, _, _, _);
+    env_pairs.contains("K") && !env_pairs.contains("") && cfg_ok && errs_ok
+} test { test_wire_config_parsing_binding_and_getters() -> true }

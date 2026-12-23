@@ -1,0 +1,154 @@
+//! Unit tests covering Windows PMU, process, time/sync, and virtual-memory adapters under
+//! `src/sys/arch/os/windows/{pmu,proc,time_sync,vm}.zed`.
+//!
+//! Exercises ETW PMU planning, MSVCRT quoting, `cmd.exe` batch escaping, Windows program resolution and
+//! AppContainer sandboxing, `FILETIME` / QPC scaling, `BCryptGenRandom`, and `VirtualAlloc` /
+//! `VirtualProtect`.
+
+import src.sys.arch.os.contract.{PmuGrant, PmuReading, ProcRequest, VmError};
+import src.sys.arch.os.windows.pmu as w_pmu;
+import src.sys.arch.os.windows.proc as w_proc;
+import src.sys.arch.os.windows.time_sync as w_time;
+import src.sys.arch.os.windows.vm as w_vm;
+import src.sys.arch.spec.{target_aarch64_windows, target_single_core, target_x86_64_windows};
+
+/// Verifies Windows MSVCRT quoting, `cmd.exe` escaping, and `.bat` / `.cmd` extension detection.
+test_windows_proc_quoting_and_batch() -> bool {
+    nul = from_codepoint(0);
+    // MSVCRT quoting covers empty, clean pass-through, whitespace/newline, quotes, and backslashes.
+    q_ok = w_proc.win_quote_arg("") == "\"\""
+        && w_proc.win_quote_arg("plain") == "plain"
+        && w_proc.win_quote_arg("a b") == "\"a b\""
+        && w_proc.win_quote_arg("a\tb") == "\"a\tb\""
+        && w_proc.win_quote_arg("a\nb") == "\"a\nb\""
+        && w_proc.win_quote_arg("a\\\"b\\") == "\"a\\\\\\\"b\\\\\""
+        && w_proc.win_quote_arg("a\\b c") == "\"a\\b c\"";
+    // `cmd.exe` escaping rejects NUL/CR/LF, passes safe args, quotes trailing `\` / unsafe / `%` / `"`.
+    cmd_ok = w_proc.win_cmd_escape_arg("") == "\"\""
+        && w_proc.win_cmd_escape_arg("abc") == "abc"
+        && w_proc.win_cmd_escape_arg("dir\\") == "\"dir\\\\\""
+        && w_proc.win_cmd_escape_arg("a b") == "\"a b\""
+        && w_proc.win_cmd_escape_arg("100%") == "\"100%%cd:~,%\""
+        && w_proc.win_cmd_escape_arg("a\\\"b\\") == "\"a\\\\\"\"b\\\\\""
+        && w_proc.win_cmd_escape_arg("a\nb") is #badName
+        && w_proc.win_cmd_escape_arg("a\rb") is #badName
+        && w_proc.win_cmd_escape_arg("a" ++ nul ++ "b") is #badName;
+    // Batch detection checks length `< 4`, missing `.`, `.bat`, `.cmd`, case-insensitivity, and others.
+    bat_ok = !w_proc.win_is_batch("a.b")
+        && !w_proc.win_is_batch("abcd")
+        && w_proc.win_is_batch("run.bat")
+        && w_proc.win_is_batch("C:\\RUN.BAT")
+        && w_proc.win_is_batch("run.cmd")
+        && w_proc.win_is_batch("C:\\RUN.CMD")
+        && !w_proc.win_is_batch("run.exe")
+        && !w_proc.win_is_batch("run.bax")
+        && !w_proc.win_is_batch("run.cmx");
+    q_ok && cmd_ok && bat_ok
+} test { test_windows_proc_quoting_and_batch() -> true }
+
+/// Verifies Windows process resolution, ADS rejection, batch/plain spawn plans, sandboxing, and exit.
+test_windows_proc_spawn_and_exit() -> bool {
+    win = target_x86_64_windows();
+    nul = from_codepoint(0);
+    mk = (prog: Utf8String, args: [Utf8String], dirs: [Utf8String], sb: bool) -> ProcRequest(
+        granted: true,
+        program: prog,
+        args:,
+        path_dirs: dirs,
+        sandbox: sb,
+    );
+    // Rejections: ungranted, empty, trailing dot/space, NUL arg, C0/DEL/`"`, relative sep, ADS, no PATH.
+    rej_ok = w_proc.proc_spawn_plan(win, mk("C:\\a.exe", [], [], false) with { granted = false }) is #denied
+        && w_proc.proc_spawn_plan(win, mk("", [], [], false)) is #badName
+        && w_proc.proc_spawn_plan(win, mk("C:\\a.bat.", [], [], false)) is #badName
+        && w_proc.proc_spawn_plan(win, mk("C:\\a.bat ", [], [], false)) is #badName
+        && w_proc.proc_spawn_plan(win, mk("C:\\a.exe", ["x" ++ nul], [], false)) is #badName
+        && w_proc.proc_spawn_plan(win, mk("C:\\a\"b.exe", [], [], false)) is #badName
+        && w_proc.proc_spawn_plan(win, mk("C:\\a\nb.bat", [], [], false)) is #badName
+        && w_proc.proc_spawn_plan(win, mk("rel/a.exe", [], ["C:\\bin"], false)) is #denied
+        && w_proc.proc_spawn_plan(win, mk(".\\a.exe", [], ["C:\\bin"], false)) is #denied
+        && w_proc.proc_spawn_plan(win, mk("C:a.exe", [], ["C:\\bin"], false)) is #denied
+        && w_proc.proc_spawn_plan(win, mk("C:\\a.bat::$DATA", [], [], false)) is #badName
+        && w_proc.proc_spawn_plan(win, mk("\\\\srv\\sh\\a:b", [], [], false)) is #badName
+        && w_proc.proc_spawn_plan(
+            win,
+            mk("tool.exe", [], ["", ".", "rel", "C:\\bad" ++ nul], false),
+        ) is #notFound
+        && w_proc.proc_spawn_plan(win, mk("C:\\s\\a.cmd", ["bad\narg"], [], false)) is #badName;
+    // Valid plans: drive-rooted `/` and `\`, UNC, bare PATH lookup, batch with `%`, sandbox true/false.
+    p_bat = w_proc.proc_spawn_plan(win, mk("C:/s/%X%/run.bat", ["a", "100%"], [], true));
+    p_unc = w_proc.proc_spawn_plan(win, mk("\\\\srv\\sh\\app.exe", ["x y"], [], false));
+    p_bare = w_proc.proc_spawn_plan(win, mk("tool.exe", [], [".", "C:\\bin", "\\\\srv\\bin"], false));
+    ok_plans = match p_bat {
+        (_e is #unsupported | #denied | #badName | #notFound) -> false,
+        p -> p.is_batch && p.sandbox_kind == "appcontainer" && p.sandbox_rules.len == 6,
+    }
+        && match p_unc {
+            (_e is #unsupported | #denied | #badName | #notFound) -> false,
+            p -> !p.is_batch && p.sandbox_kind == "none" && p.sandbox_rules == [] && p.search_dirs == [],
+        }
+        && match p_bare {
+            (_e is #unsupported | #denied | #badName | #notFound) -> false,
+            p -> p.search_dirs == ["C:\\bin", "\\\\srv\\bin"] && p.command_line == "tool.exe",
+        };
+    exit_ok = w_proc.proc_exit_plan(win, 3).call == "ExitProcess" && w_proc.proc_exit_plan(win, 3).code == 3;
+    rej_ok && ok_plans && exit_ok
+} test { test_windows_proc_spawn_and_exit() -> true }
+
+/// Verifies Windows PMU, time/entropy/scheduler, and `VirtualAlloc` / `VirtualProtect` VM adapters.
+test_windows_pmu_time_and_vm() -> bool {
+    x64 = target_x86_64_windows();
+    a64 = target_aarch64_windows();
+    // PMU open, multiplexing check, and metric selection.
+    ok_g = PmuGrant(granted: true, in_pure: false, in_cryptosafe: false, kernel_permits: true);
+    no_g = PmuGrant(granted: true, in_pure: false, in_cryptosafe: false, kernel_permits: false);
+    pmu_ok = match w_pmu.pmu_open_plan(x64, ok_g) {
+        #pmuUnavailable -> false,
+        p -> p.os is #windows && p.event_config == 1,
+    }
+        && w_pmu.pmu_open_plan(x64, no_g) is #pmuUnavailable
+        && w_pmu.pmu_read_count(PmuReading(count: 88, time_enabled: 20, time_running: 20)) == 88
+        && w_pmu.pmu_read_count(PmuReading(count: 88, time_enabled: 20, time_running: 10)) is #pmuMultiplexed
+        && w_pmu.pmu_metric(x64, ok_g) is #instructions
+        && w_pmu.pmu_metric(x64, no_g) is #rtHeapBytes;
+    // Clocks, FILETIME rebasing, QPC tick scaling, entropy chunking, and threaded vs serial scheduler.
+    time_ok = w_time.time_clock_plan(x64, #monotonic).call == "QueryPerformanceCounter"
+        && w_time.time_clock_plan(x64, #realtime).call == "GetSystemTimePreciseAsFileTime"
+        && w_time.time_realtime_ns(27111902, 3577643008) == 0
+        && w_time.time_realtime_ns(0, 0) == -11_644_473_600_000_000_000
+        && w_time.qpc_ticks_to_ns(15, 10) == 1_500_000_000
+        && w_time.qpc_ticks_to_ns(1, 3) == 333_333_333
+        && w_time.time_entropy_plan(x64, 0).calls == 0
+        && w_time.time_entropy_plan(x64, 4_294_967_296).calls == 2
+        && w_time.time_thread_plan(x64).scheduler is #threaded
+        && w_time.time_thread_plan(target_single_core(a64)).scheduler is #serial;
+    // VM protections, size caps, granularity rounding, W^X enforcement, and `FlushInstructionCache`.
+    cap = shl(1, 47);
+    prot_ok = w_vm.vm_native_prot(#noAccess) == 0x01
+        && w_vm.vm_native_prot(#readOnly) == 0x02
+        && w_vm.vm_native_prot(#readWrite) == 0x04
+        && w_vm.vm_native_prot(#readExec) == 0x20;
+    bad_vm = w_vm.vm_alloc_plan(x64, 0, 0, false) is #badSize
+        && w_vm.vm_alloc_plan(x64, cap + 1, 0, false) is #badSize
+        && w_vm.vm_alloc_plan(x64, cap, 1, false) is #badSize;
+    p_plain = w_vm.vm_alloc_plan(x64, 1, 1, false);
+    p_jit = w_vm.vm_alloc_plan(a64, 4096, 0, true);
+    vm_ok = match p_plain {
+        (_e is VmError) -> false,
+        p -> p.granule_bytes == 65536
+            && p.total_bytes == 65536
+            && w_vm.vm_protect_plan(x64, p, #readExec) is #wxViolation
+            && match w_vm.vm_protect_plan(x64, p, #readWrite) {
+                (_e is VmError) -> false,
+                pr -> !pr.icache_flush && pr.calls == ["VirtualProtect"],
+            },
+    }
+        && match p_jit {
+            (_e is VmError) -> false,
+            p -> match w_vm.vm_protect_plan(a64, p, #readExec) {
+                (_e is VmError) -> false,
+                pr -> pr.icache_flush && pr.calls == ["VirtualProtect", "FlushInstructionCache"],
+            },
+        };
+    pmu_ok && time_ok && prot_ok && bad_vm && vm_ok
+} test { test_windows_pmu_time_and_vm() -> true }

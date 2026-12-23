@@ -1,0 +1,220 @@
+//! Unit tests covering all seven macOS OS adapter files under `src/sys/arch/os/macos/`.
+//!
+//! Exercises `console_args`, `fs` (including `fs_getpath_contained`), `net`, `pmu`, `proc` (including
+//! `sbpl_escape`), `time_sync` (including `mach_ticks_to_ns`), and `vm` (including Apple Silicon `MAP_JIT`
+//! per-thread W^X toggling) across `x86_64-macos` and `aarch64-macos`.
+
+import src.sys.arch.os.contract.{PmuGrant, PmuReading, ProcRequest, VmError, fs_root_deny, fs_root_grant};
+import src.sys.arch.os.macos.console_args as m_con;
+import src.sys.arch.os.macos.fs as m_fs;
+import src.sys.arch.os.macos.net as m_net;
+import src.sys.arch.os.macos.pmu as m_pmu;
+import src.sys.arch.os.macos.proc as m_proc;
+import src.sys.arch.os.macos.time_sync as m_time;
+import src.sys.arch.os.macos.vm as m_vm;
+import src.sys.arch.spec.{target_aarch64_macos, target_single_core, target_x86_64_macos};
+
+/// Verifies macOS console plans, stream descriptors, UTF-8 encoding, and argv/env decoding.
+test_macos_console_args() -> bool {
+    mac = target_aarch64_macos();
+    // Standard descriptors map 0..=2 and both TTYs and pipes use UTF-8.
+    plan_ok = m_con.posix_fd(#stdin) == 0
+        && m_con.posix_fd(#stdout) == 1
+        && m_con.posix_fd(#stderr) == 2
+        && m_con.console_plan(mac, #stdin, true).call == "read"
+        && m_con.console_plan(mac, #stdout, false).call == "write"
+        && m_con.console_plan(mac, #stderr, true).handle == 2;
+    enc_ok = m_con.console_encode(true, "hi") == [104, 105] && m_con.console_encode(false, "") == [];
+    dec_ok = m_con.args_decode([97, 0, 98, 0]) == ["a", "b"]
+        && m_con.args_decode([0xC0, 0x80, 0]) is #badEncoding
+        && m_con.env_decode([75, 61, 86, 0]) == ["K=V"]
+        && m_con.env_decode([0xFF, 0]) is #badEncoding;
+    plan_ok && enc_ok && dec_ok
+} test { test_macos_console_args() -> true }
+
+/// Verifies macOS confined filesystem planning, errno normalization, and `F_GETPATH` containment checks.
+test_macos_fs() -> bool {
+    mac = target_aarch64_macos();
+    root = fs_root_grant("/srv/a", false);
+    flags_ok = m_fs.fs_resolve_flags() == 0x20000000
+        && m_fs.fs_open_flags(mac, false) == 0x1000100
+        && m_fs.fs_open_flags(mac, true) == 0x1100100;
+    // Open plans cover denied root, invalid path, `.`, and nested relative path.
+    p_dot = m_fs.fs_open_plan(mac, root, ".", true);
+    p_sub = m_fs.fs_open_plan(mac, root, "x/y", false);
+    open_ok = m_fs.fs_open_plan(mac, fs_root_deny(), "a", false) is #denied
+        && m_fs.fs_open_plan(mac, root, "../a", false) is #denied
+        && match p_dot {
+            (_e is #notFound | #notADirectory | #denied | #badName | #unsupported) -> false,
+            p -> p.components == [] && p.native_units == [46] && p.verify_containment,
+        }
+        && match p_sub {
+            (_e is #notFound | #notADirectory | #denied | #badName | #unsupported) -> false,
+            p -> p.components == ["x", "y"] && p.native_path == "/srv/a/x/y",
+        };
+    // Exercise every `fs_map_error` arm including `ENOTDIR` symlink toggle and fallback.
+    err_ok = m_fs.fs_map_error(2, false) is #notFound
+        && m_fs.fs_map_error(20, false) is #notADirectory
+        && m_fs.fs_map_error(20, true) is #denied
+        && m_fs.fs_map_error(1, false) is #denied
+        && m_fs.fs_map_error(13, false) is #denied
+        && m_fs.fs_map_error(62, false) is #denied
+        && m_fs.fs_map_error(22, false) is #badName
+        && m_fs.fs_map_error(63, false) is #badName
+        && m_fs.fs_map_error(92, false) is #badName
+        && m_fs.fs_map_error(45, false) is #unsupported
+        && m_fs.fs_map_error(78, false) is #unsupported
+        && m_fs.fs_map_error(999, false) is #denied;
+    // Exercise every `fs_getpath_contained` edge: empty root, `/`, trailing `/`, short got, mismatch,
+    // sibling.
+    cont_ok = !m_fs.fs_getpath_contained("", "/srv")
+        && m_fs.fs_getpath_contained("/", "/srv")
+        && !m_fs.fs_getpath_contained("/", "")
+        && !m_fs.fs_getpath_contained("/", "rel")
+        && m_fs.fs_getpath_contained("/srv/a/", "/srv/a")
+        && m_fs.fs_getpath_contained("/srv/a/", "/srv/a/x")
+        && !m_fs.fs_getpath_contained("/srv/a/", "/srv/ab")
+        && !m_fs.fs_getpath_contained("/srv/a", "/srv")
+        && !m_fs.fs_getpath_contained("/srv/a", "/srv/b")
+        && m_fs.fs_getpath_contained("x", "x")
+        && m_fs.fs_getpath_contained("x", "x/y")
+        && !m_fs.fs_getpath_contained("x", "xy");
+    flags_ok && open_ok && err_ok && cont_ok
+} test { test_macos_fs() -> true }
+
+/// Verifies macOS `kqueue` planning, interest filters, readiness decoding, and PMU / `kpc` paths.
+test_macos_net_and_pmu() -> bool {
+    mac = target_aarch64_macos();
+    p_rd = m_net.net_poller_plan(mac, false, 16);
+    p_cmp = m_net.net_poller_plan(mac, true, 64);
+    net_ok = match p_rd { #unsupported -> false, p -> p.backend is #kqueue && p.max_events == 16 }
+        && match p_cmp { #unsupported -> false, p -> p.backend is #kqueue && p.max_events == 64 }
+        && m_net.net_register_ops(#readable) == [-1]
+        && m_net.net_register_ops(#writable) == [-2]
+        && m_net.net_register_ops(#both) == [-1, -2];
+    r_read = m_net.net_decode_ready(-1, 0);
+    r_write = m_net.net_decode_ready(-2, 0xC000);
+    r_none = m_net.net_decode_ready(0, 0);
+    dec_ok = r_read.readable
+        && !r_read.writable
+        && !r_read.hangup
+        && !r_read.error
+        && !r_write.readable
+        && r_write.writable
+        && r_write.hangup
+        && r_write.error
+        && !r_none.readable
+        && !r_none.writable;
+    ok_g = PmuGrant(granted: true, in_pure: false, in_cryptosafe: false, kernel_permits: true);
+    no_g = PmuGrant(granted: true, in_pure: false, in_cryptosafe: false, kernel_permits: false);
+    pmu_ok = match m_pmu.pmu_open_plan(mac, ok_g) {
+        #pmuUnavailable -> false,
+        p -> p.os is #macos && p.attr_flags == 1,
+    }
+        && m_pmu.pmu_open_plan(mac, no_g) is #pmuUnavailable
+        && m_pmu.pmu_read_count(PmuReading(count: 12, time_enabled: 4, time_running: 4)) == 12
+        && m_pmu.pmu_read_count(PmuReading(count: 12, time_enabled: 4, time_running: 2)) is #pmuMultiplexed
+        && m_pmu.pmu_metric(mac, ok_g) is #instructions
+        && m_pmu.pmu_metric(mac, no_g) is #rtHeapBytes;
+    net_ok && dec_ok && pmu_ok
+} test { test_macos_net_and_pmu() -> true }
+
+/// Verifies macOS `sbpl_escape`, `posix_spawn` + Seatbelt planning, and exit planning.
+test_macos_proc() -> bool {
+    mac = target_aarch64_macos();
+    // Exercise clean pass-through (empty & normal) and every escaped byte (`"`, `\`, LF, CR).
+    esc_ok = m_proc.sbpl_escape("") == ""
+        && m_proc.sbpl_escape("/bin/ls") == "/bin/ls"
+        && m_proc.sbpl_escape("a\"b\\c\nd\re") == "a\\\"b\\\\c\\nd\\re";
+    req_sb = ProcRequest(
+        granted: true,
+        program: "tool",
+        args: ["--ok"],
+        path_dirs: ["/usr/bin", "/opt/\"x\""],
+        sandbox: true,
+    );
+    req_abs = ProcRequest(granted: true, program: "/bin/true", args: [], path_dirs: [], sandbox: true);
+    req_plain = ProcRequest(granted: true, program: "/bin/true", args: [], path_dirs: [], sandbox: false);
+    spawn_ok = m_proc.proc_spawn_plan(mac, req_plain with { granted = false }) is #denied
+        && m_proc.proc_spawn_plan(mac, req_plain with { program = "rel/x" }) is #denied
+        && match m_proc.proc_spawn_plan(mac, req_sb) {
+            (_e is #unsupported | #denied | #badName | #notFound) -> false,
+            p -> p.sandbox_kind == "seatbelt" && p.sandbox_rules.len == 5 && p.spawn_flags == 0x400C,
+        }
+        && match m_proc.proc_spawn_plan(mac, req_abs) {
+            (_e is #unsupported | #denied | #badName | #notFound) -> false,
+            p -> p.sandbox_kind == "seatbelt" && p.sandbox_rules.len == 3,
+        }
+        && match m_proc.proc_spawn_plan(mac, req_plain) {
+            (_e is #unsupported | #denied | #badName | #notFound) -> false,
+            p -> p.sandbox_kind == "none" && p.sandbox_rules == [],
+        };
+    exit_ok = m_proc.proc_exit_plan(mac, 5).call == "exit" && m_proc.proc_exit_plan(mac, 5).code == 5;
+    esc_ok && spawn_ok && exit_ok
+} test { test_macos_proc() -> true }
+
+/// Verifies macOS clocks, `mach_ticks_to_ns`, entropy chunking, scheduler, and W^X / `MAP_JIT` VM.
+test_macos_time_sync_and_vm() -> bool {
+    a64 = target_aarch64_macos();
+    x64 = target_x86_64_macos();
+    // Clocks, timebase scaling, 256-byte `getentropy` chunking, and threaded vs serial scheduler.
+    time_ok = m_time.time_clock_plan(a64, #monotonic).clock_id == 8
+        && m_time.time_clock_plan(a64, #realtime).clock_id == 0
+        && m_time.time_realtime_ns(3, 4) == 3_000_000_004
+        && m_time.mach_ticks_to_ns(1000, 125, 3) == 41666
+        && m_time.mach_ticks_to_ns(0, 1, 1) == 0
+        && m_time.time_entropy_plan(a64, 0).calls == 0
+        && m_time.time_entropy_plan(a64, 513).calls == 3
+        && m_time.time_thread_plan(a64).scheduler is #threaded
+        && m_time.time_thread_plan(target_single_core(a64)).scheduler is #serial;
+    // VM protections, size rejections, and Apple Silicon per-thread W^X toggle vs plain `mprotect`.
+    cap = shl(1, 47);
+    prot_ok = m_vm.vm_native_prot(#noAccess) == 0
+        && m_vm.vm_native_prot(#readOnly) == 1
+        && m_vm.vm_native_prot(#readWrite) == 3
+        && m_vm.vm_native_prot(#readExec) == 5;
+    bad_vm = m_vm.vm_alloc_plan(a64, 0, 0, false) is #badSize
+        && m_vm.vm_alloc_plan(a64, cap + 1, 0, false) is #badSize
+        && m_vm.vm_alloc_plan(a64, cap, 1, false) is #badSize;
+    p_plain = m_vm.vm_alloc_plan(a64, 1, 1, false);
+    p_jit_a = m_vm.vm_alloc_plan(a64, 16384, 0, true);
+    p_jit_x = m_vm.vm_alloc_plan(x64, 4096, 0, true);
+    vm_ok = match p_plain {
+        (_e is VmError) -> false,
+        p -> p.granule_bytes == 16384
+            && p.map_flags == 0x1002
+            && m_vm.vm_protect_plan(a64, p, #readExec) is #wxViolation
+            && match m_vm.vm_protect_plan(a64, p, #readWrite) {
+                (_e is VmError) -> false,
+                pr -> !pr.thread_toggle && !pr.icache_flush && pr.calls == ["mprotect"],
+            },
+    }
+        && match p_jit_a {
+            (_e is VmError) -> false,
+            p -> p.map_flags == 0x1802
+                && match m_vm.vm_protect_plan(a64, p, #readExec) {
+                    (_e is VmError) -> false,
+                    pr -> pr.thread_toggle
+                        && pr.icache_flush
+                        && pr.calls == ["pthread_jit_write_protect_np(1)", "sys_icache_invalidate"],
+                }
+                && match m_vm.vm_protect_plan(a64, p, #readWrite) {
+                    (_e is VmError) -> false,
+                    pr -> pr.thread_toggle
+                        && !pr.icache_flush
+                        && pr.calls == ["pthread_jit_write_protect_np(0)"],
+                }
+                && match m_vm.vm_protect_plan(a64, p, #readOnly) {
+                    (_e is VmError) -> false,
+                    pr -> !pr.thread_toggle && pr.calls == ["mprotect"],
+                },
+        }
+        && match p_jit_x {
+            (_e is VmError) -> false,
+            p -> match m_vm.vm_protect_plan(x64, p, #readExec) {
+                (_e is VmError) -> false,
+                pr -> !pr.thread_toggle && !pr.icache_flush && pr.calls == ["mprotect"],
+            },
+        };
+    time_ok && prot_ok && bad_vm && vm_ok
+} test { test_macos_time_sync_and_vm() -> true }

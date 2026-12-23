@@ -1,0 +1,336 @@
+//! Unit tests covering all eight `x86_64` and `aarch64` ISA backend adapters under `src.sys.arch.isa.*`
+//! (`PortCaps = []`).
+//!
+//! Exercises atomics (plain vs atomic, LSE vs LL/SC), cryptosafe whitelists/trampolines/wipes, SIMD feature
+//! bitmasks and tier selection, and stack-probe plans (zero, small, Windows `__chkstk`, unrolled, looped).
+
+import src.sys.arch.isa.aarch64.atomics as a64_atomics;
+import src.sys.arch.isa.aarch64.cryptosafe as a64_cs;
+import src.sys.arch.isa.aarch64.simd as a64_simd;
+import src.sys.arch.isa.aarch64.stack_probe as a64_probe;
+import src.sys.arch.isa.contract.{CsInstr, CsReason, CsVerdict, seq_has_prefix};
+import src.sys.arch.isa.x86_64.atomics as x64_atomics;
+import src.sys.arch.isa.x86_64.cryptosafe as x64_cs;
+import src.sys.arch.isa.x86_64.simd as x64_simd;
+import src.sys.arch.isa.x86_64.stack_probe as x64_probe;
+import src.sys.arch.spec.{
+    SimdTier,
+    target_aarch64_linux,
+    target_aarch64_macos,
+    target_aarch64_windows,
+    target_single_core,
+    target_x86_64_linux,
+    target_x86_64_macos,
+    target_x86_64_windows,
+};
+
+/// Helper constructing an audited `CsInstr` with compact secret-taint booleans.
+local mk_ins(m: Utf8String, d: bool, a: bool, c: bool) -> CsInstr = CsInstr(
+    mnemonic: m,
+    secret_data: d,
+    secret_addr: a,
+    secret_cond: c,
+);
+
+/// Helper checking that a `CsVerdict` matches an expected `#violation(at, reason)` pair.
+local is_violation(v: CsVerdict, idx: int, why: CsReason) -> bool = match v {
+    #ok -> false,
+    #violation(at: i, reason: r) -> i == idx && r == why,
+};
+
+/// Helper returning the `(vector_bits, req_mask)` of an x86-64 SIMD tier (`(-1, -1)` on `#invalidTier`).
+local x64_tier_pair(t: SimdTier) -> (int, int) = match x64_simd.simd_tier_info(t) {
+    #invalidTier -> (-1, -1),
+    info -> (info.vector_bits, info.req_mask),
+};
+
+/// Helper returning the `(vector_bits, req_mask)` of an AArch64 SIMD tier (`(-1, -1)` on `#invalidTier`).
+local a64_tier_pair(t: SimdTier) -> (int, int) = match a64_simd.simd_tier_info(t) {
+    #invalidTier -> (-1, -1),
+    info -> (info.vector_bits, info.req_mask),
+};
+
+/// Verifies `x86_64.atomics` (`rc_mode`, `rc_plan`) on both multi-core and single-core targets.
+test_x86_64_atomics_all_paths() -> bool {
+    mc = target_x86_64_linux();
+    sc = target_single_core(mc);
+    p_mc = x64_atomics.rc_plan(mc);
+    p_sc = x64_atomics.rc_plan(sc);
+    x64_atomics.rc_mode(mc) is #atomicRc
+        && x64_atomics.rc_mode(sc) is #plainRc
+        && p_mc.mode is #atomicRc
+        && p_mc.atomic_ops == 2
+        && p_mc.fence == "mfence"
+        && p_mc.spin_hint == "pause"
+        && seq_has_prefix(p_mc.inc_seq, "lock add")
+        && seq_has_prefix(p_mc.dec_seq, "lock xadd")
+        && p_sc.mode is #plainRc
+        && p_sc.atomic_ops == 0
+        && p_sc.fence == ""
+        && p_sc.spin_hint == ""
+        && !seq_has_prefix(p_sc.inc_seq, "lock ")
+        && !seq_has_prefix(p_sc.dec_seq, "lock ")
+} test { test_x86_64_atomics_all_paths() -> true }
+
+/// Verifies `x86_64.cryptosafe`: DOIT tables, `cond_select_ok`, prologue/epilogue, and wipe sequences.
+test_x86_64_cryptosafe_all_paths() -> bool {
+    base = target_x86_64_linux();
+    v3 = base with { simd_tier = #v3 };
+    v4p = base with { simd_tier = #v4plus };
+    // Hit every table arm in `cs_whitelisted`: cmovcc, setcc, scalar, vector, and rejected mnemonics.
+    wl_ok = x64_cs.cs_whitelisted("cmovne")
+        && x64_cs.cs_whitelisted("setb")
+        && x64_cs.cs_whitelisted("mulx")
+        && x64_cs.cs_whitelisted("aesenc")
+        && !x64_cs.cs_whitelisted("div")
+        && !x64_cs.cs_whitelisted("setssbsy")
+        && !x64_cs.cs_whitelisted("sqrtsd");
+    // Exercise `cond_select_ok` across cmovcc, setcc, carry-chain (`adc`), and rejected `jne`.
+    chk_ok = x64_cs.cs_check(
+        [
+            mk_ins("cmove", true, false, true),
+            mk_ins("setnz", true, false, true),
+            mk_ins("adc", true, false, true),
+            mk_ins("vpxor", true, false, false),
+        ],
+    ) is #ok
+        && is_violation(x64_cs.cs_check([mk_ins("jne", false, false, true)]), 0, #secretBranch)
+        && is_violation(x64_cs.cs_check([mk_ins("idiv", true, false, false)]), 0, #notWhitelisted)
+        && is_violation(x64_cs.cs_check([mk_ins("mov", true, true, false)]), 0, #secretAddress);
+    // Cover prologue, AVX vs non-AVX epilogue, and all 4 `(avx, stack_bytes > 0)` combinations of wipe.
+    w_base_0 = x64_cs.cs_wipe_seq(base, 0);
+    w_base_24 = x64_cs.cs_wipe_seq(base, 24);
+    w_v3_0 = x64_cs.cs_wipe_seq(v3, 0);
+    w_v4p_1 = x64_cs.cs_wipe_seq(v4p, 1);
+    tramp_ok = x64_cs.cs_prologue(base).len == 0
+        && x64_cs.cs_epilogue(base).len == 0
+        && x64_cs.cs_epilogue(v3) == ["vzeroupper"]
+        && x64_cs.cs_epilogue(v4p) == ["vzeroupper"]
+        && w_base_0.len == 16
+        && w_base_24.len == 20
+        && seq_has_prefix(w_base_24, "rep stosq")
+        && w_v3_0 == ["vzeroall"]
+        && w_v4p_1.len == 5
+        && seq_has_prefix(w_v4p_1, "mov rcx, 1");
+    wl_ok && chk_ok && tramp_ok
+} test { test_x86_64_cryptosafe_all_paths() -> true }
+
+/// Verifies `x86_64.simd`: feature bits (first, middle, last, unknown), all 7 valid + 2 invalid tiers.
+test_x86_64_simd_all_paths() -> bool {
+    bits_ok = x64_simd.x86_feat_bit("sse2") == 1
+        && x64_simd.x86_feat_bit("sse4.1") == shl(1, 1)
+        && x64_simd.x86_feat_bit("fma") == shl(1, 9)
+        && x64_simd.x86_feat_bit("avx512f") == shl(1, 10)
+        && x64_simd.x86_feat_bit("aes") == shl(1, 11)
+        && x64_simd.x86_feat_bit("sha") == shl(1, 12)
+        && x64_simd.x86_feat_bit("pclmulqdq") == shl(1, 13)
+        && x64_simd.x86_feat_bit("ssse3") == shl(1, 25)
+        && x64_simd.x86_feat_bit("avx512bw") == shl(1, 26)
+        && x64_simd.x86_feat_bit("gfni") == shl(1, 36)
+        && x64_simd.x86_feat_bit("vaes") == shl(1, 37)
+        && x64_simd.x86_feat_bit("vpclmulqdq") == shl(1, 38)
+        && x64_simd.x86_feat_bit("unknown_feat") == 0;
+    (b_w, b_m) = x64_tier_pair(#baseline);
+    (v2_w, v2_m) = x64_tier_pair(#v2plus);
+    (v3_w, v3_m) = x64_tier_pair(#v3);
+    (v3p_w, v3p_m) = x64_tier_pair(#v3plus);
+    (cr_w, cr_m) = x64_tier_pair(#crypto);
+    (v4_w, v4_m) = x64_tier_pair(#v4);
+    (v4p_w, v4p_m) = x64_tier_pair(#v4plus);
+    tiers_ok = x64_simd.simd_tiers().len == 7
+        && b_w == 128
+        && b_m == 1
+        && v2_w == 128
+        && bitAnd(v2_m, shl(1, 25)) != 0
+        && v3_w == 256
+        && v3_m == 1023
+        && v3p_w == 256
+        && bitAnd(v3p_m, shl(1, 11)) != 0
+        && cr_w == 256
+        && bitAnd(cr_m, shl(1, 12)) != 0
+        && v4_w == 512
+        && bitAnd(v4_m, shl(1, 10)) != 0
+        && v4p_w == 512
+        && bitAnd(v4p_m, shl(1, 38)) != 0
+        && bitAnd(v4p_m, shl(1, 12)) == 0
+        && x64_simd.simd_tier_info(#sve2) is #invalidTier
+        && x64_simd.simd_tier_info(#simd128) is #invalidTier;
+    all_t = x64_simd.simd_tiers();
+    sel_ok = x64_simd.simd_select(0, all_t) is #baseline
+        && x64_simd.simd_select(v3_m, all_t) is #v3
+        && x64_simd.simd_select(v4p_m, all_t) is #v4plus
+        && x64_simd.simd_select(v4p_m, [#baseline, #v2plus, #v3]) is #v3;
+    bits_ok && tiers_ok && sel_ok
+} test { test_x86_64_simd_all_paths() -> true }
+
+/// Verifies `x86_64.stack_probe`: zero, small, Windows `__chkstk`, unrolled (exact & rem), and looped.
+test_x86_64_stack_probe_all_paths() -> bool {
+    lin = target_x86_64_linux();
+    mac = target_x86_64_macos();
+    win = target_x86_64_windows();
+    p0 = x64_probe.probe_plan(lin, 0);
+    p_sm = x64_probe.probe_plan(lin, 100);
+    p_win = x64_probe.probe_plan(win, 8192);
+    p_1 = x64_probe.probe_plan(lin, 4096);
+    p_4r = x64_probe.probe_plan(lin, 20000);
+    p_5 = x64_probe.probe_plan(mac, 20480);
+    p_5r = x64_probe.probe_plan(mac, 20500);
+    !p0.needs_probe
+        && p0.frame_bytes == 0
+        && p0.seq.len == 0
+        && !p_sm.needs_probe
+        && p_sm.frame_bytes == 112
+        && p_sm.seq == ["sub rsp, 112"]
+        && p_win.needs_probe
+        && p_win.probe_count == 2
+        && p_win.helper_call == "__chkstk"
+        && p_win.arg_reg == "rax"
+        && p_win.arg_value == 8192
+        && p_1.needs_probe
+        && p_1.probe_count == 1
+        && p_1.seq.len == 2
+        && p_4r.probe_count == 4
+        && p_4r.seq.len == 9
+        && p_5.probe_count == 5
+        && p_5.seq.len == 5
+        && seq_has_prefix(p_5.seq, "jnz 1b")
+        && p_5r.probe_count == 5
+        && p_5r.seq.len == 6
+        && seq_has_prefix(p_5r.seq, "sub rsp, 32")
+} test { test_x86_64_stack_probe_all_paths() -> true }
+
+/// Verifies `aarch64.atomics`: LSE (`macos`, `#crypto`, `#sve2`), LL/SC (`baseline`), and serial `#plainRc`.
+test_aarch64_atomics_all_paths() -> bool {
+    lin = target_aarch64_linux();
+    mac = target_aarch64_macos();
+    win = target_aarch64_windows();
+    lin_cr = lin with { simd_tier = #crypto };
+    lin_sv = lin with { simd_tier = #sve2 };
+    sc = target_single_core(lin);
+    lse_ok = a64_atomics.a64_has_lse(mac)
+        && a64_atomics.a64_has_lse(lin_cr)
+        && a64_atomics.a64_has_lse(lin_sv)
+        && !a64_atomics.a64_has_lse(lin)
+        && !a64_atomics.a64_has_lse(win);
+    p_lse = a64_atomics.rc_plan(mac);
+    p_llsc = a64_atomics.rc_plan(lin);
+    p_sc = a64_atomics.rc_plan(sc);
+    plans_ok = a64_atomics.rc_mode(lin) is #atomicRc
+        && a64_atomics.rc_mode(sc) is #plainRc
+        && p_lse.mode is #atomicRc
+        && p_lse.atomic_ops == 2
+        && p_lse.fence == "dmb ish"
+        && p_lse.spin_hint == "yield"
+        && seq_has_prefix(p_lse.inc_seq, "stadd")
+        && seq_has_prefix(p_lse.dec_seq, "ldaddal")
+        && p_llsc.mode is #atomicRc
+        && p_llsc.atomic_ops == 2
+        && seq_has_prefix(p_llsc.inc_seq, "1: ldxr")
+        && seq_has_prefix(p_llsc.dec_seq, "1: ldaxr")
+        && p_sc.mode is #plainRc
+        && p_sc.atomic_ops == 0
+        && p_sc.fence == ""
+        && p_sc.spin_hint == "";
+    lse_ok && plans_ok
+} test { test_aarch64_atomics_all_paths() -> true }
+
+/// Verifies `aarch64.cryptosafe`: FEAT_DIT tables, `csel` check, `PSTATE.DIT` trampoline, and SVE2/stack
+/// wipe.
+test_aarch64_cryptosafe_all_paths() -> bool {
+    lin = target_aarch64_linux();
+    mac = target_aarch64_macos();
+    sve = lin with { simd_tier = #sve2 };
+    // Hit scalar_lo, scalar_hi, vector, and rejected mnemonics.
+    wl_ok = a64_cs.cs_whitelisted("add")
+        && a64_cs.cs_whitelisted("umulh")
+        && a64_cs.cs_whitelisted("sha256h")
+        && !a64_cs.cs_whitelisted("sdiv")
+        && !a64_cs.cs_whitelisted("cbz");
+    // Exercise `cs_check` across ok and all 3 violation reasons.
+    chk_ok = a64_cs.cs_check(
+        [
+            mk_ins("eor", true, false, false),
+            mk_ins("csel", true, false, true),
+            mk_ins("aese", true, false, false),
+        ],
+    ) is #ok
+        && is_violation(a64_cs.cs_check([mk_ins("udiv", true, false, false)]), 0, #notWhitelisted)
+        && is_violation(a64_cs.cs_check([mk_ins("b.ne", false, false, true)]), 0, #secretBranch)
+        && is_violation(a64_cs.cs_check([mk_ins("ldr", true, true, false)]), 0, #secretAddress);
+    // Cover FEAT_DIT prologue/epilogue and all 4 `(sve2, stack_bytes > 0)` combinations of `cs_wipe_seq`.
+    w_lin_0 = a64_cs.cs_wipe_seq(lin, 0);
+    w_lin_32 = a64_cs.cs_wipe_seq(lin, 32);
+    w_sve_0 = a64_cs.cs_wipe_seq(sve, 0);
+    w_sve_1 = a64_cs.cs_wipe_seq(sve, 1);
+    tramp_ok = a64_cs.cs_prologue(mac) == ["mrs x16, dit", "msr dit, #1"]
+        && a64_cs.cs_epilogue(mac) == ["msr dit, x16"]
+        && a64_cs.cs_prologue(lin).len == 0
+        && a64_cs.cs_epilogue(lin).len == 0
+        && w_lin_0.len == 32
+        && w_lin_32.len == 37
+        && seq_has_prefix(w_lin_32, "mov x9, #2")
+        && w_sve_0.len == 48
+        && seq_has_prefix(w_sve_0, "pfalse p0")
+        && w_sve_1.len == 53
+        && seq_has_prefix(w_sve_1, "mov x9, #1");
+    wl_ok && chk_ok && tramp_ok
+} test { test_aarch64_cryptosafe_all_paths() -> true }
+
+/// Verifies `aarch64.simd` and `aarch64.stack_probe` across all feature bits, tiers, and probe shapes.
+test_aarch64_simd_and_stack_probe_all_paths() -> bool {
+    bits_ok = a64_simd.a64_feat_bit("neon") == shl(1, 14)
+        && a64_simd.a64_feat_bit("crc32") == shl(1, 15)
+        && a64_simd.a64_feat_bit("aes") == shl(1, 16)
+        && a64_simd.a64_feat_bit("sha2") == shl(1, 17)
+        && a64_simd.a64_feat_bit("pmull") == shl(1, 18)
+        && a64_simd.a64_feat_bit("dotprod") == shl(1, 19)
+        && a64_simd.a64_feat_bit("sve2") == shl(1, 39)
+        && a64_simd.a64_feat_bit("avx512f") == 0;
+    (b_w, b_m) = a64_tier_pair(#baseline);
+    (c_w, c_m) = a64_tier_pair(#crypto);
+    (s_w, s_m) = a64_tier_pair(#sve2);
+    all_t = a64_simd.simd_tiers();
+    simd_ok = all_t.len == 3
+        && b_w == 128
+        && b_m == shl(1, 14)
+        && c_w == 128
+        && c_m == 1032192
+        && s_w == 256
+        && s_m == bitOr(1032192, shl(1, 39))
+        && a64_simd.simd_tier_info(#v3) is #invalidTier
+        && a64_simd.simd_tier_info(#simd128) is #invalidTier
+        && a64_simd.simd_select(0, all_t) is #baseline
+        && a64_simd.simd_select(c_m, all_t) is #crypto
+        && a64_simd.simd_select(s_m, all_t) is #sve2;
+    // Exercise all AArch64 stack-probe paths: zero, small, WinARM64 `__chkstk`, unrolled, and looped.
+    lin = target_aarch64_linux();
+    win = target_aarch64_windows();
+    p0 = a64_probe.probe_plan(lin, 0);
+    p_sm = a64_probe.probe_plan(lin, 17);
+    p_win = a64_probe.probe_plan(win, 8192);
+    p_1 = a64_probe.probe_plan(lin, 4096);
+    p_4r = a64_probe.probe_plan(lin, 20000);
+    p_5 = a64_probe.probe_plan(lin, 20480);
+    p_5r = a64_probe.probe_plan(lin, 20500);
+    probe_ok = !p0.needs_probe
+        && p0.seq.len == 0
+        && !p_sm.needs_probe
+        && p_sm.frame_bytes == 32
+        && p_sm.seq == ["sub sp, sp, #32"]
+        && p_win.needs_probe
+        && p_win.helper_call == "__chkstk"
+        && p_win.arg_reg == "x15"
+        && p_win.arg_value == 512
+        && p_1.needs_probe
+        && p_1.probe_count == 1
+        && p_1.seq.len == 2
+        && p_4r.probe_count == 4
+        && p_4r.seq.len == 9
+        && p_5.probe_count == 5
+        && p_5.seq.len == 5
+        && seq_has_prefix(p_5.seq, "b.ne 1b")
+        && p_5r.probe_count == 5
+        && p_5r.seq.len == 6
+        && seq_has_prefix(p_5r.seq, "sub sp, sp, #32");
+    bits_ok && simd_ok && probe_ok
+} test { test_aarch64_simd_and_stack_probe_all_paths() -> true }

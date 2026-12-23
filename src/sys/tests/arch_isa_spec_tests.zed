@@ -1,0 +1,328 @@
+//! Unit tests covering `src.sys.arch.spec`, `src.sys.arch.isa.contract`, and `src.sys.arch.isa`
+//! (`PortCaps = []`).
+//!
+//! Exercises every target constructor, ABI pairing, SIMD tier matrix, validity predicate, hermetic build
+//! environment check, ISA contract algorithm, and three-ISA dispatcher arm.
+
+import src.sys.arch.isa as isa;
+import src.sys.arch.isa.contract.{
+    CsInstr,
+    CsReason,
+    CsVerdict,
+    SimdTierInfo,
+    cs_audit,
+    feat_mask,
+    mask_covers,
+    pick_tier,
+    probe_interval,
+    seq_has_prefix,
+    str_has_prefix,
+};
+import src.sys.arch.isa.x86_64.simd as x64_simd;
+import src.sys.arch.spec.{
+    SimdTier,
+    TargetSpec,
+    build_env_is_hermetic,
+    build_env_key,
+    build_env_new,
+    target_aarch64_linux,
+    target_aarch64_macos,
+    target_aarch64_windows,
+    target_abi_for,
+    target_all,
+    target_from_triple,
+    target_is_posix,
+    target_is_serial,
+    target_is_valid,
+    target_single_core,
+    target_tier_allowed,
+    target_wasm32_wasi,
+    target_with_tier,
+    target_x86_64_linux,
+    target_x86_64_macos,
+    target_x86_64_windows,
+};
+
+/// Helper constructing an audited `CsInstr` value with compact flags (`d` data, `a` addr, `c` cond).
+local mk_ins(m: Utf8String, d: bool, a: bool, c: bool) -> CsInstr = CsInstr(
+    mnemonic: m,
+    secret_data: d,
+    secret_addr: a,
+    secret_cond: c,
+);
+
+/// Helper checking that a `CsVerdict` matches an expected `#violation(at, reason)` pair.
+local is_violation(v: CsVerdict, idx: int, why: CsReason) -> bool = match v {
+    #ok -> false,
+    #violation(at: i, reason: r) -> i == idx && r == why,
+};
+
+/// Verifies all seven canonical target constructors, `target_all`, and all `target_from_triple` arms.
+test_spec_constructors_and_triples() -> bool {
+    all = target_all();
+    // Verify canonical ordering and target-specific hardware properties across the seven release targets.
+    xl = target_x86_64_linux();
+    al = target_aarch64_linux();
+    xm = target_x86_64_macos();
+    am = target_aarch64_macos();
+    xw = target_x86_64_windows();
+    aw = target_aarch64_windows();
+    ww = target_wasm32_wasi();
+    props_ok = all.len == 7
+        && xl.triple == "x86_64-linux"
+        && al.triple == "aarch64-linux"
+        && xm.triple == "x86_64-macos"
+        && am.triple == "aarch64-macos"
+        && xw.triple == "x86_64-windows"
+        && aw.triple == "aarch64-windows"
+        && ww.triple == "wasm32-wasi"
+        && am.page_size_bytes == 16384
+        && am.cryptosafe_hw
+        && am.simd_tier is #crypto
+        && ww.page_size_bytes == 65536
+        && ww.pointer_bits == 32
+        && ww.single_core
+        && ww.no_threads
+        && !xl.freestanding;
+    // Verify every known triple resolves to the matching target and unknown triples return `#unknownTarget`.
+    rt_ok = loop i {
+        initial .ok = true;
+        while i < all.len && ok;
+        t = all[i];
+        ok' = match target_from_triple(t.triple) {
+            #unknownTarget -> false,
+            r -> r.triple == t.triple && r.abi == t.abi && r.format == t.format,
+        };
+    }.ok;
+    unk_ok = target_from_triple("riscv64-linux") is #unknownTarget
+        && target_from_triple("") is #unknownTarget;
+    props_ok && rt_ok && unk_ok
+} test { test_spec_constructors_and_triples() -> true }
+
+/// Verifies all twelve `(OsKind, IsaKind)` ABI pairs and all twenty-seven `(IsaKind, SimdTier)` checks.
+test_spec_abi_and_tier_matrix() -> bool {
+    // Exercise all 7 valid `(OsKind, IsaKind)` combinations and all 5 invalid combinations.
+    abi_valid = target_abi_for(#linux, #x86_64) is #sysvAmd64
+        && target_abi_for(#macos, #x86_64) is #sysvAmd64
+        && target_abi_for(#windows, #x86_64) is #win64
+        && target_abi_for(#linux, #aarch64) is #aapcs64Linux
+        && target_abi_for(#macos, #aarch64) is #appleArm64
+        && target_abi_for(#windows, #aarch64) is #winArm64
+        && target_abi_for(#wasi, #wasm32) is #wasm32Wasi;
+    abi_invalid = target_abi_for(#wasi, #x86_64) is #unknownTarget
+        && target_abi_for(#wasi, #aarch64) is #unknownTarget
+        && target_abi_for(#linux, #wasm32) is #unknownTarget
+        && target_abi_for(#macos, #wasm32) is #unknownTarget
+        && target_abi_for(#windows, #wasm32) is #unknownTarget;
+    // Verify complete SIMD tier acceptance and rejection across all three ISAs.
+    x86_tiers = target_tier_allowed(#x86_64, #baseline)
+        && target_tier_allowed(#x86_64, #v2plus)
+        && target_tier_allowed(#x86_64, #v3)
+        && target_tier_allowed(#x86_64, #v3plus)
+        && target_tier_allowed(#x86_64, #crypto)
+        && target_tier_allowed(#x86_64, #v4)
+        && target_tier_allowed(#x86_64, #v4plus)
+        && !target_tier_allowed(#x86_64, #sve2)
+        && !target_tier_allowed(#x86_64, #simd128);
+    a64_tiers = target_tier_allowed(#aarch64, #baseline)
+        && target_tier_allowed(#aarch64, #crypto)
+        && target_tier_allowed(#aarch64, #sve2)
+        && !target_tier_allowed(#aarch64, #v2plus)
+        && !target_tier_allowed(#aarch64, #v3)
+        && !target_tier_allowed(#aarch64, #v3plus)
+        && !target_tier_allowed(#aarch64, #v4)
+        && !target_tier_allowed(#aarch64, #v4plus)
+        && !target_tier_allowed(#aarch64, #simd128);
+    wasm_tiers = target_tier_allowed(#wasm32, #baseline)
+        && target_tier_allowed(#wasm32, #simd128)
+        && !target_tier_allowed(#wasm32, #v2plus)
+        && !target_tier_allowed(#wasm32, #v3)
+        && !target_tier_allowed(#wasm32, #v3plus)
+        && !target_tier_allowed(#wasm32, #crypto)
+        && !target_tier_allowed(#wasm32, #v4)
+        && !target_tier_allowed(#wasm32, #v4plus)
+        && !target_tier_allowed(#wasm32, #sve2);
+    // Verify `target_with_tier` succeeds for native tiers and rejects foreign tiers with `#invalidTier`.
+    ret_ok = match target_with_tier(target_x86_64_linux(), #v4plus) {
+        #invalidTier -> false,
+        t -> t.simd_tier is #v4plus,
+    }
+        && target_with_tier(target_x86_64_linux(), #sve2) is #invalidTier
+        && target_with_tier(target_aarch64_linux(), #v3) is #invalidTier
+        && target_with_tier(target_wasm32_wasi(), #crypto) is #invalidTier;
+    abi_valid && abi_invalid && x86_tiers && a64_tiers && wasm_tiers && ret_ok
+} test { test_spec_abi_and_tier_matrix() -> true }
+
+/// Verifies every conjunct of `target_is_valid`, POSIX/serial predicates, and `BuildEnv` helpers.
+test_spec_validation_and_build_env() -> bool {
+    xl = target_x86_64_linux();
+    am = target_aarch64_macos();
+    xw = target_x86_64_windows();
+    ww = target_wasm32_wasi();
+    // All 7 canonical specs must validate cleanly.
+    all = target_all();
+    all_ok = loop i {
+        initial .ok = true;
+        while i < all.len && ok;
+        ok' = target_is_valid(all[i]);
+    }.ok;
+    // Trigger every individual failure conjunct inside `target_is_valid`: ABI, format, ptr, wasm, tier.
+    bad_checks = !target_is_valid(xl with { os = #wasi })
+        && !target_is_valid(am with { abi = #win64 })
+        && !target_is_valid(xl with { format = #macho64 })
+        && !target_is_valid(am with { format = #elf64 })
+        && !target_is_valid(xw with { format = #elf64 })
+        && !target_is_valid(ww with { format = #elf64 })
+        && !target_is_valid(xl with { pointer_bits = 32 })
+        && !target_is_valid(ww with { pointer_bits = 64 })
+        && !target_is_valid(ww with { no_threads = false })
+        && !target_is_valid(xl with { simd_tier = #sve2 });
+    // Cover POSIX classification and all 4 `(single_core, no_threads)` branches of `target_is_serial`.
+    pred_ok = target_is_posix(xl)
+        && target_is_posix(am)
+        && !target_is_posix(xw)
+        && !target_is_posix(ww)
+        && !target_is_serial(xl)
+        && target_is_serial(xl with { single_core = true })
+        && target_is_serial(xl with { no_threads = true })
+        && target_is_serial(target_single_core(xl));
+    // Exercise `build_env_new`, all failure modes of `build_env_is_hermetic`, and all `build_env_key` flags.
+    env_win = build_env_new(xw);
+    env_mac = build_env_new(am) with { opt_level = 3 };
+    env_wasm = build_env_new(ww);
+    env_ok = env_win.opt_level == 2
+        && env_win.strip_debug
+        && env_win.deterministic
+        && env_win.source_date_epoch == 0
+        && build_env_is_hermetic(env_win)
+        && !build_env_is_hermetic(env_win with { deterministic = false })
+        && !build_env_is_hermetic(env_win with { source_date_epoch = 1 })
+        && !build_env_is_hermetic(build_env_new(xl with { pointer_bits = 32 }))
+        && build_env_key(env_win) == "x86_64-windows;O2;mc,threads,nodit;page=4096"
+        && build_env_key(env_mac) == "aarch64-macos;O3;mc,threads,dit;page=16384"
+        && build_env_key(env_wasm) == "wasm32-wasi;O2;sc,nothreads,nodit;page=65536";
+    all_ok && bad_checks && pred_ok && env_ok
+} test { test_spec_validation_and_build_env() -> true }
+
+/// Verifies every algorithm and edge branch in `src.sys.arch.isa.contract`.
+test_isa_contract_algorithms() -> bool {
+    data_fn = (m: Utf8String) -> m == "add" || m == "cmove";
+    cond_fn = (m: Utf8String) -> m == "cmove" || m == "cond_only";
+    // Exercise empty list, non-secret op, allowed cond without secret_data, and all 3 violation reasons.
+    audit_ok = cs_audit([], data_fn, cond_fn) is #ok
+        && cs_audit(
+            [
+                mk_ins("div", false, false, false),
+                mk_ins("ADD", true, false, false),
+                mk_ins("cond_only", false, false, true),
+                mk_ins("cmove", true, false, true),
+            ],
+            data_fn,
+            cond_fn,
+        ) is #ok
+        && is_violation(
+            cs_audit(
+                [mk_ins("mov", false, true, false), mk_ins("add", true, false, false)],
+                data_fn,
+                cond_fn,
+            ),
+            0,
+            #secretAddress,
+        )
+        && is_violation(
+            cs_audit(
+                [mk_ins("jne", false, false, true), mk_ins("add", true, false, false)],
+                data_fn,
+                cond_fn,
+            ),
+            0,
+            #secretBranch,
+        )
+        && is_violation(
+            cs_audit([mk_ins("cond_only", true, false, true)], data_fn, cond_fn),
+            0,
+            #notWhitelisted,
+        )
+        && is_violation(
+            cs_audit(
+                [mk_ins("add", true, false, false), mk_ins("div", true, false, false)],
+                data_fn,
+                cond_fn,
+            ),
+            1,
+            #notWhitelisted,
+        );
+    // Exercise `str_has_prefix` and `seq_has_prefix` on empty, shorter, early-mismatch, and match inputs.
+    pfx_ok = str_has_prefix("abc", "")
+        && str_has_prefix("lock xadd", "lock ")
+        && !str_has_prefix("ab", "abc")
+        && !str_has_prefix("xadd", "lock")
+        && !str_has_prefix("add", "adc")
+        && !seq_has_prefix([], "lock")
+        && seq_has_prefix(["lock add", "ret"], "lock ")
+        && seq_has_prefix(["mov rax, -1", "lock xadd"], "lock ")
+        && !seq_has_prefix(["mov rax, 1", "add rax, 1"], "lock ");
+    // Exercise `mask_covers`, `feat_mask` (empty + multi + unknown), `pick_tier`, and `probe_interval`.
+    bit_fn = (s: Utf8String) -> if s == "a" then 1 else if s == "b" then 4 else 0;
+    mask_ok = mask_covers(7, 5)
+        && mask_covers(0, 0)
+        && !mask_covers(5, 7)
+        && feat_mask([], bit_fn) == 0
+        && feat_mask(["a", "b", "unknown"], bit_fn) == 5
+        && probe_interval() == 4096;
+    // Exercise `pick_tier` across empty order, empty candidates, invalid tier in order, and covered fallback.
+    info_fn = (t: SimdTier) -> x64_simd.simd_tier_info(t);
+    v3_mask = match x64_simd.simd_tier_info(#v3) { #invalidTier -> 0, info -> info.req_mask };
+    pick_ok = pick_tier(v3_mask, [#v3], [], info_fn) is #baseline
+        && pick_tier(v3_mask, [], [#baseline, #v3], info_fn) is #baseline
+        && pick_tier(v3_mask, [#sve2], [#baseline, #sve2], info_fn) is #baseline
+        && pick_tier(1, [#baseline, #v3], [#baseline, #v3], info_fn) is #baseline
+        && pick_tier(v3_mask, [#v3, #baseline], [#baseline, #v3, #v4], info_fn) is #v3;
+    audit_ok && pfx_ok && mask_ok && pick_ok
+} test { test_isa_contract_algorithms() -> true }
+
+/// Verifies every function and all three ISA dispatch arms in `src.sys.arch.isa`.
+test_isa_dispatcher_all_arms() -> bool {
+    xl = target_x86_64_linux();
+    am = target_aarch64_macos();
+    ww = target_wasm32_wasi();
+    // Cryptosafe dispatchers across x86-64, AArch64, and Wasm32.
+    cs_ok = isa.cs_whitelisted(#x86_64, "xor")
+        && isa.cs_whitelisted(#aarch64, "eor")
+        && isa.cs_whitelisted(#wasm32, "i32.xor")
+        && isa.cs_check(#x86_64, [mk_ins("xor", true, false, false)]) is #ok
+        && isa.cs_check(#aarch64, [mk_ins("eor", true, false, false)]) is #ok
+        && isa.cs_check(#wasm32, [mk_ins("i32.xor", true, false, false)]) is #ok
+        && isa.cs_prologue(xl).len == 0
+        && isa.cs_prologue(am).len == 2
+        && isa.cs_prologue(ww).len == 0
+        && isa.cs_epilogue(xl).len == 0
+        && isa.cs_epilogue(am).len == 1
+        && isa.cs_epilogue(ww).len == 0
+        && isa.cs_wipe_seq(xl, 0).len == 16
+        && isa.cs_wipe_seq(am, 0).len == 32
+        && isa.cs_wipe_seq(ww, 0).len == 0;
+    // SIMD dispatchers across x86-64, AArch64, and Wasm32 plus `simd_target_info`.
+    simd_ok = isa.simd_tiers(#x86_64).len == 7
+        && isa.simd_tiers(#aarch64).len == 3
+        && isa.simd_tiers(#wasm32).len == 2
+        && isa.simd_tier_info(#x86_64, #baseline) is SimdTierInfo
+        && isa.simd_tier_info(#aarch64, #crypto) is SimdTierInfo
+        && isa.simd_tier_info(#wasm32, #simd128) is SimdTierInfo
+        && isa.simd_select(#x86_64, 1, [#baseline]) is #baseline
+        && isa.simd_select(#aarch64, shl(1, 14), [#baseline]) is #baseline
+        && isa.simd_select(#wasm32, shl(1, 20), [#baseline, #simd128]) is #simd128
+        && isa.simd_target_info(xl) is SimdTierInfo
+        && isa.simd_target_info(xl with { simd_tier = #sve2 }) is #invalidTier;
+    // Atomics and stack-probe dispatchers across all three ISAs.
+    rc_probe_ok = isa.rc_mode(xl) is #atomicRc
+        && isa.rc_mode(am) is #atomicRc
+        && isa.rc_mode(ww) is #plainRc
+        && isa.rc_plan(xl).atomic_ops == 2
+        && isa.rc_plan(am).atomic_ops == 2
+        && isa.rc_plan(ww).atomic_ops == 0
+        && !isa.probe_plan(xl, 64).needs_probe
+        && !isa.probe_plan(am, 64).needs_probe
+        && isa.probe_plan(ww, 64).needs_probe;
+    cs_ok && simd_ok && rc_probe_ok
+} test { test_isa_dispatcher_all_arms() -> true }

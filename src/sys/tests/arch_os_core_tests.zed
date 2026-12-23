@@ -1,0 +1,190 @@
+//! Unit tests covering `src/sys/arch/os/path.zed`, `src/sys/arch/os/posix.zed`, and
+//! `src/sys/arch/os/text16.zed`.
+//!
+//! Exercises relative-path grammar, root joining, POSIX program resolution, strict UTF-8/UTF-16/UTF-16LE
+//! transcoding, and terminated-record splitting across every normal and error branch.
+
+import src.sys.arch.os.contract.{ProcRequest, fs_root_deny, fs_root_grant};
+import src.sys.arch.os.path.{components_to_strs, fs_root_is_valid, join_under, path_components};
+import src.sys.arch.os.posix.{any_nul, has_byte, has_nul, posix_resolve, posix_search_dirs};
+import src.sys.arch.os.text16.{
+    le_bytes_to_utf16,
+    scalars_to_str,
+    scalars_to_utf16,
+    scalars_to_utf8,
+    split_terminated,
+    str_to_scalars,
+    str_to_utf16,
+    utf16_to_le_bytes,
+    utf16_to_scalars,
+    utf16_to_str,
+    utf8_bytes_to_str,
+    utf8_records_to_strs,
+    utf8_to_scalars,
+};
+
+/// Verifies `fs_root_is_valid`, `path_components`, `components_to_strs`, and `join_under` in `os/path.zed`.
+test_os_path_all_branches() -> bool {
+    nul = from_codepoint(0);
+    // Validate root capability checks: denied, empty path, embedded NUL, and valid root.
+    root_ok = !fs_root_is_valid(fs_root_deny())
+        && !fs_root_is_valid(fs_root_grant("", false))
+        && !fs_root_is_valid(fs_root_grant("/a" ++ nul ++ "b", false))
+        && fs_root_is_valid(fs_root_grant("/srv", false));
+    // Path component rejections: empty, absolute, control/DEL/backslash, and `..` traversal.
+    rej_ok = path_components("") is #badName
+        && path_components("/etc") is #denied
+        && path_components("a" ++ nul ++ "b") is #badName
+        && path_components("a\nb") is #badName
+        && path_components("a" ++ from_codepoint(127)) is #badName
+        && path_components("a\\b") is #badName
+        && path_components("..") is #denied
+        && path_components("a/../b") is #denied
+        && path_components("a/..") is #denied;
+    // Valid paths exercising `.`, trailing `/`, empty segments, `.a` (len 2 dot), and `..a` (len 3).
+    p_dot = path_components(".");
+    p_mix = path_components("./a//b/.c/..d/");
+    ok_segs = match p_dot {
+        (_e is #notFound | #notADirectory | #denied | #badName | #unsupported) -> false,
+        s -> s == [],
+    }
+        && match p_mix {
+            (_e is #notFound | #notADirectory | #denied | #badName | #unsupported) -> false,
+            s -> components_to_strs(s) == ["a", "b", ".c", "..d"],
+        };
+    // Exercise `components_to_strs` on empty, valid, and malformed UTF-8 inputs.
+    conv_ok = components_to_strs([]) == []
+        && components_to_strs([[97, 98]]) == ["ab"]
+        && components_to_strs([[0xFF]]) == [""];
+    // Exercise `join_under`: empty root, no trailing sep, bare `/`, bare `C:\`, non-bare `ab\`, `/srv/`.
+    join_ok = join_under("", [], "/") == ""
+        && join_under("", ["a"], "/") == "/a"
+        && join_under("/srv", [], "/") == "/srv"
+        && join_under("/srv", ["a", "b"], "/") == "/srv/a/b"
+        && join_under("/", [], "/") == "/"
+        && join_under("/", ["a"], "/") == "/a"
+        && join_under("/srv/", [], "/") == "/srv"
+        && join_under("/srv/", ["a"], "/") == "/srv/a"
+        && join_under("C:\\", [], "\\") == "C:\\"
+        && join_under("C:\\", ["a"], "\\") == "C:\\a"
+        && join_under("ab\\", [], "\\") == "ab"
+        && join_under("ab\\", ["x"], "\\") == "ab\\x"
+        && join_under("C:\\d\\", [], "\\") == "C:\\d";
+    root_ok && rej_ok && ok_segs && conv_ok && join_ok
+} test { test_os_path_all_branches() -> true }
+
+/// Verifies `has_nul`, `any_nul`, `has_byte`, `posix_search_dirs`, and `posix_resolve` in `os/posix.zed`.
+test_os_posix_all_branches() -> bool {
+    nul = from_codepoint(0);
+    // Byte and NUL scanning across empty, match-first, match-later, and miss inputs.
+    scan_ok = !has_nul("")
+        && !has_nul("abc")
+        && has_nul(nul)
+        && has_nul("ab" ++ nul ++ "c")
+        && !any_nul([])
+        && !any_nul(["a", "b"])
+        && any_nul([nul])
+        && any_nul(["ok", "x" ++ nul])
+        && !has_byte("", 47)
+        && !has_byte("abc", 47)
+        && has_byte("/a", 47)
+        && has_byte("a/b", 47);
+    // PATH filtering drops empty, relative, and NUL-containing entries while keeping absolute ones.
+    dirs_ok = posix_search_dirs([]) == []
+        && posix_search_dirs(["", ".", "rel/bin", "/bad" ++ nul, "/usr/bin", "/bin"]) == ["/usr/bin", "/bin"];
+    // Program resolution covers every `#badName`, `#denied`, `#notFound`, absolute, and PATH case.
+    mk = (prog: Utf8String, args: [Utf8String], dirs: [Utf8String]) -> ProcRequest(
+        granted: true,
+        program: prog,
+        args:,
+        path_dirs: dirs,
+        sandbox: false,
+    );
+    res_ok = posix_resolve(mk("", [], ["/bin"])) is #badName
+        && posix_resolve(mk("a" ++ nul, [], ["/bin"])) is #badName
+        && posix_resolve(mk("cc", ["ok", "x" ++ nul], ["/bin"])) is #badName
+        && posix_resolve(mk("/bin/ls", ["-l"], [])) == []
+        && posix_resolve(mk(".", [], ["/bin"])) is #denied
+        && posix_resolve(mk("..", [], ["/bin"])) is #denied
+        && posix_resolve(mk("sub/tool", [], ["/bin"])) is #denied
+        && posix_resolve(mk("tool", [], ["", ".", "rel"])) is #notFound
+        && posix_resolve(mk("tool", ["-v"], ["", "/usr/bin"])) == ["/usr/bin"];
+    scan_ok && dirs_ok && res_ok
+} test { test_os_posix_all_branches() -> true }
+
+/// Verifies strict UTF-8 decoding/encoding and scalar/string helpers in `src/sys/arch/os/text16.zed`.
+test_text16_utf8_and_scalars() -> bool {
+    // Valid empty, 1-, 2-, 3-, and 4-byte UTF-8 sequences round-trip through scalars and `Utf8String`.
+    sample = "aé€😀𝄞";
+    cps = str_to_scalars(sample);
+    enc = scalars_to_utf8(cps);
+    utf8_ok = utf8_to_scalars([]) == []
+        && utf8_to_scalars(enc) == cps
+        && utf8_bytes_to_str(enc) == sample
+        && str_to_scalars("") == []
+        && scalars_to_str([]) == ""
+        && scalars_to_str(cps) == sample
+        && scalars_to_utf8([]) == [];
+    // Non-scalar integers are skipped cleanly by both `scalars_to_utf8` and `scalars_to_str`.
+    skip_ok = scalars_to_utf8([-1, 65, 0xD800, 0xDFFF, 0x110000, 0xE9, 0x20AC, 0x10000])
+        == [65, 0xC3, 0xA9, 0xE2, 0x82, 0xAC, 0xF0, 0x90, 0x80, 0x80]
+        && scalars_to_str([-1, 65, 0xD800, 0x110000, 66]) == "AB";
+    // Reject invalid lead bytes, truncated sequences, bad continuations, overlongs, surrogates, >U+10FFFF.
+    bad_ok = utf8_to_scalars([0x80]) is #badEncoding
+        && utf8_to_scalars([0xFF]) is #badEncoding
+        && utf8_to_scalars([0xC3]) is #badEncoding
+        && utf8_to_scalars([0xE2, 0x82]) is #badEncoding
+        && utf8_to_scalars([0xF0, 0x9F, 0x98]) is #badEncoding
+        && utf8_to_scalars([0xC3, 0x20]) is #badEncoding
+        && utf8_to_scalars([0xE2, 0x20, 0xAC]) is #badEncoding
+        && utf8_to_scalars([0xC0, 0xAF]) is #badEncoding
+        && utf8_to_scalars([0xE0, 0x80, 0xAF]) is #badEncoding
+        && utf8_to_scalars([0xF0, 0x80, 0x80, 0xAF]) is #badEncoding
+        && utf8_to_scalars([0xED, 0xA0, 0x80]) is #badEncoding
+        && utf8_to_scalars([0xF4, 0x90, 0x80, 0x80]) is #badEncoding
+        && utf8_to_scalars([65, 0xFF, 66]) is #badEncoding
+        && utf8_bytes_to_str([0xC0, 0x80]) is #badEncoding;
+    utf8_ok && skip_ok && bad_ok
+} test { test_text16_utf8_and_scalars() -> true }
+
+/// Verifies UTF-16, UTF-16LE, record decoding, and terminated-buffer splitting in `os/text16.zed`.
+test_text16_utf16_le_and_records() -> bool {
+    // Round-trip empty, ASCII, 2-byte, 3-byte, and astral strings through UTF-16 and UTF-16LE.
+    s = "aé€😀𝄞";
+    u16 = str_to_utf16(s);
+    le = utf16_to_le_bytes(u16);
+    rt_ok = str_to_utf16("") == []
+        && u16 == [0x61, 0xE9, 0x20AC, 0xD83D, 0xDE00, 0xD834, 0xDD1E]
+        && utf16_to_str(u16) == s
+        && utf16_to_str([]) == ""
+        && utf16_to_le_bytes([]) == []
+        && le_bytes_to_utf16([]) == []
+        && le_bytes_to_utf16(le) == u16
+        && scalars_to_utf16([]) == []
+        && scalars_to_utf16([-1, 65, 0xD800, 0xDFFF, 0x110000, 0x1F600, 0xFFFF])
+            == [65, 0xD83D, 0xDE00, 0xFFFF];
+    // Reject lone high surrogate, high+non-low, lone low surrogate, and out-of-range UTF-16 units.
+    bad_u16 = utf16_to_scalars([0xD800]) is #badEncoding
+        && utf16_to_scalars([0xD83D, 0x41]) is #badEncoding
+        && utf16_to_scalars([0xDC00]) is #badEncoding
+        && utf16_to_scalars([65, -1]) is #badEncoding
+        && utf16_to_scalars([0x10000]) is #badEncoding
+        && utf16_to_str([0xD800]) is #badEncoding;
+    // Reject odd-length byte buffers and byte values outside `0..=255`.
+    bad_le = le_bytes_to_utf16([0x41]) is #badEncoding
+        && le_bytes_to_utf16([-1, 0]) is #badEncoding
+        && le_bytes_to_utf16([256, 0]) is #badEncoding
+        && le_bytes_to_utf16([0, -1]) is #badEncoding
+        && le_bytes_to_utf16([0, 256]) is #badEncoding;
+    // Decode UTF-8 record lists and split terminated / unterminated buffers.
+    rec_ok = utf8_records_to_strs([]) == []
+        && utf8_records_to_strs([[65], [66, 67]]) == ["A", "BC"]
+        && utf8_records_to_strs([[0xFF]]) is #badEncoding
+        && utf8_records_to_strs([[65], [0xFF], [66]]) is #badEncoding
+        && split_terminated([], 0) == []
+        && split_terminated([65, 0], 0) == [[65]]
+        && split_terminated([65, 0, 66, 67, 0], 0) == [[65], [66, 67]]
+        && split_terminated([65, 66], 0) == [[65, 66]]
+        && split_terminated([65, 0, 66], 0) == [[65], [66]];
+    rt_ok && bad_u16 && bad_le && rec_ok
+} test { test_text16_utf16_le_and_records() -> true }

@@ -1,0 +1,228 @@
+//! Unit tests covering all seven Linux OS adapter files under `src/sys/arch/os/linux/`.
+//!
+//! Exercises `console_args`, `fs`, `net`, `pmu`, `proc`, `time_sync`, and `vm` across both `x86_64-linux` and
+//! `aarch64-linux` targets plus single-core specialization and every error branch.
+
+import src.sys.arch.os.contract.{
+    FsOpenPlan,
+    NetPlan,
+    PmuGrant,
+    PmuPlan,
+    PmuReading,
+    ProcPlan,
+    ProcRequest,
+    VmError,
+    VmPlan,
+    VmProtectPlan,
+    fs_root_deny,
+    fs_root_grant,
+};
+import src.sys.arch.os.linux.console_args as l_con;
+import src.sys.arch.os.linux.fs as l_fs;
+import src.sys.arch.os.linux.net as l_net;
+import src.sys.arch.os.linux.pmu as l_pmu;
+import src.sys.arch.os.linux.proc as l_proc;
+import src.sys.arch.os.linux.time_sync as l_time;
+import src.sys.arch.os.linux.vm as l_vm;
+import src.sys.arch.spec.{target_aarch64_linux, target_single_core, target_x86_64_linux};
+
+/// Verifies Linux console plans, stream descriptors, UTF-8 encoding, and argv/env decoding.
+test_linux_console_args() -> bool {
+    x64 = target_x86_64_linux();
+    p_in = l_con.console_plan(x64, #stdin, true);
+    p_out = l_con.console_plan(x64, #stdout, false);
+    p_err = l_con.console_plan(x64, #stderr, true);
+    // All three POSIX streams map to fds 0..=2 with UTF-8 encoding.
+    plan_ok = l_con.posix_fd(#stdin) == 0
+        && l_con.posix_fd(#stdout) == 1
+        && l_con.posix_fd(#stderr) == 2
+        && p_in.call == "read"
+        && p_in.handle == 0
+        && p_out.call == "write"
+        && p_out.handle == 1
+        && p_err.call == "write"
+        && p_err.handle == 2
+        && p_err.encoding is #utf8;
+    enc_ok = l_con.console_encode(true, "ok") == [111, 107] && l_con.console_encode(false, "") == [];
+    dec_ok = l_con.args_decode([97, 0, 98, 0]) == ["a", "b"]
+        && l_con.args_decode([0xFF, 0]) is #badEncoding
+        && l_con.env_decode([75, 61, 86, 0]) == ["K=V"]
+        && l_con.env_decode([0xC0, 0x80, 0]) is #badEncoding;
+    plan_ok && enc_ok && dec_ok
+} test { test_linux_console_args() -> true }
+
+/// Verifies Linux confined filesystem planning, ISA-specific flags, raw syscalls, and errno normalization.
+test_linux_fs() -> bool {
+    x64 = target_x86_64_linux();
+    a64 = target_aarch64_linux();
+    root = fs_root_grant("/srv/data", false);
+    // Open flags differ between x86-64 and AArch64 for `O_DIRECTORY` and `O_NOFOLLOW`.
+    flags_ok = l_fs.fs_resolve_flags() == 14
+        && l_fs.fs_open_flags(x64, false) == 0xA0000
+        && l_fs.fs_open_flags(x64, true) == 0xB0000
+        && l_fs.fs_open_flags(a64, false) == 0x88000
+        && l_fs.fs_open_flags(a64, true) == 0x8C000
+        && l_fs.fs_native_nrs(x64) == [437, 257]
+        && l_fs.fs_native_nrs(a64) == [437, 56];
+    // Reject invalid roots and bad/escaping relative paths; succeed on `.` and nested paths.
+    plan_dot = l_fs.fs_open_plan(x64, root, ".", true);
+    plan_sub = l_fs.fs_open_plan(a64, root, "a/b.txt", false);
+    open_ok = l_fs.fs_open_plan(x64, fs_root_deny(), "a", false) is #denied
+        && l_fs.fs_open_plan(x64, root, "../x", false) is #denied
+        && l_fs.fs_open_plan(x64, root, "", false) is #badName
+        && match plan_dot {
+            (_e is #notFound | #notADirectory | #denied | #badName | #unsupported) -> false,
+            p -> p.components == [] && p.native_units == [46] && p.native_path == "/srv/data",
+        }
+        && match plan_sub {
+            (_e is #notFound | #notADirectory | #denied | #badName | #unsupported) -> false,
+            p -> p.components == ["a", "b.txt"] && p.native_path == "/srv/data/a/b.txt",
+        };
+    // Exercise every `fs_map_error` arm including `ENOTDIR` symlink toggle and unknown fallback.
+    err_ok = l_fs.fs_map_error(2, false) is #notFound
+        && l_fs.fs_map_error(20, false) is #notADirectory
+        && l_fs.fs_map_error(20, true) is #denied
+        && l_fs.fs_map_error(1, false) is #denied
+        && l_fs.fs_map_error(13, false) is #denied
+        && l_fs.fs_map_error(18, false) is #denied
+        && l_fs.fs_map_error(40, false) is #denied
+        && l_fs.fs_map_error(22, false) is #badName
+        && l_fs.fs_map_error(36, false) is #badName
+        && l_fs.fs_map_error(84, false) is #badName
+        && l_fs.fs_map_error(7, false) is #unsupported
+        && l_fs.fs_map_error(38, false) is #unsupported
+        && l_fs.fs_map_error(95, false) is #unsupported
+        && l_fs.fs_map_error(999, false) is #denied;
+    flags_ok && open_ok && err_ok
+} test { test_linux_fs() -> true }
+
+/// Verifies Linux `epoll` / `io_uring` planning, interest masks, and readiness decoding.
+test_linux_net() -> bool {
+    x64 = target_x86_64_linux();
+    a64 = target_aarch64_linux();
+    p_ep_x = l_net.net_poller_plan(x64, false, 32);
+    p_ep_a = l_net.net_poller_plan(a64, false, 32);
+    p_ur = l_net.net_poller_plan(x64, true, 64);
+    poll_ok = match p_ep_x {
+        #unsupported -> false,
+        p -> p.backend is #epoll && p.wait_call == "epoll_wait" && p.native_nrs == [41, 291, 233, 232],
+    }
+        && match p_ep_a {
+            #unsupported -> false,
+            p -> p.backend is #epoll && p.wait_call == "epoll_pwait" && p.native_nrs == [198, 20, 21, 22],
+        }
+        && match p_ur {
+            #unsupported -> false,
+            p -> p.backend is #ioUring && p.native_nrs == [425, 426, 427],
+        };
+    // Interest masks and readiness decoding across readable, writable, hangup, rdhup, and error bits.
+    ops_ok = l_net.net_register_ops(#readable) == [0x2001]
+        && l_net.net_register_ops(#writable) == [0x4]
+        && l_net.net_register_ops(#both) == [0x2005];
+    r0 = l_net.net_decode_ready(0, 0);
+    r1 = l_net.net_decode_ready(0, 0x1);
+    r2 = l_net.net_decode_ready(0, 0x4);
+    r3 = l_net.net_decode_ready(0, 0x10);
+    r4 = l_net.net_decode_ready(0, 0x2008);
+    dec_ok = !r0.readable
+        && !r0.writable
+        && !r0.hangup
+        && !r0.error
+        && r1.readable
+        && r2.writable
+        && r3.hangup
+        && r4.hangup
+        && r4.error;
+    poll_ok && ops_ok && dec_ok
+} test { test_linux_net() -> true }
+
+/// Verifies Linux PMU planning, multiplexing rejection, metric fallback, and process spawn/exit.
+test_linux_pmu_and_proc() -> bool {
+    x64 = target_x86_64_linux();
+    a64 = target_aarch64_linux();
+    ok_g = PmuGrant(granted: true, in_pure: false, in_cryptosafe: false, kernel_permits: true);
+    no_g = PmuGrant(granted: false, in_pure: false, in_cryptosafe: false, kernel_permits: true);
+    // PMU open, reading check, and work metric across both ISAs.
+    pmu_ok = match l_pmu.pmu_open_plan(x64, ok_g) {
+        #pmuUnavailable -> false,
+        p -> p.native_nrs == [298, 16, 0] && p.attr_flags == 97,
+    }
+        && match l_pmu.pmu_open_plan(a64, ok_g) {
+            #pmuUnavailable -> false,
+            p -> p.native_nrs == [241, 29, 63],
+        }
+        && l_pmu.pmu_open_plan(x64, no_g) is #pmuUnavailable
+        && l_pmu.pmu_read_count(PmuReading(count: 55, time_enabled: 10, time_running: 10)) == 55
+        && l_pmu.pmu_read_count(PmuReading(count: 55, time_enabled: 10, time_running: 5)) is #pmuMultiplexed
+        && l_pmu.pmu_metric(x64, ok_g) is #instructions
+        && l_pmu.pmu_metric(x64, no_g) is #rtHeapBytes;
+    // Process spawn covers denied grant, resolution failure, plain spawn, sandboxed spawn, and exit.
+    req_sb = ProcRequest(granted: true, program: "cc", args: ["-O2"], path_dirs: ["/usr/bin"], sandbox: true);
+    req_plain = ProcRequest(granted: true, program: "/bin/ls", args: [], path_dirs: [], sandbox: false);
+    proc_ok = l_proc.proc_spawn_plan(x64, req_plain with { granted = false }) is #denied
+        && l_proc.proc_spawn_plan(x64, req_plain with { program = "" }) is #badName
+        && match l_proc.proc_spawn_plan(x64, req_sb) {
+            (_e is #unsupported | #denied | #badName | #notFound) -> false,
+            p -> p.sandbox_kind == "landlock+seccomp" && p.sandbox_rules.len == 5 && p.native_nrs[1] == 59,
+        }
+        && match l_proc.proc_spawn_plan(a64, req_plain) {
+            (_e is #unsupported | #denied | #badName | #notFound) -> false,
+            p -> p.sandbox_kind == "none" && p.sandbox_rules == [] && p.native_nrs[1] == 221,
+        }
+        && l_proc.proc_exit_plan(x64, 7).native_nrs == [231]
+        && l_proc.proc_exit_plan(a64, 0).native_nrs == [94];
+    pmu_ok && proc_ok
+} test { test_linux_pmu_and_proc() -> true }
+
+/// Verifies Linux time/entropy/threading and VM W^X planning across both ISAs and single-core mode.
+test_linux_time_sync_and_vm() -> bool {
+    x64 = target_x86_64_linux();
+    a64 = target_aarch64_linux();
+    // Clocks, realtime conversion, multi-chunk entropy, and threaded vs serial scheduler.
+    time_ok = l_time.time_clock_plan(x64, #monotonic).clock_id == 1
+        && l_time.time_clock_plan(x64, #realtime).clock_id == 0
+        && l_time.time_clock_plan(x64, #monotonic).native_nrs == [228]
+        && l_time.time_clock_plan(a64, #realtime).native_nrs == [113]
+        && l_time.time_realtime_ns(0, 0) == 0
+        && l_time.time_realtime_ns(2, 9) == 2_000_000_009
+        && l_time.time_entropy_plan(x64, 0).calls == 0
+        && l_time.time_entropy_plan(x64, 33_554_432).calls == 2
+        && l_time.time_thread_plan(x64).scheduler is #threaded
+        && l_time.time_thread_plan(target_single_core(x64)).scheduler is #serial;
+    // VM protections, size-cap rejections, guarded allocation, and W^X / AArch64 icache flush.
+    cap = shl(1, 47);
+    prot_ok = l_vm.vm_native_prot(#noAccess) == 0
+        && l_vm.vm_native_prot(#readOnly) == 1
+        && l_vm.vm_native_prot(#readWrite) == 3
+        && l_vm.vm_native_prot(#readExec) == 5;
+    bad_vm = l_vm.vm_alloc_plan(x64, 0, 0, false) is #badSize
+        && l_vm.vm_alloc_plan(x64, cap + 1, 0, false) is #badSize
+        && l_vm.vm_alloc_plan(x64, cap, 1, false) is #badSize;
+    p_nojit = l_vm.vm_alloc_plan(x64, 1, 2, false);
+    p_jit_x = l_vm.vm_alloc_plan(x64, 4096, 0, true);
+    p_jit_a = l_vm.vm_alloc_plan(a64, 4096, 1, true);
+    vm_ok = match p_nojit {
+        (_e is VmError) -> false,
+        p -> p.total_bytes == 12288
+            && l_vm.vm_protect_plan(x64, p, #readExec) is #wxViolation
+            && match l_vm.vm_protect_plan(x64, p, #readWrite) {
+                (_e is VmError) -> false,
+                pr -> !pr.icache_flush && pr.calls == ["mprotect"],
+            },
+    }
+        && match p_jit_x {
+            (_e is VmError) -> false,
+            p -> match l_vm.vm_protect_plan(x64, p, #readExec) {
+                (_e is VmError) -> false,
+                pr -> !pr.icache_flush && pr.calls == ["mprotect"],
+            },
+        }
+        && match p_jit_a {
+            (_e is VmError) -> false,
+            p -> match l_vm.vm_protect_plan(a64, p, #readExec) {
+                (_e is VmError) -> false,
+                pr -> pr.icache_flush && pr.calls == ["mprotect", "__clear_cache"],
+            },
+        };
+    time_ok && prot_ok && bad_vm && vm_ok
+} test { test_linux_time_sync_and_vm() -> true }

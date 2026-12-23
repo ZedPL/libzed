@@ -1,0 +1,62 @@
+//! End-to-end integration tests exercising the public `src/sys/eop.zed` facade (`PortCaps = []`).
+//!
+//! Verifies that all six EOP subsystems re-exported by `src.sys.eop` interoperate cleanly: schedule algebra,
+//! workflow combinators, resilience state machines, singleflight cache, wire graph/config, and virtual clock.
+
+import src.sys.eop as eop;
+
+/// Exercises schedule, workflow retry/repeat, and resilience state machines through the `src.sys.eop` facade.
+test_eop_facade_sched_workflow_resilience() -> bool {
+    // Compose bounded exponential retry schedule and verify transient recovery + resilience state machines.
+    sched = eop.eop_default_retry_schedule(5, 40, 3);
+    run_res = eop.retry_attempts(sched, #pureRead, a -> if a < 2 { #timeout } else { 99 }, d -> d);
+    run_ok = if run_res is eop.WorkflowRun {
+        run_res.value == 99 && run_res.attempts == 3 && run_res.elapsed_ms == 15
+    } else { false };
+    (rl1, d_rl) = eop.rate_limiter_try_acquire(eop.rate_limiter_new(2, 10, 0), 0, 1);
+    (bh1, d_bh) = eop.bulkhead_acquire(eop.bulkhead_new(1, 1));
+    bh2 = eop.bulkhead_release(bh1);
+    cb1 = eop.cb_record_failure(eop.eop_default_circuit_breaker(1, 10), 100);
+    (cb2, d_cb) = eop.cb_allow(cb1, 110);
+    cb3 = eop.cb_record_success(cb2);
+    run_ok
+        && d_rl is #allowed
+        && eop.rate_limiter_available(rl1, 0) == 1
+        && d_bh is #admitted
+        && bh2.in_flight == 0
+        && d_cb is #allowed
+        && eop.cb_state(cb3) is #closed
+} test { test_eop_facade_sched_workflow_resilience() -> true }
+
+/// Exercises singleflight cache, wire graph/config, and `TestClock`/`TestAspect` through `src.sys.eop`.
+test_eop_facade_cache_wire_and_clock() -> bool {
+    (c1, v1) = eop.sf_cache_get_or_load(eop.eop_default_cache(4, 100), 1, 1, 0, 100, () -> 123);
+    g = eop.wire_add_layer(
+        eop.wire_add_layer(eop.wire_graph_new(), eop.wire_layer("app", "App", ["Cfg"])),
+        eop.wire_layer("cfg", "Cfg", []),
+    );
+    wire_ok = match eop.wire_resolve(g) {
+        (#missingProvider(_) | #ambiguousProvider(_) | #cyclicDependency(_)) -> false,
+        plan -> plan.order.len == 2 && len(eop.wire_render_tree(plan)) > 10,
+    };
+    cfg_ok = match eop.bind_config(
+        [eop.cfg_field("PORT", #cfgInt(min_val: 1, max_val: 65535), true, "80")],
+        eop.parse_config_lines(["PORT=8080"]),
+    ) {
+        (#missingConfig(_) | #invalidBool(_, _) | #invalidInt(_, _) | #intOutOfRange(_, _, _, _)) -> false,
+        cfg -> (eop.cfg_get_int(cfg, "PORT") else (#notFound | #typeMismatch) -> @sentinel 0) == 8080,
+    };
+    (clk1, _) = eop.test_clock_schedule_after(eop.eop_default_test_clock(0), 100, 7);
+    (clk2, fired) = eop.test_clock_adjust(clk1, 100);
+    asp_ok = eop.test_aspect_run(
+        [#seeded(seed: 3), #repeatN(count: 2)],
+        (_c, r, _a) -> { eop.test_random_next_range(r, 1, 10)[1] >= 1 },
+    ).passed;
+    if v1 is int { v1 == 123 } else { false }
+        && c1.live_count == 1
+        && wire_ok
+        && cfg_ok
+        && fired.len == 1
+        && eop.test_clock_now(clk2) == 100
+        && asp_ok
+} test { test_eop_facade_cache_wire_and_clock() -> true }

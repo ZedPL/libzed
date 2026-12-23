@@ -9,8 +9,6 @@ import src.sys.event_loop.reactor.{
     el_check_empty,
     el_detach,
     el_emit_liveness,
-    el_fallback_slot,
-    el_fallback_timer,
     el_set_slot,
     el_set_timer,
 };
@@ -117,28 +115,32 @@ local handle_reopen_close(
     },
 };
 
-/// Applies `ClosePolicy` when source `sid` closes with `reason` at `el.now_ms` (fault-isolated).
-el_notify_close(el: EventLoop, sid: SourceId, reason: CloseReason) -> EventLoop | #sourceNotFound {
-    if sid.raw < 0 || sid.raw >= el.slots.len { #sourceNotFound } else {
-        slot = el.slots[sid.raw];
-        el0 = el_emit_liveness(el, slot, #portUnavailable(source: sid, tag: slot.spec.tag, reason:));
-        match slot.spec.on_close {
-            #terminateLoop(exit) -> {
-                slot2 = slot with { active = false, state = #closed(reason:) };
-                el_with_slot(el0, sid.raw, slot2) with { stopped = true, exit_code = exit }
-            },
-            #removePort -> if !slot.active { el } else {
-                slot2 = slot with { active = false, state = #closed(reason:) };
-                rem_open = max(0, el0.pressure.open_ports - 1);
-                el1 = el_with_slot(el0, sid.raw, slot2) with {
-                    pressure = el0.pressure with { open_ports = rem_open },
-                };
-                el_check_empty(el1)
-            },
-            #reopen(_) -> handle_reopen_close(el0, slot, sid, reason),
-        }
+/// Applies `ClosePolicy` directly to a verified `slot` at `sid` (shared by public close and timer ticks).
+local notify_close_slot(el: EventLoop, sid: SourceId, slot: SourceSlot, reason: CloseReason) -> EventLoop {
+    el0 = el_emit_liveness(el, slot, #portUnavailable(source: sid, tag: slot.spec.tag, reason:));
+    match slot.spec.on_close {
+        #terminateLoop(exit) -> {
+            slot2 = slot with { active = false, state = #closed(reason:) };
+            el_with_slot(el0, sid.raw, slot2) with { stopped = true, exit_code = exit }
+        },
+        #removePort -> if !slot.active { el } else {
+            slot2 = slot with { active = false, state = #closed(reason:) };
+            rem_open = max(0, el0.pressure.open_ports - 1);
+            el1 = el_with_slot(el0, sid.raw, slot2) with {
+                pressure = el0.pressure with { open_ports = rem_open },
+            };
+            el_check_empty(el1)
+        },
+        #reopen(_) -> handle_reopen_close(el0, slot, sid, reason),
     }
 }
+
+/// Applies `ClosePolicy` when source `sid` closes with `reason` at `el.now_ms` (fault-isolated).
+el_notify_close(el: EventLoop, sid: SourceId, reason: CloseReason) -> EventLoop
+    | #sourceNotFound = match el.slots[sid.raw] {
+    #outOfBounds -> #sourceNotFound,
+    slot -> notify_close_slot(el, sid, slot, reason),
+};
 
 // --- 3. Virtual Clock Progression (Keep-Alive, Reopen, & `resetAfter`) ---
 
@@ -149,15 +151,20 @@ local tick_reopening_slot(
     slot: SourceSlot,
     reopen_succeeds: bool,
 ) -> EventLoop = if reopen_succeeds {
-    rt2 = match slot.reopen { #none -> #none, rt -> reopen_on_opened(rt, cur.now_ms) };
-    rcnt = match rt2 { #none -> 0, rt -> rt.reopen_count };
+    (rt2, rcnt) = match slot.reopen {
+        #none -> (#none, 0),
+        rt -> {
+            next_rt = reopen_on_opened(rt, cur.now_ms);
+            (next_rt, next_rt.reopen_count)
+        },
+    };
     ka2 = match slot.spec.keep_alive { #none -> #none, ka -> ka_new(ka, cur.now_ms) };
     slot2 = slot with { active = true, state = #open, reopen = rt2, keep_alive = ka2 };
     el1 = el_with_slot(cur, idx, slot2);
     el_emit_liveness(el1, slot2, #portAvailable(source: slot.id, tag: slot.spec.tag, reopen_count: rcnt))
 } else {
     err = #ioError(op: "reopen", path: slot.spec.tag, why: #refused, text: "refused");
-    el_notify_close(cur, slot.id, err) else #sourceNotFound -> @sentinel cur
+    notify_close_slot(cur, slot.id, slot, err)
 };
 
 /// Ticks one `#open` or `#degraded` slot (`resetAfter` check + `KeepAliveRuntime` probe tick).
@@ -190,7 +197,7 @@ local tick_open_slot(cur: EventLoop, idx: int[0..], slot: SourceSlot) -> EventLo
                     },
                     #timeout -> {
                         el1 = el_with_slot(cur, idx, slot_k);
-                        el_notify_close(el1, slot.id, #keepAliveTimeout) else #sourceNotFound -> @sentinel el1
+                        notify_close_slot(el1, slot.id, slot_k, #keepAliveTimeout)
                     },
                 }
             },
@@ -295,16 +302,16 @@ local el_cmd_cancel_timer(r: EventLoop, tid: int) -> EventLoop {
 local apply_one_cmd(r: EventLoop, cmd: LoopCmd) -> EventLoop | EventLoopError = match cmd {
     #attach(spec) -> match el_attach(r, spec) { (r2, _) -> r2, err -> err },
     #detach(sid, drain) -> el_detach(r, sid, drain),
-    #reopenNow(sid) -> if sid.raw >= 0 && sid.raw < r.slots.len {
-        slot = r.slots[sid.raw];
-        if !slot.active && r.pressure.open_ports >= r.config.bounds.max_open_ports {
+    #reopenNow(sid) -> match r.slots[sid.raw] {
+        #outOfBounds -> #sourceNotFound,
+        slot -> if !slot.active && r.pressure.open_ports >= r.config.bounds.max_open_ports {
             #maxOpenPortsExceeded
         } else {
             next_open = if slot.active { r.pressure.open_ports } else { r.pressure.open_ports + 1 };
             slot2 = slot with { active = true, state = #open };
             el_with_slot(r, sid.raw, slot2) with { pressure = r.pressure with { open_ports = next_open } }
-        }
-    } else { #sourceNotFound },
+        },
+    },
     #after(id, delay_ms, payload_id) -> el_cmd_after(r, id, delay_ms, payload_id),
     #cancelTimer(tid) -> el_cmd_cancel_timer(r, tid),
     #stop(exit, _) -> r with { stopped = true, exit_code = exit },

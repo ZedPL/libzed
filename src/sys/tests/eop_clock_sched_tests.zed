@@ -1,0 +1,404 @@
+//! Unit tests covering `src/sys/eop/schedule.zed` and `src/sys/eop/virtual_clock.zed` (`PortCaps = []`).
+//!
+//! Exercises every schedule leaf/combinator branch, overflow-safe exponential math, deterministic jitter,
+//! `TestClock` Bentley-Saxe sorted runs & compaction, `TestRandom` modes, and `TestAspect` execution.
+
+import src.sys.eop.schedule.{
+    SchedNode,
+    sched_and_then,
+    sched_both,
+    sched_collect_delays,
+    sched_either,
+    sched_exp_delay_o1,
+    sched_exponential,
+    sched_forever,
+    sched_get_i,
+    sched_get_node,
+    sched_intersect,
+    sched_jittered,
+    sched_node_count,
+    sched_once,
+    sched_recurs,
+    sched_set_int,
+    sched_set_node,
+    sched_spaced,
+    sched_step,
+    sched_step_while,
+    sched_union,
+    sched_while_elapsed,
+    sched_while_output,
+};
+import src.sys.eop.virtual_clock.{
+    TestAspect,
+    TimerEntry,
+    test_aspect_apply,
+    test_aspect_defaults,
+    test_aspect_run,
+    test_aspects_compose,
+    test_clock_add_waiter,
+    test_clock_adjust,
+    test_clock_detect_hang,
+    test_clock_hostile_backwards,
+    test_clock_new,
+    test_clock_now,
+    test_clock_peek_next_ms,
+    test_clock_pending,
+    test_clock_release_waiter,
+    test_clock_schedule_after,
+    test_clock_schedule_at,
+    test_random_const,
+    test_random_new,
+    test_random_next_int,
+    test_random_next_range,
+    test_random_split,
+};
+import src.text.text.{u8_eq};
+
+/// Extracts timer id at `idx` from `ts`, or `-1` when out of bounds.
+local tid_at(ts: [TimerEntry], idx: int) -> int = match ts[idx] { #outOfBounds -> -1, t -> t.id };
+
+/// Exercises every leaf schedule constructor, node-count check, and exponential overflow edge branch.
+test_sched_leaves_and_exp_edges() -> bool {
+    // Leaf constructors: once, forever, recurs(0), recurs(3), spaced, exponential.
+    d_once = sched_collect_delays(sched_once(), 4);
+    d_zero = sched_collect_delays(sched_recurs(0), 4);
+    d_for = sched_collect_delays(sched_forever(), 3);
+    d_rec = sched_collect_delays(sched_recurs(3), 6);
+    d_sp = sched_collect_delays(sched_spaced(15), 3);
+    d_empty_cap = sched_collect_delays(sched_forever(), 0);
+    // Exponential delay edge cases: zero base, zero max, base >= max, factor == 1, div-cap, and huge attempt.
+    e_ok = sched_exp_delay_o1(0, 2, 100, 3) == 0
+        && sched_exp_delay_o1(10, 2, 0, 3) == 0
+        && sched_exp_delay_o1(100, 2, 50, 0) == 50
+        && sched_exp_delay_o1(10, 1, 50, 5) == 10
+        && sched_exp_delay_o1(10, 3, 25, 2) == 25
+        && sched_exp_delay_o1(10, 2, 20, 1) == 20
+        && sched_exp_delay_o1(10, 2, 1000, 100000) == 1000;
+    exp_seq = sched_collect_delays(sched_intersect(sched_exponential(10, 2, 50), sched_recurs(5)), 10);
+    // Node counts and bounds-checked arena helpers on valid and out-of-bounds indices.
+    fb_nd = SchedNode(
+        kind: #once,
+        p0: 7,
+        p1: 0,
+        p2: 0,
+        left: -1,
+        right: -1,
+        phase: 0,
+        base_attempt: 0,
+        step_count: 0,
+    );
+    nds = sched_once().nodes;
+    arena_ok = sched_get_node(nds, 0, fb_nd).p0 == 1
+        && sched_get_node(nds, 9, fb_nd).p0 == 7
+        && sched_set_node(nds, 0, fb_nd).len == 1
+        && sched_set_node(nds, -1, fb_nd).len == 1
+        && sched_set_int([1, 2], 0, 5) == [5, 2]
+        && sched_set_int([1, 2], -1, 5) == [1, 2]
+        && sched_get_i([4, 8], 1, -1) == 8
+        && sched_get_i([4, 8], 9, -1) == -1;
+    cnt_ok = sched_node_count(sched_once()) == 1
+        && sched_node_count(sched_while_output(sched_spaced(10), 20)) == 2
+        && sched_node_count(sched_both(sched_spaced(10), sched_recurs(2))) == 3
+        && arena_ok;
+    u8_eq(d_once, [0])
+        && u8_eq(d_zero, [])
+        && u8_eq(d_for, [0, 0, 0])
+        && u8_eq(d_rec, [0, 0, 0])
+        && u8_eq(d_sp, [15, 15, 15])
+        && u8_eq(d_empty_cap, [])
+        && e_ok
+        && u8_eq(exp_seq, [10, 20, 40, 50, 50])
+        && cnt_ok
+} test { test_sched_leaves_and_exp_edges() -> true }
+
+/// Exercises deterministic jitter, `and_then`, `both`/`intersect`, `either`/`union`, and `while_*` filters.
+test_sched_jitter_and_combinators() -> bool {
+    // Jitter zero-delay, zero-pct, bounded +-20% reproducibility, and underlying child termination.
+    j_zero_d = sched_collect_delays(sched_jittered(sched_once(), 11, 20), 4);
+    j_zero_p = sched_collect_delays(sched_jittered(sched_both(sched_spaced(40), sched_recurs(2)), 11, 0), 5);
+    base_j = sched_both(sched_spaced(100), sched_recurs(5));
+    j1 = sched_collect_delays(sched_jittered(base_j, 77, 20), 8);
+    j2 = sched_collect_delays(sched_jittered(base_j, 77, 20), 8);
+    j3 = sched_collect_delays(sched_jittered(base_j, 99, 20), 8);
+    j_in_range = loop i {
+        initial .ok = j1.len == 5;
+        while i < j1.len && ok;
+        v = j1[i];
+        ok' = v >= 80 && v <= 120;
+    }.ok;
+    // `and_then`: left runs 2 steps then hands off to right; also left immediately stops (`recurs(0)`).
+    d_seq = sched_collect_delays(
+        sched_and_then(
+            sched_both(sched_spaced(10), sched_recurs(2)),
+            sched_both(sched_spaced(50), sched_recurs(2)),
+        ),
+        10,
+    );
+    d_seq_imm = sched_collect_delays(
+        sched_and_then(sched_recurs(0), sched_both(sched_spaced(7), sched_recurs(2))),
+        6,
+    );
+    // `both`: short-circuit when left stops first AND when right stops first.
+    d_both_l = sched_collect_delays(sched_both(sched_recurs(1), sched_spaced(12)), 5);
+    d_both_r = sched_collect_delays(sched_both(sched_spaced(25), sched_recurs(2)), 5);
+    // `either`/`union`: left longer (`lc && !rc`), right longer (`!lc && rc`), and both stopping.
+    d_ei_l = sched_collect_delays(
+        sched_either(
+            sched_both(sched_spaced(15), sched_recurs(3)),
+            sched_both(sched_spaced(40), sched_recurs(1)),
+        ),
+        8,
+    );
+    d_ei_r = sched_collect_delays(
+        sched_union(
+            sched_both(sched_spaced(100), sched_recurs(1)),
+            sched_both(sched_spaced(30), sched_recurs(3)),
+        ),
+        8,
+    );
+    // `while_output`, `while_elapsed` (both child stop and cap stop), and `sched_step_while`.
+    d_wo_cap = sched_collect_delays(sched_while_output(sched_exponential(10, 2, 500), 40), 10);
+    d_wo_ch = sched_collect_delays(sched_while_output(sched_recurs(1), 100), 6);
+    d_we_cap = sched_collect_delays(sched_while_elapsed(sched_spaced(30), 70), 10);
+    d_we_ch = sched_collect_delays(sched_while_elapsed(sched_recurs(1), 1000), 6);
+    sw_child_stop = sched_step_while(sched_recurs(0), 0, 0, _d -> true) is #stop;
+    sw_pred_stop = sched_step_while(sched_spaced(40), 0, 0, d -> d < 25) is #stop;
+    sw_pred_go = match sched_step_while(sched_spaced(20), 0, 0, d -> d < 25) {
+        #continue(d0, _) -> d0 == 20,
+        #stop -> false,
+    };
+    st_stop = match sched_step(sched_once(), 0, 0) {
+        #stop -> false,
+        #continue(d0, nxt) -> d0 == 0 && sched_step(nxt, 1, 0) is #stop,
+    };
+    u8_eq(j_zero_d, [0])
+        && u8_eq(j_zero_p, [40, 40])
+        && u8_eq(j1, j2)
+        && !u8_eq(j1, j3)
+        && j_in_range
+        && u8_eq(d_seq, [10, 10, 50, 50])
+        && u8_eq(d_seq_imm, [7, 7])
+        && u8_eq(d_both_l, [12])
+        && u8_eq(d_both_r, [25, 25])
+        && u8_eq(d_ei_l, [15, 15, 15])
+        && u8_eq(d_ei_r, [30, 30, 30])
+        && u8_eq(d_wo_cap, [10, 20, 40])
+        && u8_eq(d_wo_ch, [0])
+        && u8_eq(d_we_cap, [30, 30])
+        && u8_eq(d_we_ch, [0])
+        && sw_child_stop
+        && sw_pred_stop
+        && sw_pred_go
+        && st_stop
+} test { test_sched_jitter_and_combinators() -> true }
+
+/// Exercises `TestClock` 1/2/N pending sorts, merge tie-breaking, all 4 `peek_next_ms` states, and hang
+/// checks.
+test_vclock_sort_merge_peek_and_hang() -> bool {
+    // 1-timer flush (`pending.len == 1`) and empty peek (`#none`).
+    c0 = test_clock_new(0);
+    p_empty = test_clock_peek_next_ms(c0) is #none;
+    (c1, id_one) = test_clock_schedule_after(c0, 50, 1);
+    p_pend_only = (test_clock_peek_next_ms(c1) else #none -> @sentinel 0) == 50;
+    // Adjust before due time (`need_flush == false`) keeps timer pending.
+    (c1a, f_none) = test_clock_adjust(c1, 20);
+    (c1b, f_one) = test_clock_adjust(c1a, 30);
+    one_ok = f_none.len == 0 && f_one.len == 1 && tid_at(f_one, 0) == id_one && test_clock_now(c1b) == 50;
+
+    // 2-timer flush: both ascending (`timer_less == true`) and descending (`timer_less == false`).
+    (ca1, ia0) = test_clock_schedule_at(test_clock_new(0), 10, 1);
+    (ca2, ia1) = test_clock_schedule_at(ca1, 20, 2);
+    (_, fa) = test_clock_adjust(ca2, 25);
+    (cb1, ib0) = test_clock_schedule_at(test_clock_new(0), 30, 1);
+    (cb2, ib1) = test_clock_schedule_at(cb1, 10, 2);
+    (_, fb) = test_clock_adjust(cb2, 30);
+    two_ok = fa.len == 2
+        && tid_at(fa, 0) == ia0
+        && tid_at(fa, 1) == ia1
+        && fb.len == 2
+        && tid_at(fb, 0) == ib1
+        && tid_at(fb, 1) == ib0;
+
+    // 3+ timers + `merge_run_slices` draining both `a` first and `b` first + sorted-only & both peeks.
+    m0 = test_clock_new(0);
+    (m1, _) = test_clock_schedule_at(m0, 100, 1);
+    (m2, _) = test_clock_schedule_at(m1, 200, 2);
+    (m3, _) = test_clock_schedule_at(m2, 300, 3);
+    (m4, fm1) = test_clock_adjust(m3, 100);
+    // Now `runs` holds [200, 300] and `pending` is empty -> `has_s && !has_p`.
+    p_sorted_only = (test_clock_peek_next_ms(m4) else #none -> @sentinel 0) == 200;
+    // Schedule an earlier batch [120, 140, 160] so `has_s && has_p` and merging drains `b` before `a`.
+    (m5, _) = test_clock_schedule_at(m4, 160, 4);
+    (m6, _) = test_clock_schedule_at(m5, 120, 5);
+    (m7, _) = test_clock_schedule_at(m6, 140, 6);
+    p_both = (test_clock_peek_next_ms(m7) else #none -> @sentinel 0) == 120;
+    (m8, fm2) = test_clock_adjust(m7, 50);
+    // Schedule a later batch [400, 500, 600] and flush to exercise `a` draining before `b` on merge.
+    (m9, _) = test_clock_schedule_at(m8, 400, 7);
+    (m10, _) = test_clock_schedule_at(m9, 500, 8);
+    (m11, _) = test_clock_schedule_at(m10, 600, 9);
+    (m12, fm3) = test_clock_adjust(m11, 250);
+    (m13, fm4) = test_clock_adjust(m12, 300);
+
+    // Waiter registration, hang detection (`#idle`, `#progressing`, `#clockHang`), and backwards clock.
+    w0 = test_clock_release_waiter(test_clock_new(100));
+    w1 = test_clock_add_waiter(w0);
+    (w2, _) = test_clock_schedule_after(w1, 10, 99);
+    hang_ok = test_clock_detect_hang(w0) is #idle
+        && match test_clock_detect_hang(w1) { #clockHang(n) -> n == 1, _ -> false }
+        && match test_clock_detect_hang(w2) { #progressing(ms) -> ms == 110, _ -> false }
+        && test_clock_detect_hang(test_clock_release_waiter(w1)) is #idle
+        && test_clock_hostile_backwards(w0, 40) == 60
+        && test_clock_hostile_backwards(w0, 500) == 0;
+
+    p_empty
+        && p_pend_only
+        && one_ok
+        && two_ok
+        && fm1.len == 1
+        && p_sorted_only
+        && p_both
+        && fm2.len == 2
+        && fm3.len == 4
+        && fm4.len == 2
+        && test_clock_pending(m13) == 0
+        && hang_ok
+} test { test_vclock_sort_merge_peek_and_hang() -> true }
+
+/// Exercises Bentley-Saxe run balancing and half-consumed run compaction (`h >= 64`, `h == 0`, `0 < h < 64`).
+test_vclock_compaction_and_runs() -> bool {
+    // Build a 130-timer run: 65 timers at t=10 and 65 timers at t=500 -> triggers
+    // `h >= 64 && h * 2 >= r.len`.
+    c_big = loop i {
+        initial .c = test_clock_new(0);
+        while i < 130;
+        t = if i < 65 then 10 else 500;
+        c' = test_clock_schedule_at(c, t, i)[0];
+    }.c;
+    (c_sliced, f_65) = test_clock_adjust(c_big, 10);
+    // Build a 200-timer run (65 at t=20, 135 at t=900) + a 30-timer run (all at t=20) + a 10-timer run
+    // (t=800)
+    // + a 4-timer run (2 at t=20, 2 at t=850) so one compaction pass visits `h>=64 && h*2<len`, `h==0`,
+    //   `0<h<64`, and `rem<=0` simultaneously!
+    c_mix0 = loop i {
+        initial .c = test_clock_new(0);
+        while i < 200;
+        c' = test_clock_schedule_at(c, if i < 65 then 20 else 900, i)[0];
+    }.c;
+    (c_mix1, _) = test_clock_adjust(c_mix0, 20);
+    c_mix2 = loop i {
+        initial .c = c_mix1;
+        while i < 30;
+        c' = test_clock_schedule_at(c, 30, i)[0];
+    }.c;
+    (c_mix3, _) = test_clock_adjust(c_mix2, 10);
+    // Add an untouched 10-timer run (t=800), a 4-timer run (2 at t=40, 2 at t=850), and a 1-timer run at
+    // t=40.
+    c_mix4 = loop i {
+        initial .c = c_mix3;
+        while i < 10;
+        c' = test_clock_schedule_at(c, 40 + i * 100, i)[0];
+    }.c;
+    (c_mix5, _) = test_clock_adjust(c_mix4, 10);
+    c_mix6 = loop i {
+        initial .c = c_mix5;
+        while i < 4;
+        c' = test_clock_schedule_at(c, if i < 2 then 50 else 850, i)[0];
+    }.c;
+    (c_mix7, _) = test_clock_adjust(c_mix6, 10);
+    // Also exercise decreasing batches verifying geometric `runs.len <= 11`.
+    c_bs = loop j {
+        initial .clk = test_clock_new(0);
+        while j < 16;
+        sz = 33 - j * 2;
+        c_b = loop k {
+            initial .c = clk;
+            while k < sz;
+            c' = test_clock_schedule_at(c, if k == 0 then 0 else if k == 1 then 1 else 200, j * 50 + k)[0];
+        }.c;
+        clk' = test_clock_adjust(c_b, 0)[0];
+    }.clk;
+    (c_dr, f_dr) = test_clock_adjust(c_bs, 1);
+    // Dirty compaction with an untouched run (`h == 0 < 64`) alongside an exhausted run (`rem <= 0`).
+    c_u0 = loop i {
+        initial .c = test_clock_new(0);
+        while i < 10;
+        c' = test_clock_schedule_at(c, if i == 0 then 5 else 900, i)[0];
+    }.c;
+    (c_u1, _) = test_clock_adjust(c_u0, 5);
+    (c_u2, _) = test_clock_schedule_at(c_u1, 10, 77);
+    (c_u3, f_u) = test_clock_adjust(c_u2, 5);
+
+    f_65.len == 65
+        && test_clock_pending(c_sliced) == 65
+        && test_clock_pending(c_mix7) == 146
+        && f_dr.len == 16
+        && c_dr.runs.len <= 11
+        && f_u.len == 1
+        && test_clock_pending(c_u3) == 9
+} test { test_vclock_compaction_and_runs() -> true }
+
+/// Exercises `TestRandom` (seeded & hostile const, negative const mod, empty range, split) and `TestAspect`s.
+test_vclock_random_and_aspects() -> bool {
+    // Seeded SplitMix64 reproducibility, range bounds, empty range, and independent split streams.
+    r0 = test_random_new(12345);
+    (r1a, v1a) = test_random_next_int(r0);
+    (_, v1b) = test_random_next_int(test_random_new(12345));
+    (_, v_other) = test_random_next_int(test_random_new(54321));
+    (_, vr_ok) = test_random_next_range(r1a, 10, 20);
+    (_, vr_empty) = test_random_next_range(r1a, 10, 10);
+    (_, vr_rev) = test_random_next_range(r1a, 10, 5);
+    (_, v_split) = test_random_next_int(test_random_split(r1a, 7));
+
+    // Hostile constant RNG: positive const, negative const (`rem < 0 -> rem + span`), and no-op split.
+    rc_pos = test_random_const(5);
+    (rc_p1, cp1) = test_random_next_int(rc_pos);
+    (_, cp_rng) = test_random_next_range(rc_p1, 10, 20);
+    (_, cp_split) = test_random_next_int(test_random_split(rc_pos, 3));
+    rc_neg = test_random_const(-3);
+    (_, cn_rng) = test_random_next_range(rc_neg, 10, 20);
+
+    // `TestAspect` defaults, apply, compose (all 6 variants), and `test_aspect_run` paths.
+    defs = test_aspect_defaults();
+    applied = test_aspect_apply(defs, #seeded(seed: 9));
+    asps: [TestAspect] = [
+        #timeout(budget_ms: 5000),
+        #repeatN(count: 2),
+        #flakyRetry(max_retries: 2),
+        #seeded(seed: 42),
+        #hostileClockBackwards(jump_ms: 50),
+        #hostileConstRng(val: 9),
+    ];
+    cfg = test_aspects_compose(asps);
+    run_flaky = test_aspect_run(
+        [#repeatN(count: 2), #flakyRetry(max_retries: 2), #seeded(seed: 7)],
+        (_clk, _rng, att) -> att >= 2,
+    );
+    run_fail = test_aspect_run([#flakyRetry(max_retries: 1)], (_clk, _rng, att) -> att >= 2);
+    run_to = test_aspect_run([#timeout(budget_ms: 2), #repeatN(count: 5)], (_c, _r, _a) -> true);
+    run_hostile = test_aspect_run(
+        [#repeatN(count: 2), #hostileClockBackwards(jump_ms: 25), #hostileConstRng(val: 7)],
+        (clk, rng, _att) -> test_clock_now(clk) >= 25 && test_random_next_int(rng)[1] == 7,
+    );
+
+    v1a == v1b
+        && v1a != v_other
+        && v1a != v_split
+        && vr_ok >= 10
+        && vr_ok < 20
+        && vr_empty == 10
+        && vr_rev == 10
+        && cp1 == 5
+        && cp_rng == 15
+        && cp_split == 5
+        && cn_rng == 17
+        && defs.repeat_count == 1
+        && applied.has_seed
+        && cfg.timeout_ms == 5000
+        && cfg.hostile_const_rng
+        && run_flaky.passed
+        && run_flaky.retries_used == 4
+        && !run_fail.passed
+        && run_to.timed_out
+        && run_hostile.passed
+} test { test_vclock_random_and_aspects() -> true }

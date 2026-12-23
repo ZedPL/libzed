@@ -1,0 +1,176 @@
+//! Comprehensive unit tests for `src/sys/proc.zed` (`PortCaps = [proc, env]`).
+//!
+//! Verifies POSIX exit codes, hermetic environment filtering and override masking, `ProcCap` allowlists,
+//! network and timeout bounds, `MockProcRunner` stub dispatch, pure OS result/audit mappers, and fail-closed
+//! live `os_proc_*` entrypoints.
+
+import src.sys.proc.{
+    EnvVar,
+    OsProcResult,
+    ProcOutput,
+    env_filter_allow,
+    env_filter_apply,
+    env_filter_hermetic,
+    env_filter_set,
+    env_lookup,
+    exit_err,
+    exit_ok,
+    exit_usage,
+    mock_proc_new,
+    mock_proc_register,
+    mock_proc_run,
+    os_proc_audit_allowlist,
+    os_proc_eval_audit_outcomes,
+    os_proc_map_result,
+    os_proc_result_ok,
+    os_proc_run,
+    os_proc_run_hermetic,
+    proc_cap_allow_program,
+    proc_cap_deny_all,
+    proc_cap_new,
+    proc_cap_validate,
+    proc_output_ok,
+    proc_spec_new,
+};
+
+/// Returns `true` iff `vars` maps `key` to `want`.
+local env_has(vars: [EnvVar], key: Utf8String, want: Utf8String) -> bool = match env_lookup(vars, key) {
+    #notFound -> false,
+    v -> v == want,
+};
+
+/// Verifies standard exit codes, hermetic baseline filtering, override updates, and `env_lookup`.
+test_exit_codes_and_hermetic_env() -> bool {
+    codes_ok = exit_ok() == 0 && exit_err() == 1 && exit_usage() == 2;
+    // Start hermetic, allow `KEEP` and `TZ`, update existing override `TZ`, and add new override `SEED`.
+    f0 = env_filter_hermetic();
+    f1 = env_filter_allow(env_filter_allow(f0, "KEEP"), "TZ");
+    f2 = env_filter_set(env_filter_set(f1, "TZ", "UTC+0"), "SEED", "42");
+    host = [
+        EnvVar(key: "KEEP", val: "yes"),
+        EnvVar(key: "DROP", val: "secret"),
+        EnvVar(key: "TZ", val: "America/New_York"),
+        EnvVar(key: "PATH", val: "/usr/bin"),
+    ];
+    out_empty = env_filter_apply(f0, []);
+    out_filt = env_filter_apply(f2, host);
+    empty_ok = env_has(out_empty, "PATH", "/nonexistent")
+        && env_has(out_empty, "LC_ALL", "C")
+        && env_has(out_empty, "TZ", "UTC")
+        && env_lookup([], "ANY") is #notFound;
+    filt_ok = env_has(out_filt, "KEEP", "yes")
+        && env_has(out_filt, "TZ", "UTC+0")
+        && env_has(out_filt, "SEED", "42")
+        && env_has(out_filt, "PATH", "/nonexistent")
+        && env_lookup(out_filt, "DROP") is #notFound;
+    codes_ok && empty_ok && filt_ok
+} test { test_exit_codes_and_hermetic_env() -> true }
+
+/// Verifies `ProcCap` policy validation and `MockProcRunner` enforcement across every error atom.
+test_proc_cap_and_mock_runner() -> bool {
+    deny = proc_cap_deny_all();
+    cap_no_net = proc_cap_allow_program(proc_cap_new(1000, false), "tool");
+    cap_net = proc_cap_allow_program(proc_cap_new(1000, true), "tool");
+    cap_neg = proc_cap_new(-50, false);
+    spec_ok = proc_spec_new("tool", ["--version"], ".") with { timeout_ms = 500 };
+    spec_net = spec_ok with { need_network = true };
+    spec_neg_to = spec_ok with { timeout_ms = -1 };
+    spec_big_to = spec_ok with { timeout_ms = 1001 };
+    // Validate all policy accept and reject branches.
+    val_ok = cap_neg.max_timeout_ms == 0
+        && match proc_cap_validate(deny, spec_ok) { #programNotAllowed(p) -> p == "tool", _ -> false }
+        && proc_cap_validate(cap_no_net, spec_net) is #networkDenied
+        && proc_cap_validate(cap_net, spec_net) is #ok
+        && match proc_cap_validate(cap_no_net, spec_neg_to) {
+            #timeoutExceeded(req, lim) -> req == -1 && lim == 1000,
+            _ -> false,
+        }
+        && match proc_cap_validate(cap_no_net, spec_big_to) {
+            #timeoutExceeded(req, lim) -> req == 1001 && lim == 1000,
+            _ -> false,
+        }
+        && proc_cap_validate(cap_no_net, spec_ok) is #ok;
+    // Verify `proc_output_ok` and `MockProcRunner` stub hits, `#notStubbed`, and pre-stub cap denial.
+    out0 = ProcOutput(exit_code: 0, stdout: [79, 75], stderr: []);
+    out1 = ProcOutput(exit_code: 1, stdout: [], stderr: [69]);
+    out_ok = proc_output_ok(out0) && !proc_output_ok(out1);
+    r0 = mock_proc_register(mock_proc_new(), "tool", out0);
+    run_hit = match mock_proc_run(r0, cap_no_net, spec_ok) {
+        (out is ProcOutput) -> out.exit_code == 0 && out.stdout == [79, 75],
+        _ -> false,
+    };
+    run_miss = match mock_proc_run(mock_proc_new(), cap_no_net, spec_ok) {
+        #notStubbed(p) -> p == "tool",
+        _ -> false,
+    };
+    run_denied = mock_proc_run(r0, deny, spec_ok) is #programNotAllowed(_)
+        && mock_proc_run(r0, cap_no_net, spec_net) is #networkDenied
+        && mock_proc_run(r0, cap_no_net, spec_big_to) is #timeoutExceeded(_, _);
+    val_ok && out_ok && run_hit && run_miss && run_denied
+} test { test_proc_cap_and_mock_runner() -> true }
+
+/// Verifies `os_proc_result_ok`, `os_proc_map_result`, `os_proc_eval_audit_outcomes`, and OS entrypoints.
+test_os_proc_mappers_and_sandbox() -> bool {
+    env0 = [EnvVar(key: "PATH", val: "/nonexistent")];
+    res_ok = os_proc_result_ok(OsProcResult(exit_code: 0, stdout: "ok", stderr: "", env_applied: env0))
+        && !os_proc_result_ok(OsProcResult(exit_code: 2, stdout: "", stderr: "bad", env_applied: env0));
+    // Exercise tuple success and all 5 OS error atoms in `os_proc_map_result`.
+    map_ok = match os_proc_map_result((0, "hi", ""), env0) {
+        (res is OsProcResult) -> res.exit_code == 0 && res.stdout == "hi" && res.env_applied.len == 1,
+        _ -> false,
+    }
+        && os_proc_map_result(#notFound, env0) is #notFound
+        && os_proc_map_result(#permissionDenied, env0) is #permissionDenied
+        && os_proc_map_result(#invalidUtf8, env0) is #invalidUtf8
+        && os_proc_map_result(#ioError, env0) is #ioError
+        && os_proc_map_result(#timeout, env0) is #timeout;
+    // Exercise every allowed_raw arm and both `blocked_raw is #permissionDenied` outcomes.
+    a_ok = os_proc_eval_audit_outcomes(env0, true, (0, "yes", ""), #permissionDenied);
+    a_nf = os_proc_eval_audit_outcomes(env0, false, #notFound, #ioError);
+    a_pd = os_proc_eval_audit_outcomes(env0, true, #permissionDenied, #permissionDenied);
+    a_utf = os_proc_eval_audit_outcomes(env0, true, #invalidUtf8, #notFound);
+    a_io = os_proc_eval_audit_outcomes(env0, true, #ioError, #timeout);
+    a_to = os_proc_eval_audit_outcomes(env0, true, #timeout, (0, "", ""));
+    eval_ok = a_ok.allowed_ok
+        && a_ok.exit_code == 0
+        && a_ok.stdout == "yes"
+        && a_ok.os_denied
+        && a_ok.cap_denied
+        && !a_nf.allowed_ok
+        && a_nf.exit_code == -1
+        && !a_nf.os_denied
+        && !a_nf.cap_denied
+        && a_pd.exit_code == -2
+        && a_pd.os_denied
+        && a_utf.exit_code == -3
+        && !a_utf.os_denied
+        && a_io.exit_code == -4
+        && !a_io.os_denied
+        && a_to.exit_code == -5
+        && !a_to.os_denied;
+    // Exercise live `os_proc_run`, `os_proc_run_hermetic`, and `os_proc_audit_allowlist` (cap-deny + live).
+    deny = proc_cap_deny_all();
+    cap = proc_cap_allow_program(proc_cap_new(2000, false), "/bin/echo");
+    filt = env_filter_allow(env_filter_hermetic(), "LANG");
+    host = [EnvVar(key: "LANG", val: "C"), EnvVar(key: "PATH", val: "/bin")];
+    sp_allow = proc_spec_new("/bin/echo", ["ok"], ".") with { timeout_ms = 1000 };
+    sp_block = proc_spec_new("/bin/sh", ["-c", "echo no"], ".") with { timeout_ms = 1000 };
+    live_deny = os_proc_run(deny, sp_allow) is #programNotAllowed(_)
+        && os_proc_run_hermetic(deny, filt, host, sp_allow) is #programNotAllowed(_);
+    live_run = match os_proc_run_hermetic(cap, filt, host, sp_allow) {
+        (res is OsProcResult) -> res.exit_code == 0,
+        #permissionDenied -> true,
+        #ioError -> true,
+        _ -> false,
+    };
+    aud_cap_fail = os_proc_audit_allowlist(deny, filt, host, sp_allow, sp_block, "/bin/sh");
+    aud_live = os_proc_audit_allowlist(cap, filt, host, sp_allow, sp_block, "/bin/sh");
+    aud_ok = !aud_cap_fail.allowed_ok
+        && aud_cap_fail.exit_code == -1
+        && aud_cap_fail.cap_denied
+        && !aud_cap_fail.os_denied
+        && env_has(aud_cap_fail.env_applied, "PATH", "/nonexistent")
+        && aud_live.cap_denied
+        && env_has(aud_live.env_applied, "LANG", "C");
+    res_ok && map_ok && eval_ok && live_deny && live_run && aud_ok
+} test { test_os_proc_mappers_and_sandbox() -> true }

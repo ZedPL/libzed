@@ -1,0 +1,258 @@
+//! Comprehensive unit tests for `src/sys/parallel.zed` and `src/sys/parallel/dag.zed` (`PortCaps = []`).
+//!
+//! Verifies fork admission thresholds, deterministic chunk partitioning, fail-closed work/memory budgets,
+//! amortized-`O(1)` FIFO workqueue compaction, Kahn DAG wave scheduling (acyclic, cyclic, partial-cycle, and
+//! malformed out-of-bounds edges), canonical tree reductions, and cost-guarded parallel boolean ops.
+
+import src.algo.graph.{DiGraph, digraph_empty, digraph_from_edges};
+import src.sys.parallel.{
+    WorkQueue,
+    budget_charge,
+    budget_new,
+    budget_remaining_mem,
+    budget_remaining_work,
+    choose_fork_mode,
+    par_all_guarded,
+    par_all_pair,
+    par_all_quad,
+    par_all_slice,
+    par_and,
+    par_any_guarded,
+    par_any_pair,
+    par_any_quad,
+    par_any_slice,
+    par_chunk_reduce_add,
+    par_or,
+    partition_chunks,
+    reduce_tree_add,
+    reduce_tree_f64_add,
+    reduce_tree_max,
+    schedule_dag_waves,
+    wq_is_empty,
+    wq_len,
+    wq_pop,
+    wq_push,
+};
+
+/// Verifies `choose_fork_mode` across default/explicit thresholds and `partition_chunks` contiguity.
+test_fork_mode_and_chunks() -> bool {
+    // Default tau=30 when tau_fork_us <= 0; explicit tau=50 when > 0.
+    m_def_inline = choose_fork_mode(29, 0, 4) is #inline;
+    m_single_w = choose_fork_mode(500, 30, 1) is #inline;
+    m_guarded = match choose_fork_mode(60, 0, 4) { #guarded(t) -> t == 30, _ -> false };
+    m_always = choose_fork_mode(200, 50, 4) is #always;
+    m_exp_guard = match choose_fork_mode(100, 50, 2) { #guarded(t) -> t == 50, _ -> false };
+    // Empty/invalid inputs produce `[]`; active workers cap at `total_items`.
+    c_zero = partition_chunks(0, 4).len == 0 && partition_chunks(10, 0).len == 0;
+    c_cap = partition_chunks(2, 8);
+    cap_ok = c_cap.len == 2
+        && c_cap[0].start == 0
+        && c_cap[0].end == 1
+        && c_cap[1].start == 1
+        && c_cap[1].end == 2;
+    // Uneven split `11` across `4` -> `[0..3), [3..6), [6..9), [9..11)`.
+    c_uneven = partition_chunks(11, 4);
+    uneven_ok = c_uneven.len == 4
+        && c_uneven[0].end - c_uneven[0].start == 3
+        && c_uneven[2].end - c_uneven[2].start == 3
+        && c_uneven[3].start == 9
+        && c_uneven[3].end == 11;
+    // Even split `8` across `4` -> 4 slices of 2.
+    c_even = partition_chunks(8, 4);
+    even_ok = c_even.len == 4 && c_even[0].end == 2 && c_even[3].start == 6 && c_even[3].end == 8;
+    m_def_inline
+        && m_single_w
+        && m_guarded
+        && m_always
+        && m_exp_guard
+        && c_zero
+        && cap_ok
+        && uneven_ok
+        && even_ok
+} test { test_fork_mode_and_chunks() -> true }
+
+/// Verifies `WorkBudget` fail-closed charging and `WorkQueue` FIFO order plus compaction thresholds.
+test_budget_and_workqueue() -> bool {
+    // Negative limits clamp to 0; negative deltas clamp to 0.
+    b_neg = budget_new(-5, -10);
+    neg_ok = budget_remaining_work(b_neg) == 0 && budget_remaining_mem(b_neg) == 0;
+    b0 = budget_new(100, 200);
+    b1 = budget_charge(b0, -5, -8) else (#workLimitExceeded | #memoryLimitExceeded) -> @sentinel b0;
+    no_charge = budget_remaining_work(b1) == 100 && budget_remaining_mem(b1) == 200;
+    b2 = budget_charge(b1, 40, 60) else (#workLimitExceeded | #memoryLimitExceeded) -> @sentinel b0;
+    charged_ok = budget_remaining_work(b2) == 60 && budget_remaining_mem(b2) == 140;
+    err_w = budget_charge(b2, 61, 0) is #workLimitExceeded;
+    err_m = budget_charge(b2, 10, 141) is #memoryLimitExceeded;
+    // Empty queue pop -> `#empty`; single push+pop resets backing array.
+    q0 = WorkQueue(items: [], head: 0);
+    empty_ok = wq_is_empty(q0) && wq_len(q0) == 0 && wq_pop(q0) is #empty;
+    q1 = wq_push(q0, 99);
+    single_ok = match wq_pop(q1) {
+        #empty -> false,
+        (qn, v) -> v == 99 && wq_is_empty(qn) && qn.items.len == 0,
+    };
+    // Push 150 items: pop 64 (`64 * 2 < 150`, no compact), then pop 11 (`75 * 2 >= 150`, compacts!).
+    q_big = loop i {
+        initial .q = q0;
+        while i < 150;
+        q' = wq_push(q, i);
+    }.q;
+    st64 = loop i {
+        initial .q = q_big;
+        initial .ok = true;
+        while i < 64;
+        (qn, v) = wq_pop(q) else #empty -> @sentinel ((q, -1));
+        ok' = ok && v == i;
+        q' = qn;
+    };
+    no_compact_yet = st64.ok && st64.q.head == 64 && st64.q.items.len == 150 && wq_len(st64.q) == 86;
+    st75 = loop i {
+        initial .q = st64.q;
+        initial .ok = true;
+        while i < 11;
+        (qn, v) = wq_pop(q) else #empty -> @sentinel ((q, -1));
+        ok' = ok && v == 64 + i;
+        q' = qn;
+    };
+    compacted_ok = st75.ok && st75.q.head == 0 && st75.q.items.len == 75 && wq_len(st75.q) == 75;
+    // Defensive negative head exercises `#outOfBounds` sentinel without crashing.
+    neg_head_ok = match wq_pop(WorkQueue(items: [7], head: -1)) { #empty -> false, (_, v) -> v == 0 };
+    neg_ok
+        && no_charge
+        && charged_ok
+        && err_w
+        && err_m
+        && empty_ok
+        && single_ok
+        && no_compact_yet
+        && compacted_ok
+        && neg_head_ok
+} test { test_budget_and_workqueue() -> true }
+
+/// Verifies Kahn DAG wave scheduling across empty, isolated, layered, cyclic, and out-of-range-edge graphs.
+test_dag_waves_and_cycles() -> bool {
+    // Empty graph schedules 0 nodes in 0 waves.
+    g_empty = digraph_empty(0);
+    empty_ok = match schedule_dag_waves(g_empty) {
+        #cyclic -> false,
+        dw -> dw.scheduled_count == 0 && dw.waves.len == 0,
+    };
+    // Isolated vertices schedule together in wave 0.
+    g_iso = digraph_empty(3);
+    iso_ok = match schedule_dag_waves(g_iso) {
+        #cyclic -> false,
+        dw -> dw.scheduled_count == 3 && dw.waves.len == 1 && dw.waves[0] == [0, 1, 2],
+    };
+    // 6-node diamond DAG: waves `[0, 1] -> [2] -> [3, 4] -> [5]`.
+    g_dag = digraph_from_edges(6, [0, 1, 2, 2, 3, 4], [2, 2, 3, 4, 5, 5]);
+    dag_ok = match schedule_dag_waves(g_dag) {
+        #cyclic -> false,
+        dw -> dw.scheduled_count == 6
+            && dw.waves.len == 4
+            && dw.waves[0] == [0, 1]
+            && dw.waves[1] == [2]
+            && dw.waves[2] == [3, 4]
+            && dw.waves[3] == [5],
+    };
+    // Pure cycle and partial cycle with a valid root both reject with `#cyclic`.
+    g_cyc = digraph_from_edges(3, [0, 1, 2], [1, 2, 0]);
+    g_part = digraph_from_edges(3, [0, 1, 2], [1, 2, 1]);
+    cyc_ok = schedule_dag_waves(g_cyc) is #cyclic && schedule_dag_waves(g_part) is #cyclic;
+    // Malformed CSR targets (`-1`, `99`) are ignored safely during both indegree and frontier peeling.
+    g_oob = DiGraph(node_count: 2, offsets: [0, 3, 3], targets: [-1, 1, 99]);
+    oob_ok = match schedule_dag_waves(g_oob) {
+        #cyclic -> false,
+        dw -> dw.scheduled_count == 2 && dw.waves.len == 2 && dw.waves[0] == [0] && dw.waves[1] == [1],
+    };
+    empty_ok && iso_ok && dag_ok && cyc_ok && oob_ok
+} test { test_dag_waves_and_cycles() -> true }
+
+/// Verifies canonical integer and pairwise `f64` tree reductions across empty, singleton, even, and odd
+/// inputs.
+test_tree_reductions() -> bool {
+    add_ok = reduce_tree_add([]) == 0
+        && reduce_tree_add([7]) == 7
+        && reduce_tree_add([-3, 5, 8, -2]) == 8
+        && par_chunk_reduce_add([1, 2, 3, 4, 5], 1) == 15
+        && par_chunk_reduce_add([1, 2, 3, 4, 5], 4) == 15;
+    max_empty = reduce_tree_max([]) is #empty;
+    max_one = (reduce_tree_max([42]) else #empty -> @sentinel 0) == 42;
+    max_mix = (reduce_tree_max([3, 9, 1, 9, -5, 12, 4]) else #empty -> @sentinel 0) == 12;
+    // Binary-exact floats: empty, singleton, len=2 (0 outer fold iters), len=5 (odd folds), len=8 (even).
+    f0 = reduce_tree_f64_add([]) == 0.0;
+    f1 = reduce_tree_f64_add([1.5]) == 1.5;
+    f2 = reduce_tree_f64_add([0.25, 0.75]) == 1.0;
+    f5 = reduce_tree_f64_add([0.125, 0.25, 0.5, 1.0, 2.0]) == 3.875;
+    f8 = reduce_tree_f64_add([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]) == 36.0;
+    add_ok && max_empty && max_one && max_mix && f0 && f1 && f2 && f5 && f8
+} test { test_tree_reductions() -> true }
+
+/// Verifies parallel short-circuit ops (`&&&`, `|||`), cost-guarded pairs/quads, and chunked slice
+/// predicates.
+test_parallel_short_circuit_and_slices() -> bool {
+    is_pos = (x: int) -> x > 0;
+    is_big = (x: int) -> x >= 10;
+    // Complete truth tables for `par_and` and `par_or`.
+    bools_ok = par_and(true, true)
+        && !par_and(true, false)
+        && !par_and(false, true)
+        && !par_and(false, false)
+        && !par_or(false, false)
+        && par_or(false, true)
+        && par_or(true, false)
+        && par_or(true, true);
+    // Pairs and guarded pairs (`#inline` and forked, both short-circuit arms).
+    pairs_ok = par_all_pair(1, 2, is_pos)
+        && !par_all_pair(-1, 2, is_pos)
+        && !par_all_pair(1, -2, is_pos)
+        && par_any_pair(10, 0, is_big)
+        && par_any_pair(0, 10, is_big)
+        && !par_any_pair(0, 1, is_big)
+        && par_all_guarded(5, 30, 1, 1, 2, is_pos)
+        && !par_all_guarded(5, 30, 1, -1, 2, is_pos)
+        && !par_all_guarded(5, 30, 1, 1, -2, is_pos)
+        && par_all_guarded(200, 30, 4, 1, 2, is_pos)
+        && !par_all_guarded(200, 30, 4, -1, 2, is_pos)
+        && !par_all_guarded(200, 30, 4, 1, -2, is_pos)
+        && par_any_guarded(5, 30, 1, 10, 0, is_big)
+        && par_any_guarded(5, 30, 1, 0, 10, is_big)
+        && !par_any_guarded(5, 30, 1, 0, 1, is_big)
+        && par_any_guarded(200, 30, 4, 10, 0, is_big)
+        && par_any_guarded(200, 30, 4, 0, 10, is_big)
+        && !par_any_guarded(200, 30, 4, 0, 1, is_big);
+    // 4-way quads (`#inline` and forked, covering every position).
+    quads_ok = par_all_quad(1, 2, 3, 4, 1, 5, is_pos)
+        && !par_all_quad(-1, 2, 3, 4, 1, 5, is_pos)
+        && !par_all_quad(1, -2, 3, 4, 1, 5, is_pos)
+        && !par_all_quad(1, 2, -3, 4, 1, 5, is_pos)
+        && !par_all_quad(1, 2, 3, -4, 1, 5, is_pos)
+        && par_all_quad(1, 2, 3, 4, 4, 200, is_pos)
+        && !par_all_quad(-1, 2, 3, 4, 4, 200, is_pos)
+        && !par_all_quad(1, 2, -3, 4, 4, 200, is_pos)
+        && !par_any_quad(0, 1, 2, 3, 1, 5, is_big)
+        && par_any_quad(10, 1, 2, 3, 1, 5, is_big)
+        && par_any_quad(0, 10, 2, 3, 1, 5, is_big)
+        && par_any_quad(0, 1, 10, 3, 1, 5, is_big)
+        && par_any_quad(0, 1, 2, 10, 1, 5, is_big)
+        && !par_any_quad(0, 1, 2, 3, 4, 200, is_big)
+        && par_any_quad(10, 1, 2, 3, 4, 200, is_big)
+        && par_any_quad(0, 1, 2, 10, 4, 200, is_big);
+    // Chunked slice predicates: empty, `#inline`, 1-chunk parallel, 3-chunk odd parallel, 4-chunk even.
+    slices_ok = par_all_slice([], is_pos, 4, 100)
+        && !par_any_slice([], is_big, 4, 100)
+        && par_all_slice([1, 2, 3], is_pos, 1, 1)
+        && !par_all_slice([1, -2, 3], is_pos, 1, 1)
+        && par_all_slice([5], is_pos, 4, 100)
+        && par_all_slice([1, 2, 3, 4, 5, 6], is_pos, 3, 50)
+        && !par_all_slice([1, 2, -3, 4, 5, 6], is_pos, 3, 50)
+        && par_all_slice([1, 2, 3, 4, 5, 6, 7, 8], is_pos, 4, 50)
+        && !par_all_slice([1, 2, 3, 4, 5, 6, 7, -8], is_pos, 4, 50)
+        && par_any_slice([1, 12, 3], is_big, 1, 1)
+        && !par_any_slice([1, 2, 3], is_big, 1, 1)
+        && par_any_slice([12], is_big, 4, 100)
+        && par_any_slice([1, 2, 3, 4, 15, 6], is_big, 3, 50)
+        && !par_any_slice([1, 2, 3, 4, 5, 6], is_big, 3, 50)
+        && par_any_slice([1, 2, 3, 4, 5, 6, 7, 18], is_big, 4, 50)
+        && !par_any_slice([1, 2, 3, 4, 5, 6, 7, 8], is_big, 4, 50);
+    bools_ok && pairs_ok && quads_ok && slices_ok
+} test { test_parallel_short_circuit_and_slices() -> true }

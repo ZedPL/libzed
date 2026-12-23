@@ -1,0 +1,347 @@
+//! Unit tests covering `src/sys/eop/resilience.zed`, `src/sys/eop/cache.zed`, and `src/sys/eop/cache_ops.zed`
+//! (`PortCaps = []`).
+//!
+//! Exercises every branch across `RateLimiter`, `Bulkhead`, `CircuitBreaker`, open-addressed backward-shift
+//! hashing, doubly-linked LRU eviction, and singleflight request coalescing.
+
+import src.core.ds.{fill_ints};
+import src.sys.eop.cache.{
+    sf_cache_acquire,
+    sf_cache_complete,
+    sf_cache_fail_flight,
+    sf_cache_get_or_load,
+    sf_cache_in_flight,
+    sf_cache_new,
+    sf_cache_peek_o1,
+    sf_cache_put,
+    sf_cache_waiter_count,
+    sf_hash_slot_o1,
+};
+import src.sys.eop.cache_ops.{
+    sf_flight_acquire_op,
+    sf_get_i,
+    sf_get_iv,
+    sf_hash_slot_core,
+    sf_ht_delete,
+    sf_ht_find_rec,
+    sf_ht_insert,
+    sf_ht_rehash,
+    sf_insert_new_slot,
+    sf_lru_push_front,
+    sf_lru_touch,
+    sf_lru_unlink,
+    sf_next_pow2,
+    sf_set_b,
+    sf_set_i,
+    sf_set_iv,
+};
+import src.sys.eop.resilience.{
+    bh_check_scalar_o1,
+    bulkhead_acquire,
+    bulkhead_can_admit_o1,
+    bulkhead_new,
+    bulkhead_release,
+    cb_allow,
+    cb_can_allow_o1,
+    cb_check_open_scalar_o1,
+    cb_failure_rate_pct,
+    cb_record_failure,
+    cb_record_success,
+    cb_state,
+    circuit_breaker_new,
+    circuit_breaker_with_window,
+    rate_limiter_available,
+    rate_limiter_can_acquire_o1,
+    rate_limiter_new,
+    rate_limiter_try_acquire,
+    rl_check_scalar_o1,
+};
+import src.sys.eop.schedule.{sched_exponential, sched_recurs, sched_spaced};
+import src.sys.eop.workflow.{EopError};
+
+/// Finds two distinct positive keys mapping to the same bucket in `0..=mask`.
+local find_colliding_key(base_key: int, mask: int[0..]) -> int {
+    target = sf_hash_slot_core(base_key, mask);
+    loop {
+        initial .k = base_key + 1;
+        while sf_hash_slot_core(k, mask) != target;
+        k' = k + 1;
+    }.k
+}
+
+/// Finds a positive key mapping to exact bucket `want` in `0..=mask`.
+local find_key_for_bucket(want: int[0..], mask: int[0..]) -> int = loop {
+    initial .k = 1;
+    while sf_hash_slot_core(k, mask) != want;
+    k' = k + 1;
+}.k;
+
+/// Exercises every `RateLimiter` and `Bulkhead` branch including backwards clock, huge jump, and idle
+/// release.
+test_resilience_rate_limiter_and_bulkhead() -> bool {
+    // RateLimiter: burst 2, refill 10/s (100 ms/token).
+    rl0 = rate_limiter_new(2, 10, 1000);
+    sc_ok = rl_check_scalar_o1(2, 10, 2000, 1000, 1000, 1) == 0
+        && rl_check_scalar_o1(2, 10, 0, 1000, 1000, 1) == 100;
+    (rl1, d1) = rate_limiter_try_acquire(rl0, 1000, 1);
+    (rl2, d2) = rate_limiter_try_acquire(rl1, 1000, 1);
+    (rl3, d3) = rate_limiter_try_acquire(rl2, 1000, 1);
+    // Hostile backwards clock (`500 < 1000`) and partial refill (`1050`) stay rate-limited.
+    (rl4, d4) = rate_limiter_try_acquire(rl3, 500, 1);
+    wait_50 = rate_limiter_can_acquire_o1(rl4, 1050, 1);
+    ready_100 = rate_limiter_can_acquire_o1(rl4, 1100, 1);
+    (rl5, d5) = rate_limiter_try_acquire(rl4, 1100, 1);
+    // Overflow-safe multi-year jump caps cleanly at capacity; cost > capacity fails closed.
+    avail_jump = rate_limiter_available(rl5, 999999999);
+    (rl6, d_cap) = rate_limiter_try_acquire(rl5, 999999999, 5);
+    rl_ok = sc_ok
+        && d1 is #allowed
+        && d2 is #allowed
+        && match d3 { #rateLimited(ms) -> ms == 100, _ -> false }
+        && match d4 { #rateLimited(ms) -> ms == 100, _ -> false }
+        && wait_50 == 50
+        && ready_100 == 0
+        && d5 is #allowed
+        && avail_jump == 2
+        && d_cap is #exceedsCapacity
+        && rl6.allowed_count == 3
+        && rl6.rejected_count == 3;
+
+    // Bulkhead: active, queued, full, release promotion, release active, and idle release no-op.
+    bh0 = bulkhead_new(2, 1);
+    bh_idle = bulkhead_release(bh0);
+    (bh1, bd1) = bulkhead_acquire(bh0);
+    (bh2, bd2) = bulkhead_acquire(bh1);
+    (bh3, bd3) = bulkhead_acquire(bh2);
+    (bh4, bd4) = bulkhead_acquire(bh3);
+    bh5 = bulkhead_release(bh4);
+    bh6 = bulkhead_release(bulkhead_release(bh5));
+    bh_ok = bh_idle.in_flight == 0
+        && bh_check_scalar_o1(2, 1, 0, 0)
+        && bh_check_scalar_o1(2, 1, 2, 0)
+        && !bh_check_scalar_o1(2, 1, 2, 1)
+        && bulkhead_can_admit_o1(bh0)
+        && !bulkhead_can_admit_o1(bh3)
+        && bd1 is #admitted
+        && bd2 is #admitted
+        && bd3 is #queued
+        && bd4 is #bulkheadFull
+        && bh5.in_flight == 2
+        && bh5.queued == 0
+        && bh6.in_flight == 0;
+    rl_ok && bh_ok
+} test { test_resilience_rate_limiter_and_bulkhead() -> true }
+
+/// Exercises every `CircuitBreaker` state transition, probe limit, sliding-window eviction, and `#stop`
+/// backoff.
+test_resilience_circuit_breaker_all_branches() -> bool {
+    // Closed state: 0-sample rate, `cb_can_allow_o1`, `cb_allow`, and consecutive failure trip.
+    cb0 = circuit_breaker_with_window(
+        circuit_breaker_new(2, 2, sched_exponential(100, 2, 1000)),
+        4,
+        4,
+        50,
+        2,
+    );
+    empty_rate = cb_failure_rate_pct(cb0);
+    closed_probe = cb_can_allow_o1(cb0, 100);
+    (cb_a, dec_closed) = cb_allow(cb0, 100);
+    cb_open = cb_record_failure(cb_record_failure(cb_a, 1000), 1000);
+    // Open state: no-op `cb_record_success` and `cb_record_failure`, scalar cooldown before & after delay.
+    cb_open2 = cb_record_failure(cb_record_success(cb_open), 1010);
+    sc_wait = cb_check_open_scalar_o1(1000, 100, 1050);
+    sc_ready = cb_check_open_scalar_o1(1000, 100, 1100);
+    (cb_rej, dec_open) = cb_allow(cb_open2, 1050);
+    // Transition `#open -> #halfOpen` (`max_probes = 2`): allow 1st & 2nd probe, reject 3rd.
+    (cb_ho1, dec_ho1) = cb_allow(cb_rej, 1100);
+    ho_can_2 = cb_can_allow_o1(cb_ho1, 1101);
+    (cb_ho2, dec_ho2) = cb_allow(cb_ho1, 1102);
+    ho_full_probe = cb_can_allow_o1(cb_ho2, 1103);
+    (cb_ho3, dec_ho3) = cb_allow(cb_ho2, 1104);
+    // Half-open failure escalates backoff; then recover via 2 successes (`half_open -> closed`).
+    cb_reopen = cb_record_failure(cb_ho3, 1110);
+    (cb_ho4, dec_ho4) = cb_allow(cb_reopen, 1310);
+    cb_closed = cb_record_success(cb_record_success(cb_ho4));
+
+    // Exhausting reset schedule (`sched_recurs(1)`) hits `#stop` branch in `cb_trip_open`.
+    ex0 = circuit_breaker_new(1, 1, sched_recurs(1));
+    ex1 = cb_record_failure(ex0, 10);
+    (ex2, ex_dec) = cb_allow(ex1, 10);
+    ex3 = cb_record_failure(ex2, 20);
+
+    // Sliding window eviction (`count >= win_sz`): push 6 outcomes into 4-slot window, then trip by rate.
+    wb0 = circuit_breaker_with_window(circuit_breaker_new(10, 1, sched_spaced(50)), 4, 4, 50, 1);
+    wb1 = cb_record_success(cb_record_success(cb_record_success(cb_record_success(wb0))));
+    wb2 = cb_record_failure(cb_record_success(cb_record_failure(wb1, 10)), 20);
+
+    empty_rate == 0
+        && closed_probe == 0
+        && dec_closed is #allowed
+        && sc_wait == 50
+        && sc_ready == 0
+        && match dec_open { #circuitOpen(ms) -> ms == 50, #allowed -> false }
+        && dec_ho1 is #allowed
+        && ho_can_2 == 0
+        && dec_ho2 is #allowed
+        && ho_full_probe == 100
+        && match dec_ho3 { #circuitOpen(_) -> true, #allowed -> false }
+        && cb_reopen.current_reset_delay_ms == 200
+        && dec_ho4 is #allowed
+        && cb_state(cb_closed) is #closed
+        && ex_dec is #allowed
+        && match cb_state(ex3) { #open(ts) -> ts == 20, _ -> false }
+        && match cb_state(wb2) { #open(_) -> true, _ -> false }
+        && cb_failure_rate_pct(wb2) == 50
+} test { test_resilience_circuit_breaker_all_branches() -> true }
+
+/// Exercises `cache_ops.zed` low-level setters, pow2 growth, collisions, backward-shift delete, rehash, LRU.
+test_cache_ops_low_level_branches() -> bool {
+    // Bounds-checked getters & setters on valid, negative, and `>= len` indices.
+    s_ok = sf_get_i([10, 20], 1, -1) == 20
+        && sf_get_i([10, 20], -1, -1) == -1
+        && sf_get_i([10, 20], 5, -1) == -1
+        && sf_get_iv([[3, 4]], 0) == [3, 4]
+        && sf_get_iv([[3, 4]], -1) == []
+        && sf_get_iv([[3, 4]], 2) == []
+        && sf_set_i([1, 2], 0, 9) == [9, 2]
+        && sf_set_i([1, 2], -1, 9) == [1, 2]
+        && sf_set_i([1, 2], 5, 9) == [1, 2]
+        && sf_set_b([false], 0, true) == [true]
+        && sf_set_b([false], -1, true) == [false]
+        && sf_set_b([false], 3, true) == [false]
+        && sf_set_iv([[1]], 0, [7]) == [[7]]
+        && sf_set_iv([[1]], -1, [7]) == [[1]]
+        && sf_set_iv([[1]], 2, [7]) == [[1]];
+    p_ok = sf_next_pow2(4) == 16 && sf_next_pow2(17) == 32 && sf_next_pow2(65) == 128;
+
+    // Colliding cluster + adjacent home-slot key to exercise both backward-shift `d_hole < d_cur` arms.
+    mask = 15;
+    k0 = find_key_for_bucket(3, mask);
+    k1 = find_colliding_key(k0, mask);
+    k2 = find_key_for_bucket(5, mask);
+    keys = [k0, k1, k2];
+    ht0 = fill_ints(16, 0);
+    ht1 = sf_ht_insert(sf_ht_insert(sf_ht_insert(ht0, k0, 0), k1, 1), k2, 2);
+    found_k1 = sf_ht_find_rec(ht1, keys, mask, k1, sf_hash_slot_core(k1, mask), 0);
+    // Delete missing key (`b == 0 -> loc < 0`), then delete `k0` (shifts `k1`, leaves `k2` in place!).
+    ht_noop = sf_ht_delete(ht1, keys, 999999, 9);
+    ht_del0 = sf_ht_delete(ht1, keys, k0, 0);
+    found_after = sf_ht_find_rec(ht_del0, keys, mask, k1, sf_hash_slot_core(k1, mask), 0);
+    // Delete colliding second element `k1` from `ht1` (exercises search probe `else` arm in `sf_ht_delete`).
+    ht_del1 = sf_ht_delete(ht1, keys, k1, 1);
+    // Full-table saturation (`steps > mask` in find, `st > mask` in insert/delete).
+    full_ht = fill_ints(16, 1);
+    full_miss = sf_ht_find_rec(full_ht, [999], 15, 123, 0, 0) is #notFound;
+    full_ins = sf_ht_insert(full_ht, 123, 0);
+    full_del = sf_ht_delete(full_ht, [999], 123, 5);
+
+    // Rehash with live/dead entries and truncated `alive` vector.
+    rh = sf_ht_rehash([k0, k1, k2], [true, false], 32);
+    rh_ok = sf_ht_find_rec(rh, keys, 31, k0, sf_hash_slot_core(k0, 31), 0) == 0
+        && sf_ht_find_rec(rh, keys, 31, k1, sf_hash_slot_core(k1, 31), 0) is #notFound;
+
+    // LRU push_front, unlink (head, middle, tail, singleton), and touch (head == sid & non-head).
+    l0 = sf_lru_push_front(-1, -1, [-1, -1, -1], [-1, -1, -1], 0);
+    l1 = sf_lru_push_front(l0[0], l0[1], l0[2], l0[3], 1);
+    l2 = sf_lru_push_front(l1[0], l1[1], l1[2], l1[3], 2);
+    // List is 2 <-> 1 <-> 0. Touch head (no-op), unlink middle (1), unlink head (2), unlink sole (0).
+    t_same = sf_lru_touch(l2[0], l2[1], l2[2], l2[3], 2);
+    u_mid = sf_lru_unlink(l2[0], l2[1], l2[2], l2[3], 1);
+    u_head = sf_lru_unlink(u_mid[0], u_mid[1], u_mid[2], u_mid[3], 2);
+    u_sole = sf_lru_unlink(u_head[0], u_head[1], u_head[2], u_head[3], 0);
+
+    // `sf_insert_new_slot` rehash trigger + `sf_flight_acquire_op` out-of-bounds `fid` guard.
+    ins_rh = sf_insert_new_slot(8, -1, -1, [], [], [], [], [], [], fill_ints(16, 0), [], 55, 1, 10);
+    fu_neg = sf_flight_acquire_op(Map().set(7, -1), [], [], [], 7, 1);
+    fu_hi = sf_flight_acquire_op(Map().set(7, 9), [], [], [], 7, 2);
+
+    s_ok
+        && p_ok
+        && found_k1 == 1
+        && ht_noop.len == 16
+        && found_after == 1
+        && sf_ht_find_rec(ht_del1, keys, mask, k1, sf_hash_slot_core(k1, mask), 0) is #notFound
+        && full_miss
+        && full_ins.len == 16
+        && full_del.len == 16
+        && rh_ok
+        && t_same[0] == 2
+        && u_sole[0] == -1
+        && u_sole[1] == -1
+        && ins_rh.ht.len == 32
+        && !fu_neg.is_leader
+        && !fu_hi.is_leader
+} test { test_cache_ops_low_level_branches() -> true }
+
+/// Helper returning one of all 8 `EopError` variants by code `0..=7`.
+local eop_err_by_idx(i: int) -> EopError = if i == 0 { #timeout } else if i == 1 { #notIdempotent } else if i
+    == 2 { #retryExhausted } else if i == 3 { #rateLimited(retry_after_ms: 5) } else if i == 4 {
+    #bulkheadFull
+} else if i == 5 { #circuitOpen(retry_after_ms: 9) } else if i == 6 { #cancelled } else { #err(msg: "fail") };
+
+/// Exercises `SingleflightCache` put/update/default-TTL/LRU/rehash, coalescing, and all `get_or_load` arms.
+test_sf_cache_full_lifecycle() -> bool {
+    // Cold acquire -> coalesce -> complete -> warm hit -> update existing key (default TTL) -> expire.
+    c0 = sf_cache_new(2, 500);
+    wc_empty = sf_cache_waiter_count(c0, 42);
+    (c1, a1) = sf_cache_acquire(c0, 42, 1, 100);
+    (c2, a2) = sf_cache_acquire(c1, 42, 2, 100);
+    wc_active = sf_cache_waiter_count(c2, 42);
+    // `get_or_load` while in flight returns `#err(msg: "in_flight")`.
+    (c2b, gl_coal) = sf_cache_get_or_load(c2, 42, 3, 100, 500, () -> 1);
+    (c3, ws) = sf_cache_complete(c2b, 42, 999, 100, 0);
+    // Update existing key (`sid` found branch in `sf_cache_put` + `update_val == true` in
+    // `sf_update_or_touch`).
+    c4 = sf_cache_put(c3, 42, 1001, 150, 200);
+    p_warm = sf_cache_peek_o1(c4, 42, 200);
+    (c5, a_hit_head) = sf_cache_acquire(c4, 42, 4, 200);
+    p_exp = sf_cache_peek_o1(c5, 42, 400);
+    (c6, a_re) = sf_cache_acquire(c5, 42, 5, 400);
+    (c7, fws) = sf_cache_fail_flight(c6, 42);
+    (_, fws_none) = sf_cache_fail_flight(c7, 42);
+
+    // LRU touch non-head + eviction + slot reuse + 8-entry rehash through `sf_cache_put`.
+    l0 = sf_cache_put(sf_cache_put(sf_cache_new(2, 1000), 1, 11, 0, 1000), 2, 22, 0, 1000);
+    (l1, l_hit) = sf_cache_acquire(l0, 1, 1, 10);
+    l2 = sf_cache_put(l1, 3, 33, 20, 1000);
+    c_grow = loop i {
+        initial .c = sf_cache_new(10, 1000);
+        while i < 9;
+        c' = sf_cache_put(c, i, i * 10, 0, 1000);
+    }.c;
+
+    // `sf_cache_get_or_load`: hit, leader ok, and all 8 `EopError` loader failures cleaning up flight.
+    (g1, gv1) = sf_cache_get_or_load(sf_cache_new(4, 100), 7, 1, 0, 100, () -> 707);
+    (g2, gv2) = sf_cache_get_or_load(g1, 7, 2, 50, 100, () -> #timeout);
+    all_errs_ok = loop i {
+        initial .c = sf_cache_new(4, 100);
+        initial .ok = true;
+        while i < 8;
+        (nc, res) = sf_cache_get_or_load(c, 50 + i, i, 0, 100, () -> eop_err_by_idx(i));
+        c' = nc;
+        ok' = ok && !(res is int) && !sf_cache_in_flight(nc, 50 + i);
+    }.ok;
+
+    wc_empty == 0
+        && a1 is #fetchLeader(_)
+        && a2 is #coalesced(_, _)
+        && wc_active == 2
+        && match gl_coal { #err(m) -> m == "in_flight", _ -> false }
+        && ws.len == 3
+        && !sf_cache_in_flight(c3, 42)
+        && if p_warm is int { p_warm == 1001 } else { false }
+        && match a_hit_head { #hit(v) -> v == 1001, _ -> false }
+        && p_exp is #expired
+        && a_re is #fetchLeader(_)
+        && fws.len == 1
+        && fws_none.len == 0
+        && match l_hit { #hit(v) -> v == 11, _ -> false }
+        && l2.evictions == 1
+        && sf_cache_peek_o1(l2, 2, 25) is #miss
+        && c_grow.ht.len >= 32
+        && if gv1 is int { gv1 == 707 } else { false }
+        && if gv2 is int { gv2 == 707 } else { false }
+        && g2.hits == 1
+        && all_errs_ok
+        && sf_hash_slot_o1(42, 1023) != sf_hash_slot_o1(-42, 1023)
+} test { test_sf_cache_full_lifecycle() -> true }

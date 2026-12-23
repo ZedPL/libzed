@@ -1,0 +1,305 @@
+//! Comprehensive unit tests for `event_loop` per-source ring queues, two-tier hysteresis backpressure,
+//! backoff/jitter math, keep-alive probes, reopen frequency caps, and liveness masks (`backpressure`,
+//! `supervision`).
+
+import src.core.hash.{prng_new};
+import src.sys.event_loop.backpressure.{
+    SourceQueue,
+    gp_is_overloaded,
+    gp_is_recovered,
+    gp_new,
+    gp_on_dequeue,
+    gp_on_enqueue,
+    gp_pauses_priority,
+    hysteresis_next_armed,
+    sq_at_high_water,
+    sq_at_low_water,
+    sq_new,
+    sq_pop,
+    sq_push,
+};
+import src.sys.event_loop.heap.{EventRecord};
+import src.sys.event_loop.supervision.{
+    ReopenRuntime,
+    backoff_exp_base_o1,
+    compute_backoff_delay,
+    io_reason_is_transient,
+    is_retryable_reason,
+    ka_new,
+    ka_on_activity,
+    ka_tick,
+    liveness_allows,
+    reopen_check_reset,
+    reopen_new,
+    reopen_on_close,
+    reopen_on_opened,
+};
+import src.sys.event_loop.types.{
+    ArrivalStamp,
+    KeepAlivePolicy,
+    LivenessEvent,
+    LoopBounds,
+    QueueBounds,
+    ReopenFrequencyCap,
+    ReopenPolicy,
+    SourceId,
+};
+
+/// Builds a synthetic `EventRecord` for queue tests.
+local mk_ev(at_ms: int[0..], seq: int[0..], pid: int, bytes: int[0..]) -> EventRecord = EventRecord(
+    stamp: ArrivalStamp(at_ms:, seq:, priority: 10, source: SourceId(raw: 0)),
+    payload_id: pid,
+    payload_bytes: bytes,
+    key_id: 0,
+    is_liveness: false,
+    kind_tag: "ev",
+);
+
+/// Pushes an event into `sq` and returns the updated queue after consuming its `EnqueueOutcome`.
+local push_q(sq: SourceQueue, ev: EventRecord) -> SourceQueue {
+    (q2, out) = sq_push(sq, ev);
+    _ = out is #ok;
+    q2
+}
+
+/// Pops one event from `sq` and returns the updated queue after consuming its popped element.
+local pop_q(sq: SourceQueue) -> SourceQueue {
+    (q2, ev, _) = sq_pop(sq);
+    _ = ev is #empty;
+    q2
+}
+
+/// Triggers a reopen close event and returns `(next_rt, was_scheduled)`.
+local close_reopen(rt: ReopenRuntime, now_ms: int[0..]) -> (ReopenRuntime, bool) {
+    (rt2, dec) = reopen_on_close(rt, #keepAliveTimeout, now_ms);
+    (rt2, dec is #schedule(_, _, _))
+}
+
+/// Verifies `SourceQueue` growth/wraparound, all 5 overflow policies, and `GlobalPressure` hysteresis.
+test_backpressure_queues_and_global() -> bool {
+    // 1. Ring growth with wrapped head (cap 8 -> 16) plus sq_at_high_water/sq_at_low_water/hysteresis.
+    qb_grow = QueueBounds(
+        high_water: 12,
+        low_water: 4,
+        max_bytes: 200,
+        low_water_bytes: 80,
+        overflow: #block,
+    );
+    q0 = sq_new(qb_grow, true);
+    (_, sq_emp, _) = sq_pop(q0);
+    empty_pop_ok = sq_emp is #empty;
+    q_push4 = loop i {
+        initial .q = q0;
+        while i < 4;
+        q' = push_q(q, mk_ev(i, i, i, 10));
+    }.q;
+    q_pop2 = pop_q(pop_q(q_push4));
+    q_grown = loop i {
+        initial .q = q_pop2;
+        while i < 9;
+        q' = push_q(q, mk_ev(10 + i, 10 + i, 10 + i, 10));
+    }.q;
+    (q_hi, o_hi) = sq_push(q_grown, mk_ev(99, 99, 99, 10));
+    (q_blk, o_blk) = sq_push(q_hi, mk_ev(100, 100, 100, 10));
+    // Pop once while still above low_water (stays disarmed), then push again (was_armed == false path).
+    q_mid = pop_q(q_blk);
+    (q_mid2, o_mid) = sq_push(q_mid, mk_ev(101, 101, 101, 10));
+    hw_ok = empty_pop_ok
+        && sq_at_high_water(q_hi)
+        && !sq_at_low_water(q_hi)
+        && o_hi is #backpressured
+        && o_blk is #backpressured
+        && !q_blk.armed
+        && !q_mid.armed
+        && o_mid is #ok
+        && !q_mid2.armed;
+    // Check byte-only high_water/low_water predicates and hysteresis_next_armed armed=true paths.
+    qb_small = QueueBounds(
+        high_water: 4,
+        low_water: 2,
+        max_bytes: 40,
+        low_water_bytes: 20,
+        overflow: #reject,
+    );
+    qs1 = push_q(sq_new(qb_small, false), mk_ev(1, 1, 1, 40));
+    (qs_rej, o_rej) = sq_push(qs1, mk_ev(2, 2, 2, 10));
+    hyst_ok = sq_at_high_water(qs1)
+        && !sq_at_low_water(qs1)
+        && qs1.armed
+        && o_rej is #rejected
+        && qs_rej.len == 1
+        && hysteresis_next_armed(true, 1, 4, 2, 10, 40, 20)
+        && !hysteresis_next_armed(true, 4, 4, 2, 10, 40, 20)
+        && !hysteresis_next_armed(true, 1, 4, 2, 40, 40, 20);
+    // 2. Test #dropNewest, #dropOldest (byte eviction + oversized reject), and #coalesce (ok + rejects).
+    qb_dn = qb_small with { overflow = #dropNewest };
+    qdn1 = push_q(sq_new(qb_dn, false), mk_ev(1, 1, 1, 30));
+    (qdn2, o_dn) = sq_push(qdn1, mk_ev(2, 2, 2, 20));
+    qb_do = QueueBounds(
+        high_water: 3,
+        low_water: 1,
+        max_bytes: 50,
+        low_water_bytes: 20,
+        overflow: #dropOldest,
+    );
+    qdo2 = push_q(push_q(sq_new(qb_do, false), mk_ev(1, 1, 1, 20)), mk_ev(2, 2, 2, 20));
+    (qdo3, o_do_big) = sq_push(qdo2, mk_ev(3, 3, 3, 60));
+    (qdo4, o_do_ev) = sq_push(qdo3, mk_ev(4, 4, 4, 45));
+    qb_co = QueueBounds(high_water: 2, low_water: 1, max_bytes: 50, low_water_bytes: 20, overflow: #coalesce);
+    qco2 = push_q(push_q(sq_new(qb_co, false), mk_ev(1, 1, 1, 35)), mk_ev(2, 2, 2, 10));
+    (qco3, o_co_big) = sq_push(qco2, mk_ev(3, 3, 3, 60));
+    (qco4, o_co_rem) = sq_push(qco3, mk_ev(4, 4, 4, 20));
+    (qco5, o_co_ok) = sq_push(qco4, mk_ev(5, 5, 5, 15));
+    pol_ok = o_dn is #droppedNewest
+        && qdn2.dropped_count == 1
+        && o_do_big is #rejected
+        && o_do_ev is #droppedOldest
+        && qdo4.dropped_count == 2
+        && o_co_big is #rejected
+        && o_co_rem is #rejected
+        && o_co_ok is #coalesced
+        && qco5.coalesced_count == 1;
+    // 3. Test GlobalPressure overload, recovery, and priority pause threshold.
+    lb = LoopBounds(
+        max_total_events: 4,
+        low_total_events: 2,
+        max_total_bytes: 100,
+        low_total_bytes: 40,
+        max_open_ports: 8,
+        max_batch_per_tick: 16,
+    );
+    gp0 = gp_new(lb, 2);
+    gp1 = gp_on_enqueue(gp0, 4, 10, 50);
+    gp2 = gp_on_enqueue(gp0, 1, 100, 50);
+    gp_if = gp0 with { in_flight = 2 };
+    gp3 = gp_on_dequeue(gp1, 1, 0);
+    gp4 = gp_on_dequeue(gp3, 2, 0);
+    gp_ok = gp_is_overloaded(gp1)
+        && gp_is_overloaded(gp2)
+        && gp_is_overloaded(gp_if)
+        && !gp_is_recovered(gp1)
+        && !gp_is_recovered(gp2)
+        && !gp_is_recovered(gp_if)
+        && gp3.global_paused
+        && !gp4.global_paused
+        && gp_pauses_priority(gp1, 10)
+        && !gp_pauses_priority(gp1, 50);
+    hw_ok && hyst_ok && pol_ok && gp_ok
+} test { test_backpressure_queues_and_global() -> true }
+
+/// Verifies `supervision.zed` backoff, all jitter modes, keep-alive, reopen window cap, and liveness masks.
+test_supervision_backoff_ka_reopen_liveness() -> bool {
+    // 1. Exponential base edge cases including overflow-safe `cur > limit` capping.
+    exp_ok = backoff_exp_base_o1(0, 2, 1, 100, 3) == 0
+        && backoff_exp_base_o1(100, 2, 1, 0, 3) == 0
+        && backoff_exp_base_o1(500, 2, 1, 100, 3) == 100
+        && backoff_exp_base_o1(100, 1, 2, 500, 3) == 100
+        && backoff_exp_base_o1(100, 2, 1, 500, 0) == 100
+        && backoff_exp_base_o1(1_000, 3, 1, 2_500, 5) == 2_500;
+    // 2. Linear (step=0, attempt=0, uncapped) and exponential with #equal and #decorrelated jitter.
+    rng0 = prng_new(7);
+    (dl0, rng1) = compute_backoff_delay(#linear(initial_ms: 50, step_ms: 0, max_ms: 200), 3, 0, rng0);
+    (dl1, rng2) = compute_backoff_delay(#linear(initial_ms: 50, step_ms: 20, max_ms: 200), 0, 0, rng1);
+    (dl2, rng3) = compute_backoff_delay(#linear(initial_ms: 50, step_ms: 20, max_ms: 200), 2, 0, rng2);
+    (deq, rng4) = compute_backoff_delay(
+        #exponential(initial_ms: 100, factor_num: 2, factor_den: 1, max_ms: 1_000, jitter: #equal),
+        2,
+        0,
+        rng3,
+    );
+    (ddc1, rng5) = compute_backoff_delay(
+        #exponential(initial_ms: 100, factor_num: 2, factor_den: 1, max_ms: 1_000, jitter: #decorrelated),
+        1,
+        100,
+        rng4,
+    );
+    (ddc2, _) = compute_backoff_delay(
+        #exponential(initial_ms: 100, factor_num: 2, factor_den: 1, max_ms: 1_000, jitter: #decorrelated),
+        3,
+        600,
+        rng5,
+    );
+    bo_ok = exp_ok
+        && dl0 == 50
+        && dl1 == 50
+        && dl2 == 90
+        && deq >= 200
+        && deq <= 400
+        && ddc1 >= 100
+        && ddc1 <= 300
+        && ddc2 >= 100
+        && ddc2 <= 1_000;
+    // 3. Retry filters and KeepAliveRuntime (#none, #probeDue, #degraded, #timeout, activity reset).
+    filt_ok = io_reason_is_transient(#busy)
+        && !io_reason_is_transient(#denied)
+        && is_retryable_reason(#all, #eof)
+        && is_retryable_reason(#transientOnly, #keepAliveTimeout)
+        && !is_retryable_reason(#transientOnly, #eof);
+    ka0 = ka_new(KeepAlivePolicy(idle_ms: 100, interval_ms: 50, max_missed: 2, mode: #emit), 0);
+    (ka1, kt_none) = ka_tick(ka0, 50);
+    (ka2, kt_due) = ka_tick(ka1, 100);
+    ka3 = ka_on_activity(ka2, 110);
+    (ka4, kt_due2) = ka_tick(ka3, 210);
+    (_, kt_to) = ka_tick(ka4, 260);
+    ka_ok = kt_none is #none && kt_due is #probeDue(_) && kt_due2 is #probeDue(_) && kt_to is #timeout;
+    // 4. ReopenRuntime: non-retryable, #count exhaustion, freq-cap #waitWindow, #exhausted, prune/compact.
+    rp_f = ReopenPolicy(
+        max_attempts: #forever,
+        backoff: #fixed(delay_ms: 10),
+        frequency_cap: ReopenFrequencyCap(max_reopens: 2, window_ms: 100),
+        reset_after_ms: 200,
+        retry_on: #transientOnly,
+        on_exhausted: #emit,
+    );
+    rt0 = reopen_new(rp_f, 11, 0);
+    (_, d_nonret) = reopen_on_close(rt0, #eof, 10);
+    (rt1, s1) = close_reopen(rt0, 10);
+    (rt2, s2) = close_reopen(rt1, 50);
+    (rt3, d_wait) = reopen_on_close(rt2, #keepAliveTimeout, 60);
+    // Advance past first stamp (10) while keeping 50, then advance past both to trigger compaction.
+    (rt4, s3) = close_reopen(rt3, 120);
+    (rt5, s4) = close_reopen(rt4, 250);
+    rt_open = reopen_on_opened(rt5, 260);
+    rt_early = reopen_check_reset(rt_open, 300);
+    rt_reset = reopen_check_reset(rt_early, 500);
+    // Finite #count exhaustion both directly and via frequency cap, plus reset_after_ms = #none.
+    rp_cnt = rp_f with { max_attempts = #count(n: 1), frequency_cap = #none, reset_after_ms = #none };
+    rc0 = reopen_new(rp_cnt, 12, 0);
+    (rc1, sc1) = close_reopen(rc0, 10);
+    (_, dc_exh) = reopen_on_close(rc1, #keepAliveTimeout, 20);
+    rc_none = reopen_check_reset(rc1, 999);
+    rp_cap_cnt = rp_f with { max_attempts = #count(n: 5) };
+    (rk1, sk1) = close_reopen(reopen_new(rp_cap_cnt, 13, 0), 10);
+    (rk2, sk2) = close_reopen(rk1, 20);
+    (_, dk_exh) = reopen_on_close(rk2, #keepAliveTimeout, 30);
+    reopen_ok = d_nonret is #exhausted(_, _)
+        && s1
+        && s2
+        && d_wait is #waitWindow(_, _)
+        && s3
+        && s4
+        && rt_early.attempt > 0
+        && rt_reset.attempt == 0
+        && sc1
+        && dc_exh is #exhausted(_, _)
+        && rc_none.attempt == 1
+        && sk1
+        && sk2
+        && dk_exh is #exhausted(_, _);
+    // 5. LivenessMask filter across #none, #all, #availability, and #custom categories.
+    sid = SourceId(raw: 0);
+    e_av: LivenessEvent = #portAvailable(source: sid, tag: "t", reopen_count: 0);
+    e_st: LivenessEvent = #portStateChanged(source: sid, tag: "t", from: #open, to: #draining, reason: #ok);
+    e_rp: LivenessEvent = #portReopenScheduled(source: sid, tag: "t", attempt: 1, delay_ms: 10);
+    e_bp: LivenessEvent = #portBackpressured(source: sid, tag: "t", depth: 4, high_water: 4);
+    cm = #custom(availability: true, transitions: false, reopen: true, backpressure: false);
+    liv_ok = !liveness_allows(#none, e_av)
+        && liveness_allows(#all, e_bp)
+        && liveness_allows(#availability, e_av)
+        && !liveness_allows(#availability, e_st)
+        && liveness_allows(cm, e_av)
+        && !liveness_allows(cm, e_st)
+        && liveness_allows(cm, e_rp)
+        && !liveness_allows(cm, e_bp);
+    bo_ok && filt_ok && ka_ok && reopen_ok && liv_ok
+} test { test_supervision_backoff_ka_reopen_liveness() -> true }

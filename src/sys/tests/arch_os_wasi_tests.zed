@@ -1,0 +1,154 @@
+//! Unit tests covering all seven WASI OS adapter files under `src/sys/arch/os/wasi/`.
+//!
+//! Exercises `console_args`, `fs` (including `wasi_rights_for`), `net`, `pmu`, `proc`, `time_sync`, and `vm`
+//! across every supported path and fail-closed `#unsupported` / `#pmuUnavailable` branch.
+
+import src.sys.arch.os.contract.{PmuGrant, PmuReading, ProcRequest, VmError, fs_root_deny, fs_root_grant};
+import src.sys.arch.os.wasi.console_args as w_con;
+import src.sys.arch.os.wasi.fs as w_fs;
+import src.sys.arch.os.wasi.net as w_net;
+import src.sys.arch.os.wasi.pmu as w_pmu;
+import src.sys.arch.os.wasi.proc as w_proc;
+import src.sys.arch.os.wasi.time_sync as w_time;
+import src.sys.arch.os.wasi.vm as w_vm;
+import src.sys.arch.spec.{target_wasm32_wasi};
+
+/// Verifies WASI console plans, UTF-8 encoding, argv/env decoding, and `wasi_args_buf_size`.
+test_wasi_console_args() -> bool {
+    wasi = target_wasm32_wasi();
+    // Standard fds 0..=2 use `fd_read` / `fd_write` with UTF-8 regardless of TTY status.
+    plan_ok = w_con.console_plan(wasi, #stdin, true).call == "fd_read"
+        && w_con.console_plan(wasi, #stdin, false).handle == 0
+        && w_con.console_plan(wasi, #stdout, true).call == "fd_write"
+        && w_con.console_plan(wasi, #stdout, false).handle == 1
+        && w_con.console_plan(wasi, #stderr, true).handle == 2
+        && w_con.console_encode(true, "ok") == [111, 107]
+        && w_con.console_encode(false, "") == [];
+    // Strict UTF-8 decoding and NUL-included `args_sizes_get` byte totals.
+    dec_ok = w_con.args_decode([97, 0, 98, 0]) == ["a", "b"]
+        && w_con.args_decode([0xED, 0xA0, 0x80, 0]) is #badEncoding
+        && w_con.env_decode([75, 61, 86, 0]) == ["K=V"]
+        && w_con.env_decode([0xFF, 0]) is #badEncoding
+        && w_con.wasi_args_buf_size([]) == 0
+        && w_con.wasi_args_buf_size(["a"]) == 2
+        && w_con.wasi_args_buf_size(["ab", "é"]) == 6;
+    plan_ok && dec_ok
+} test { test_wasi_console_args() -> true }
+
+/// Verifies WASI preopen rights, `path_open` planning, and errno normalization.
+test_wasi_fs() -> bool {
+    wasi = target_wasm32_wasi();
+    root = fs_root_grant("/sandbox", false);
+    // Rights masks cover directory vs file and read-only vs writable combinations.
+    rights_ok = w_fs.wasi_rights_for(true, false) == 0x46000
+        && w_fs.wasi_rights_for(true, true) == 0x46000
+        && w_fs.wasi_rights_for(false, false) == 0x6
+        && w_fs.wasi_rights_for(false, true) == 0x46;
+    // Open plans cover denied root, invalid path, `.` dir open, and nested file open.
+    p_dot = w_fs.fs_open_plan(wasi, root, ".", true);
+    p_sub = w_fs.fs_open_plan(wasi, root, "a/b", false);
+    open_ok = w_fs.fs_open_plan(wasi, fs_root_deny(), "a", false) is #denied
+        && w_fs.fs_open_plan(wasi, root, "../a", false) is #denied
+        && match p_dot {
+            (_e is #notFound | #notADirectory | #denied | #badName | #unsupported) -> false,
+            p -> p.open_flags == 2 && p.components == [] && p.native_units == [46],
+        }
+        && match p_sub {
+            (_e is #notFound | #notADirectory | #denied | #badName | #unsupported) -> false,
+            p -> p.open_flags == 0 && p.components == ["a", "b"] && p.native_path == "/sandbox/a/b",
+        };
+    // Exercise every WASI errno normalization arm and unknown fallback.
+    err_ok = w_fs.fs_map_error(44, false) is #notFound
+        && w_fs.fs_map_error(54, false) is #notADirectory
+        && w_fs.fs_map_error(54, true) is #denied
+        && w_fs.fs_map_error(2, false) is #denied
+        && w_fs.fs_map_error(63, false) is #denied
+        && w_fs.fs_map_error(76, false) is #denied
+        && w_fs.fs_map_error(32, false) is #denied
+        && w_fs.fs_map_error(28, false) is #badName
+        && w_fs.fs_map_error(37, false) is #badName
+        && w_fs.fs_map_error(25, false) is #badName
+        && w_fs.fs_map_error(52, false) is #unsupported
+        && w_fs.fs_map_error(58, false) is #unsupported
+        && w_fs.fs_map_error(999, false) is #denied;
+    rights_ok && open_ok && err_ok
+} test { test_wasi_fs() -> true }
+
+/// Verifies WASI networking, fail-closed PMU, process spawn/exit, and time/entropy/scheduler adapters.
+test_wasi_net_pmu_proc_time() -> bool {
+    wasi = target_wasm32_wasi();
+    // Networking: readiness `poll_oneoff`, rejected completion mode, registration, and event decode.
+    net_ok = w_net.net_poller_plan(wasi, true, 16) is #unsupported
+        && match w_net.net_poller_plan(wasi, false, 32) {
+            #unsupported -> false,
+            p -> p.backend is #pollOneoff && p.wait_call == "poll_oneoff" && p.socket_flags == 4,
+        }
+        && w_net.net_register_ops(#readable) == [1]
+        && w_net.net_register_ops(#writable) == [2]
+        && w_net.net_register_ops(#both) == [1, 2];
+    r1 = w_net.net_decode_ready(1, 0);
+    r2 = w_net.net_decode_ready(2, bitOr(1, shl(5, 16)));
+    r0 = w_net.net_decode_ready(0, 0);
+    dec_ok = r1.readable
+        && !r1.writable
+        && !r1.hangup
+        && !r1.error
+        && !r2.readable
+        && r2.writable
+        && r2.hangup
+        && r2.error
+        && !r0.readable
+        && !r0.writable;
+    // PMU and process spawn fail closed; exit plans `proc_exit`.
+    ok_g = PmuGrant(granted: true, in_pure: false, in_cryptosafe: false, kernel_permits: true);
+    rd = PmuReading(count: 1, time_enabled: 1, time_running: 1);
+    req = ProcRequest(granted: true, program: "/bin/sh", args: [], path_dirs: [], sandbox: false);
+    pmu_proc_ok = w_pmu.pmu_open_plan(wasi, ok_g) is #pmuUnavailable
+        && w_pmu.pmu_read_count(rd) is #pmuUnavailable
+        && w_pmu.pmu_metric(wasi, ok_g) is #rtHeapBytes
+        && w_proc.proc_spawn_plan(wasi, req) is #unsupported
+        && w_proc.proc_exit_plan(wasi, 9).call == "proc_exit"
+        && w_proc.proc_exit_plan(wasi, 9).code == 9;
+    // Clocks, 64-bit timestamp reassembly, zero vs non-zero entropy draws, and `SerialScheduler`.
+    time_ok = w_time.time_clock_plan(wasi, #monotonic).clock_id == 1
+        && w_time.time_clock_plan(wasi, #realtime).clock_id == 0
+        && w_time.time_realtime_ns(1, 5) == 4_294_967_301
+        && w_time.time_realtime_ns(0, 0) == 0
+        && w_time.time_entropy_plan(wasi, 0).calls == 0
+        && w_time.time_entropy_plan(wasi, 0).max_chunk_bytes == 1
+        && w_time.time_entropy_plan(wasi, 64).calls == 1
+        && w_time.time_entropy_plan(wasi, 64).max_chunk_bytes == 64
+        && w_time.time_thread_plan(wasi).scheduler is #serial;
+    net_ok && dec_ok && pmu_proc_ok && time_ok
+} test { test_wasi_net_pmu_proc_time() -> true }
+
+/// Verifies WASI linear-memory protection mapping, allocation limits, and `#unsupported` guards.
+test_wasi_vm() -> bool {
+    wasi = target_wasm32_wasi();
+    cap = shl(1, 32) - 65536;
+    // Only `#readWrite` maps to non-zero linear-memory protection (`3`).
+    prot_ok = w_vm.vm_native_prot(#noAccess) == 0
+        && w_vm.vm_native_prot(#readOnly) == 0
+        && w_vm.vm_native_prot(#readWrite) == 3
+        && w_vm.vm_native_prot(#readExec) == 0;
+    // Reject zero/oversized allocations, guard pages, and JIT requests; succeed on plain linear memory.
+    bad_ok = w_vm.vm_alloc_plan(wasi, 0, 0, false) is #badSize
+        && w_vm.vm_alloc_plan(wasi, cap + 1, 0, false) is #badSize
+        && w_vm.vm_alloc_plan(wasi, 4096, 1, false) is #unsupported
+        && w_vm.vm_alloc_plan(wasi, 4096, 0, true) is #unsupported;
+    plan = w_vm.vm_alloc_plan(wasi, 1, 0, false);
+    ok_plan = match plan {
+        (_e is VmError) -> false,
+        p -> p.granule_bytes == 65536
+            && p.usable_bytes == 65536
+            && p.reserve_call == "memory.grow"
+            && match w_vm.vm_protect_plan(wasi, p, #readWrite) {
+                (_e is VmError) -> false,
+                pr -> pr.calls == [] && pr.native_prot == 3,
+            }
+            && w_vm.vm_protect_plan(wasi, p, #readExec) is #unsupported
+            && w_vm.vm_protect_plan(wasi, p, #readOnly) is #unsupported
+            && w_vm.vm_protect_plan(wasi, p, #noAccess) is #unsupported,
+    };
+    prot_ok && bad_ok && ok_plan
+} test { test_wasi_vm() -> true }

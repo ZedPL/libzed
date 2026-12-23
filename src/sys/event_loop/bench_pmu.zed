@@ -4,6 +4,8 @@
 import src.sys.event_loop.backpressure.{hysteresis_next_armed};
 import src.sys.event_loop.channel.{
     ChannelItem,
+    ChannelPolicy,
+    RecvOutcome,
     chan_attach_reader,
     chan_attach_writer,
     chan_new,
@@ -15,6 +17,7 @@ import src.sys.event_loop.heap.{EventRecord, heap_len, heap_new, heap_pop, heap_
 import src.sys.event_loop.loop_group.{
     ChannelEdge,
     LoopNodeSpec,
+    TopologyCert,
     lg_add_edge,
     lg_add_loop,
     lg_new,
@@ -27,6 +30,7 @@ import src.sys.event_loop.types.{
     DEFAULT_LOW_WATER,
     DEFAULT_LOW_WATER_BYTES,
     DEFAULT_MAX_BYTES,
+    EventLoopError,
     SourceId,
 };
 import src.sys.pmu.{ScalingInput, bench_eval_scaling};
@@ -47,6 +51,41 @@ EV_BENCH_CFG = {
     #backoffMaxMs -> 30_000,
     #attemptMod -> 16,
     #depthMod -> 8_192,
+};
+
+/// Extracts the payload ID from a popped `ChronoHeap` entry or `0` when empty.
+bench_event_payload(out: EventRecord | #empty) -> int = match out { #empty -> 0, rec -> rec.payload_id };
+
+/// Extracts the value ID from a channel receive outcome or `0` when no item was received.
+bench_recv_value(rec: RecvOutcome) -> int = match rec { #item(it, _) -> it.value_id, _ -> 0 };
+
+/// Scores a `LoopGroup` topology verification outcome for benchmark checksums.
+bench_topo_score(res: TopologyCert | EventLoopError, cnt: int) -> int = match res {
+    #acyclic -> cnt,
+    #cyclicSafe -> cnt + 1,
+    _ -> -1,
+};
+
+/// Executes `cnt` bounded channel send/receive round-trips using explicit `pol`, returning `-1` on invalid
+/// bounds.
+bench_run_channel_ring_with_policy(pol: ChannelPolicy, cnt: int[1..]) -> int = match chan_new(pol, 0) {
+    #invalidQueueBounds -> -1,
+    raw -> {
+        ch0 = chan_attach_reader(chan_attach_writer(raw));
+        loop i {
+            initial cur = ch0;
+            initial .acc = 0;
+            while i < cnt;
+            (c1, _) = chan_send(
+                cur,
+                ChannelItem(value_id: i, bytes: EV_BENCH_CFG[#payloadBytes], sent_at_ms: i),
+                i,
+            );
+            (c2, rec) = chan_recv(c1, 0);
+            cur' = c2;
+            acc' = acc + bench_recv_value(rec);
+        }.acc
+    },
 };
 
 // --- 2. Live `zedc bench --require-pmu` Scaling Drivers (`1x -> 8x`) ---
@@ -93,7 +132,7 @@ bench_alloc_heap_merge(n: int) -> int {
         pushed = heap_push(cur, ev);
         (popped, out) = heap_pop(pushed);
         cur' = popped;
-        delta = match out { #empty -> 0, rec -> rec.payload_id };
+        delta = bench_event_payload(out);
         acc' = acc + delta;
     };
     res.acc + heap_len(res.cur)
@@ -102,28 +141,7 @@ bench_alloc_heap_merge(n: int) -> int {
 /// `O(n)` `MustAllocate` (`<= 9.0x`): bounded `Channel` ring send & FIFO receive throughput.
 bench_alloc_channel_ring(n: int) -> int {
     cnt = max(EV_BENCH_CFG[#minN], n);
-    pol = default_channel_policy(#spsc);
-    match chan_new(pol, 0) {
-        #invalidQueueBounds -> -1,
-        raw -> {
-            ch0 = chan_attach_reader(chan_attach_writer(raw));
-            loop i {
-                initial cur = ch0;
-                initial .acc = 0;
-                while i < cnt;
-                (c1, so) = chan_send(
-                    cur,
-                    ChannelItem(value_id: i, bytes: EV_BENCH_CFG[#payloadBytes], sent_at_ms: i),
-                    i,
-                );
-                s_bonus = match so { #ok -> 0, _ -> 0 };
-                (c2, rec) = chan_recv(c1, 0);
-                cur' = c2;
-                v = match rec { #item(it, _) -> it.value_id, _ -> 0 };
-                acc' = acc + v + s_bonus;
-            }.acc
-        },
-    }
+    bench_run_channel_ring_with_policy(default_channel_policy(#spsc), cnt)
 }
 
 /// `O(V + E)` `MustAllocate` (`<= 9.0x`): `LoopGroup` DAG/SCC topology verification across `n` loops.
@@ -147,7 +165,7 @@ bench_alloc_topology_verify(n: int) -> int {
             )
         } else { g1 };
     }.g;
-    match lg_verify_topology(g_built) { #acyclic -> cnt, #cyclicSafe -> cnt + 1, _ -> -1 }
+    bench_topo_score(lg_verify_topology(g_built), cnt)
 }
 
 /// `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`): pure scalar exponential backoff base calculation.
@@ -225,9 +243,9 @@ test_scaling_negative_control() -> bool {
         #linear,
         #mustAllocate,
     );
-    bad_ok = match bad { #failBytesRegression -> true, #failWorkRegression -> true, _ -> false };
-    good_ok = match good { #passPreferred -> true, _ -> false };
-    bad_ok && good_ok
+    // Both quadratic regression rejection and linear pass-preferred verdicts must hold.
+    verdicts = [!(bad is #passPreferred), good is #passPreferred];
+    verdicts == [true, true]
 }
 
 /// End-to-end deterministic 4-way differential parity driver (kernel == Pre-PE == Post-PE == AOT ELF).

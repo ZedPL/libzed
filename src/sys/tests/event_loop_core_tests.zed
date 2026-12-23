@@ -1,0 +1,235 @@
+//! Comprehensive unit tests for `event_loop` domain validators, kind predicates, chronological min-heap, and
+//! deterministic batch ready-source sorting (`types.zed`, `heap.zed`).
+
+import src.sys.event_loop.heap.{
+    EventRecord,
+    heap_drain_all,
+    heap_is_empty,
+    heap_len,
+    heap_new,
+    heap_peek,
+    heap_pop,
+    heap_push,
+    ready_source_lt,
+    sort_ready_indices,
+    stamp_lt,
+};
+import src.sys.event_loop.types.{
+    ArrivalStamp,
+    KeepAlivePolicy,
+    QueueBounds,
+    ReopenFrequencyCap,
+    ReopenPolicy,
+    SourceId,
+    SourceSpec,
+    default_loop_bounds,
+    default_loop_config,
+    default_queue_bounds,
+    source_kind_is_blocking_only,
+    source_kind_is_pausable,
+    validate_backoff_policy,
+    validate_keep_alive,
+    validate_loop_bounds,
+    validate_queue_bounds,
+    validate_reopen_policy,
+    validate_source_spec,
+    validate_wait_mode,
+};
+
+/// Builds a synthetic `EventRecord` for chronological heap tests.
+local mk_ev(at_ms: int[0..], seq: int[0..], pid: int, bytes: int[0..]) -> EventRecord = EventRecord(
+    stamp: ArrivalStamp(at_ms:, seq:, priority: 10, source: SourceId(raw: 0)),
+    payload_id: pid,
+    payload_bytes: bytes,
+    key_id: 0,
+    is_liveness: false,
+    kind_tag: "ev",
+);
+
+/// Builds a valid baseline `SourceSpec` that callers can customize with `with`.
+local mk_valid_spec() -> SourceSpec = SourceSpec(
+    tag: "s",
+    kind: #socket,
+    priority: 10,
+    wait: #registered(trigger: #level),
+    keep_alive: #none,
+    on_close: #terminateLoop(exit: 0),
+    liveness: #none,
+    queue: default_queue_bounds(#block),
+);
+
+/// Verifies every static validator and kind predicate in `types.zed`.
+test_types_validators_and_kinds() -> bool {
+    // Check pausable vs non-pausable and blocking-only classification.
+    paus_ok = source_kind_is_pausable(#socket)
+        && !source_kind_is_pausable(#udp)
+        && !source_kind_is_pausable(#clock)
+        && !source_kind_is_pausable(#signals)
+        && source_kind_is_blocking_only(#foreignBlocking)
+        && !source_kind_is_blocking_only(#stream);
+    // Check WaitMode validation for #poll and #blocking across all error arms.
+    wait_ok = validate_wait_mode(
+        #stream,
+        #poll(interval_ms: 0, jitter_ms: 0, align: #monotonic),
+        true,
+    ) is #invalidWaitMode
+        && validate_wait_mode(
+            #stream,
+            #poll(interval_ms: 10, jitter_ms: 20, align: #drift),
+            true,
+        ) is #invalidWaitMode
+        && validate_wait_mode(#stream, #poll(interval_ms: 10, jitter_ms: 5, align: #monotonic), true) is #ok
+        && validate_wait_mode(
+            #foreignBlocking,
+            #blocking(workers: 0, read_timeout_ms: #none),
+            true,
+        ) is #invalidWaitMode
+        && validate_wait_mode(
+            #foreignBlocking,
+            #blocking(workers: 300, read_timeout_ms: #none),
+            true,
+        ) is #invalidWaitMode
+        && validate_wait_mode(#foreignBlocking, #blocking(workers: 2, read_timeout_ms: #none), true) is #ok
+        && validate_wait_mode(
+            #foreignBlocking,
+            #blocking(workers: 2, read_timeout_ms: 0),
+            true,
+        ) is #invalidWaitMode
+        && validate_wait_mode(#foreignBlocking, #blocking(workers: 2, read_timeout_ms: 50), true) is #ok;
+    // Check KeepAlivePolicy validation across all modes and invalid intervals.
+    ka_ok = validate_keep_alive(
+        KeepAlivePolicy(idle_ms: 0, interval_ms: 10, max_missed: 2, mode: #emit),
+    ) is #invalidWaitMode
+        && validate_keep_alive(
+            KeepAlivePolicy(idle_ms: 10, interval_ms: 0, max_missed: 2, mode: #emit),
+        ) is #invalidWaitMode
+        && validate_keep_alive(
+            KeepAlivePolicy(idle_ms: 10, interval_ms: 5, max_missed: 2, mode: #transport),
+        ) is #ok
+        && validate_keep_alive(
+            KeepAlivePolicy(idle_ms: 10, interval_ms: 5, max_missed: 2, mode: #emit),
+        ) is #ok
+        && validate_keep_alive(
+            KeepAlivePolicy(
+                idle_ms: 10,
+                interval_ms: 5,
+                max_missed: 2,
+                mode: #protocol(idempotent_write: true, timeout_ms: 0),
+            ),
+        ) is #invalidWaitMode;
+    // Check BackoffPolicy and ReopenPolicy validation across all variants and error arms.
+    bo_ok = validate_backoff_policy(#fixed(delay_ms: 0)) is #invalidReopenPolicy
+        && validate_backoff_policy(#fixed(delay_ms: 10)) is #ok
+        && validate_backoff_policy(#linear(initial_ms: 0, step_ms: 5, max_ms: 100)) is #invalidReopenPolicy
+        && validate_backoff_policy(#linear(initial_ms: 100, step_ms: 5, max_ms: 50)) is #invalidReopenPolicy
+        && validate_backoff_policy(#linear(initial_ms: 10, step_ms: 5, max_ms: 100)) is #ok
+        && validate_backoff_policy(
+            #exponential(initial_ms: 0, factor_num: 2, factor_den: 1, max_ms: 100, jitter: #none),
+        ) is #invalidReopenPolicy
+        && validate_backoff_policy(
+            #exponential(initial_ms: 200, factor_num: 2, factor_den: 1, max_ms: 100, jitter: #none),
+        ) is #invalidReopenPolicy;
+    rp_base = ReopenPolicy(
+        max_attempts: #count(n: 2),
+        backoff: #fixed(delay_ms: 10),
+        frequency_cap: #none,
+        reset_after_ms: #none,
+        retry_on: #all,
+        on_exhausted: #emit,
+    );
+    rp_ok = validate_reopen_policy(
+        rp_base with { frequency_cap = ReopenFrequencyCap(max_reopens: 2, window_ms: 0) },
+    ) is #invalidReopenPolicy
+        && validate_reopen_policy(rp_base with { reset_after_ms = 0 }) is #invalidReopenPolicy
+        && validate_reopen_policy(rp_base) is #ok;
+    // Check QueueBounds, LoopBounds, and validate_source_spec error propagation.
+    lb = default_loop_bounds();
+    qb_ok = validate_queue_bounds(
+        QueueBounds(high_water: 4, low_water: 4, max_bytes: 100, low_water_bytes: 50, overflow: #block),
+        true,
+        lb,
+    ) is #invalidQueueBounds
+        && validate_queue_bounds(
+            QueueBounds(high_water: 4, low_water: 2, max_bytes: 100, low_water_bytes: 100, overflow: #block),
+            true,
+            lb,
+        ) is #invalidQueueBounds
+        && validate_queue_bounds(
+            QueueBounds(
+                high_water: lb.max_total_events + 1,
+                low_water: 1,
+                max_bytes: 100,
+                low_water_bytes: 50,
+                overflow: #block,
+            ),
+            true,
+            lb,
+        ) is #invalidQueueBounds
+        && validate_queue_bounds(
+            QueueBounds(
+                high_water: 4,
+                low_water: 2,
+                max_bytes: lb.max_total_bytes + 1,
+                low_water_bytes: 50,
+                overflow: #block,
+            ),
+            true,
+            lb,
+        ) is #invalidQueueBounds
+        && validate_queue_bounds(default_queue_bounds(#dropOldest), false, lb) is #ok;
+    lb_ok = validate_loop_bounds(lb with { low_total_events = lb.max_total_events }) is #invalidQueueBounds
+        && validate_loop_bounds(lb with { low_total_bytes = lb.max_total_bytes }) is #invalidQueueBounds;
+    cfg = default_loop_config();
+    sp = mk_valid_spec();
+    sp_ok = validate_source_spec(sp, cfg) is #ok
+        && validate_source_spec(
+            sp with { wait = #poll(interval_ms: 0, jitter_ms: 0, align: #drift) },
+            cfg,
+        ) is #invalidWaitMode
+        && validate_source_spec(sp with { kind = #udp }, cfg) is #blockOnNonPausable
+        && validate_source_spec(
+            sp with { keep_alive = KeepAlivePolicy(idle_ms: 0, interval_ms: 5, max_missed: 1, mode: #emit) },
+            cfg,
+        ) is #invalidWaitMode
+        && validate_source_spec(
+            sp with { on_close = #reopen(policy: rp_base with { backoff = #fixed(delay_ms: 0) }) },
+            cfg,
+        ) is #invalidReopenPolicy;
+    paus_ok && wait_ok && ka_ok && bo_ok && rp_ok && qb_ok && lb_ok && sp_ok
+} test { test_types_validators_and_kinds() -> true }
+
+/// Verifies `ChronoHeap` ordering, sift-up/sift-down, slot reuse, draining, and `sort_ready_indices`.
+test_heap_and_ready_sort() -> bool {
+    h0 = heap_new();
+    (_, hp_empty) = heap_pop(h0);
+    empty_ok = heap_is_empty(h0)
+        && heap_len(h0) == 0
+        && heap_peek(h0) is #empty
+        && hp_empty is #empty
+        && heap_drain_all(h0).len == 0;
+    // Push scrambled timestamps and equal timestamps with distinct sequence numbers to force sift-up.
+    h1 = heap_push(heap_push(heap_push(h0, mk_ev(30, 1, 30, 8)), mk_ev(10, 2, 12, 8)), mk_ev(20, 1, 20, 8));
+    h2 = heap_push(heap_push(heap_push(h1, mk_ev(10, 1, 11, 8)), mk_ev(5, 0, 5, 8)), mk_ev(25, 0, 25, 8));
+    peek_ok = match heap_peek(h2) { #empty -> false, r -> r.payload_id == 5 };
+    // Pop twice and push again to exercise both sift-down (left/right/stop) and backing array slot reuse.
+    (h3, p1) = heap_pop(h2);
+    (h4, p2) = heap_pop(h3);
+    h5 = heap_push(h4, mk_ev(15, 0, 15, 8));
+    drained = heap_drain_all(h5);
+    ids = loop i {
+        initial .out: [int] = [];
+        while i < drained.len;
+        out' = out.push(drained[i].payload_id);
+    }.out;
+    // Test stamp_lt, ready_source_lt, and sort_ready_indices (0, 1, 7 tied elems, and short prios array).
+    ord_ok = stamp_lt(mk_ev(1, 0, 0, 0).stamp, mk_ev(1, 1, 0, 0).stamp)
+        && ready_source_lt(10, 1, 10, 2)
+        && !ready_source_lt(10, 2, 10, 1)
+        && sort_ready_indices([], []) == []
+        && sort_ready_indices([3], [1]) == [3]
+        && sort_ready_indices([0, 1, 2, 3, 4, 5, 6], [10, 50, 20, 50, 10, 30, 20]) == [1, 3, 5, 2, 6, 0, 4]
+        && sort_ready_indices([0, 1, 2], [10]).len == 3;
+    p_ok = match p1 { #empty -> false, r -> r.payload_id == 5 }
+        && match p2 { #empty -> false, r -> r.payload_id == 11 };
+    empty_ok && peek_ok && p_ok && ids == [12, 15, 20, 25, 30] && ord_ok
+} test { test_heap_and_ready_sort() -> true }

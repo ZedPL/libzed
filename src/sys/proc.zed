@@ -203,10 +203,7 @@ mock_proc_register(r: MockProcRunner, program: Utf8String, output: ProcOutput) -
 mock_proc_run(r: MockProcRunner, cap: ProcCap, spec: ProcSpec) -> ProcOutput
     | ProcError = match proc_cap_validate(cap, spec) {
     #ok -> r.stubs.get(spec.program) else #notFound -> #notStubbed(program: spec.program),
-    #programNotAllowed(p) -> #programNotAllowed(program: p),
-    #networkDenied -> #networkDenied,
-    #timeoutExceeded(req, lim) -> #timeoutExceeded(requested_ms: req, limit_ms: lim),
-    #notStubbed(p) -> #notStubbed(program: p),
+    err -> err,
 };
 
 // --- Capability-Checked OS Process Execution (`PortCaps = [proc, env]`) ---
@@ -223,26 +220,21 @@ os_proc_result_ok(res: OsProcResult) -> bool = res.exit_code == exit_ok() test {
     OsProcResult(exit_code: 1, stdout: "", stderr: "", env_applied: []) -> false,
 }
 
+/// Maps a raw `runProc` outcome and applied hermetic environment into `OsProcResult | OsProcError`.
+os_proc_map_result(
+    raw: (int, Utf8String, Utf8String) | #notFound | #permissionDenied | #invalidUtf8 | #ioError | #timeout,
+    env: [EnvVar],
+) -> OsProcResult | OsProcError = match raw {
+    (code, out, err) -> OsProcResult(exit_code: code, stdout: out, stderr: err, env_applied: env),
+    e -> e,
+};
+
 /// Validates `spec` against `cap` and executes the real OS child process directly without shell interpolation
 /// via runtime `runProc`.
-os_proc_run(cap: ProcCap, spec: ProcSpec) -> OsProcResult | OsProcError {
-    chk = proc_cap_validate(cap, spec);
-    if !(chk is #ok) { chk } else {
-        match runProc(spec.program, spec.args) {
-            #notFound -> #notFound,
-            #permissionDenied -> #permissionDenied,
-            #invalidUtf8 -> #invalidUtf8,
-            #ioError -> #ioError,
-            #timeout -> #timeout,
-            (code, out, err) -> OsProcResult(
-                exit_code: code,
-                stdout: out,
-                stderr: err,
-                env_applied: spec.env,
-            ),
-        }
-    }
-}
+os_proc_run(cap: ProcCap, spec: ProcSpec) -> OsProcResult | OsProcError = match proc_cap_validate(cap, spec) {
+    #ok -> os_proc_map_result(runProc(spec.program, spec.args), spec.env),
+    e -> e,
+};
 
 /// Filters `host_env` through hermetic `filter`, validates `spec` under `cap`, and executes the child process
 /// on the OS via `runProc` without ambient environment leakage.
@@ -263,6 +255,42 @@ struct OsProcAudit {
     os_denied: bool,
 }
 
+/// Evaluates raw `runProc` outcomes for `allowed_spec` and `os_blocked_exe` into a structured `OsProcAudit`.
+os_proc_eval_audit_outcomes(
+    env_applied: [EnvVar],
+    cap_denied: bool,
+    allowed_raw: (int, Utf8String, Utf8String)
+        | #notFound
+        | #permissionDenied
+        | #invalidUtf8
+        | #ioError
+        | #timeout,
+    blocked_raw: (int, Utf8String, Utf8String)
+        | #notFound
+        | #permissionDenied
+        | #invalidUtf8
+        | #ioError
+        | #timeout,
+) -> OsProcAudit {
+    (c1, out1, _err1) = match allowed_raw {
+        #notFound -> @sentinel ((-1, "", "")),
+        #permissionDenied -> @sentinel ((-2, "", "")),
+        #invalidUtf8 -> @sentinel ((-3, "", "")),
+        #ioError -> @sentinel ((-4, "", "")),
+        #timeout -> @sentinel ((-5, "", "")),
+        ok -> ok,
+    };
+    os_denied = blocked_raw is #permissionDenied;
+    OsProcAudit(
+        allowed_ok: c1 == exit_ok(),
+        exit_code: c1,
+        stdout: out1,
+        env_applied:,
+        cap_denied:,
+        os_denied:,
+    )
+}
+
 /// Runs a single-session linear OS process audit: validates `cap_blocked_spec` fails closed under `cap`,
 /// filters `host_env` hermetically, runs `allowed_spec` via `runProc`, and probes `os_blocked_exe` against
 /// the OS runtime allowlist (`#permissionDenied`).
@@ -276,13 +304,7 @@ os_proc_audit_allowlist(
 ) -> OsProcAudit {
     filtered = env_filter_apply(filter, host_env);
     cap_ok = proc_cap_validate(cap, allowed_spec) is #ok;
-    cap_denied = match proc_cap_validate(cap, cap_blocked_spec) {
-        #programNotAllowed(_) -> true,
-        #ok -> false,
-        #networkDenied -> false,
-        #timeoutExceeded(_, _) -> false,
-        #notStubbed(_) -> false,
-    };
+    cap_denied = proc_cap_validate(cap, cap_blocked_spec) is #programNotAllowed(_);
     if !cap_ok {
         OsProcAudit(
             allowed_ok: false,
@@ -293,29 +315,11 @@ os_proc_audit_allowlist(
             os_denied: false,
         )
     } else {
-        (c1, out1, _err1) = match runProc(allowed_spec.program, allowed_spec.args) {
-            #notFound -> @sentinel ((-1, "", "")),
-            #permissionDenied -> @sentinel ((-2, "", "")),
-            #invalidUtf8 -> @sentinel ((-3, "", "")),
-            #ioError -> @sentinel ((-4, "", "")),
-            #timeout -> @sentinel ((-5, "", "")),
-            ok -> ok,
-        };
-        (c2, _out2, _err2) = match runProc(os_blocked_exe, []) {
-            #permissionDenied -> @sentinel ((-99, "", "")),
-            #notFound -> @sentinel ((-1, "", "")),
-            #invalidUtf8 -> @sentinel ((-3, "", "")),
-            #ioError -> @sentinel ((-4, "", "")),
-            #timeout -> @sentinel ((-5, "", "")),
-            ok -> ok,
-        };
-        OsProcAudit(
-            allowed_ok: c1 == exit_ok(),
-            exit_code: c1,
-            stdout: out1,
-            env_applied: filtered,
-            cap_denied:,
-            os_denied: c2 == -99,
+        os_proc_eval_audit_outcomes(
+            filtered,
+            cap_denied,
+            runProc(allowed_spec.program, allowed_spec.args),
+            runProc(os_blocked_exe, []),
         )
     }
 }

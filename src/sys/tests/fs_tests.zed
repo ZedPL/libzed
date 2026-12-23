@@ -1,0 +1,311 @@
+//! Comprehensive unit tests covering `src/sys/fs.zed` and `src/sys/fs/paths.zed` (`PortCaps = [fs]`).
+
+import src.core.hash.{blake3_u8, digest_eq};
+import src.sys.fs.{
+    FsError,
+    OsFsStageReport,
+    VirtualFs,
+    fs_cap_can_read,
+    fs_cap_can_write,
+    fs_cap_from_strings,
+    fs_cap_new,
+    normalize_path_u8,
+    os_fs_digest_from_read,
+    os_fs_eval_stage_report,
+    os_fs_exists,
+    os_fs_file_digest,
+    os_fs_read,
+    os_fs_read_dir,
+    os_fs_stage_write_verify,
+    os_fs_validate_path,
+    os_fs_write,
+    path_extension_u8,
+    path_is_under_u8,
+    path_join_u8,
+    path_parent_u8,
+    stage_commit,
+    stage_delete,
+    stage_len,
+    stage_new,
+    stage_write,
+    stage_write_checked,
+    vfs_delete,
+    vfs_exists,
+    vfs_file_digest,
+    vfs_new,
+    vfs_read,
+    vfs_write,
+};
+import src.sys.fs.paths.{
+    fs_has_os_traversal_u8,
+    fs_normalize_path_u8,
+    fs_path_extension_u8,
+    fs_path_is_under_u8,
+    fs_path_join_u8,
+    fs_path_parent_u8,
+    fs_str_to_u8,
+    fs_u8_path_key,
+};
+import src.text.text.{u8_eq};
+
+/// Helper unwrapping `VirtualFs | FsError` with fallback `def` for concise sequential VFS setup.
+local unwrap_vfs_or(res: VirtualFs | FsError, def: VirtualFs) -> VirtualFs = res
+    else (#pathTraversal | #permissionDenied | #notFound | #readOnly | #digestMismatch) -> @sentinel def;
+
+/// Exercises every branch in `src/sys/fs/paths.zed` and the path facade wrappers in `src/sys/fs.zed`.
+test_fs_paths_all_branches() -> bool {
+    // UTF-8 byte conversion and injective hex key encoding (empty and non-empty).
+    key_ok = fs_str_to_u8("").len == 0
+        && u8_eq(fs_str_to_u8("a/b"), [97, 47, 98])
+        && fs_u8_path_key([]) == ""
+        && fs_u8_path_key([0, 47, 255]) == "002fff";
+
+    // Traversal detection: empty, NUL, backslash, mid `..`, trailing `..`, and benign dot variants.
+    trav_ok = fs_has_os_traversal_u8([])
+        && fs_has_os_traversal_u8([97, 0])
+        && fs_has_os_traversal_u8([97, 92, 98])
+        && fs_has_os_traversal_u8(fs_str_to_u8("a/../b"))
+        && fs_has_os_traversal_u8(fs_str_to_u8("a/.."))
+        && !fs_has_os_traversal_u8(fs_str_to_u8("a/b"))
+        && !fs_has_os_traversal_u8(fs_str_to_u8("./a/ab/.b/..."));
+
+    // Lexical normalization: empty, `.`, `/`, `a/..`, `/a/..`, root escapes, NUL/backslash, collapses.
+    norm_ok = match normalize_path_u8([]) { #pathTraversal -> false, p -> u8_eq(p, [46]) }
+        && match fs_normalize_path_u8(fs_str_to_u8("/")) { #pathTraversal -> false, p -> u8_eq(p, [47]) }
+        && match normalize_path_u8(fs_str_to_u8("a/..")) { #pathTraversal -> false, p -> u8_eq(p, [46]) }
+        && match normalize_path_u8(fs_str_to_u8("/a/..")) { #pathTraversal -> false, p -> u8_eq(p, [47]) }
+        && match normalize_path_u8(fs_str_to_u8("/a//b/./c/../d")) {
+            #pathTraversal -> false,
+            p -> u8_eq(p, fs_str_to_u8("/a/b/d")),
+        }
+        && match normalize_path_u8(fs_str_to_u8("a//b/./c")) {
+            #pathTraversal -> false,
+            p -> u8_eq(p, fs_str_to_u8("a/b/c")),
+        }
+        && normalize_path_u8(fs_str_to_u8("..")) is #pathTraversal
+        && normalize_path_u8(fs_str_to_u8("/..")) is #pathTraversal
+        && normalize_path_u8(fs_str_to_u8("a/../..")) is #pathTraversal
+        && normalize_path_u8([97, 0, 98]) is #pathTraversal
+        && normalize_path_u8([97, 92, 98]) is #pathTraversal;
+
+    // Lexical join: absolute `rel`, empty `base`, empty `rel`, normal join, and escaping join.
+    join_ok = match path_join_u8(fs_str_to_u8("src"), fs_str_to_u8("/abs/x")) {
+        #pathTraversal -> false,
+        p -> u8_eq(p, fs_str_to_u8("/abs/x")),
+    }
+        && match fs_path_join_u8([], fs_str_to_u8("a/b")) {
+            #pathTraversal -> false,
+            p -> u8_eq(p, fs_str_to_u8("a/b")),
+        }
+        && match path_join_u8(fs_str_to_u8("a"), []) {
+            #pathTraversal -> false,
+            p -> u8_eq(p, fs_str_to_u8("a")),
+        }
+        && match path_join_u8(fs_str_to_u8("a"), fs_str_to_u8("b/c")) {
+            #pathTraversal -> false,
+            p -> u8_eq(p, fs_str_to_u8("a/b/c")),
+        }
+        && path_join_u8(fs_str_to_u8("a"), fs_str_to_u8("../../x")) is #pathTraversal;
+
+    // Parent extraction: bare relative -> `.`, top-level abs -> `/`, nested -> dir prefix.
+    parent_ok = u8_eq(path_parent_u8(fs_str_to_u8("file")), [46])
+        && u8_eq(fs_path_parent_u8(fs_str_to_u8("/file")), [47])
+        && u8_eq(path_parent_u8(fs_str_to_u8("/a/b/c")), fs_str_to_u8("/a/b"));
+
+    // Extension extraction: extensionless, dot only in parent dir, hidden dotfiles, trailing dot, normal.
+    ext_ok = path_extension_u8(fs_str_to_u8("readme")).len == 0
+        && fs_path_extension_u8(fs_str_to_u8("dir.d/file")).len == 0
+        && path_extension_u8(fs_str_to_u8(".gitignore")).len == 0
+        && path_extension_u8(fs_str_to_u8("src/.env")).len == 0
+        && path_extension_u8(fs_str_to_u8("file.")).len == 0
+        && u8_eq(path_extension_u8(fs_str_to_u8("src/a.b.zed")), fs_str_to_u8("zed"));
+
+    // Segment-boundary prefix match: empty, `/`, `.`, single-byte name `a`, and multi-byte `/app`.
+    under_ok = !path_is_under_u8(fs_str_to_u8("/a"), [])
+        && !fs_path_is_under_u8([], [47])
+        && !path_is_under_u8(fs_str_to_u8("a"), [47])
+        && path_is_under_u8(fs_str_to_u8("/a"), [47])
+        && !path_is_under_u8([], [46])
+        && !path_is_under_u8(fs_str_to_u8("/a"), [46])
+        && path_is_under_u8(fs_str_to_u8("a"), [46])
+        && !path_is_under_u8([], [97])
+        && !path_is_under_u8([98], [97])
+        && path_is_under_u8([97], [97])
+        && path_is_under_u8(fs_str_to_u8("a/x"), [97])
+        && !path_is_under_u8(fs_str_to_u8("ab"), [97])
+        && !path_is_under_u8(fs_str_to_u8("/a"), fs_str_to_u8("/app"))
+        && !path_is_under_u8(fs_str_to_u8("/bbb"), fs_str_to_u8("/app"))
+        && path_is_under_u8(fs_str_to_u8("/app"), fs_str_to_u8("/app"))
+        && path_is_under_u8(fs_str_to_u8("/app/x"), fs_str_to_u8("/app"))
+        && !path_is_under_u8(fs_str_to_u8("/app2/x"), fs_str_to_u8("/app"));
+
+    key_ok && trav_ok && norm_ok && join_ok && parent_ok && ext_ok && under_ok
+} test { test_fs_paths_all_branches() -> true }
+
+/// Exercises `FsCap`, `VirtualFs`, and `AtomicStage` across every error atom and commit/rollback branch.
+test_vfs_and_atomic_stage_all_branches() -> bool {
+    p_src = fs_str_to_u8("src");
+    p_tmp = fs_str_to_u8("tmp");
+    p_a = fs_str_to_u8("src/a");
+    p_b = fs_str_to_u8("tmp/b");
+    p_etc = fs_str_to_u8("etc/x");
+    p_esc = fs_str_to_u8("../escape");
+
+    // `fs_cap_new` silently drops empty and traversal-escaping prefixes while normalizing valid ones.
+    rw_cap = fs_cap_new([[], p_esc, p_src, p_tmp], false);
+    ro_cap = fs_cap_new([p_src], true);
+    cap_ok = rw_cap.allowed_prefixes.len == 2
+        && fs_cap_can_read(rw_cap, p_a)
+        && fs_cap_can_read(rw_cap, p_b)
+        && !fs_cap_can_read(rw_cap, p_etc)
+        && fs_cap_can_write(rw_cap, p_a)
+        && !fs_cap_can_write(rw_cap, p_etc)
+        && !fs_cap_can_write(ro_cap, p_a);
+
+    // `VirtualFs` read/write/delete/exists/digest error and success branches.
+    v0 = vfs_new(rw_cap);
+    v_ro = vfs_new(ro_cap);
+    v1 = unwrap_vfs_or(vfs_write(v0, p_a, [1, 2, 3]), v0);
+    vfs_err_ok = !vfs_exists(v1, p_esc)
+        && !vfs_exists(v1, p_etc)
+        && !vfs_exists(v1, p_b)
+        && vfs_exists(v1, p_a)
+        && vfs_read(v1, p_esc) is #pathTraversal
+        && vfs_read(v1, p_etc) is #permissionDenied
+        && vfs_read(v1, p_b) is #notFound
+        && vfs_write(v1, p_esc, [1]) is #pathTraversal
+        && vfs_write(v_ro, p_a, [1]) is #readOnly
+        && vfs_write(v1, p_etc, [1]) is #permissionDenied
+        && vfs_delete(v1, p_esc) is #pathTraversal
+        && vfs_delete(v_ro, p_a) is #readOnly
+        && vfs_delete(v1, p_etc) is #permissionDenied
+        && vfs_delete(v1, p_b) is #notFound
+        && vfs_file_digest(v1, p_b) is #notFound;
+    dig_a = vfs_file_digest(v1, p_a)
+        else (#pathTraversal
+        | #permissionDenied
+        | #notFound
+        | #readOnly
+        | #digestMismatch) -> @sentinel blake3_u8([]);
+    vfs_ok = vfs_err_ok
+        && digest_eq(dig_a, blake3_u8([1, 2, 3]))
+        && match vfs_read(v1, p_a) {
+            #pathTraversal -> false,
+            #permissionDenied -> false,
+            #notFound -> false,
+            #readOnly -> false,
+            #digestMismatch -> false,
+            bs -> u8_eq(bs, [1, 2, 3]),
+        };
+
+    // `AtomicStage`: empty commit, checked write + delete commit, readOnly/notFound/digestMismatch failures.
+    st_emp = stage_new();
+    s_emp_ok = stage_len(st_emp) == 0 && !(stage_commit(st_emp, v1) is FsError);
+    s_good = stage_delete(stage_write_checked(stage_write(stage_new(), p_b, [9]), p_a, [4, 5], dig_a), p_b);
+    s_good_ok = stage_len(s_good) == 3
+        && match stage_commit(s_good, v1) {
+            (e is FsError) -> false,
+            v2 -> !vfs_exists(v2, p_b) && vfs_exists(v2, p_a),
+        };
+    s_ro = stage_commit(stage_write_checked(stage_new(), p_a, [1], dig_a), v_ro) is #readOnly;
+    s_nf = stage_commit(stage_write_checked(stage_new(), p_b, [1], dig_a), v1) is #notFound;
+    s_mm = stage_commit(stage_write_checked(stage_new(), p_a, [1], blake3_u8([99])), v1) is #digestMismatch;
+    s_del_fail = stage_commit(stage_delete(stage_write(stage_new(), p_a, [7]), p_b), v1) is #notFound;
+
+    cap_ok && vfs_ok && s_emp_ok && s_good_ok && s_ro && s_nf && s_mm && s_del_fail
+} test { test_vfs_and_atomic_stage_all_branches() -> true }
+
+/// Exercises capability-checked OS filesystem validation, port wrappers, pure digest/report helpers, and
+/// `os_fs_stage_write_verify` without mutating host files.
+test_os_fs_validation_ports_and_stage_report() -> bool {
+    // `fs_cap_from_strings` drops empty and traversal prefixes while keeping normalized valid ones.
+    dir_p = "/nonexistent_libzed_test_dir";
+    file_p = "/nonexistent_libzed_test_dir/out.txt";
+    rw_cap = fs_cap_from_strings(["", "../bad", dir_p], false);
+    ro_cap = fs_cap_from_strings([dir_p], true);
+    cap_ok = rw_cap.allowed_prefixes.len == 1 && ro_cap.allowed_prefixes.len == 1;
+
+    // `os_fs_validate_path`: traversal, readOnly, write-denied, read-denied, read-ok, write-ok.
+    val_ok = os_fs_validate_path(rw_cap, "", false) is #pathTraversal
+        && os_fs_validate_path(rw_cap, dir_p ++ "/../etc", false) is #pathTraversal
+        && os_fs_validate_path(rw_cap, dir_p ++ "\\evil", false) is #pathTraversal
+        && os_fs_validate_path(ro_cap, file_p, true) is #readOnly
+        && os_fs_validate_path(rw_cap, "/etc/passwd", true) is #permissionDenied
+        && os_fs_validate_path(rw_cap, "/etc/passwd", false) is #permissionDenied
+        && os_fs_validate_path(ro_cap, file_p, false) is #ok
+        && os_fs_validate_path(rw_cap, file_p, true) is #ok;
+
+    // OS port wrappers: denied pre-flight AND allowed pre-flight reaching runtime port (fails closed).
+    r_deny = os_fs_read(rw_cap, "/etc/passwd") is #permissionDenied;
+    r_port = os_fs_read(rw_cap, file_p);
+    w_deny = os_fs_write(ro_cap, file_p, "x") is #readOnly;
+    w_port = os_fs_write(rw_cap, file_p, "x");
+    e_deny = os_fs_exists(rw_cap, "/etc/passwd") is #permissionDenied;
+    e_port = os_fs_exists(rw_cap, file_p);
+    d_deny = os_fs_read_dir(rw_cap, "/etc") is #permissionDenied;
+    d_port = os_fs_read_dir(rw_cap, dir_p);
+    ports_ok = r_deny
+        && (r_port is #permissionDenied || r_port is #notFound || r_port is #ioError)
+        && w_deny
+        && (w_port is #permissionDenied || w_port is #ioError)
+        && e_deny
+        && (e_port is bool || e_port is #permissionDenied || e_port is #ioError)
+        && d_deny
+        && (d_port is #permissionDenied || d_port is #notFound || d_port is #ioError);
+
+    // Pure `os_fs_digest_from_read` and `os_fs_file_digest` (error and success paths).
+    dig_err = os_fs_digest_from_read(#notFound) is #notFound
+        && os_fs_file_digest(rw_cap, "/etc/passwd") is #permissionDenied;
+    dig_ok = match os_fs_digest_from_read("abc") {
+        (e is #pathTraversal
+            | #permissionDenied
+            | #notFound
+            | #readOnly
+            | #digestMismatch
+            | #invalidUtf8
+            | #ioError
+            | #timeout) -> false,
+        d -> digest_eq(d, blake3_u8([97, 98, 99])),
+    };
+
+    // Pure `os_fs_eval_stage_report` across every error/bool/probe combination.
+    sr_errs = os_fs_eval_stage_report(
+        #ioError,
+        #notFound,
+        "ok",
+        #permissionDenied,
+        #permissionDenied,
+    ) is #digestMismatch;
+    sr_false = os_fs_eval_stage_report(false, "ok", "ok", [], #timeout) is #digestMismatch;
+    sr_mismatch = os_fs_eval_stage_report(true, "wrong", "ok", ["a.txt"], #notFound) is #digestMismatch;
+    sr_ok_denied = match os_fs_eval_stage_report(true, "ok", "ok", ["a.txt"], #permissionDenied) {
+        #digestMismatch -> false,
+        rep -> rep.exists
+            && rep.content == "ok"
+            && rep.byte_len == 2
+            && rep.dir_entries.len == 1
+            && rep.denied_probe_blocked,
+    };
+    sr_ok_leaked = match os_fs_eval_stage_report(true, "ok", "ok", [], "leaked") {
+        #digestMismatch -> false,
+        rep -> !rep.denied_probe_blocked,
+    };
+
+    // `os_fs_stage_write_verify`: invalid dir, invalid file, and valid paths hitting `writeFile` error.
+    sv_dir = os_fs_stage_write_verify(rw_cap, "/etc", file_p, "hi", "/etc/passwd") is #permissionDenied;
+    sv_file = os_fs_stage_write_verify(ro_cap, dir_p, file_p, "hi", "/etc/passwd") is #readOnly;
+    sv_port = os_fs_stage_write_verify(rw_cap, dir_p, file_p, "hi", "/etc/passwd");
+    sv_ok = sv_dir && sv_file && (sv_port is #permissionDenied || sv_port is #ioError);
+
+    cap_ok
+        && val_ok
+        && ports_ok
+        && dig_err
+        && dig_ok
+        && sr_errs
+        && sr_false
+        && sr_mismatch
+        && sr_ok_denied
+        && sr_ok_leaked
+        && sv_ok
+} test { test_os_fs_validation_ports_and_stage_report() -> true }

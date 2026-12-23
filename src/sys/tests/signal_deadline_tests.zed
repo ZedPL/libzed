@@ -1,0 +1,232 @@
+//! Comprehensive edge-case and branch coverage tests for `src/sys/signal_deadline/deadline.zed` and
+//! `src/sys/signal_deadline/signal_port.zed` (`PortCaps = []`).
+//!
+//! Complements `sig_deadline_test.zed` by testing saturating nanosecond bounds, `NaN`/overflow unit
+//! conversions, every `WaitStepOutcome` clamping path in both `wait_retry_eintr` and
+//! `wait_naive_relative_reset`, all 8 `SignalKind` atoms, `#ignore`/`#default`/`#catch` polling & draining,
+//! zero-depth `#scopeMismatch`, and defensive out-of-bounds disposition safety.
+
+import src.sys.signal_deadline.deadline.{
+    MAX_NS,
+    WaitStepOutcome,
+    clock_advance,
+    clock_new,
+    clock_now_ns,
+    deadline_after,
+    deadline_is_expired,
+    deadline_remaining_ns,
+    deadline_remaining_o1,
+    dur_ms,
+    dur_ns,
+    dur_s,
+    dur_us,
+    ms_to_ns_unit,
+    ns_to_seconds,
+    sat_add_ns,
+    sat_mul_ns,
+    sat_sub_ns,
+    seconds_to_ns,
+    us_to_ns_unit,
+    wait_naive_relative_reset,
+    wait_retry_eintr,
+};
+import src.sys.signal_deadline.signal_port.{
+    MockSignalPort,
+    SignalKind,
+    SignalScopeGuard,
+    signal_bit,
+    signal_block,
+    signal_disposition,
+    signal_drain_unblocked,
+    signal_index,
+    signal_install_scoped,
+    signal_is_blocked,
+    signal_pending_count,
+    signal_poll_next,
+    signal_port_new,
+    signal_raise,
+    signal_restore_scoped,
+    signal_trace_len,
+    signal_unblock,
+};
+
+/// Verifies saturating arithmetic clamps, `NaN`/overflow unit conversions, and `MonotonicClock` bounds.
+test_deadline_saturation_units_and_clock() -> bool {
+    over = MAX_NS + 100;
+    // `sat_add_ns`: negative/over-max on both operands, overflow saturation, and normal sum.
+    add_ok = sat_add_ns(-5, 10) == 10
+        && sat_add_ns(10, -5) == 10
+        && sat_add_ns(over, 1) == MAX_NS
+        && sat_add_ns(1, over) == MAX_NS
+        && sat_add_ns(MAX_NS - 5, 20) == MAX_NS
+        && sat_add_ns(12, 30) == 42;
+    // `sat_sub_ns`: negative/over-max on both operands, underflow clamp, and normal difference.
+    sub_ok = sat_sub_ns(-5, 10) == 0
+        && sat_sub_ns(10, -5) == 10
+        && sat_sub_ns(over, 10) == MAX_NS - 10
+        && sat_sub_ns(10, over) == 0
+        && sat_sub_ns(5, 10) == 0
+        && sat_sub_ns(50, 12) == 38;
+    // `sat_mul_ns` & `dur_*`: non-positive count/unit, overflow clamp, and normal products.
+    mul_ok = sat_mul_ns(0, 1000) == 0
+        && sat_mul_ns(-2, 1000) == 0
+        && sat_mul_ns(5, 0) == 0
+        && sat_mul_ns(5, -10) == 0
+        && sat_mul_ns(MAX_NS, 2) == MAX_NS
+        && dur_ns(7) == 7
+        && dur_us(3) == 3000
+        && dur_ms(4) == 4_000_000
+        && dur_s(2) == 2_000_000_000;
+    // `ns_to_seconds` negative/positive and `f64_to_sat_ns` zero/negative/NaN/overflow/normal.
+    neg_sec = ns_to_seconds(-50);
+    zero_sec = 0.0 with units("s");
+    neg_u = -1.0 with units("s");
+    nan_u = 0.0 / 0.0 with units("s");
+    huge_u = 1.0e15 with units("s");
+    units_ok = seconds_to_ns(neg_sec) == 0
+        && seconds_to_ns(zero_sec) == 0
+        && seconds_to_ns(neg_u) == 0
+        && seconds_to_ns(nan_u) == 0
+        && seconds_to_ns(huge_u) == MAX_NS
+        && ms_to_ns_unit(2.5 with units("ms")) == 2_500_000
+        && us_to_ns_unit(1.5 with units("us")) == 1_500;
+    // `clock_new` negative/over-max/normal, `clock_advance` negative/positive, `deadline_remaining_o1`.
+    c_neg = clock_new(-10);
+    c_over = clock_new(over);
+    c0 = clock_new(100);
+    c1 = clock_advance(clock_advance(c0, -5), 25);
+    dl = deadline_after(c0, 50);
+    clk_ok = clock_now_ns(c_neg) == 0
+        && clock_now_ns(c_over) == MAX_NS
+        && clock_now_ns(c1) == 125
+        && deadline_remaining_ns(dl, 125) == 25
+        && deadline_remaining_o1(150, 150) == 0
+        && !deadline_is_expired(dl, 125)
+        && deadline_is_expired(dl, 150);
+    add_ok && sub_ok && mul_ok && units_ok && clk_ok
+} test { test_deadline_saturation_units_and_clock() -> true }
+
+/// Verifies every outcome and clamping branch in `wait_retry_eintr` and `wait_naive_relative_reset`.
+test_wait_retry_and_naive_all_outcomes() -> bool {
+    clk = clock_new(1000);
+    dl = deadline_after(clk, 100);
+    // 1. `wait_retry_eintr`: already expired deadline (`rem <= 0`).
+    r_exp = wait_retry_eintr(clock_advance(clk, 100), dl, [#ready(1)]);
+    // 2. `wait_retry_eintr`: script exhausted before deadline -> advances by remaining, `#timedOut`.
+    r_exh = wait_retry_eintr(clk, dl, [#eintr(-5), #eintr(20)]);
+    // 3. `wait_retry_eintr`: `#ready` with negative dt (`#ready(0)`), overshoot dt (`#timedOut`), normal.
+    r_neg = wait_retry_eintr(clk, dl, [#ready(-10)]);
+    r_ovr = wait_retry_eintr(clk, dl, [#ready(250)]);
+    r_ok = wait_retry_eintr(clk, dl, [#ready(30)]);
+    // 4. `wait_retry_eintr`: `#eintr` overshoot clamps to `rem` then exits on `rem <= 0`, plus `#timeout`.
+    r_eovr = wait_retry_eintr(clk, dl, [#eintr(500)]);
+    r_to = wait_retry_eintr(clk, dl, [#timeout]);
+    safe_ok = r_exp.status is #timedOut
+        && r_exp.last_timeout_passed_ns == 0
+        && r_exh.status is #timedOut
+        && r_exh.elapsed_ns == 100
+        && r_exh.eintr_retries == 2
+        && match r_neg.status { #ready(dt) -> dt == 0, #timedOut -> false }
+        && r_ovr.status is #timedOut
+        && r_ovr.elapsed_ns == 100
+        && match r_ok.status { #ready(dt) -> dt == 30, #timedOut -> false }
+        && r_eovr.status is #timedOut
+        && r_eovr.elapsed_ns == 100
+        && r_eovr.eintr_retries == 1
+        && r_to.status is #timedOut
+        && r_to.elapsed_ns == 100;
+    // 5. `wait_naive_relative_reset`: exhausted script, `#ready` (<0, >rel, normal), `#eintr` (<0, >rel, ok),
+    //    and `#timeout`.
+    n_exh = wait_naive_relative_reset(clk, 50, []);
+    n_neg = wait_naive_relative_reset(clk, 50, [#ready(-3)]);
+    n_ovr = wait_naive_relative_reset(clk, 50, [#ready(99)]);
+    n_ok = wait_naive_relative_reset(clk, 50, [#eintr(-2), #eintr(80), #eintr(10), #ready(15)]);
+    n_to = wait_naive_relative_reset(clk, 50, [#timeout]);
+    naive_ok = n_exh.status is #timedOut
+        && n_exh.elapsed_ns == 50
+        && match n_neg.status { #ready(dt) -> dt == 0, #timedOut -> false }
+        && n_ovr.status is #timedOut
+        && n_ovr.elapsed_ns == 50
+        && match n_ok.status { #ready(dt) -> dt == 15, #timedOut -> false }
+        && n_ok.eintr_retries == 3
+        && n_ok.elapsed_ns == 75
+        && n_to.status is #timedOut
+        && n_to.elapsed_ns == 50;
+    safe_ok && naive_ok
+} test { test_wait_retry_and_naive_all_outcomes() -> true }
+
+/// Verifies all 8 `SignalKind`s, `#ignore`/`#default`/`#catch` polling & draining, `#nonePending`, and
+/// defensive out-of-bounds safety on `MockSignalPort`.
+test_signal_port_all_branches() -> bool {
+    // All 8 signal kinds map bijectively to 0..=7 and single-bit masks.
+    kinds: [SignalKind] = [#sigInt, #sigTerm, #sigHup, #sigUsr1, #sigUsr2, #sigChld, #sigPipe, #sigAlrm];
+    idx_ok = loop i {
+        initial .ok = true;
+        while i < kinds.len;
+        s = kinds[i];
+        ok' = ok && signal_index(s) == i && signal_bit(s) == shl(1, i);
+    }.ok;
+    p0 = signal_port_new();
+    // Empty queue poll & drain; zero-depth guard hits `scope_depth <= 0` in `signal_restore_scoped`.
+    empty_poll = signal_poll_next(p0) is #nonePending;
+    (p0_dr, empty_dr) = signal_drain_unblocked(p0);
+    g_zero = SignalScopeGuard(sig: #sigInt, prev_disposition: #default, expected_depth: 0);
+    zero_mismatch = signal_restore_scoped(p0, g_zero) is #scopeMismatch;
+    // Install `#ignore` on `#sigHup` and `#catch(7)` on `#sigUsr1`; keep `#sigUsr2` at `#default`.
+    (p1, g_ign) = signal_install_scoped(p0, #sigHup, #ignore);
+    (p2, g_cat) = signal_install_scoped(p1, #sigUsr1, #catch(7));
+    // Queue only blocked `#sigAlrm` -> `signal_poll_next` scans all pending and returns `#nonePending`.
+    p3 = signal_raise(signal_block(p2, #sigAlrm), #sigAlrm);
+    blocked_poll = signal_poll_next(p3) is #nonePending && signal_is_blocked(p3, #sigAlrm);
+    // Raise `#sigHup` (`#ignore`), `#sigUsr2` (`#default`), `#sigUsr1` (`#catch(7)`), poll all three.
+    p4 = signal_raise(signal_raise(signal_raise(p3, #sigHup), #sigUsr2), #sigUsr1);
+    (p5, s1, d1) = signal_poll_next(p4) else #nonePending -> @sentinel ((p4, #sigInt, #default));
+    (p6, s2, d2) = signal_poll_next(p5) else #nonePending -> @sentinel ((p5, #sigInt, #default));
+    (p7, s3, d3) = signal_poll_next(p6) else #nonePending -> @sentinel ((p6, #sigInt, #default));
+    polls_ok = match s1 { #sigHup -> true, _ -> false }
+        && match d1 { #ignore -> true, _ -> false }
+        && match s2 { #sigUsr2 -> true, _ -> false }
+        && match d2 { #default -> true, _ -> false }
+        && match s3 { #sigUsr1 -> true, _ -> false }
+        && match d3 { #catch(h) -> h == 7, _ -> false }
+        && signal_pending_count(p7) == 1;
+    // Raise all three disposition kinds again alongside blocked `#sigAlrm` and drain in one O(P) pass.
+    p8 = signal_raise(signal_raise(signal_raise(p7, #sigHup), #sigUsr2), #sigUsr1);
+    (p9, drained) = signal_drain_unblocked(p8);
+    drain_ok = drained.len == 3
+        && match drained[0] { #sigHup -> true, _ -> false }
+        && match drained[1] { #sigUsr2 -> true, _ -> false }
+        && match drained[2] { #sigUsr1 -> true, _ -> false }
+        && signal_pending_count(p9) == 1;
+    // Unblock `#sigAlrm`, poll last single-element pending queue, and restore scopes LIFO.
+    p10 = signal_unblock(p9, #sigAlrm);
+    (p11, s4, d4) = signal_poll_next(p10) else #nonePending -> @sentinel ((p10, #sigInt, #default));
+    p12 = signal_restore_scoped(p11, g_cat) else #scopeMismatch -> @sentinel p11;
+    p13 = signal_restore_scoped(p12, g_ign) else #scopeMismatch -> @sentinel p12;
+    restore_ok = match s4 { #sigAlrm -> true, _ -> false }
+        && match d4 { #default -> true, _ -> false }
+        && signal_pending_count(p13) == 0
+        && p13.scope_depth == 0
+        && signal_trace_len(p13) > signal_trace_len(p0_dr);
+    // Defensive `#outOfBounds` safety on a truncated `MockSignalPort(dispositions: [])`.
+    trunc = MockSignalPort(
+        dispositions: [],
+        blocked_mask: 0,
+        pending: [],
+        trace: [],
+        next_seq: 0,
+        scope_depth: 0,
+    );
+    (trunc2, _) = signal_install_scoped(trunc, #sigPipe, #ignore);
+    def_ok = match signal_disposition(trunc, #sigPipe) { #default -> true, _ -> false }
+        && trunc2.dispositions.len == 0;
+    idx_ok
+        && empty_poll
+        && empty_dr.len == 0
+        && zero_mismatch
+        && blocked_poll
+        && polls_ok
+        && drain_ok
+        && restore_ok
+        && def_ok
+} test { test_signal_port_all_branches() -> true }

@@ -1,0 +1,402 @@
+//! Comprehensive unit tests for `EventLoop` reactor operations, dispatch modes, lifecycle supervision,
+//! virtual clock ticks, and atomic `LoopCmd` execution (`reactor`, `reactor_ops`, `reactor_lifecycle`).
+
+import src.sys.event_loop.reactor.{
+    BatchArrival,
+    EventLoop,
+    TimerEntry,
+    el_attach,
+    el_detach,
+    el_dispatch_begin,
+    el_dispatch_complete,
+    el_fallback_slot,
+    el_fallback_timer,
+    el_ingest,
+    el_ingest_batch,
+    el_new,
+    el_next_event,
+    el_set_slot,
+    el_set_timer,
+};
+import src.sys.event_loop.reactor_lifecycle.{el_advance_time, el_apply_cmds, el_notify_close};
+import src.sys.event_loop.types.{
+    ClosePolicy,
+    EventLoopError,
+    KeepAlivePolicy,
+    LoopBounds,
+    LoopCmd,
+    LoopConfig,
+    QueueBounds,
+    ReopenFrequencyCap,
+    ReopenPolicy,
+    SourceId,
+    SourceSpec,
+    default_loop_bounds,
+    default_loop_config,
+    default_queue_bounds,
+};
+
+/// Unwraps an `EventLoop | EventLoopError` result into `EventLoop | #err`.
+local ok_loop(res: EventLoop | EventLoopError) -> EventLoop | #err = match res {
+    (#blockingSourceNeedsMode
+    | #blockingRequiresThreads
+    | #invalidWaitMode
+    | #nonIdempotentKeepAlive
+    | #invalidReopenPolicy
+    | #concurrentStateMutation
+    | #blockOnNonPausable
+    | #invalidQueueBounds
+    | #channelDeadlockCycle
+    | #channelUnownedEndpoint
+    | #spscClone
+    | #maxOpenPortsExceeded
+    | #sourceNotFound
+    | #full
+    | #peerClosed
+    | #neverStarted
+    | #peerStartTimeout) -> #err,
+    lp -> lp,
+};
+
+/// Builds a configurable `SourceSpec` for reactor tests.
+local mk_spec(
+    tag: Utf8String,
+    priority: int,
+    q: QueueBounds,
+    on_close: ClosePolicy,
+    ka: KeepAlivePolicy | #none,
+) -> SourceSpec = SourceSpec(
+    tag:,
+    kind: #socket,
+    priority:,
+    wait: #registered(trigger: #level),
+    keep_alive: ka,
+    on_close:,
+    liveness: #all,
+    queue: q,
+);
+
+/// Verifies `el_new`, `el_attach`, `el_detach`, `el_ingest`, `el_ingest_batch`, and `reactor_ops` branches.
+test_reactor_attach_detach_ingest_and_batch() -> bool {
+    // 1. Reject invalid LoopBounds in el_new, and test sentinel/bounds helpers.
+    bad_lb = default_loop_bounds() with { low_total_events = 65_536 };
+    bad_new = el_new(default_loop_config() with { bounds = bad_lb }, 0, 1) is #invalidQueueBounds;
+    ft = el_fallback_timer();
+    sl_fb = el_fallback_slot();
+    helper_ok = ft.cancelled
+        && el_set_slot([sl_fb], -1, sl_fb).len == 1
+        && el_set_slot([sl_fb], 5, sl_fb).len == 1
+        && el_set_timer([ft], -1, ft).len == 1
+        && el_set_timer([ft], 5, ft).len == 1;
+    // 2. Small bounds reactor covering max_open_ports, invalid attach, #poll, detach, and priority pause.
+    lb = LoopBounds(
+        max_total_events: 6,
+        low_total_events: 2,
+        max_total_bytes: 60,
+        low_total_bytes: 20,
+        max_open_ports: 3,
+        max_batch_per_tick: 2,
+    );
+    cfg = LoopConfig(dispatch: #serial, bounds: lb, on_empty: #wait, allow_threads: true);
+    match ok_loop(el_new(cfg, 10, 7)) {
+        #err -> false,
+        lp0 -> {
+            // Invalid spec on attach and empty el_next_event / el_ingest_batch / OOB detach & ingest.
+            q_blk_sm = QueueBounds(
+                high_water: 2,
+                low_water: 1,
+                max_bytes: 40,
+                low_water_bytes: 20,
+                overflow: #block,
+            );
+            bad_spec = mk_spec("bad", 1, q_blk_sm, #removePort, #none) with { kind = #udp };
+            (_, ne_emp) = el_next_event(lp0);
+            err_checks = el_attach(lp0, bad_spec) is #blockOnNonPausable
+                && el_detach(lp0, SourceId(raw: 9), false) is #sourceNotFound
+                && el_ingest(lp0, SourceId(raw: 9), 1, 8, 0) is #sourceNotFound
+                && ne_emp is #empty
+                && el_ingest_batch(lp0, []).next_seq == 0;
+            // Attach a #poll source (covers reactor_ops poll_next_ms) with #coalesce to exercise byte
+            // decrease.
+            q_co = QueueBounds(
+                high_water: 1,
+                low_water: 0,
+                max_bytes: 50,
+                low_water_bytes: 10,
+                overflow: #coalesce,
+            );
+            sp_poll = mk_spec("poll", 10, q_co, #removePort, #none) with {
+                wait = #poll(interval_ms: 25, jitter_ms: 5, align: #monotonic),
+            };
+            q_rej = QueueBounds(
+                high_water: 1,
+                low_water: 0,
+                max_bytes: 50,
+                low_water_bytes: 10,
+                overflow: #reject,
+            );
+            sp_hi = mk_spec("ctrl", 80, q_rej, #removePort, #none);
+            q_do = QueueBounds(
+                high_water: 3,
+                low_water: 1,
+                max_bytes: 50,
+                low_water_bytes: 10,
+                overflow: #dropOldest,
+            );
+            sp_udp = mk_spec("udp", 5, q_do, #removePort, #none) with { kind = #udp };
+            match el_attach(lp0, sp_poll) {
+                (lp1, s0) -> match el_attach(lp1, sp_hi) {
+                    (lp2, s1) -> match el_attach(lp2, sp_udp) {
+                        (lp2u, s_udp) -> {
+                            // Fourth attach exceeds max_open_ports = 3.
+                            max_port_err = el_attach(lp2u, sp_hi) is #maxOpenPortsExceeded;
+                            // Ingest 40 bytes then coalesce with 10 bytes (bytes decrease), then reject on
+                            // s1.
+                            (lp3, o_in0) = el_ingest(lp2u, s0, 1, 40, 0)
+                                else _ -> @sentinel ((lp2u, #rejected));
+                            (lp4, o_co) = el_ingest(lp3, s0, 2, 10, 0) else _ -> @sentinel ((lp3, #rejected));
+                            (lp5, o_in1) = el_ingest(lp4, s1, 3, 50, 0)
+                                else _ -> @sentinel ((lp4, #rejected));
+                            (lp6, o_rej) = el_ingest(lp5, s1, 4, 10, 0)
+                                else _ -> @sentinel ((lp5, #rejected));
+                            // Global pressure is now >= 60 bytes: low-prio pausable s0 pauses, while
+                            // non-pausable s_udp still ingests and drops 2 old events (ev_dec > 0)!
+                            (lp7, o_gp) = el_ingest(lp6, s0, 5, 5, 0) else _ -> @sentinel ((lp6, #rejected));
+                            (lpu1, ou1) = el_ingest(lp7, s_udp, 20, 20, 0)
+                                else _ -> @sentinel ((lp7, #rejected));
+                            (lpu2, ou2) = el_ingest(lpu1, s_udp, 21, 20, 0)
+                                else _ -> @sentinel ((lpu1, #rejected));
+                            (lpu3, ou3) = el_ingest(lpu2, s_udp, 22, 45, 0)
+                                else _ -> @sentinel ((lpu2, #rejected));
+                            // Batch ingest: 3 arrivals for s1 (cap=2) plus 1 invalid source_idx=9.
+                            lp8 = el_ingest_batch(
+                                lpu3,
+                                [
+                                    BatchArrival(
+                                        source_idx: s1.raw,
+                                        payload_id: 10,
+                                        payload_bytes: 5,
+                                        key_id: 0,
+                                    ),
+                                    BatchArrival(
+                                        source_idx: s1.raw,
+                                        payload_id: 11,
+                                        payload_bytes: 5,
+                                        key_id: 0,
+                                    ),
+                                    BatchArrival(
+                                        source_idx: s1.raw,
+                                        payload_id: 12,
+                                        payload_bytes: 5,
+                                        key_id: 0,
+                                    ),
+                                    BatchArrival(source_idx: 9, payload_id: 13, payload_bytes: 5, key_id: 0),
+                                ],
+                            );
+                            // Detach s0 with drain=true, re-detach inactive s0 (no-op), ingest on inactive
+                            // s0, and detach remaining active sources (triggers el_check_empty with #wait).
+                            lp9 = el_detach(lp8, s0, true) else _ -> @sentinel lp8;
+                            lp10 = el_detach(lp9, s0, false) else _ -> @sentinel lp9;
+                            inact_err = el_ingest(lp10, s0, 99, 5, 0) is #sourceNotFound;
+                            lp11a = el_detach(lp10, s1, false) else _ -> @sentinel lp10;
+                            lp11 = el_detach(lp11a, s_udp, false) else _ -> @sentinel lp11a;
+                            bad_new
+                                && helper_ok
+                                && err_checks
+                                && max_port_err
+                                && o_in0 is #backpressured
+                                && o_co is #coalesced
+                                && o_in1 is #backpressured
+                                && o_rej is #rejected
+                                && o_gp is #backpressured
+                                && ou1 is #ok
+                                && ou2 is #ok
+                                && ou3 is #droppedOldest
+                                && inact_err
+                                && lp11.pressure.open_ports == 0
+                                && !lp11.stopped
+                        },
+                        _ -> false,
+                    },
+                    _ -> false,
+                },
+                _ -> false,
+            }
+        },
+    }
+} test { test_reactor_attach_detach_ingest_and_batch() -> true }
+
+/// Verifies `#serial`, `#concurrent`, and `#keyed` dispatch begin/complete concurrency and per-key limits.
+test_reactor_dispatch_modes() -> bool {
+    // 1. #serial: max 1 in-flight, second returns #full, complete releases slot.
+    s_ok = match ok_loop(el_new(default_loop_config(), 0, 1)) {
+        #err -> false,
+        lp0 -> match ok_loop(el_dispatch_begin(lp0, 1, true)) {
+            #err -> false,
+            lp1 -> {
+                full1 = el_dispatch_begin(lp1, 1, false) is #full;
+                lp2 = el_dispatch_complete(lp1, 1);
+                full1 && lp2.pressure.in_flight == 0
+            },
+        },
+    };
+    // 2. #concurrent: max_in_flight=1, rejects mutation, accepts non-mutating, second returns #full.
+    cfg_c = default_loop_config() with { dispatch = #concurrent(max_in_flight: 1, output_order: #arrival) };
+    c_ok = match ok_loop(el_new(cfg_c, 0, 2)) {
+        #err -> false,
+        lp0 -> match ok_loop(el_dispatch_begin(lp0, 1, false)) {
+            #err -> false,
+            lp1 -> {
+                full_c = el_dispatch_begin(lp1, 2, false) is #full;
+                lp2 = el_dispatch_complete(lp1, 1);
+                full_c && lp2.pressure.in_flight == 0
+            },
+        },
+    };
+    // 3. #keyed: max_in_flight=3, per_key_max_queue=2; test per-key full, global full, complete
+    //    missing/found.
+    cfg_k = default_loop_config() with {
+        dispatch = #keyed(max_in_flight: 3, per_key_max_queue: 2, output_order: #keypath),
+    };
+    k_ok = match ok_loop(el_new(cfg_k, 0, 3)) {
+        #err -> false,
+        lp0 -> {
+            lp1 = el_dispatch_begin(lp0, 10, false) else _ -> @sentinel lp0;
+            lp2 = el_dispatch_begin(lp1, 10, false) else _ -> @sentinel lp1;
+            key_full = el_dispatch_begin(lp2, 10, false) is #full;
+            lp3 = el_dispatch_begin(lp2, 20, false) else _ -> @sentinel lp2;
+            glob_full = el_dispatch_begin(lp3, 30, false) is #full;
+            lp4 = el_dispatch_complete(lp3, 10);
+            lp5 = el_dispatch_complete(lp4, 999);
+            key_full
+                && glob_full
+                && lp3.pressure.in_flight == 3
+                && lp4.pressure.in_flight == 2
+                && lp5.pressure.in_flight == 1
+        },
+    };
+    s_ok && c_ok && k_ok
+} test { test_reactor_dispatch_modes() -> true }
+
+/// Verifies `reactor_lifecycle.zed` close supervision, reopen ticks (success/fail/waitWindow/exhausted),
+/// keep-alive `#emit`/`#none`, and `el_apply_cmds` across every `LoopCmd` variant.
+test_reactor_lifecycle_and_cmds() -> bool {
+    q = default_queue_bounds(#block);
+    ka_emit = KeepAlivePolicy(idle_ms: 100, interval_ms: 50, max_missed: 3, mode: #emit);
+    rp_wait = ReopenPolicy(
+        max_attempts: #forever,
+        backoff: #fixed(delay_ms: 100),
+        frequency_cap: ReopenFrequencyCap(max_reopens: 1, window_ms: 500),
+        reset_after_ms: #none,
+        retry_on: #all,
+        on_exhausted: #emit,
+    );
+    rp_exh_emit = rp_wait with { max_attempts = #count(n: 0), frequency_cap = #none, on_exhausted = #emit };
+    rp_exh_rem = rp_exh_emit with { on_exhausted = #removePort };
+    rp_exh_term = rp_exh_emit with { on_exhausted = #terminateLoop(exit: 9) };
+    // 1. Test #sourceNotFound, #terminateLoop, #removePort (active & inactive), and #reopen #exhausted
+    //    actions.
+    close_ok = match ok_loop(el_new(default_loop_config() with { on_empty = #wait }, 0, 5)) {
+        #err -> false,
+        lp0 -> {
+            nf_ok = el_notify_close(lp0, SourceId(raw: 9), #eof) is #sourceNotFound;
+            (lp1, s_term) = el_attach(lp0, mk_spec("t", 1, q, #terminateLoop(exit: 7), #none))
+                else _ -> @sentinel ((lp0, SourceId(raw: 0)));
+            (lp2, s_rem) = el_attach(lp1, mk_spec("r", 1, q, #removePort, #none))
+                else _ -> @sentinel ((lp1, SourceId(raw: 0)));
+            (lp3, s_ex_e) = el_attach(lp2, mk_spec("ee", 1, q, #reopen(policy: rp_exh_emit), #none))
+                else _ -> @sentinel ((lp2, SourceId(raw: 0)));
+            (lp4, s_ex_r) = el_attach(lp3, mk_spec("er", 1, q, #reopen(policy: rp_exh_rem), #none))
+                else _ -> @sentinel ((lp3, SourceId(raw: 0)));
+            (lp5, s_ex_t) = el_attach(lp4, mk_spec("et", 1, q, #reopen(policy: rp_exh_term), #none))
+                else _ -> @sentinel ((lp4, SourceId(raw: 0)));
+            lp_t = el_notify_close(lp5, s_term, #eof) else _ -> @sentinel lp5;
+            lp_r1 = el_notify_close(lp5, s_rem, #eof) else _ -> @sentinel lp5;
+            lp_r2 = el_notify_close(lp_r1, s_rem, #eof) else _ -> @sentinel lp_r1;
+            lp_ee = el_notify_close(lp5, s_ex_e, #eof) else _ -> @sentinel lp5;
+            lp_er = el_notify_close(lp5, s_ex_r, #eof) else _ -> @sentinel lp5;
+            lp_et = el_notify_close(lp5, s_ex_t, #eof) else _ -> @sentinel lp5;
+            // Advance time while slots are #closed/#exhausted to cover skipped non-active states.
+            lp_adv_closed = el_advance_time(lp_r2, 10, true);
+            nf_ok
+                && lp_t.stopped
+                && lp_t.exit_code == 7
+                && lp_r1.pressure.open_ports == lp5.pressure.open_ports - 1
+                && lp_r2.pressure.open_ports == lp_r1.pressure.open_ports
+                && !lp_ee.stopped
+                && lp_er.pressure.open_ports == lp5.pressure.open_ports - 1
+                && lp_et.stopped
+                && lp_et.exit_code == 9
+                && lp_adv_closed.now_ms == 10
+        },
+    };
+    // 2. Test reopening before retry_at, reopen_succeeds=false (triggers #waitWindow), reopen_succeeds=true
+    //    with keep_alive (#emit), and #open tick before/at probeDue.
+    tick_ok = match ok_loop(el_new(default_loop_config() with { on_empty = #wait }, 0, 6)) {
+        #err -> false,
+        lp0 -> {
+            (lp1, s_re) = el_attach(lp0, mk_spec("re", 1, q, #reopen(policy: rp_wait), ka_emit))
+                else _ -> @sentinel ((lp0, SourceId(raw: 0)));
+            // Tick #open before idle_ms (#none) and at idle_ms (#probeDue).
+            lp2 = el_advance_time(lp1, 40, true);
+            lp3 = el_advance_time(lp2, 60, true);
+            // Close -> #reopening(retry_at=200); advance 50 (not due yet), then 50 with reopen_succeeds=false
+            // -> triggers #waitWindow! Then advance 500 with reopen_succeeds=true -> re-opens with fresh ka.
+            lp4 = el_notify_close(lp3, s_re, #eof) else _ -> @sentinel lp3;
+            lp5 = el_advance_time(lp4, 50, true);
+            lp6 = el_advance_time(lp5, 50, false);
+            lp7 = el_advance_time(lp6, 500, true);
+            st7 = match lp7.slots[s_re.raw] { #outOfBounds -> false, sl -> sl.state is #open };
+            st7 && !lp7.stopped
+        },
+    };
+    // 3. Test el_apply_cmds across every LoopCmd variant and error short-circuiting.
+    lb_cmd = default_loop_bounds() with { max_open_ports = 1 };
+    cfg_cmd = LoopConfig(dispatch: #serial, bounds: lb_cmd, on_empty: #wait, allow_threads: true);
+    cmds_ok = match ok_loop(el_new(cfg_cmd, 0, 8)) {
+        #err -> false,
+        lp0 -> {
+            sp_ok = mk_spec("c0", 1, q, #removePort, #none);
+            sp_bad = sp_ok with { kind = #udp };
+            lp_empty = el_apply_cmds(lp0, []) else _ -> @sentinel lp0;
+            // Attach c0, schedule 2 timers, cancel timer 1 (leaves timer 2 uncancelled), reopenNow active c0,
+            // detach c0, reopenNow inactive c0, then #stop(42, 100).
+            cmds1: [LoopCmd] = [
+                #attach(spec: sp_ok),
+                #after(id: 1, delay_ms: 50, payload_id: 101),
+                #after(id: 2, delay_ms: 80, payload_id: 102),
+                #cancelTimer(id: 1),
+                #reopenNow(source: SourceId(raw: 0)),
+                #detach(source: SourceId(raw: 0), drain: false),
+                #reopenNow(source: SourceId(raw: 0)),
+                #stop(exit: 42, drain_grace_ms: 100),
+            ];
+            r1_ok = match ok_loop(el_apply_cmds(lp_empty, cmds1)) {
+                #err -> false,
+                fin -> fin.stopped
+                    && fin.exit_code == 42
+                    && fin.timers.len == 2
+                    && fin.timers[0].cancelled
+                    && !fin.timers[1].cancelled,
+            };
+            // Test #reopenNow #sourceNotFound, #reopenNow #maxOpenPortsExceeded, and #attach error
+            // propagation.
+            nf_cmd = el_apply_cmds(lp0, [#reopenNow(source: SourceId(raw: 9))]) is #sourceNotFound;
+            err_prop = el_apply_cmds(
+                lp0,
+                [#attach(spec: sp_bad), #stop(exit: 1, drain_grace_ms: 0)],
+            ) is #blockOnNonPausable;
+            lp_full = el_apply_cmds(
+                lp0,
+                [#attach(spec: sp_ok), #detach(source: SourceId(raw: 0), drain: false), #attach(spec: sp_ok)],
+            )
+                else _ -> @sentinel lp0;
+            reopen_max = el_apply_cmds(
+                lp_full,
+                [#reopenNow(source: SourceId(raw: 0))],
+            ) is #maxOpenPortsExceeded;
+            r1_ok && nf_cmd && err_prop && reopen_max
+        },
+    };
+    close_ok && tick_ok && cmds_ok
+} test { test_reactor_lifecycle_and_cmds() -> true }

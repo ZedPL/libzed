@@ -1,0 +1,304 @@
+//! Comprehensive unit tests covering `src/sys/cache.zed`, `src/sys/cache/evict_ops.zed`, and
+//! `src/sys/cache/flat_ops.zed` (`PortCaps = []`).
+
+import src.core.hash.{Digest256, blake3_u8};
+import src.sys.cache.{
+    FlatCache,
+    LruCache,
+    RcCache,
+    cache_digest_key_hi,
+    cache_digest_key_lo,
+    flat_cache_delete,
+    flat_cache_get_digest,
+    flat_cache_get_o1,
+    flat_cache_insert,
+    flat_cache_new,
+    lru_cache_evict_to_budget,
+    lru_cache_new,
+    lru_cache_put,
+    lru_cache_touch,
+    rc_cache_insert,
+    rc_cache_new,
+    rc_cache_release,
+    rc_cache_retain,
+    rc_cache_sweep_zero,
+};
+import src.sys.cache.evict_ops.{lru_push_front_links, lru_unlink_links, rc_sweep_arrays};
+import src.sys.cache.flat_ops.{
+    c_get,
+    c_next_pow2,
+    c_set,
+    flat_scan_delete_slot,
+    flat_scan_insert_slot,
+    flat_slot_start,
+};
+
+/// Exercises `flat_ops.zed` bounds helpers, power-of-two rounding, sign-salted hashing, and every insert/
+/// delete probe chain path (empty, tombstone reuse, multiple tombstones, key collisions, full wrap).
+test_flat_ops_bounds_and_probing() -> bool {
+    // Bounds-checked array read/write helpers on valid, negative, and upper-OOB indices.
+    arr = [10, 20];
+    gs_ok = c_get(arr, 0, -1) == 10
+        && c_get(arr, -1, -9) == -9
+        && c_get(arr, 2, -8) == -8
+        && c_set(arr, 1, 99) == [10, 99]
+        && c_set(arr, -1, 99) == arr
+        && c_set(arr, 3, 99) == arr;
+    // Power-of-two rounding handles values below minimum (0 iterations) and above 8 (looping).
+    p2_ok = c_next_pow2(0) == 8 && c_next_pow2(8) == 8 && c_next_pow2(9) == 16 && c_next_pow2(17) == 32;
+    // Sign-salted 120-bit slot start covers all four sign combinations of `(k_lo, k_hi)`.
+    s_pp = flat_slot_start(10, 20, 4);
+    s_np = flat_slot_start(-10, 20, 4);
+    s_pn = flat_slot_start(10, -20, 4);
+    s_nn = flat_slot_start(-10, -20, 4);
+    sign_ok = s_pp >= 0
+        && s_pp < 4
+        && s_np >= 0
+        && s_np < 4
+        && s_pn >= 0
+        && s_pn < 4
+        && s_nn >= 0
+        && s_nn < 4;
+
+    // Deterministic probe coordinates starting at `flat_slot_start(10, 20, 4)`.
+    s0 = s_pp;
+    s1 = bitAnd(s0 + 1, 3);
+    s2 = bitAnd(s0 + 2, 3);
+    s3 = bitAnd(s0 + 3, 3);
+    z4 = [0, 0, 0, 0];
+
+    // Insert scan: empty slot with no tombstone.
+    ins_emp = flat_scan_insert_slot(z4, z4, z4, 4, 10, 20);
+    // Insert scan: two consecutive tombstones followed by empty slot picks first tombstone.
+    st_2t = c_set(c_set(z4, s0, 2), s1, 2);
+    ins_2t = flat_scan_insert_slot(st_2t, z4, z4, 4, 10, 20);
+    // Insert scan: `k_lo` mismatch at s0, `k_lo` match + `k_hi` mismatch at s1, exact hit at s2.
+    st_occ = c_set(c_set(c_set(z4, s0, 1), s1, 1), s2, 1);
+    klo_col = c_set(c_set(c_set(z4, s0, 99), s1, 10), s2, 10);
+    khi_col = c_set(c_set(c_set(z4, s0, 20), s1, 99), s2, 20);
+    ins_hit = flat_scan_insert_slot(st_occ, klo_col, khi_col, 4, 10, 20);
+    // Insert scan: full table with tombstone at s0 and other occupied keys at s1..s3 (zero empty).
+    st_ft = c_set([1, 1, 1, 1], s0, 2);
+    ins_ft = flat_scan_insert_slot(st_ft, [99, 99, 99, 99], [99, 99, 99, 99], 4, 10, 20);
+    // Insert scan: 100% occupied with other keys (zero empty, zero tombstones) fails closed.
+    ins_full = flat_scan_insert_slot([1, 1, 1, 1], [99, 99, 99, 99], [99, 99, 99, 99], 4, 10, 20);
+
+    // Delete scan: empty hit -> `#notFound`; tombstone + `k_lo`/`k_hi` collisions -> exact slot `s3`.
+    del_emp = flat_scan_delete_slot(z4, z4, z4, 4, 10, 20) is #notFound;
+    st_del = c_set(c_set(c_set(c_set(z4, s0, 2), s1, 1), s2, 1), s3, 1);
+    klo_del = c_set(c_set(c_set(z4, s1, 99), s2, 10), s3, 10);
+    khi_del = c_set(c_set(c_set(z4, s1, 20), s2, 99), s3, 20);
+    del_hit = match flat_scan_delete_slot(st_del, klo_del, khi_del, 4, 10, 20) {
+        #notFound -> false,
+        pos -> pos == s3,
+    };
+    // Delete scan: full table wrap with absent key -> `#notFound`.
+    del_wrap = flat_scan_delete_slot(
+        [1, 1, 1, 1],
+        [99, 99, 99, 99],
+        [99, 99, 99, 99],
+        4,
+        10,
+        20,
+    ) is #notFound;
+
+    gs_ok
+        && p2_ok
+        && sign_ok
+        && ins_emp[0]
+        && ins_emp[1] == s0
+        && !ins_emp[2]
+        && ins_2t[0]
+        && ins_2t[1] == s0
+        && !ins_2t[2]
+        && ins_hit[0]
+        && ins_hit[1] == s2
+        && ins_hit[2]
+        && ins_ft[0]
+        && ins_ft[1] == s0
+        && !ins_ft[2]
+        && !ins_full[0]
+        && del_emp
+        && del_hit
+        && del_wrap
+} test { test_flat_ops_bounds_and_probing() -> true }
+
+/// Helper constructing a `FlatCache` with custom arrays for malformed/wrap-guard validation tests.
+local mk_raw_flat(
+    cap: int,
+    states: [int],
+    keys_lo: [int],
+    keys_hi: [int],
+    vals: [int],
+) -> FlatCache = FlatCache(cap:, count: 0, tombstones: 0, keys_lo:, keys_hi:, vals:, states:);
+
+/// Exercises `FlatCache` validation guards, probe wrap/collision, overwrite, tombstone reclamation, in-place
+/// compaction rehash, doubling rehash, delete miss/hit, and digest lookups.
+test_flat_cache_lifecycle_and_rehash() -> bool {
+    // Constructor clamping below 8 vs doubling >= 8.
+    c_sm = flat_cache_new(2);
+    c_lg = flat_cache_new(10);
+    new_ok = c_sm.cap == 8 && c_lg.cap == 32;
+
+    // Exercise every conjunct of `flat_cache_valid`: cap < 1, non-pow2, and each array length mismatch.
+    z4 = [0, 0, 0, 0];
+    b0 = mk_raw_flat(0, [], [], [], []);
+    b1 = mk_raw_flat(6, [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]);
+    b2 = mk_raw_flat(4, [0, 0], z4, z4, z4);
+    b3 = mk_raw_flat(4, z4, [0, 0], z4, z4);
+    b4 = mk_raw_flat(4, z4, z4, [0, 0], z4);
+    b5 = mk_raw_flat(4, z4, z4, z4, [0, 0]);
+    bad_ok = flat_cache_get_o1(b0, 1, 1) == -1
+        && flat_cache_get_o1(b1, 1, 1) == -1
+        && flat_cache_get_o1(b2, 1, 1) == -1
+        && flat_cache_get_o1(b3, 1, 1) == -1
+        && flat_cache_get_o1(b4, 1, 1) == -1
+        && flat_cache_get_o1(b5, 1, 1) == -1
+        && flat_cache_insert(b1, 1, 1, 5).cap == 6
+        && flat_cache_delete(b1, 1, 1).cap == 6;
+
+    // Full-wrap lookup miss and defensive `!scan[0]` insert no-op on a 100%-occupied table.
+    full_t = mk_raw_flat(4, [1, 1, 1, 1], [99, 99, 99, 99], [99, 99, 99, 99], [1, 2, 3, 4]);
+    wrap_ok = flat_cache_get_o1(full_t, 10, 20) == -1 && flat_cache_insert(full_t, 10, 20, 7).count == 0;
+
+    // Probe skips tombstone, `k_lo` collision, and `k_hi` collision before hitting `(10, 20) -> 555`.
+    s0 = flat_slot_start(10, 20, 4);
+    s1 = bitAnd(s0 + 1, 3);
+    s2 = bitAnd(s0 + 2, 3);
+    s3 = bitAnd(s0 + 3, 3);
+    col_t = mk_raw_flat(
+        4,
+        c_set(c_set(c_set(c_set(z4, s0, 2), s1, 1), s2, 1), s3, 1),
+        c_set(c_set(c_set(z4, s1, 99), s2, 10), s3, 10),
+        c_set(c_set(c_set(z4, s1, 20), s2, 99), s3, 20),
+        c_set(z4, s3, 555),
+    );
+    col_hit = flat_cache_get_o1(col_t, 10, 20) == 555;
+
+    // Digest insert/hit/miss, overwrite existing key, delete miss, delete hit, and tombstone reclaim.
+    d1 = blake3_u8([1, 2, 3]);
+    d2 = blake3_u8([4, 5, 6]);
+    c1 = flat_cache_insert(c_sm, cache_digest_key_lo(d1), cache_digest_key_hi(d1), 777);
+    c2 = flat_cache_insert(c1, cache_digest_key_lo(d1), cache_digest_key_hi(d1), 888);
+    c3 = flat_cache_delete(c2, 99999, 88888);
+    c4 = flat_cache_delete(c3, cache_digest_key_lo(d1), cache_digest_key_hi(d1));
+    c5 = flat_cache_insert(c4, cache_digest_key_lo(d1), cache_digest_key_hi(d1), 999);
+    dig_ok = flat_cache_get_digest(c2, d1) == 888
+        && c2.count == 1
+        && flat_cache_get_digest(c3, d2) == -1
+        && c4.count == 0
+        && c4.tombstones == 1
+        && c5.count == 1
+        && c5.tombstones == 0
+        && flat_cache_get_digest(c5, d1) == 999;
+
+    // In-place tombstone compaction: cap=8, insert 4, delete 3 (count=1, tombs=3), insert 5th -> cap stays 8.
+    k4 = flat_cache_insert(
+        flat_cache_insert(flat_cache_insert(flat_cache_insert(c_sm, 1, 0, 10), 2, 0, 20), 3, 0, 30),
+        4,
+        0,
+        40,
+    );
+    k1t3 = flat_cache_delete(flat_cache_delete(flat_cache_delete(k4, 2, 0), 3, 0), 4, 0);
+    compacted = flat_cache_insert(k1t3, 5, 0, 50);
+    compact_ok = compacted.cap == 8
+        && compacted.tombstones == 0
+        && compacted.count == 2
+        && flat_cache_get_o1(compacted, 1, 0) == 10
+        && flat_cache_get_o1(compacted, 5, 0) == 50
+        && flat_cache_get_o1(compacted, 2, 0) == -1;
+
+    // Doubling rehash: insert 6 distinct keys into cap=8 -> grows to cap=16 with all keys intact.
+    grown = loop i {
+        initial .c = c_sm;
+        while i < 6;
+        c' = flat_cache_insert(c, i + 100, i * 3, i * 10);
+    }.c;
+    grow_ok = grown.cap == 16 && grown.count == 6 && flat_cache_get_o1(grown, 105, 15) == 50;
+
+    new_ok && bad_ok && wrap_ok && col_hit && dig_ok && compact_ok && grow_ok
+} test { test_flat_cache_lifecycle_and_rehash() -> true }
+
+/// Exercises `evict_ops.zed` (`lru_unlink_links`, `lru_push_front_links`, `rc_sweep_arrays`) and the
+/// `LruCache` and `RcCache` public facades across every boundary and miss branch.
+test_lru_rc_and_evict_ops() -> bool {
+    // Direct `lru_unlink_links`: sole node, head, middle, and tail of a 3-node list `0 <-> 1 <-> 2`.
+    u_sole = lru_unlink_links(0, 0, [-1], [-1], 0);
+    p3 = [-1, 0, 1];
+    n3 = [1, 2, -1];
+    u_head = lru_unlink_links(0, 2, p3, n3, 0);
+    u_mid = lru_unlink_links(0, 2, p3, n3, 1);
+    u_tail = lru_unlink_links(0, 2, p3, n3, 2);
+    unlink_ok = u_sole[0] == -1
+        && u_sole[1] == -1
+        && u_head[0] == 1
+        && u_head[1] == 2
+        && u_mid[0] == 0
+        && u_mid[1] == 2
+        && c_get(u_mid[3], 0, -1) == 2
+        && c_get(u_mid[2], 2, -1) == 0
+        && u_tail[0] == 0
+        && u_tail[1] == 1;
+
+    // Direct `lru_push_front_links`: self-loop guard (`head == idx`), empty list, and non-empty list.
+    pf_same = lru_push_front_links(0, 0, [-1], [-1], 0);
+    pf_emp = lru_push_front_links(-1, -1, [-1], [-1], 0);
+    pf_non = lru_push_front_links(0, 0, [-1, -1], [-1, -1], 1);
+    pf_ok = pf_same[0] == 0
+        && pf_emp[0] == 0
+        && pf_emp[1] == 0
+        && pf_non[0] == 1
+        && pf_non[1] == 0
+        && c_get(pf_non[3], 1, -1) == 0;
+
+    // Direct `rc_sweep_arrays`: empty (0 iterations) and mixed dead/retained/zero-rc entries.
+    sw_emp = rc_sweep_arrays([], [], [], 0, 0);
+    sw_mix = rc_sweep_arrays([0, 1, 1], [0, 2, 0], [10, 20, 30], 50, 2);
+    sweep_arr_ok = sw_emp[3] == 0 && sw_mix[3] == 1 && sw_mix[1] == 20 && sw_mix[2] == 1;
+
+    // `LruCache` clamping, touch head (no-op), touch tail/middle (relink), multi-eviction, and misses.
+    lru_min = lru_cache_new(0);
+    pm = lru_cache_put(lru_min, 1, 9, 0);
+    lru0 = lru_cache_new(100);
+    p1 = lru_cache_put(lru0, 1, 11, 40);
+    p2 = lru_cache_put(p1[0], 2, 22, 40);
+    p3_put = lru_cache_put(p2[0], 3, 33, 20);
+    // Entry 3 is MRU head -> touch returns unchanged; entry 1 is LRU tail -> promoted to MRU head.
+    t_head = match lru_cache_touch(p3_put[0], p3_put[1]) {
+        #miss -> false,
+        pr -> pr[1] == 33 && pr[0].head == p3_put[1],
+    };
+    lru_after_t1 = match lru_cache_touch(p3_put[0], p1[1]) { #miss -> p3_put[0], pr -> pr[0] };
+    // Evict multiple entries (2 and 3) by inserting an 80-byte entry; verify evicted entry misses.
+    p4 = lru_cache_put(lru_after_t1, 4, 44, 60);
+    lru_ev = lru_cache_evict_to_budget(p4[0]);
+    lru_miss_ok = lru_cache_touch(lru_ev, -1) is #miss
+        && lru_cache_touch(lru_ev, 99) is #miss
+        && lru_cache_touch(lru_ev, p2[1]) is #miss;
+    lru_ok = lru_min.max_bytes == 1
+        && pm[0].used_bytes == 1
+        && t_head
+        && lru_ev.used_bytes == 100
+        && lru_ev.live_count == 2
+        && lru_miss_ok;
+
+    // `RcCache`: empty sweep, size clamping, OOB retain/release, saturating release, dead retain/release.
+    r0 = rc_cache_new();
+    r_sw0 = rc_cache_sweep_zero(r0);
+    ri1 = rc_cache_insert(r0, 10, 0);
+    ri2 = rc_cache_insert(ri1[0], 20, 50);
+    r_oob = rc_cache_release(rc_cache_retain(rc_cache_retain(ri2[0], -1), 99), 99);
+    // Retain entry 0 (`1 -> 2`), double-release entry 1 (`1 -> 0 -> 0`), then sweep entry 1.
+    r_rel = rc_cache_release(rc_cache_release(rc_cache_retain(r_oob, ri1[1]), ri2[1]), ri2[1]);
+    r_sw1 = rc_cache_sweep_zero(r_rel);
+    // Retain/release on swept dead entry 1 must be no-ops; second sweep frees 0.
+    r_dead = rc_cache_release(rc_cache_retain(r_sw1[0], ri2[1]), ri2[1]);
+    r_sw2 = rc_cache_sweep_zero(r_dead);
+    rc_ok = r_sw0[1] == 0
+        && r_sw1[1] == 1
+        && r_sw1[0].live_bytes == 1
+        && r_sw1[0].live_count == 1
+        && r_sw2[1] == 0;
+
+    unlink_ok && pf_ok && sweep_arr_ok && lru_ok && rc_ok
+} test { test_lru_rc_and_evict_ops() -> true }

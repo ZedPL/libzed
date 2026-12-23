@@ -1,0 +1,257 @@
+//! Comprehensive unit and TLA+ model-checking tests for `src/sys/qsbr_epoch.zed` and
+//! `src/sys/qsbr_epoch_tla.zed` (`PortCaps = []`).
+//!
+//! Verifies worker lifecycle, parked-thread exclusion, intrusive `RetireQueue` chaining and freelist
+//! recycling, bounded `O(1)` quantum draining, negative epoch bucket wraparound, TLA+ state packing,
+//! individual invariant conjunct checks, UAF dereference transitions, and exhaustive BFS verification
+//! including all 4 negative bug ablations.
+
+import src.sys.qsbr_epoch.{
+    EpochQuiesce,
+    QSBR_INACTIVE,
+    QsbrDomain,
+    RetireQueue,
+    qsbr_active_worker_count,
+    qsbr_advance_wave,
+    qsbr_can_reclaim,
+    qsbr_drain_quantum,
+    qsbr_drain_quantum_ids,
+    qsbr_grace_barrier,
+    qsbr_min_active_epoch,
+    qsbr_new,
+    qsbr_retire,
+    qsbr_try_advance_and_drain,
+    qsbr_worker_enter,
+    qsbr_worker_epoch,
+    qsbr_worker_park,
+    qsbr_worker_quiesce,
+    qsbr_worker_status,
+};
+import src.sys.qsbr_epoch_tla.{
+    QSBR_OBJ,
+    QSBR_TLA_CFG,
+    QsbrTlaState,
+    qsbr_tla_init,
+    qsbr_tla_invariant,
+    qsbr_tla_is_terminal,
+    qsbr_tla_pack,
+    qsbr_tla_pack_raw,
+    qsbr_tla_step,
+    qsbr_tla_unpack,
+    verify_qsbr_deadlock_free,
+    verify_qsbr_safety,
+};
+import src.tla_model.checker.{CheckReport};
+
+/// Verifies `qsbr_new`, worker status/epoch queries, out-of-range worker guards, and grace horizon math.
+test_qsbr_workers_and_horizon() -> bool {
+    d_zero = qsbr_new(0);
+    d_neg = qsbr_new(-3);
+    d0 = qsbr_new(3);
+    // Out-of-range worker queries return `QSBR_INACTIVE` / `#inactive`; mutations are safe no-ops.
+    oob_ok = d_zero.quiesce.worker_epochs.len == 0
+        && d_neg.quiesce.worker_epochs.len == 0
+        && qsbr_worker_epoch(d0, -1) == QSBR_INACTIVE
+        && qsbr_worker_epoch(d0, 99) == QSBR_INACTIVE
+        && qsbr_worker_status(d0, -1) is #inactive
+        && qsbr_worker_status(d0, 0) is #inactive
+        && qsbr_active_worker_count(d0) == 0
+        && qsbr_min_active_epoch(d_zero.quiesce) == 1
+        && qsbr_min_active_epoch(d0.quiesce) == 1
+        && qsbr_active_worker_count(qsbr_worker_enter(qsbr_worker_enter(d0, -1), 99)) == 0;
+    // Active workers across staggered waves: worker 0 at ep 2, worker 1 at ep 0, worker 2 at ep 1.
+    d1 = qsbr_worker_enter(d0, 1);
+    d2 = qsbr_worker_enter(qsbr_advance_wave(d1), 2);
+    d3 = qsbr_worker_enter(qsbr_advance_wave(d2), 0);
+    // Check `min_active_epoch` picks worker 1 (ep 0) even though worker 0 (ep 2) comes first.
+    stagger_ok = qsbr_active_worker_count(d3) == 3
+        && qsbr_worker_status(d3, 0) is #active
+        && qsbr_worker_epoch(d3, 0) == 2
+        && qsbr_worker_epoch(d3, 1) == 0
+        && qsbr_min_active_epoch(d3.quiesce) == 0;
+    // Worker 1 quiesces to ep 2, worker 2 parks (`QSBR_INACTIVE`) -> min active advances to 2.
+    d4 = qsbr_worker_park(qsbr_worker_quiesce(d3, 1), 2);
+    park_ok = qsbr_active_worker_count(d4) == 2
+        && qsbr_worker_status(d4, 2) is #inactive
+        && qsbr_min_active_epoch(d4.quiesce) == 2;
+    // Verify all 3 conjuncts of `qsbr_can_reclaim` (negative, > safe, > barrier, and reclaimable).
+    q_split = EpochQuiesce(global_epoch: 3, worker_epochs: [], barrier_epoch: 1, safe_epoch: 2);
+    reclaim_ok = !qsbr_can_reclaim(q_split, -1)
+        && !qsbr_can_reclaim(q_split, 3)
+        && !qsbr_can_reclaim(q_split, 2)
+        && qsbr_can_reclaim(q_split, 1);
+    oob_ok && stagger_ok && park_ok && reclaim_ok
+} test { test_qsbr_workers_and_horizon() -> true }
+
+/// Verifies intrusive bucket chaining, bounded quantum drains, slab recycling, and negative epoch wrap.
+test_qsbr_retire_drain_and_recycle() -> bool {
+    // Worker 0 enters wave 0; retire 3 blocks in bucket 0 (tests empty tail + chained tail + negative size).
+    d0 = qsbr_worker_enter(qsbr_new(2), 0);
+    d1 = qsbr_retire(qsbr_retire(qsbr_retire(d0, 10, 64), 11, 128), 12, -5);
+    // Advance to wave 1 and retire block 20 in bucket 1 while worker 0 is still pinning wave 0.
+    d2 = qsbr_retire(qsbr_advance_wave(d1), 20, 32);
+    d3 = qsbr_grace_barrier(d2);
+    // Nothing reclaimable yet because worker 0 pins epoch 0; also test `max_items <= 0` quantum clamp.
+    st_zero = qsbr_drain_quantum(d3, 0);
+    st_pin = qsbr_drain_quantum(d3, 4);
+    id_pin = qsbr_drain_quantum_ids(d3, 4);
+    pinned_ok = st_zero.drained_count == 0
+        && st_pin.drained_count == 0
+        && id_pin.drained_count == 0
+        && id_pin.drained_ids.len == 0;
+    // Worker 0 quiesces to wave 1 -> barrier certifies safe_epoch = 0 -> bucket 0 blocks (10, 11, 12) safe!
+    d4 = qsbr_grace_barrier(qsbr_worker_quiesce(d3, 0));
+    // Drain quantum of 1 via `qsbr_drain_quantum` (hits `nxt != QSBR_NIL` and stops at `limit`).
+    dr1 = qsbr_drain_quantum(d4, 1);
+    // Drain quantum of 1 via `qsbr_drain_quantum_ids` (hits `nxt != QSBR_NIL`, records id 11).
+    dr2 = qsbr_drain_quantum_ids(dr1.domain, 1);
+    // Drain remaining bucket 0 block 12 via `qsbr_drain_quantum_ids` (hits `nxt == QSBR_NIL` and `b < 0`).
+    dr3 = qsbr_drain_quantum_ids(dr2.domain, 4);
+    // Park worker 0, advance wave & drain bucket 1 via `qsbr_try_advance_and_drain` (skips empty bucket 0!).
+    dr4 = qsbr_try_advance_and_drain(qsbr_worker_park(dr3.domain, 0), 4);
+    drain_ok = dr1.drained_count == 1
+        && dr1.drained_bytes == 64
+        && dr2.drained_count == 1
+        && dr2.drained_bytes == 128
+        && dr2.drained_ids == [11]
+        && dr3.drained_count == 1
+        && dr3.drained_bytes == 0
+        && dr3.drained_ids == [12]
+        && dr4.drained_count == 1
+        && dr4.drained_bytes == 32
+        && dr4.domain.retire_q.pending_count == 0
+        && dr4.domain.retire_q.reclaimed_count == 4
+        && dr4.domain.retire_q.reclaimed_bytes == 224;
+    // Retire again after draining: recycles freed slab slots (`free_head != QSBR_NIL`, `slots.len` stays 4).
+    slots_before = dr4.domain.retire_q.slots.len;
+    d_rec = qsbr_retire(dr4.domain, 30, 16);
+    recycle_ok = d_rec.retire_q.slots.len == slots_before && d_rec.retire_q.pending_count == 1;
+    // Negative `global_epoch` wraps cleanly into bucket 2 via Euclidean `mod`.
+    q_neg = EpochQuiesce(global_epoch: -1, worker_epochs: [], barrier_epoch: -1, safe_epoch: -1);
+    d_neg_ep = qsbr_retire(
+        QsbrDomain(quiesce: q_neg, retire_q: qsbr_new(0).retire_q, max_pending_seen: 0),
+        99,
+        8,
+    );
+    neg_ep_ok = d_neg_ep.retire_q.bucket_heads[2] == 0 && d_neg_ep.retire_q.pending_count == 1;
+    // Defensive resilience: retiring on a malformed `RetireQueue` with empty slab/buckets does not trap.
+    bad_rq = RetireQueue(
+        slots: [],
+        free_head: 0,
+        bucket_heads: [],
+        bucket_tails: [],
+        pending_count: 0,
+        pending_bytes: 0,
+        reclaimed_count: 0,
+        reclaimed_bytes: 0,
+    );
+    d_bad = qsbr_retire(QsbrDomain(quiesce: d0.quiesce, retire_q: bad_rq, max_pending_seen: 0), 5, 16);
+    def_ok = d_bad.retire_q.slots.len == 0
+        && d_bad.retire_q.bucket_heads.len == 0
+        && d_bad.retire_q.pending_count == 1;
+    pinned_ok && drain_ok && recycle_ok && neg_ep_ok && def_ok
+} test { test_qsbr_retire_drain_and_recycle() -> true }
+
+/// Verifies TLA+ state packing, terminal/invariant predicates, UAF deref steps, and exhaustive BFS proofs.
+test_qsbr_tla_invariants_and_bfs() -> bool {
+    inact = QSBR_TLA_CFG[#inactiveCode];
+    live = QSBR_OBJ[#live];
+    ret = QSBR_OBJ[#retired];
+    freed = QSBR_OBJ[#freed];
+    // Bijective pack/unpack round-trip.
+    init_code = qsbr_tla_init();
+    s_init = qsbr_tla_unpack(init_code);
+    sample = QsbrTlaState(
+        global_epoch: 2,
+        barrier_epoch: 1,
+        w0_epoch: 1,
+        w1_epoch: inact,
+        w0_holds: 3,
+        w1_holds: 0,
+        obj0_state: ret,
+        obj0_retire_ep: 1,
+        obj1_state: live,
+        obj1_retire_ep: 0,
+        pending_retired: 1,
+        uaf_detected: 0,
+    );
+    unp = qsbr_tla_unpack(qsbr_tla_pack(sample));
+    pack_ok = qsbr_tla_pack(s_init) == init_code
+        && unp.global_epoch == 2
+        && unp.barrier_epoch == 1
+        && unp.w0_epoch == 1
+        && unp.w1_epoch == inact
+        && unp.w0_holds == 3
+        && unp.obj0_state == ret
+        && unp.obj0_retire_ep == 1
+        && unp.obj1_state == live
+        && unp.pending_retired == 1
+        && unp.uaf_detected == 0;
+    // Exercise every conjunct of `qsbr_tla_is_terminal`.
+    term_ok = qsbr_tla_is_terminal(qsbr_tla_pack_raw(2, 2, inact, inact, 0, 0, freed, 0, freed, 0, 0, 0))
+        && !qsbr_tla_is_terminal(qsbr_tla_pack_raw(2, 2, inact, inact, 0, 0, ret, 0, freed, 0, 1, 0))
+        && !qsbr_tla_is_terminal(qsbr_tla_pack_raw(2, 2, inact, inact, 0, 0, freed, 0, live, 0, 0, 0))
+        && !qsbr_tla_is_terminal(qsbr_tla_pack_raw(2, 2, 1, inact, 0, 0, freed, 0, freed, 0, 0, 0))
+        && !qsbr_tla_is_terminal(qsbr_tla_pack_raw(2, 2, inact, 1, 0, 0, freed, 0, freed, 0, 0, 0))
+        && !qsbr_tla_is_terminal(qsbr_tla_pack_raw(2, 1, inact, inact, 0, 0, freed, 0, freed, 0, 0, 0));
+    // Exercise every conjunct of `qsbr_tla_invariant` (UAF, parked hold, pending count, barrier validity).
+    inv_ok = qsbr_tla_invariant(init_code)
+        && !qsbr_tla_invariant(qsbr_tla_pack_raw(1, 1, inact, inact, 0, 0, live, 0, live, 0, 0, 1))
+        && !qsbr_tla_invariant(qsbr_tla_pack_raw(1, 1, 0, inact, 1, 0, freed, 0, live, 0, 0, 0))
+        && !qsbr_tla_invariant(qsbr_tla_pack_raw(1, 1, inact, 0, 0, 1, freed, 0, live, 0, 0, 0))
+        && !qsbr_tla_invariant(qsbr_tla_pack_raw(1, 1, 0, inact, 2, 0, live, 0, freed, 0, 0, 0))
+        && !qsbr_tla_invariant(qsbr_tla_pack_raw(1, 1, inact, 0, 0, 2, live, 0, freed, 0, 0, 0))
+        && !qsbr_tla_invariant(qsbr_tla_pack_raw(1, 1, inact, inact, 1, 0, live, 0, live, 0, 0, 0))
+        && !qsbr_tla_invariant(qsbr_tla_pack_raw(1, 1, inact, inact, 0, 1, live, 0, live, 0, 0, 0))
+        && !qsbr_tla_invariant(qsbr_tla_pack_raw(1, 1, inact, inact, 0, 0, ret, 0, live, 0, 0, 0))
+        && !qsbr_tla_invariant(qsbr_tla_pack_raw(1, 1, inact, inact, 0, 0, ret, 0, ret, 0, 3, 0))
+        && !qsbr_tla_invariant(qsbr_tla_pack_raw(1, 2, inact, inact, 0, 0, live, 0, live, 0, 0, 0))
+        && !qsbr_tla_invariant(qsbr_tla_pack_raw(1, 1, inact, inact, 0, 0, freed, 1, live, 0, 0, 0))
+        && !qsbr_tla_invariant(qsbr_tla_pack_raw(1, 1, inact, inact, 0, 0, live, 0, freed, 1, 0, 0));
+    // Direct step on freed+held states exercises `deref_uaf` for both obj0 (`bad0`) and obj1 (`bad1`).
+    uaf0_trs = qsbr_tla_step(qsbr_tla_pack_raw(1, 1, 0, inact, 1, 0, freed, 0, live, 0, 0, 0), #none);
+    uaf1_trs = qsbr_tla_step(qsbr_tla_pack_raw(1, 1, inact, 0, 0, 2, live, 0, freed, 0, 0, 0), #none);
+    has_uaf0 = loop i {
+        initial .hit = false;
+        while i < uaf0_trs.len;
+        if qsbr_tla_unpack(uaf0_trs[i].next_state).uaf_detected == 1 {
+            hit' = true;
+        };
+    }.hit;
+    has_uaf1 = loop i {
+        initial .hit = false;
+        while i < uaf1_trs.len;
+        if qsbr_tla_unpack(uaf1_trs[i].next_state).uaf_detected == 1 {
+            hit' = true;
+        };
+    }.hit;
+    // Direct step checks for `#bugParkKeepsPtr` on active worker 1 and `#bugLeakPending` draining obj1.
+    w1_park_trs = qsbr_tla_step(
+        qsbr_tla_pack_raw(1, 1, inact, 1, 0, 2, live, 0, live, 0, 0, 0),
+        #bugParkKeepsPtr,
+    );
+    leak1_trs = qsbr_tla_step(
+        qsbr_tla_pack_raw(1, 1, inact, inact, 0, 0, live, 0, ret, 0, 1, 0),
+        #bugLeakPending,
+    );
+    extra_ok = w1_park_trs.len > 0 && leak1_trs.len > 0;
+    pack_ok && term_ok && inv_ok && has_uaf0 && has_uaf1 && extra_ok
+} test { test_qsbr_tla_invariants_and_bfs() -> true }
+
+/// Exhaustively verifies the intact QSBR TLA+ safety invariant (`#none`).
+test_qsbr_tla_safety_none() -> bool = verify_qsbr_safety(#none) is CheckReport test {
+    test_qsbr_tla_safety_none() -> true,
+}
+
+/// Exhaustively verifies deadlock freedom of the intact QSBR TLA+ model (`#none`).
+test_qsbr_tla_deadlock_free_none() -> bool = verify_qsbr_deadlock_free(#none) is CheckReport test {
+    test_qsbr_tla_deadlock_free_none() -> true,
+}
+
+/// Verifies all 4 injected QSBR TLA+ bug ablations fail closed with counterexamples.
+test_qsbr_tla_negative_bugs() -> bool = verify_qsbr_safety(#bugSkipBarrier) is #counterexample(_)
+    && verify_qsbr_safety(#bugIgnoreActiveReader) is #counterexample(_)
+    && verify_qsbr_safety(#bugParkKeepsPtr) is #counterexample(_)
+    && verify_qsbr_safety(#bugLeakPending) is #counterexample(_) test {
+    test_qsbr_tla_negative_bugs() -> true,
+}

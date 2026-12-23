@@ -1,0 +1,136 @@
+//! Unit tests covering all four `wasm32` ISA backend adapters under `src.sys.arch.isa.wasm32.*`
+//! (`PortCaps = []`).
+//!
+//! Exercises Wasm32 plain vs shared-memory atomic RC, software branchless-masking cryptosafe auditing and
+//! linear-memory stack wipes, `baseline` vs `simd128` SIMD tiers, and shadow-stack bounds probing.
+
+import src.sys.arch.isa.contract.{CsInstr, CsReason, CsVerdict, seq_has_prefix};
+import src.sys.arch.isa.wasm32.atomics as wasm_atomics;
+import src.sys.arch.isa.wasm32.cryptosafe as wasm_cs;
+import src.sys.arch.isa.wasm32.simd as wasm_simd;
+import src.sys.arch.isa.wasm32.stack_probe as wasm_probe;
+import src.sys.arch.spec.{target_wasm32_wasi};
+
+/// Helper constructing an audited `CsInstr` with compact secret-taint booleans.
+local mk_ins(m: Utf8String, d: bool, a: bool, c: bool) -> CsInstr = CsInstr(
+    mnemonic: m,
+    secret_data: d,
+    secret_addr: a,
+    secret_cond: c,
+);
+
+/// Helper checking that a `CsVerdict` matches an expected `#violation(at, reason)` pair.
+local is_violation(v: CsVerdict, idx: int, why: CsReason) -> bool = match v {
+    #ok -> false,
+    #violation(at: i, reason: r) -> i == idx && r == why,
+};
+
+/// Verifies `wasm32.atomics` across single-threaded `#plainRc` and shared-memory `#atomicRc` configs.
+test_wasm32_atomics_all_paths() -> bool {
+    serial = target_wasm32_wasi();
+    threaded = serial with { single_core = false, no_threads = false };
+    p_ser = wasm_atomics.rc_plan(serial);
+    p_thr = wasm_atomics.rc_plan(threaded);
+    wasm_atomics.rc_mode(serial) is #plainRc
+        && wasm_atomics.rc_mode(threaded) is #atomicRc
+        && p_ser.mode is #plainRc
+        && p_ser.atomic_ops == 0
+        && p_ser.fence == ""
+        && p_ser.spin_hint == ""
+        && seq_has_prefix(p_ser.inc_seq, "i32.load")
+        && !seq_has_prefix(p_ser.inc_seq, "i32.atomic")
+        && p_thr.mode is #atomicRc
+        && p_thr.atomic_ops == 2
+        && p_thr.fence == "atomic.fence"
+        && p_thr.spin_hint == ""
+        && seq_has_prefix(p_thr.inc_seq, "i32.atomic.rmw.add")
+        && seq_has_prefix(p_thr.dec_seq, "i32.atomic.rmw.sub")
+} test { test_wasm32_atomics_all_paths() -> true }
+
+/// Verifies `wasm32.cryptosafe`: software masking whitelist, `cond_never`, prologue/epilogue, and wipes.
+test_wasm32_cryptosafe_all_paths() -> bool {
+    base = target_wasm32_wasi();
+    s128 = base with { simd_tier = #simd128 };
+    // Hit i32.*, i64.*, mask_ops, and rejected division/branch/select mnemonics.
+    wl_ok = wasm_cs.cs_whitelisted("i32.xor")
+        && wasm_cs.cs_whitelisted("i64.rotr")
+        && wasm_cs.cs_whitelisted("v128.andnot")
+        && wasm_cs.cs_whitelisted("local.tee")
+        && !wasm_cs.cs_whitelisted("i32.div_u")
+        && !wasm_cs.cs_whitelisted("i64.rem_s")
+        && !wasm_cs.cs_whitelisted("select")
+        && !wasm_cs.cs_whitelisted("br_if");
+    // Exercise `cs_check` across ok sequence and all three violation reasons (`cond_never` on secret cond).
+    chk_ok = wasm_cs.cs_check(
+        [
+            mk_ins("i32.sub", true, false, false),
+            mk_ins("i64.and", true, false, false),
+            mk_ins("v128.xor", true, false, false),
+        ],
+    ) is #ok
+        && is_violation(wasm_cs.cs_check([mk_ins("select", true, false, true)]), 0, #secretBranch)
+        && is_violation(wasm_cs.cs_check([mk_ins("br_if", false, false, true)]), 0, #secretBranch)
+        && is_violation(wasm_cs.cs_check([mk_ins("i32.div_s", true, false, false)]), 0, #notWhitelisted)
+        && is_violation(wasm_cs.cs_check([mk_ins("i32.load", true, true, false)]), 0, #secretAddress);
+    // Cover empty prologue/epilogue and all 4 `(simd128, stack_bytes > 0)` combinations of `cs_wipe_seq`.
+    w_b0 = wasm_cs.cs_wipe_seq(base, 0);
+    w_b1 = wasm_cs.cs_wipe_seq(base, 1);
+    w_s0 = wasm_cs.cs_wipe_seq(s128, 0);
+    w_s40 = wasm_cs.cs_wipe_seq(s128, 40);
+    tramp_ok = wasm_cs.cs_prologue(base).len == 0
+        && wasm_cs.cs_epilogue(base).len == 0
+        && w_b0.len == 0
+        && w_b1.len == 6
+        && seq_has_prefix(w_b1, "memory.fill")
+        && seq_has_prefix(w_b1, "i32.const 16")
+        && w_s0 == ["v128.const i64x2 0 0", "local.set $vscratch"]
+        && w_s40.len == 8
+        && seq_has_prefix(w_s40, "i32.const 48");
+    wl_ok && chk_ok && tramp_ok
+} test { test_wasm32_cryptosafe_all_paths() -> true }
+
+/// Verifies `wasm32.simd` (`wasm_feat_bit`, `simd_tiers`, `simd_tier_info`, `simd_select`) and `stack_probe`.
+test_wasm32_simd_and_stack_probe_all_paths() -> bool {
+    s128_bit = shl(1, 20);
+    // Cover known and unknown feature names in `wasm_feat_bit`.
+    bits_ok = wasm_simd.wasm_feat_bit("simd128") == s128_bit
+        && wasm_simd.wasm_feat_bit("neon") == 0
+        && wasm_simd.wasm_feat_bit("") == 0;
+    // Cover `#baseline`, `#simd128`, invalid foreign tiers, and `simd_select`.
+    base_ok = match wasm_simd.simd_tier_info(#baseline) {
+        #invalidTier -> false,
+        info -> info.req_mask == 0 && info.vector_bits == 64 && info.features.len == 0,
+    };
+    s128_ok = match wasm_simd.simd_tier_info(#simd128) {
+        #invalidTier -> false,
+        info -> info.req_mask == s128_bit && info.vector_bits == 128 && info.features == ["simd128"],
+    };
+    all_t = wasm_simd.simd_tiers();
+    simd_ok = all_t.len == 2
+        && base_ok
+        && s128_ok
+        && wasm_simd.simd_tier_info(#v3) is #invalidTier
+        && wasm_simd.simd_tier_info(#crypto) is #invalidTier
+        && wasm_simd.simd_tier_info(#sve2) is #invalidTier
+        && wasm_simd.simd_select(0, all_t) is #baseline
+        && wasm_simd.simd_select(s128_bit, all_t) is #simd128
+        && wasm_simd.simd_select(s128_bit, [#baseline]) is #baseline;
+    // Exercise both zero-frame and non-zero shadow-stack reservation paths in `wasm32.stack_probe`.
+    spec = target_wasm32_wasi();
+    p0 = wasm_probe.probe_plan(spec, 0);
+    p17 = wasm_probe.probe_plan(spec, 17);
+    probe_ok = !p0.needs_probe
+        && p0.frame_bytes == 0
+        && p0.probe_count == 0
+        && p0.seq.len == 0
+        && p17.needs_probe
+        && p17.frame_bytes == 32
+        && p17.probe_count == 1
+        && p17.helper_call == ""
+        && p17.arg_reg == "$__stack_pointer"
+        && p17.arg_value == 32
+        && p17.seq.len == 11
+        && seq_has_prefix(p17.seq, "global.get $__stack_limit")
+        && seq_has_prefix(p17.seq, "unreachable");
+    bits_ok && simd_ok && probe_ok
+} test { test_wasm32_simd_and_stack_probe_all_paths() -> true }
