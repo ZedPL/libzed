@@ -5,6 +5,7 @@
 import src.math.num.{int_to_f64};
 import src.charting.layout.{
     DEFAULT_TICK_COUNT,
+    PlotBox,
     compute_auto_plot_box,
     format_tick_labels,
     init_categorical_frame,
@@ -15,6 +16,7 @@ import src.charting.scene.{
     Point2D,
     Scene2D,
     SceneNode,
+    Style,
     scene_push_group,
     style_fill,
     style_fill_stroke,
@@ -62,318 +64,372 @@ local CAT_CFG = {
     #seedAdd -> 13,
 };
 
-/// Computes `(min, max)` across all groups `[[f64]]`.
-local groups_min_max(groups: [[f64]], include_zero: bool) -> (f64, f64) {
-    st = loop {
-        initial g = 0;
-        initial .lo = 0.0;
-        initial .hi = 0.0;
-        initial .has_any = include_zero;
-        while g < groups.len;
-        xs: [f64] = groups[g];
-        inner = loop {
-            initial i = 0;
-            initial .ilo = lo;
-            initial .ihi = hi;
-            initial .iany = has_any;
-            while i < xs.len;
-            v = xs[i];
-            if !iany {
-                ilo' = v;
-                ihi' = v;
-                iany' = true;
-            } else {
-                ilo' = if v < ilo { v } else { ilo };
-                ihi' = if v > ihi { v } else { ihi };
-            };
-            i' = i + 1;
-        };
-        lo' = inner.ilo;
-        hi' = inner.ihi;
-        has_any' = inner.iany;
-        g' = g + 1;
-    };
-    span = st.hi - st.lo;
+/// Safe `[f64]` read with `@sentinel` fallback `0.0`.
+local at_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> @sentinel 0.0;
+
+/// Tail-recursively scans one group `[f64]` updating `(lo, hi, has_any)`.
+local scan_row_mm_rec(xs: [f64], i: int[0..], lo: f64, hi: f64, has_any: bool) -> (f64, f64, bool) = if i
+    >= xs.len { (lo, hi, has_any) } else {
+    v = xs[i];
+    if !has_any { scan_row_mm_rec(xs, i + 1, v, v, true) } else {
+        scan_row_mm_rec(xs, i + 1, if v < lo { v } else { lo }, if v > hi { v } else { hi }, true)
+    }
+};
+
+/// Tail-recursively scans all groups `[[f64]]` updating `(lo, hi, has_any)`.
+local groups_mm_rec(groups: [[f64]], g: int[0..], lo: f64, hi: f64, has_any: bool) -> (f64, f64) = if g
+    >= groups.len { (lo, hi) } else {
+    (nlo, nhi, nany) = scan_row_mm_rec(groups[g], 0, lo, hi, has_any);
+    groups_mm_rec(groups, g + 1, nlo, nhi, nany)
+};
+
+/// Computes padded `(min, max)` across all groups `[[f64]]`.
+local groups_min_max(groups: [[f64]]) -> (f64, f64) {
+    (lo, hi) = groups_mm_rec(groups, 0, 0.0, 0.0, false);
+    span = hi - lo;
     pad = if span <= 0.0 { 1.0 } else { span * PLOTS_CAT_F64[#spanPadFrac] };
-    (if include_zero && st.lo >= 0.0 { 0.0 } else { st.lo - pad }, st.hi + pad)
+    (lo - pad, hi + pad)
 }
+
+/// Tail-recursively computes `(lo, hi)` Y bounds across barplot group summaries with CI bars.
+local bar_bounds_rec(groups: [[f64]], n: int, i: int[0..], lo: f64, hi: f64) -> (f64, f64) = if i >= n
+    || i >= groups.len { (lo, hi) } else {
+    sm = group_summary(groups[i]);
+    nlo = if sm.mean - sm.ci_half < lo { sm.mean - sm.ci_half } else { lo };
+    nhi = if sm.mean + sm.ci_half > hi { sm.mean + sm.ci_half } else { hi };
+    bar_bounds_rec(groups, n, i + 1, nlo, nhi)
+};
+
+/// Tail-recursively emits bar rectangles and optional 95% CI error bars.
+local bar_nodes_rec(
+    groups: [[f64]],
+    n: int,
+    box: PlotBox,
+    y_scale: Scale,
+    bar_w: f64,
+    y_zero: f64,
+    err_st: Style,
+    cfg: PlotConfig,
+    i: int[0..],
+    acc: [SceneNode],
+) -> [SceneNode] = if i >= n || i >= groups.len { acc } else {
+    sm = group_summary(groups[i]);
+    cx = scale_map_cat(box.left, box.left + box.width, i, n);
+    py = scale_map(y_scale, sm.mean);
+    top_y = if py < y_zero { py } else { y_zero };
+    bar = #rect(
+        x: cx - bar_w * 0.5,
+        y: top_y,
+        width: bar_w,
+        height: fabs(y_zero - py),
+        rx: PLOTS_CAT_F64[#barCornerRx],
+        style: style_fill(palette_color(cfg.theme.palette, i)),
+    );
+    a1 = acc.push(bar);
+    next = if sm.ci_half > 0.0 {
+        y_hi_p = scale_map(y_scale, sm.mean + sm.ci_half);
+        y_lo_p = scale_map(y_scale, sm.mean - sm.ci_half);
+        cap = PLOTS_CAT_F64[#errCapHalf];
+        a1
+            .push(#line(x1: cx, y1: y_lo_p, x2: cx, y2: y_hi_p, style: err_st))
+            .push(#line(x1: cx - cap, y1: y_hi_p, x2: cx + cap, y2: y_hi_p, style: err_st))
+            .push(#line(x1: cx - cap, y1: y_lo_p, x2: cx + cap, y2: y_lo_p, style: err_st))
+    } else { a1 };
+    bar_nodes_rec(groups, n, box, y_scale, bar_w, y_zero, err_st, cfg, i + 1, next)
+};
 
 /// Renders a publication-grade `barplot` displaying group means with rounded corners and 95% CI error bars.
 barplot(categories: [Utf8String], groups: [[f64]], cfg: PlotConfig) -> Scene2D {
     n = min(categories.len, groups.len);
-    y_bounds = loop {
-        initial i = 0;
-        initial .lo = 0.0;
-        initial .hi = 1.0;
-        while i < n;
-        sm = group_summary(if i >= 0 && i < groups.len { groups[i] } else { [] });
-        lo' = if sm.mean - sm.ci_half < lo { sm.mean - sm.ci_half } else { lo };
-        hi' = if sm.mean + sm.ci_half > hi { sm.mean + sm.ci_half } else { hi };
-        i' = i + 1;
-    };
-    y_hi = y_bounds.hi * PLOTS_CAT_F64[#barHeadroomMul];
-    y_lbls = format_tick_labels(nice_ticks(y_bounds.lo, y_hi, DEFAULT_TICK_COUNT));
+    (y_lo, raw_hi) = bar_bounds_rec(groups, n, 0, 0.0, 1.0);
+    y_hi = raw_hi * PLOTS_CAT_F64[#barHeadroomMul];
+    y_lbls = format_tick_labels(nice_ticks(y_lo, y_hi, DEFAULT_TICK_COUNT));
     box = compute_auto_plot_box(cfg, categories, y_lbls, []);
-    y_scale = scale_new(cfg.y_scale, y_bounds.lo, y_hi, box.top + box.height, box.top);
+    y_scale = scale_new(cfg.y_scale, y_lo, y_hi, box.top + box.height, box.top);
     base = init_categorical_frame(cfg, box, categories, y_scale, "Bar plot with 95% confidence intervals");
-    band_w = if n == 0 { box.width } else { box.width / int_to_f64(n) };
-    bar_w = band_w * PLOTS_CAT_F64[#barWidthFrac];
-    y_zero = scale_map(y_scale, 0.0);
+    bar_w = if n == 0 { box.width } else { box.width / int_to_f64(n) } * PLOTS_CAT_F64[#barWidthFrac];
     err_st = style_stroke(WHISKER_COLOR, stroke_width: PLOTS_CAT_F64[#errStrokeW]);
-    nodes = loop {
-        initial i = 0;
-        initial .acc: [SceneNode] = [];
-        while i < n;
-        sm = group_summary(if i >= 0 && i < groups.len { groups[i] } else { [] });
-        cx = scale_map_cat(box.left, box.left + box.width, i, n);
-        py = scale_map(y_scale, sm.mean);
-        top_y = if py < y_zero { py } else { y_zero };
-        bh = fabs(y_zero - py);
-        col = palette_color(cfg.theme.palette, i);
-        bar = #rect(
-            x: cx - bar_w * 0.5,
-            y: top_y,
-            width: bar_w,
-            height: bh,
-            rx: PLOTS_CAT_F64[#barCornerRx],
-            style: style_fill(col),
-        );
-        a1 = acc.push(bar);
-        if sm.ci_half > 0.0 {
-            y_hi_p = scale_map(y_scale, sm.mean + sm.ci_half);
-            y_lo_p = scale_map(y_scale, sm.mean - sm.ci_half);
-            stem = #line(x1: cx, y1: y_lo_p, x2: cx, y2: y_hi_p, style: err_st);
-            cap_hi = #line(
-                x1: cx - PLOTS_CAT_F64[#errCapHalf],
-                y1: y_hi_p,
-                x2: cx + PLOTS_CAT_F64[#errCapHalf],
-                y2: y_hi_p,
-                style: err_st,
-            );
-            cap_lo = #line(
-                x1: cx - PLOTS_CAT_F64[#errCapHalf],
-                y1: y_lo_p,
-                x2: cx + PLOTS_CAT_F64[#errCapHalf],
-                y2: y_lo_p,
-                style: err_st,
-            );
-            acc' = a1.push(stem).push(cap_hi).push(cap_lo);
-        } else {
-            acc' = a1;
-        };
-        i' = i + 1;
-    }.acc;
+    nodes = bar_nodes_rec(groups, n, box, y_scale, bar_w, scale_map(y_scale, 0.0), err_st, cfg, 0, []);
     scene_push_group(base, "barplot-data", #none, plot_box_clip(box), nodes)
 }
+
+/// Tail-recursively appends boxplot outlier circle nodes.
+local box_outliers_rec(
+    outs: [f64],
+    cx: f64,
+    y_scale: Scale,
+    out_st: Style,
+    j: int[0..],
+    acc: [SceneNode],
+) -> [SceneNode] = if j >= outs.len { acc } else {
+    dot = #circle(cx:, cy: scale_map(y_scale, outs[j]), r: PLOTS_CAT_F64[#catDotRadius], style: out_st);
+    box_outliers_rec(outs, cx, y_scale, out_st, j + 1, acc.push(dot))
+};
+
+/// Tail-recursively emits boxplot whiskers, IQR box, median, and outliers for each category.
+local box_nodes_rec(
+    groups: [[f64]],
+    n: int,
+    box: PlotBox,
+    y_scale: Scale,
+    hw: f64,
+    line_st: Style,
+    med_st: Style,
+    cfg: PlotConfig,
+    i: int[0..],
+    acc: [SceneNode],
+) -> [SceneNode] = if i >= n || i >= groups.len { acc } else {
+    bs = compute_boxplot(groups[i]);
+    cx = scale_map_cat(box.left, box.left + box.width, i, n);
+    y_q1 = scale_map(y_scale, bs.q1);
+    y_med = scale_map(y_scale, bs.median);
+    y_q3 = scale_map(y_scale, bs.q3);
+    y_wlo = scale_map(y_scale, bs.whisker_lo);
+    y_whi = scale_map(y_scale, bs.whisker_hi);
+    col = palette_color(cfg.theme.palette, i);
+    cap_hw = hw * PLOTS_CAT_F64[#whiskerCapFrac];
+    iqr_box = #rect(
+        x: cx - hw,
+        y: y_q3,
+        width: hw * 2.0,
+        height: if y_q1 - y_q3 > 0.5 { y_q1 - y_q3 } else { 0.5 },
+        rx: PLOTS_CAT_F64[#barCornerRx],
+        style: style_fill(col, opacity: PLOTS_CAT_F64[#boxOpacity]),
+    );
+    b1 = acc
+        .push(#line(x1: cx, y1: y_wlo, x2: cx, y2: y_q1, style: line_st))
+        .push(#line(x1: cx, y1: y_q3, x2: cx, y2: y_whi, style: line_st))
+        .push(#line(x1: cx - cap_hw, y1: y_wlo, x2: cx + cap_hw, y2: y_wlo, style: line_st))
+        .push(#line(x1: cx - cap_hw, y1: y_whi, x2: cx + cap_hw, y2: y_whi, style: line_st))
+        .push(iqr_box)
+        .push(#line(x1: cx - hw + 1.0, y1: y_med, x2: cx + hw - 1.0, y2: y_med, style: med_st));
+    out_st = style_fill_stroke(
+        col,
+        cfg.theme.background,
+        stroke_width: 1.0,
+        opacity: PLOTS_CAT_F64[#outlierOpacity],
+    );
+    next = box_outliers_rec(bs.outliers, cx, y_scale, out_st, 0, b1);
+    box_nodes_rec(groups, n, box, y_scale, hw, line_st, med_st, cfg, i + 1, next)
+};
 
 /// Renders a publication-grade `boxplot` with borderless IQR box, crisp median line, whiskers, and outliers.
 boxplot(categories: [Utf8String], groups: [[f64]], cfg: PlotConfig) -> Scene2D {
     n = min(categories.len, groups.len);
-    (y_lo, y_hi) = groups_min_max(groups, false);
+    (y_lo, y_hi) = groups_min_max(groups);
     y_lbls = format_tick_labels(nice_ticks(y_lo, y_hi, DEFAULT_TICK_COUNT));
     box = compute_auto_plot_box(cfg, categories, y_lbls, []);
     y_scale = scale_new(cfg.y_scale, y_lo, y_hi, box.top + box.height, box.top);
     base = init_categorical_frame(cfg, box, categories, y_scale, "Box plot");
-    band_w = if n == 0 { box.width } else { box.width / int_to_f64(n) };
-    hw = band_w * PLOTS_CAT_F64[#boxHalfFrac];
+    hw = if n == 0 { box.width } else { box.width / int_to_f64(n) } * PLOTS_CAT_F64[#boxHalfFrac];
     line_st = style_stroke(WHISKER_COLOR, stroke_width: PLOTS_CAT_F64[#whiskerStrokeW]);
     med_st = style_stroke(cfg.theme.background, stroke_width: PLOTS_CAT_F64[#medianStrokeW]);
-    nodes = loop {
-        initial i = 0;
-        initial .acc: [SceneNode] = [];
-        while i < n;
-        bs = compute_boxplot(if i >= 0 && i < groups.len { groups[i] } else { [] });
-        cx = scale_map_cat(box.left, box.left + box.width, i, n);
-        y_q1 = scale_map(y_scale, bs.q1);
-        y_med = scale_map(y_scale, bs.median);
-        y_q3 = scale_map(y_scale, bs.q3);
-        y_wlo = scale_map(y_scale, bs.whisker_lo);
-        y_whi = scale_map(y_scale, bs.whisker_hi);
-        col = palette_color(cfg.theme.palette, i);
-        iqr_box = #rect(
-            x: cx - hw,
-            y: y_q3,
-            width: hw * 2.0,
-            height: if y_q1 - y_q3 > 0.5 { y_q1 - y_q3 } else { 0.5 },
-            rx: PLOTS_CAT_F64[#barCornerRx],
-            style: style_fill(col, opacity: PLOTS_CAT_F64[#boxOpacity]),
-        );
-        base_nodes = acc
-            .push(#line(x1: cx, y1: y_wlo, x2: cx, y2: y_q1, style: line_st))
-            .push(#line(x1: cx, y1: y_q3, x2: cx, y2: y_whi, style: line_st))
-            .push(
-                #line(
-                    x1: cx - hw * PLOTS_CAT_F64[#whiskerCapFrac],
-                    y1: y_wlo,
-                    x2: cx + hw * PLOTS_CAT_F64[#whiskerCapFrac],
-                    y2: y_wlo,
-                    style: line_st,
-                ),
-            )
-            .push(
-                #line(
-                    x1: cx - hw * PLOTS_CAT_F64[#whiskerCapFrac],
-                    y1: y_whi,
-                    x2: cx + hw * PLOTS_CAT_F64[#whiskerCapFrac],
-                    y2: y_whi,
-                    style: line_st,
-                ),
-            )
-            .push(iqr_box)
-            .push(#line(x1: cx - hw + 1.0, y1: y_med, x2: cx + hw - 1.0, y2: y_med, style: med_st));
-        out_st = style_fill_stroke(
-            col,
-            cfg.theme.background,
-            stroke_width: 1.0,
-            opacity: PLOTS_CAT_F64[#outlierOpacity],
-        );
-        acc' = loop {
-            initial j = 0;
-            initial .oacc = base_nodes;
-            while j < bs.outliers.len;
-            ov = bs.outliers[j];
-            oacc' = oacc.push(
-                #circle(cx:, cy: scale_map(y_scale, ov), r: PLOTS_CAT_F64[#catDotRadius], style: out_st),
-            );
-            j' = j + 1;
-        }.oacc;
-        i' = i + 1;
-    }.acc;
+    nodes = box_nodes_rec(groups, n, box, y_scale, hw, line_st, med_st, cfg, 0, []);
     scene_push_group(base, "boxplot-data", #none, plot_box_clip(box), nodes)
 }
+
+/// Tail-recursively finds maximum KDE density (floored at `#kdeFloor`).
+local max_dens_rec(ds: [f64], k: int[0..], m: f64) -> f64 = if k >= ds.len { m } else {
+    v = ds[k];
+    max_dens_rec(ds, k + 1, if v > m { v } else { m })
+};
+
+/// Tail-recursively emits right-half KDE violin polygon points.
+local violin_right_rec(
+    gx: [f64],
+    dy: [f64],
+    cx: f64,
+    max_hw: f64,
+    max_d: f64,
+    y_scale: Scale,
+    k: int[0..],
+    ps: [Point2D],
+) -> [Point2D] = if k >= gx.len || k >= dy.len { ps } else {
+    w = dy[k] / max_d * max_hw;
+    violin_right_rec(
+        gx,
+        dy,
+        cx,
+        max_hw,
+        max_d,
+        y_scale,
+        k + 1,
+        ps.push(Point2D(x: cx + w, y: scale_map(y_scale, gx[k]))),
+    )
+};
+
+/// Tail-recursively emits reversed left-half KDE violin polygon points.
+local violin_left_rec(
+    gx: [f64],
+    dy: [f64],
+    cx: f64,
+    max_hw: f64,
+    max_d: f64,
+    y_scale: Scale,
+    k: int,
+    ps: [Point2D],
+) -> [Point2D] = if k < 0 { ps } else {
+    gxv = at_f(gx, k);
+    dv = at_f(dy, k);
+    w = dv / max_d * max_hw;
+    violin_left_rec(
+        gx,
+        dy,
+        cx,
+        max_hw,
+        max_d,
+        y_scale,
+        k - 1,
+        ps.push(Point2D(x: cx - w, y: scale_map(y_scale, gxv))),
+    )
+};
+
+/// Tail-recursively formats violin polygon points into SVG `M`/`L` path segments.
+local violin_path_rec(pts: [Point2D], k: int[0..], ds: [Utf8String]) -> [Utf8String] = if k >= pts.len {
+    ds
+} else {
+    p = pts[k];
+    cmd = if k == 0 { "M " } else { " L " };
+    violin_path_rec(
+        pts,
+        k + 1,
+        ds.push(cmd ++ fmt_f64(p.x, CAT_CFG[#pathDec]) ++ " " ++ fmt_f64(p.y, CAT_CFG[#pathDec])),
+    )
+};
 
 /// Builds the closed symmetric SVG path string for one category's Gaussian KDE violin polygon.
 local violin_kde_path(xs: [f64], cx: f64, max_hw: f64, y_scale: Scale) -> Utf8String {
     kde = compute_kde(xs, CAT_CFG[#violinKdeGrid]);
-    max_d = loop {
-        initial k = 0;
-        initial .m = PLOTS_CAT_F64[#kdeFloor];
-        while k < kde.density.len;
-        dv = kde.density[k];
-        m' = if dv > m { dv } else { m };
-        k' = k + 1;
-    }.m;
-    right_pts = loop {
-        initial k = 0;
-        initial .ps: [Point2D] = [];
-        while k < kde.grid_x.len;
-        gx = kde.grid_x[k];
-        dv = if k >= 0 && k < kde.density.len { kde.density[k] } else { 0.0 };
-        w = dv / max_d * max_hw;
-        ps' = ps.push(Point2D(x: cx + w, y: scale_map(y_scale, gx)));
-        k' = k + 1;
-    }.ps;
-    all_pts = loop {
-        initial k = kde.grid_x.len - 1;
-        initial .ps = right_pts;
-        while k >= 0;
-        gx = kde.grid_x[k];
-        dv = if k >= 0 && k < kde.density.len { kde.density[k] } else { 0.0 };
-        w = dv / max_d * max_hw;
-        ps' = ps.push(Point2D(x: cx - w, y: scale_map(y_scale, gx)));
-        k' = k - 1;
-    }.ps;
-    d_parts = loop {
-        initial k = 0;
-        initial .ds: [Utf8String] = [];
-        while k < all_pts.len;
-        p = all_pts[k];
-        cmd = if k == 0 { "M " } else { " L " };
-        ds' = ds.push(cmd ++ fmt_f64(p.x, CAT_CFG[#pathDec]) ++ " " ++ fmt_f64(p.y, CAT_CFG[#pathDec]));
-        k' = k + 1;
-    }.ds;
-    d_parts.push(" Z").concat("")
+    max_d = max_dens_rec(kde.density, 0, PLOTS_CAT_F64[#kdeFloor]);
+    right_pts = violin_right_rec(kde.grid_x, kde.density, cx, max_hw, max_d, y_scale, 0, []);
+    all_pts = violin_left_rec(
+        kde.grid_x,
+        kde.density,
+        cx,
+        max_hw,
+        max_d,
+        y_scale,
+        kde.grid_x.len - 1,
+        right_pts,
+    );
+    violin_path_rec(all_pts, 0, []).push(" Z").concat("")
 }
+
+/// Tail-recursively emits violin polygons, IQR bars, and median dots for each category.
+local violin_nodes_rec(
+    groups: [[f64]],
+    n: int,
+    box: PlotBox,
+    y_scale: Scale,
+    max_hw: f64,
+    cfg: PlotConfig,
+    i: int[0..],
+    acc: [SceneNode],
+) -> [SceneNode] = if i >= n || i >= groups.len { acc } else {
+    xs = groups[i];
+    cx = scale_map_cat(box.left, box.left + box.width, i, n);
+    bs = compute_boxplot(xs);
+    col = palette_color(cfg.theme.palette, i);
+    poly = #path(
+        d: violin_kde_path(xs, cx, max_hw, y_scale),
+        style: style_fill_stroke(
+            col,
+            col,
+            stroke_width: PLOTS_CAT_F64[#violinStrokeW],
+            opacity: PLOTS_CAT_F64[#violinOpacity],
+        ),
+    );
+    iqr_bar = #line(
+        x1: cx,
+        y1: scale_map(y_scale, bs.q1),
+        x2: cx,
+        y2: scale_map(y_scale, bs.q3),
+        style: style_stroke(WHISKER_COLOR, stroke_width: PLOTS_CAT_F64[#iqrBarStrokeW]),
+    );
+    med_dot = #circle(
+        cx:,
+        cy: scale_map(y_scale, bs.median),
+        r: PLOTS_CAT_F64[#violinMedRadius],
+        style: style_fill(cfg.theme.background),
+    );
+    violin_nodes_rec(groups, n, box, y_scale, max_hw, cfg, i + 1, acc.push(poly).push(iqr_bar).push(med_dot))
+};
 
 /// Renders a publication-grade `violinplot` with symmetric Gaussian KDE density polygons + inner median.
 violinplot(categories: [Utf8String], groups: [[f64]], cfg: PlotConfig) -> Scene2D {
     n = min(categories.len, groups.len);
-    (y_lo, y_hi) = groups_min_max(groups, false);
+    (y_lo, y_hi) = groups_min_max(groups);
     y_lbls = format_tick_labels(nice_ticks(y_lo, y_hi, DEFAULT_TICK_COUNT));
     box = compute_auto_plot_box(cfg, categories, y_lbls, []);
     y_scale = scale_new(cfg.y_scale, y_lo, y_hi, box.top + box.height, box.top);
     base = init_categorical_frame(cfg, box, categories, y_scale, "Violin plot");
-    band_w = if n == 0 { box.width } else { box.width / int_to_f64(n) };
-    max_hw = band_w * PLOTS_CAT_F64[#boxHalfFrac];
-    nodes = loop {
-        initial i = 0;
-        initial .acc: [SceneNode] = [];
-        while i < n;
-        xs = if i >= 0 && i < groups.len { groups[i] } else { [] };
-        cx = scale_map_cat(box.left, box.left + box.width, i, n);
-        bs = compute_boxplot(xs);
-        col = palette_color(cfg.theme.palette, i);
-        poly = #path(
-            d: violin_kde_path(xs, cx, max_hw, y_scale),
-            style: style_fill_stroke(
-                col,
-                col,
-                stroke_width: PLOTS_CAT_F64[#violinStrokeW],
-                opacity: PLOTS_CAT_F64[#violinOpacity],
-            ),
-        );
-        iqr_bar = #line(
-            x1: cx,
-            y1: scale_map(y_scale, bs.q1),
-            x2: cx,
-            y2: scale_map(y_scale, bs.q3),
-            style: style_stroke(WHISKER_COLOR, stroke_width: PLOTS_CAT_F64[#iqrBarStrokeW]),
-        );
-        med_dot = #circle(
-            cx:,
-            cy: scale_map(y_scale, bs.median),
-            r: PLOTS_CAT_F64[#violinMedRadius],
-            style: style_fill(cfg.theme.background),
-        );
-        acc' = acc.push(poly).push(iqr_bar).push(med_dot);
-        i' = i + 1;
-    }.acc;
+    max_hw = if n == 0 { box.width } else { box.width / int_to_f64(n) } * PLOTS_CAT_F64[#boxHalfFrac];
+    nodes = violin_nodes_rec(groups, n, box, y_scale, max_hw, cfg, 0, []);
     scene_push_group(base, "violinplot-data", #none, plot_box_clip(box), nodes)
 }
+
+/// Tail-recursively emits deterministically jittered strip dots for one category.
+local strip_dots_rec(
+    xs: [f64],
+    cx: f64,
+    j_hw: f64,
+    y_scale: Scale,
+    dot_st: Style,
+    i: int[0..],
+    seed: int,
+    acc: [SceneNode],
+) -> [SceneNode] = if i >= xs.len { acc } else {
+    ns = (seed * CAT_CFG[#jitterMult] + CAT_CFG[#jitterInc]) mod CAT_CFG[#jitterMod];
+    u = int_to_f64(ns) / int_to_f64(CAT_CFG[#jitterMod]) * 2.0 - 1.0;
+    dot = #circle(
+        cx: cx + u * j_hw,
+        cy: scale_map(y_scale, xs[i]),
+        r: PLOTS_CAT_F64[#catDotRadius],
+        style: dot_st,
+    );
+    strip_dots_rec(xs, cx, j_hw, y_scale, dot_st, i + 1, ns, acc.push(dot))
+};
+
+/// Tail-recursively emits strip dots across all categories `g in 0..<n`.
+local strip_groups_rec(
+    groups: [[f64]],
+    n: int,
+    box: PlotBox,
+    y_scale: Scale,
+    j_hw: f64,
+    cfg: PlotConfig,
+    g: int[0..],
+    acc: [SceneNode],
+) -> [SceneNode] = if g >= n || g >= groups.len { acc } else {
+    cx = scale_map_cat(box.left, box.left + box.width, g, n);
+    dot_st = style_fill_stroke(
+        palette_color(cfg.theme.palette, g),
+        cfg.theme.background,
+        stroke_width: PLOTS_CAT_F64[#stripStrokeW],
+        opacity: PLOTS_CAT_F64[#stripOpacity],
+    );
+    next = strip_dots_rec(
+        groups[g],
+        cx,
+        j_hw,
+        y_scale,
+        dot_st,
+        0,
+        g * CAT_CFG[#seedMul] + CAT_CFG[#seedAdd],
+        acc,
+    );
+    strip_groups_rec(groups, n, box, y_scale, j_hw, cfg, g + 1, next)
+};
 
 /// Renders a publication-grade `stripplot` with deterministic horizontal jitter and white-haloed dots.
 stripplot(categories: [Utf8String], groups: [[f64]], cfg: PlotConfig) -> Scene2D {
     n = min(categories.len, groups.len);
-    (y_lo, y_hi) = groups_min_max(groups, false);
+    (y_lo, y_hi) = groups_min_max(groups);
     y_lbls = format_tick_labels(nice_ticks(y_lo, y_hi, DEFAULT_TICK_COUNT));
     box = compute_auto_plot_box(cfg, categories, y_lbls, []);
     y_scale = scale_new(cfg.y_scale, y_lo, y_hi, box.top + box.height, box.top);
     base = init_categorical_frame(cfg, box, categories, y_scale, "Strip plot");
-    band_w = if n == 0 { box.width } else { box.width / int_to_f64(n) };
-    j_hw = band_w * PLOTS_CAT_F64[#stripJitterFrac];
-    nodes = loop {
-        initial g = 0;
-        initial .acc: [SceneNode] = [];
-        while g < n;
-        xs: [f64] = if g >= 0 && g < groups.len { groups[g] } else { [] };
-        cx = scale_map_cat(box.left, box.left + box.width, g, n);
-        col = palette_color(cfg.theme.palette, g);
-        dot_st = style_fill_stroke(
-            col,
-            cfg.theme.background,
-            stroke_width: PLOTS_CAT_F64[#stripStrokeW],
-            opacity: PLOTS_CAT_F64[#stripOpacity],
-        );
-        acc' = loop {
-            initial i = 0;
-            initial seed = g * CAT_CFG[#seedMul] + CAT_CFG[#seedAdd];
-            initial .inner = acc;
-            while i < xs.len;
-            next_seed = (seed * CAT_CFG[#jitterMult] + CAT_CFG[#jitterInc]) mod CAT_CFG[#jitterMod];
-            u = int_to_f64(next_seed) / int_to_f64(CAT_CFG[#jitterMod]) * 2.0 - 1.0;
-            yv = xs[i];
-            inner' = inner.push(
-                #circle(
-                    cx: cx + u * j_hw,
-                    cy: scale_map(y_scale, yv),
-                    r: PLOTS_CAT_F64[#catDotRadius],
-                    style: dot_st,
-                ),
-            );
-            seed' = next_seed;
-            i' = i + 1;
-        }.inner;
-        g' = g + 1;
-    }.acc;
+    j_hw = if n == 0 { box.width } else { box.width / int_to_f64(n) } * PLOTS_CAT_F64[#stripJitterFrac];
+    nodes = strip_groups_rec(groups, n, box, y_scale, j_hw, cfg, 0, []);
     scene_push_group(base, "stripplot-data", #none, plot_box_clip(box), nodes)
 }

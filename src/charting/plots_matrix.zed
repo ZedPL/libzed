@@ -12,11 +12,13 @@ import src.charting.layout.{
     plot_box_clip,
 };
 import src.charting.metrics.{fmax, measure_text_px, plan_x_ticks};
-import src.charting.scale.{fmt_f64, nice_ticks, scale_map, scale_new};
+import src.charting.scale.{Scale, fmt_f64, nice_ticks, scale_map, scale_new};
 import src.charting.scene.{
     Point2D,
     Scene2D,
     SceneNode,
+    Style,
+    TextAnchor,
     scene_embed_translated,
     scene_new,
     scene_push_group,
@@ -25,7 +27,7 @@ import src.charting.scene.{
     style_fill_stroke,
     style_stroke,
 };
-import src.charting.stats.{compute_ols, min_max_f64, ols_ci_half};
+import src.charting.stats.{OlsResult, compute_ols, min_max_f64, ols_ci_half};
 import src.charting.theme.{PlotConfig, palette_color, viridis_hex};
 
 /// Regression curve grid, colorbar steps, and heatmap precision constants.
@@ -62,9 +64,88 @@ PLOTS_MATRIX_F64 = {
     #facetTitleSize -> 18.0,
 };
 
+/// Internal shared geometry and styling parameters for heatmap cell emission.
+local struct HmCtx {
+    ncols: int,
+    left: f64,
+    top: f64,
+    cell_w: f64,
+    cell_h: f64,
+    v_min: f64,
+    inv_span: f64,
+    bg: Utf8String,
+    font_sz: f64,
+    fits_h: bool,
+}
+
+/// Tail-recursively samples OLS line and 95% CI upper/lower curves across `gp` grid points.
+local reg_grid_rec(
+    ols: OlsResult,
+    x_lo: f64,
+    step: f64,
+    gp: int,
+    x_scale: Scale,
+    y_scale: Scale,
+    i: int[0..],
+    lp: [Point2D],
+    hp: [Point2D],
+    lo: [Point2D],
+) -> ([Point2D], [Point2D], [Point2D]) = if i >= gp { (lp, hp, lo) } else {
+    gx = x_lo + int_to_f64(i) * step;
+    yhat = ols.intercept + ols.slope * gx;
+    ci = ols_ci_half(ols, gx);
+    px = scale_map(x_scale, gx);
+    reg_grid_rec(
+        ols,
+        x_lo,
+        step,
+        gp,
+        x_scale,
+        y_scale,
+        i + 1,
+        lp.push(Point2D(x: px, y: scale_map(y_scale, yhat))),
+        hp.push(Point2D(x: px, y: scale_map(y_scale, yhat + ci))),
+        lo.push(Point2D(x: px, y: scale_map(y_scale, yhat - ci))),
+    )
+};
+
+/// Tail-recursively formats upper CI curve SVG commands.
+local reg_up_d_rec(pts: [Point2D], dec: int[0..=6], i: int[0..], acc: [Utf8String]) -> [Utf8String] = if i
+    >= pts.len { acc } else {
+    p = pts[i];
+    cmd = if i == 0 { "M " } else { " L " };
+    reg_up_d_rec(pts, dec, i + 1, acc.push(cmd ++ fmt_f64(p.x, dec) ++ " " ++ fmt_f64(p.y, dec)))
+};
+
+/// Tail-recursively formats reversed lower CI curve SVG commands.
+local reg_lo_d_rec(pts: [Point2D], dec: int[0..=6], i: int, acc: [Utf8String]) -> [Utf8String] = if i < 0 {
+    acc
+} else {
+    p = pts[i] else #outOfBounds -> @sentinel Point2D(x: 0.0, y: 0.0);
+    reg_lo_d_rec(pts, dec, i - 1, acc.push(" L " ++ fmt_f64(p.x, dec) ++ " " ++ fmt_f64(p.y, dec)))
+};
+
+/// Tail-recursively emits scatter circles for `regplot`.
+local reg_dots_rec(
+    xs: [f64],
+    ys: [f64],
+    xs_sc: Scale,
+    ys_sc: Scale,
+    st: Style,
+    i: int[0..],
+    acc: [SceneNode],
+) -> [SceneNode] = if i >= xs.len || i >= ys.len { acc } else {
+    dot = #circle(
+        cx: scale_map(xs_sc, xs[i]),
+        cy: scale_map(ys_sc, ys[i]),
+        r: PLOTS_MATRIX_F64[#regDotR],
+        style: st,
+    );
+    reg_dots_rec(xs, ys, xs_sc, ys_sc, st, i + 1, acc.push(dot))
+};
+
 /// Renders a publication-grade `regplot` (white-haloed scatter + OLS line + 95% CI band + auto-margins).
 regplot(xs: [f64], ys: [f64], cfg: PlotConfig) -> Scene2D {
-    n = min(xs.len, ys.len);
     ols = compute_ols(xs, ys);
     (x_lo, x_hi) = min_max_f64(xs);
     (y_lo, y_hi) = min_max_f64(ys);
@@ -76,128 +157,78 @@ regplot(xs: [f64], ys: [f64], cfg: PlotConfig) -> Scene2D {
     x_scale = scale_new(cfg.x_scale, x_lo - x_pad, x_hi + x_pad, box.left, box.left + box.width);
     y_scale = scale_new(cfg.y_scale, y_lo - y_pad, y_hi + y_pad, box.top + box.height, box.top);
     base = init_continuous_frame(cfg, box, x_scale, y_scale, "OLS regression plot with 95% CI");
-    col = palette_color(cfg.theme.palette, 0);
     fit_col = palette_color(cfg.theme.palette, MATRIX_CFG[#fitColorIdx]);
     gp = MATRIX_CFG[#regGridPoints];
     dec = MATRIX_CFG[#heatmapDec];
-    step = if gp > 1 { (x_hi - x_lo) / int_to_f64(gp - 1) } else { 0.0 };
-    grid = loop {
-        initial i = 0;
-        initial .line_pts: [Point2D] = [];
-        initial .hi_pts: [Point2D] = [];
-        initial .lo_pts: [Point2D] = [];
-        while i < gp;
-        gx = x_lo + int_to_f64(i) * step;
-        yhat = ols.intercept + ols.slope * gx;
-        ci = ols_ci_half(ols, gx);
-        px = scale_map(x_scale, gx);
-        line_pts' = line_pts.push(Point2D(x: px, y: scale_map(y_scale, yhat)));
-        hi_pts' = hi_pts.push(Point2D(x: px, y: scale_map(y_scale, yhat + ci)));
-        lo_pts' = lo_pts.push(Point2D(x: px, y: scale_map(y_scale, yhat - ci)));
-        i' = i + 1;
-    };
-    up_d = loop {
-        initial i = 0;
-        initial .acc: [Utf8String] = [];
-        while i < grid.hi_pts.len;
-        p = grid.hi_pts[i];
-        cmd = if i == 0 { "M " } else { " L " };
-        acc' = acc.push(cmd ++ fmt_f64(p.x, dec) ++ " " ++ fmt_f64(p.y, dec));
-        i' = i + 1;
-    }.acc;
-    full_d = loop {
-        initial i = grid.lo_pts.len - 1;
-        initial .acc = up_d;
-        while i >= 0;
-        p = grid.lo_pts[i];
-        acc' = acc.push(" L " ++ fmt_f64(p.x, dec) ++ " " ++ fmt_f64(p.y, dec));
-        i' = i - 1;
-    }.acc;
+    step = (x_hi - x_lo) / int_to_f64(gp - 1);
+    (line_pts, hi_pts, lo_pts) = reg_grid_rec(ols, x_lo, step, gp, x_scale, y_scale, 0, [], [], []);
+    full_d = reg_lo_d_rec(lo_pts, dec, lo_pts.len - 1, reg_up_d_rec(hi_pts, dec, 0, []));
     band_node = #path(
         d: full_d.push(" Z").concat(""),
         style: style_fill(fit_col, opacity: PLOTS_MATRIX_F64[#regCiOpacity]),
     );
     fit_node = #polyline(
-        points: grid.line_pts,
+        points: line_pts,
         style: style_stroke(fit_col, stroke_width: PLOTS_MATRIX_F64[#regLineW]),
     );
     dot_st = style_fill_stroke(
-        col,
+        palette_color(cfg.theme.palette, 0),
         cfg.theme.background,
         stroke_width: 1.0,
         opacity: PLOTS_MATRIX_F64[#regDotOpacity],
     );
-    pts = loop {
-        initial i = 0;
-        initial .acc: [SceneNode] = [band_node];
-        while i < n;
-        xv = if i >= 0 && i < xs.len { xs[i] } else { 0.0 };
-        yv = if i >= 0 && i < ys.len { ys[i] } else { 0.0 };
-        cx = scale_map(x_scale, xv);
-        cy = scale_map(y_scale, yv);
-        acc' = acc.push(#circle(cx:, cy:, r: PLOTS_MATRIX_F64[#regDotR], style: dot_st));
-        i' = i + 1;
-    }.acc;
+    pts = reg_dots_rec(xs, ys, x_scale, y_scale, dot_st, 0, [band_node]);
     scene_push_group(base, "regplot-data", #none, plot_box_clip(box), pts.push(fit_node))
 }
 
-/// Computes `(min, max)` over a 2D matrix `[[f64]]`.
-local matrix_min_max(mat: [[f64]]) -> (f64, f64) {
-    st = loop {
-        initial r = 0;
-        initial .lo = 0.0;
-        initial .hi = 1.0;
-        initial .has_any = false;
-        while r < mat.len;
-        row: [f64] = mat[r];
-        inner = loop {
-            initial c = 0;
-            initial .ilo = lo;
-            initial .ihi = hi;
-            initial .iany = has_any;
-            while c < row.len;
-            v = row[c];
-            if !iany {
-                ilo' = v;
-                ihi' = v;
-                iany' = true;
-            } else {
-                ilo' = if v < ilo { v } else { ilo };
-                ihi' = if v > ihi { v } else { ihi };
-            };
-            c' = c + 1;
-        };
-        lo' = inner.ilo;
-        hi' = inner.ihi;
-        has_any' = inner.iany;
-        r' = r + 1;
-    };
-    (st.lo, st.hi)
-}
+/// Tail-recursively scans one matrix row updating `(lo, hi, has_any)`.
+local mat_row_mm_rec(row: [f64], c: int[0..], lo: f64, hi: f64, has_any: bool) -> (f64, f64, bool) = if c
+    >= row.len { (lo, hi, has_any) } else {
+    v = row[c];
+    if !has_any { mat_row_mm_rec(row, c + 1, v, v, true) } else {
+        mat_row_mm_rec(row, c + 1, if v < lo { v } else { lo }, if v > hi { v } else { hi }, true)
+    }
+};
+
+/// Tail-recursively scans all matrix rows updating `(lo, hi, has_any)`.
+local matrix_mm_rec(mat: [[f64]], r: int[0..], lo: f64, hi: f64, has_any: bool) -> (f64, f64) = if r
+    >= mat.len { (lo, hi) } else {
+    (nlo, nhi, nany) = mat_row_mm_rec(mat[r], 0, lo, hi, has_any);
+    matrix_mm_rec(mat, r + 1, nlo, nhi, nany)
+};
+
+/// Tail-recursively emits Viridis colorbar strip rectangles.
+local cbar_strips_rec(x: f64, y: f64, step_h: f64, i: int[0..], acc: [SceneNode]) -> [SceneNode] = if i
+    >= MATRIX_CFG[#cbarSteps] { acc } else {
+    t = 1.0 - int_to_f64(i) / int_to_f64(MATRIX_CFG[#cbarSteps] - 1);
+    r = #rect(
+        x:,
+        y: y + int_to_f64(i) * step_h,
+        width: PLOTS_MATRIX_F64[#cbarWidth],
+        height: step_h + PLOTS_MATRIX_F64[#cbarOverlap],
+        rx: 0.0,
+        style: style_fill(viridis_hex(t)),
+    );
+    cbar_strips_rec(x, y, step_h, i + 1, acc.push(r))
+};
+
+/// Builds a colorbar tick label `#text` node at `(tx, ty)`.
+local cbar_lbl(tx: f64, ty: f64, val: f64, cfg: PlotConfig) -> SceneNode = #text(
+    x: tx,
+    y: ty,
+    content: fmt_f64(val, MATRIX_CFG[#heatmapDec]),
+    font_size: cfg.theme.tick_font_size,
+    font_weight: "",
+    fill: cfg.theme.secondary_text_color,
+    anchor: #start,
+    rotate_deg: 0.0,
+);
 
 /// Builds colorbar strip and collision-free min/mid/max tick labels to the right of a heatmap grid.
 local build_colorbar(x: f64, y: f64, h: f64, v_min: f64, v_max: f64, cfg: PlotConfig) -> [SceneNode] {
     th = cfg.theme;
-    step_h = h / int_to_f64(MATRIX_CFG[#cbarSteps]);
-    strips = loop {
-        initial i = 0;
-        initial .acc: [SceneNode] = [];
-        while i < MATRIX_CFG[#cbarSteps];
-        t = 1.0 - int_to_f64(i) / int_to_f64(MATRIX_CFG[#cbarSteps] - 1);
-        acc' = acc.push(
-            #rect(
-                x:,
-                y: y + int_to_f64(i) * step_h,
-                width: PLOTS_MATRIX_F64[#cbarWidth],
-                height: step_h + PLOTS_MATRIX_F64[#cbarOverlap],
-                rx: 0.0,
-                style: style_fill(viridis_hex(t)),
-            ),
-        );
-        i' = i + 1;
-    }.acc;
+    strips = cbar_strips_rec(x, y, h / int_to_f64(MATRIX_CFG[#cbarSteps]), 0, []);
     tx = x + PLOTS_MATRIX_F64[#cbarWidth] + PLOTS_MATRIX_F64[#cbarTickGap];
-    v_mid = (v_min + v_max) * 0.5;
     border = #rect(
         x:,
         y:,
@@ -208,183 +239,131 @@ local build_colorbar(x: f64, y: f64, h: f64, v_min: f64, v_max: f64, cfg: PlotCo
     );
     strips
         .push(border)
+        .push(cbar_lbl(tx, y + th.tick_font_size * PLOTS_MATRIX_F64[#cbarTopFrac], v_max, cfg))
         .push(
-            #text(
-                x: tx,
-                y: y + th.tick_font_size * PLOTS_MATRIX_F64[#cbarTopFrac],
-                content: fmt_f64(v_max, MATRIX_CFG[#heatmapDec]),
-                font_size: th.tick_font_size,
-                font_weight: "",
-                fill: th.secondary_text_color,
-                anchor: #start,
-                rotate_deg: 0.0,
+            cbar_lbl(
+                tx,
+                y + h * 0.5 + th.tick_font_size * PLOTS_MATRIX_F64[#baselineFrac],
+                (v_min + v_max) * 0.5,
+                cfg,
             ),
         )
-        .push(
-            #text(
-                x: tx,
-                y: y + h * 0.5 + th.tick_font_size * PLOTS_MATRIX_F64[#baselineFrac],
-                content: fmt_f64(v_mid, MATRIX_CFG[#heatmapDec]),
-                font_size: th.tick_font_size,
-                font_weight: "",
-                fill: th.secondary_text_color,
-                anchor: #start,
-                rotate_deg: 0.0,
-            ),
-        )
-        .push(
-            #text(
-                x: tx,
-                y: y + h - 2.0,
-                content: fmt_f64(v_min, MATRIX_CFG[#heatmapDec]),
-                font_size: th.tick_font_size,
-                font_weight: "",
-                fill: th.secondary_text_color,
-                anchor: #start,
-                rotate_deg: 0.0,
-            ),
-        )
+        .push(cbar_lbl(tx, y + h - 2.0, v_min, cfg))
 }
 
-/// Builds Viridis-shaded cells and WCAG-contrast numeric annotations (`>= 12px`) for a heatmap matrix.
-local build_heatmap_cells(
-    matrix: [[f64]],
-    box: PlotBox,
-    cell_w: f64,
-    cell_h: f64,
-    v_min: f64,
-    span: f64,
-    cfg: PlotConfig,
-) -> [SceneNode] {
-    th = cfg.theme;
-    bg = th.background;
-    font_sz = th.tick_font_size;
-    light_thresh = PLOTS_MATRIX_F64[#viridisLightThresh];
-    dec = MATRIX_CFG[#heatmapDec];
-    inv_span = 1.0 / span;
-    fits_h = cell_h >= font_sz + PLOTS_MATRIX_F64[#cellTextPad];
-    half_w = cell_w * 0.5;
-    y_txt_off = cell_h * 0.5 + font_sz * PLOTS_MATRIX_F64[#baselineFrac];
-    nrows = matrix.len;
-    ncols = if matrix.len > 0 { matrix[0].len } else { 0 };
-    loop {
-        initial r = 0;
-        initial .acc: [SceneNode] = [];
-        while r < nrows;
-        row: [f64] = matrix[r];
-        cy = box.top + int_to_f64(r) * cell_h;
-        acc' = loop {
-            initial c = 0;
-            initial .inner = acc;
-            while c < ncols;
-            v = if c >= 0 && c < row.len { row[c] } else { v_min };
-            t = clamp((v - v_min) * inv_span, 0.0, 1.0);
-            cx = box.left + int_to_f64(c) * cell_w;
-            rect_n = #rect(
-                x: cx,
-                y: cy,
-                width: cell_w,
-                height: cell_h,
-                rx: 2.0,
-                style: style_fill_stroke(viridis_hex(t), bg, stroke_width: 1.0),
+/// Tail-recursively emits Viridis cells and optional WCAG text annotations for one heatmap row.
+local hm_row_rec(row: [f64], ctx: HmCtx, cy: f64, c: int[0..], acc: [SceneNode]) -> [SceneNode] = if c
+    >= ctx.ncols { acc } else {
+    v = row[c] else #outOfBounds -> @sentinel ctx.v_min;
+    t = clamp((v - ctx.v_min) * ctx.inv_span, 0.0, 1.0);
+    cx = ctx.left + int_to_f64(c) * ctx.cell_w;
+    rect_n = #rect(
+        x: cx,
+        y: cy,
+        width: ctx.cell_w,
+        height: ctx.cell_h,
+        rx: 2.0,
+        style: style_fill_stroke(viridis_hex(t), ctx.bg, stroke_width: 1.0),
+    );
+    next = if ctx.fits_h {
+        lbl_txt = fmt_f64(v, MATRIX_CFG[#heatmapDec]);
+        if ctx.cell_w >= measure_text_px(lbl_txt, ctx.font_sz, false) + PLOTS_MATRIX_F64[#cellTextPad] {
+            txt_fill = if t >= PLOTS_MATRIX_F64[#viridisLightThresh] { "#0F172A" } else { "#FFFFFF" };
+            lbl_n = #text(
+                x: cx + ctx.cell_w * 0.5,
+                y: cy + ctx.cell_h * 0.5 + ctx.font_sz * PLOTS_MATRIX_F64[#baselineFrac],
+                content: lbl_txt,
+                font_size: ctx.font_sz,
+                font_weight: "",
+                fill: txt_fill,
+                anchor: #middle,
+                rotate_deg: 0.0,
             );
-            if fits_h {
-                lbl_txt = fmt_f64(v, dec);
-                if cell_w >= measure_text_px(lbl_txt, font_sz, false) + PLOTS_MATRIX_F64[#cellTextPad] {
-                    txt_fill = if t >= light_thresh { "#0F172A" } else { "#FFFFFF" };
-                    lbl_n = #text(
-                        x: cx + half_w,
-                        y: cy + y_txt_off,
-                        content: lbl_txt,
-                        font_size: font_sz,
-                        font_weight: "",
-                        fill: txt_fill,
-                        anchor: #middle,
-                        rotate_deg: 0.0,
-                    );
-                    inner' = inner.push(rect_n).push(lbl_n);
-                } else {
-                    inner' = inner.push(rect_n);
-                };
-            } else {
-                inner' = inner.push(rect_n);
-            };
-            c' = c + 1;
-        }.inner;
-        r' = r + 1;
-    }.acc
-}
+            acc.push(rect_n).push(lbl_n)
+        } else { acc.push(rect_n) }
+    } else { acc.push(rect_n) };
+    hm_row_rec(row, ctx, cy, c + 1, next)
+};
 
-/// Builds row and collision-planned column axis labels for a heatmap, returning `(nodes, max_rw, extra_bot)`.
-local build_heatmap_axes(
+/// Tail-recursively emits all heatmap rows `r in 0..<matrix.len`.
+local hm_cells_rec(matrix: [[f64]], ctx: HmCtx, r: int[0..], acc: [SceneNode]) -> [SceneNode] = if r
+    >= matrix.len { acc } else {
+    cy = ctx.top + int_to_f64(r) * ctx.cell_h;
+    hm_cells_rec(matrix, ctx, r + 1, hm_row_rec(matrix[r], ctx, cy, 0, acc))
+};
+
+/// Tail-recursively emits heatmap row labels and tracks maximum label width.
+local hm_rows_lbl_rec(
     row_labels: [Utf8String],
-    col_labels: [Utf8String],
     nrows: int,
-    ncols: int,
     box: PlotBox,
-    cell_w: f64,
     cell_h: f64,
     cfg: PlotConfig,
-) -> ([SceneNode], f64, f64) {
+    r: int[0..],
+    acc: [SceneNode],
+    max_rw: f64,
+) -> ([SceneNode], f64) = if r >= nrows || r >= row_labels.len { (acc, max_rw) } else {
     th = cfg.theme;
-    row_res = loop {
-        initial r = 0;
-        initial .acc: [SceneNode] = [];
-        initial .max_rw = 0.0;
-        while r < nrows && r < row_labels.len;
-        rl = row_labels[r];
-        rw = measure_text_px(rl, th.tick_font_size, false);
-        max_rw' = if rw > max_rw { rw } else { max_rw };
-        acc' = acc.push(
-            #text(
-                x: box.left - PLOTS_MATRIX_F64[#rowLabelDx],
-                y: box.top
-                    + (int_to_f64(r) + 0.5) * cell_h
-                    + th.tick_font_size * PLOTS_MATRIX_F64[#baselineFrac],
-                content: rl,
-                font_size: th.tick_font_size,
-                font_weight: "",
-                fill: th.secondary_text_color,
-                anchor: #end,
-                rotate_deg: 0.0,
-            ),
-        );
-        r' = r + 1;
-    };
-    col_pos = loop {
-        initial c = 0;
-        initial .ps: [f64] = [];
-        while c < ncols && c < col_labels.len;
-        ps' = ps.push(box.left + (int_to_f64(c) + 0.5) * cell_w);
-        c' = c + 1;
-    }.ps;
-    col_plan = plan_x_ticks(col_pos, col_labels, th.tick_font_size, PLOTS_MATRIX_F64[#colTickMinGap]);
-    col_lbl_nodes = loop {
-        initial k = 0;
-        initial .acc = row_res.acc;
-        while k < col_plan.indices.len;
-        c = col_plan.indices[k];
-        acc' = acc.push(
-            #text(
-                x: if c >= 0 && c < col_pos.len { col_pos[c] } else { box.left },
-                y: box.top + box.height + PLOTS_MATRIX_F64[#colLabelDy],
-                content: if c >= 0 && c < col_labels.len { col_labels[c] } else { "" },
-                font_size: th.tick_font_size,
-                font_weight: "",
-                fill: th.secondary_text_color,
-                anchor: col_plan.anchor,
-                rotate_deg: col_plan.rotate_deg,
-            ),
-        );
-        k' = k + 1;
-    }.acc;
-    (col_lbl_nodes, row_res.max_rw, col_plan.extra_bottom)
-}
+    rl = row_labels[r];
+    rw = measure_text_px(rl, th.tick_font_size, false);
+    nd = #text(
+        x: box.left - PLOTS_MATRIX_F64[#rowLabelDx],
+        y: box.top + (int_to_f64(r) + 0.5) * cell_h + th.tick_font_size * PLOTS_MATRIX_F64[#baselineFrac],
+        content: rl,
+        font_size: th.tick_font_size,
+        font_weight: "",
+        fill: th.secondary_text_color,
+        anchor: #end,
+        rotate_deg: 0.0,
+    );
+    hm_rows_lbl_rec(
+        row_labels,
+        nrows,
+        box,
+        cell_h,
+        cfg,
+        r + 1,
+        acc.push(nd),
+        if rw > max_rw { rw } else { max_rw },
+    )
+};
+
+/// Tail-recursively computes column center X coordinates for heatmap labels.
+local hm_col_pos_rec(left: f64, cell_w: f64, lim: int, c: int[0..], ps: [f64]) -> [f64] = if c >= lim {
+    ps
+} else { hm_col_pos_rec(left, cell_w, lim, c + 1, ps.push(left + (int_to_f64(c) + 0.5) * cell_w)) };
+
+/// Tail-recursively emits planned heatmap column tick labels.
+local hm_col_lbl_rec(
+    indices: [int],
+    cell_w: f64,
+    col_labels: [Utf8String],
+    box: PlotBox,
+    cfg: PlotConfig,
+    anchor: TextAnchor,
+    rotate_deg: f64,
+    k: int[0..],
+    acc: [SceneNode],
+) -> [SceneNode] = if k >= indices.len { acc } else {
+    c = indices[k];
+    th = cfg.theme;
+    nd = #text(
+        x: box.left + (int_to_f64(c) + 0.5) * cell_w,
+        y: box.top + box.height + PLOTS_MATRIX_F64[#colLabelDy],
+        content: col_labels[c] else #outOfBounds -> @sentinel "",
+        font_size: th.tick_font_size,
+        font_weight: "",
+        fill: th.secondary_text_color,
+        anchor:,
+        rotate_deg:,
+    );
+    hm_col_lbl_rec(indices, cell_w, col_labels, box, cfg, anchor, rotate_deg, k + 1, acc.push(nd))
+};
 
 /// Renders a publication-grade annotated Viridis `heatmap` with auto-margins, WCAG cell ink, and colorbar.
 heatmap(row_labels: [Utf8String], col_labels: [Utf8String], matrix: [[f64]], cfg: PlotConfig) -> Scene2D {
     th = cfg.theme;
-    (v_min, v_max) = matrix_min_max(matrix);
+    (v_min, v_max) = matrix_mm_rec(matrix, 0, 0.0, 1.0, false);
     span = if v_max > v_min { v_max - v_min } else { 1.0 };
     cbar_lbl_w = fmax(
         measure_text_px(fmt_f64(v_max, MATRIX_CFG[#heatmapDec]), th.tick_font_size, false),
@@ -403,16 +382,32 @@ heatmap(row_labels: [Utf8String], col_labels: [Utf8String], matrix: [[f64]], cfg
     s0 = scene_new(cfg.width, cfg.height, cfg.title, "Annotated Viridis heatmap", th.background);
     cell_w = if ncols == 0 { grid_w } else { grid_w / int_to_f64(ncols) };
     cell_h = if nrows == 0 { box.height } else { box.height / int_to_f64(nrows) };
-    cells = build_heatmap_cells(matrix, box, cell_w, cell_h, v_min, span, cfg);
-    (lbl_nodes, max_rw, extra_bot) = build_heatmap_axes(
-        row_labels,
-        col_labels,
-        nrows,
-        ncols,
-        box,
+    ctx = HmCtx(
+        ncols:,
+        left: box.left,
+        top: box.top,
+        cell_w:,
+        cell_h:,
+        v_min:,
+        inv_span: 1.0 / span,
+        bg: th.background,
+        font_sz: th.tick_font_size,
+        fits_h: cell_h >= th.tick_font_size + PLOTS_MATRIX_F64[#cellTextPad],
+    );
+    cells = hm_cells_rec(matrix, ctx, 0, []);
+    (r_acc, max_rw) = hm_rows_lbl_rec(row_labels, nrows, box, cell_h, cfg, 0, [], 0.0);
+    col_pos = hm_col_pos_rec(box.left, cell_w, min(ncols, col_labels.len), 0, []);
+    col_plan = plan_x_ticks(col_pos, col_labels, th.tick_font_size, PLOTS_MATRIX_F64[#colTickMinGap]);
+    lbl_nodes = hm_col_lbl_rec(
+        col_plan.indices,
         cell_w,
-        cell_h,
+        col_labels,
+        box,
         cfg,
+        col_plan.anchor,
+        col_plan.rotate_deg,
+        0,
+        r_acc,
     );
     cbar = build_colorbar(
         box.left + grid_w + PLOTS_MATRIX_F64[#cbarGap],
@@ -431,9 +426,33 @@ heatmap(row_labels: [Utf8String], col_labels: [Utf8String], matrix: [[f64]], cfg
         "titles",
         #none,
         #noClip,
-        build_titles_with_offsets(cfg, title_box, max_rw, extra_bot),
+        build_titles_with_offsets(cfg, title_box, max_rw, col_plan.extra_bottom),
     )
 }
+
+/// Tail-recursively embeds each panel in `panels` into `cur` at its `(r, c)` grid offset.
+local facet_embed_rec(
+    panels: [Scene2D],
+    cols: int[1..],
+    pw: f64,
+    ph: f64,
+    top_off: f64,
+    i: int[0..],
+    cur: Scene2D,
+) -> Scene2D = if i >= panels.len { cur } else {
+    fgap = PLOTS_MATRIX_F64[#facetGap];
+    dx = fgap + int_to_f64(i mod cols) * (pw + fgap);
+    dy = top_off + int_to_f64(i div cols) * (ph + fgap);
+    facet_embed_rec(
+        panels,
+        cols,
+        pw,
+        ph,
+        top_off,
+        i + 1,
+        scene_embed_translated(cur, panels[i], "facet-" ++ int_to_dec(i), dx, dy),
+    )
+};
 
 /// Composes multiple `Scene2D` panels into a multi-panel `FacetGrid` scene with generous spacing.
 facet_grid(
@@ -441,50 +460,34 @@ facet_grid(
     cols: int[1..],
     title: Utf8String,
     background: Utf8String = "#FFFFFF",
-) -> Scene2D {
-    n = panels.len;
-    if panels.len == 0 {
-        scene_new(PLOTS_MATRIX_F64[#emptyW], PLOTS_MATRIX_F64[#emptyH], title, "Empty FacetGrid", background)
-    } else {
-        first = if panels.len > 0 { panels[0] } else {
-            scene_new(PLOTS_MATRIX_F64[#emptyW], PLOTS_MATRIX_F64[#emptyH], "", "", background)
-        };
-        pw = first.width;
-        ph = first.height;
-        rows = (n + cols - 1) div cols;
-        fgap = PLOTS_MATRIX_F64[#facetGap];
-        has_title = title.byte_len > 0;
-        top_off = if has_title { PLOTS_MATRIX_F64[#facetHeaderH] } else { fgap };
-        total_w = int_to_f64(cols) * pw + int_to_f64(cols + 1) * fgap;
-        total_h = top_off + int_to_f64(rows) * ph + int_to_f64(rows + 1) * fgap;
-        s0 = scene_new(total_w, total_h, title, "Multi-panel FacetGrid", background);
-        title_fill = if background == "#0F172A" || background == "#161B22" { "#F8FAFC" } else { "#0F172A" };
-        s1 = if has_title {
-            scene_push_root(
-                s0,
-                #text(
-                    x: total_w * 0.5,
-                    y: PLOTS_MATRIX_F64[#facetTitleY],
-                    content: title,
-                    font_size: PLOTS_MATRIX_F64[#facetTitleSize],
-                    font_weight: "bold",
-                    fill: title_fill,
-                    anchor: #middle,
-                    rotate_deg: 0.0,
-                ),
-            )
-        } else { s0 };
-        loop {
-            initial i = 0;
-            initial .cur = s1;
-            while i < n;
-            p = panels[i];
-            r = i div cols;
-            c = i mod cols;
-            dx = PLOTS_MATRIX_F64[#facetGap] + int_to_f64(c) * (pw + PLOTS_MATRIX_F64[#facetGap]);
-            dy = top_off + int_to_f64(r) * (ph + PLOTS_MATRIX_F64[#facetGap]);
-            cur' = scene_embed_translated(cur, p, "facet-" ++ int_to_dec(i), dx, dy);
-            i' = i + 1;
-        }.cur
-    }
-}
+) -> Scene2D = if panels.len > 0 {
+    first = panels[0];
+    pw = first.width;
+    ph = first.height;
+    rows = (panels.len + cols - 1) div cols;
+    fgap = PLOTS_MATRIX_F64[#facetGap];
+    has_title = title.byte_len > 0;
+    top_off = if has_title { PLOTS_MATRIX_F64[#facetHeaderH] } else { fgap };
+    total_w = int_to_f64(cols) * pw + int_to_f64(cols + 1) * fgap;
+    total_h = top_off + int_to_f64(rows) * ph + int_to_f64(rows + 1) * fgap;
+    s0 = scene_new(total_w, total_h, title, "Multi-panel FacetGrid", background);
+    title_fill = if background == "#0F172A" || background == "#161B22" { "#F8FAFC" } else { "#0F172A" };
+    s1 = if has_title {
+        scene_push_root(
+            s0,
+            #text(
+                x: total_w * 0.5,
+                y: PLOTS_MATRIX_F64[#facetTitleY],
+                content: title,
+                font_size: PLOTS_MATRIX_F64[#facetTitleSize],
+                font_weight: "bold",
+                fill: title_fill,
+                anchor: #middle,
+                rotate_deg: 0.0,
+            ),
+        )
+    } else { s0 };
+    facet_embed_rec(panels, cols, pw, ph, top_off, 0, s1)
+} else {
+    scene_new(PLOTS_MATRIX_F64[#emptyW], PLOTS_MATRIX_F64[#emptyH], title, "Empty FacetGrid", background)
+};

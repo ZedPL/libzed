@@ -4,24 +4,28 @@
 import src.math.num.{int_to_f64};
 import src.charting.components.{render_header_band, render_uniform_legend};
 import src.charting.metrics.{fmax, measure_text_px, plan_x_ticks};
-import src.charting.scene.{ClipBox, Scene2D, SceneNode, scene_new, scene_push_group, style_fill_stroke};
+import src.charting.scene.{
+    ClipBox,
+    Scene2D,
+    SceneNode,
+    Style,
+    TextAnchor,
+    scene_new,
+    scene_push_group,
+    style_fill_stroke,
+};
 import src.charting.stats.{compute_histogram, min_max_f64};
 import src.charting.svg.{render_svg};
 import src.charting.theme.{Theme, okabe_ito_palette, palette_color, plot_config_default, theme_default};
 
-/// Returns `xs[i]` when `0 <= i < xs.len`, otherwise `d`.
-local at_i(xs: [int], i: int, d: int) -> int = if i >= 0 && i < xs.len { xs[i] } else { d };
+/// Safe indexed read on `[int]` with `@sentinel` fallback `d`.
+local at_i(xs: [int], i: int, d: int) -> int = xs[i] else #outOfBounds -> @sentinel d;
 
-/// Returns `xs[i]` when `0 <= i < xs.len`, otherwise `d`.
-local at_f(xs: [f64], i: int, d: f64) -> f64 = if i >= 0 && i < xs.len { xs[i] } else { d };
+/// Safe indexed read on `[f64]` with `@sentinel` fallback `d`.
+local at_f(xs: [f64], i: int, d: f64) -> f64 = xs[i] else #outOfBounds -> @sentinel d;
 
-/// Returns `xs[i]` when `0 <= i < xs.len`, otherwise `d`.
-local at_s(xs: [Utf8String], i: int, d: Utf8String) -> Utf8String = if i >= 0 && i < xs.len { xs[i] } else {
-    d
-};
-
-/// Returns `xs[i]` when `0 <= i < xs.len`, otherwise `[]`.
-local at_col(xs: [[f64]], i: int) -> [f64] = if i >= 0 && i < xs.len { xs[i] } else { [] };
+/// Safe indexed read on `[Utf8String]` with `@sentinel` fallback `d`.
+local at_s(xs: [Utf8String], i: int, d: Utf8String) -> Utf8String = xs[i] else #outOfBounds -> @sentinel d;
 
 /// Configuration for Phase 2 `PairGrid` (`D x D` pairwise scatter + diagonal histogram matrix).
 struct PairGridConfig {
@@ -33,6 +37,9 @@ struct PairGridConfig {
     theme: Theme,
     show_legend: bool,
 }
+
+/// Internal shared geometry for `PairGrid` cell population.
+local struct PairCtx { d: int, left_m: f64, top_m: f64, cell_w: f64, cell_h: f64, los: [f64], spans: [f64] }
 
 /// Total singleton-key integer configuration map for `pair_grid`.
 local PAIR_CFG = { #defaultDiagBins -> 10, #minDiagBins -> 3 };
@@ -77,45 +84,63 @@ pair_grid_config_default(title: Utf8String, subtitle: Utf8String = "") -> PairGr
     show_legend: true,
 );
 
-/// Computes the maximum pixel width across a label list at `font_size`.
-local max_label_px(labels: [Utf8String], font_size: f64, bold: bool) -> f64 = loop {
-    initial i = 0;
-    initial .mx = 0.0;
-    while i < labels.len;
-    w = measure_text_px(labels[i], font_size, bold);
-    mx' = fmax(mx, w);
-    i' = i + 1;
-}.mx;
+/// Tail-recursively computes the maximum pixel width across `labels`.
+local max_label_px_rec(labels: [Utf8String], font_size: f64, bold: bool, i: int[0..], mx: f64) -> f64 = if i
+    >= labels.len { mx } else {
+    max_label_px_rec(labels, font_size, bold, i + 1, fmax(mx, measure_text_px(labels[i], font_size, bold)))
+};
 
-/// Extracts unique hue labels in first-seen order and per-point color index.
-local index_hues(hues: [Utf8String], n: int) -> ([Utf8String], [int]) {
-    st = loop {
-        initial i = 0;
-        initial .uniq: [Utf8String] = [];
-        initial .ids: [int] = [];
-        while i < n;
-        h = at_s(hues, i, "");
-        found = loop {
-            initial k = 0;
-            initial .idx = -1;
-            while k < uniq.len && idx < 0;
-            if uniq[k] == h {
-                idx' = k;
-            };
-            k' = k + 1;
-        }.idx;
-        if found >= 0 {
-            ids' = ids.push(found);
-        } else if h.byte_len > 0 {
-            ids' = ids.push(uniq.len);
-            uniq' = uniq.push(h);
-        } else {
-            ids' = ids.push(0);
-        };
-        i' = i + 1;
-    };
-    (st.uniq, st.ids)
-}
+/// Tail-recursively finds index of `h` in `uniq` or `-1`.
+local find_hue_rec(uniq: [Utf8String], h: Utf8String, k: int[0..]) -> int = if k >= uniq.len {
+    -1
+} else if uniq[k] == h { k } else { find_hue_rec(uniq, h, k + 1) };
+
+/// Tail-recursively assigns integer group IDs and collects unique non-empty hue labels.
+local index_hues_rec(hues: [Utf8String], n: int, i: int[0..], uniq: [Utf8String], ids: [int]) -> (
+    [Utf8String],
+    [int],
+) = if i >= n { (uniq, ids) } else {
+    h = at_s(hues, i, "");
+    found = find_hue_rec(uniq, h, 0);
+    if found >= 0 { index_hues_rec(hues, n, i + 1, uniq, ids.push(found)) } else if h.byte_len > 0 {
+        index_hues_rec(hues, n, i + 1, uniq.push(h), ids.push(uniq.len))
+    } else { index_hues_rec(hues, n, i + 1, uniq, ids.push(0)) }
+};
+
+/// Tail-recursively finds maximum histogram bin count (at least `1`).
+local max_bin_rec(counts: [int], i: int[0..], mx: int) -> int = if i >= counts.len { mx } else {
+    max_bin_rec(counts, i + 1, max(mx, counts[i]))
+};
+
+/// Tail-recursively emits diagonal histogram bar nodes.
+local diag_bars_rec(
+    counts: [int],
+    max_c: int,
+    cx: f64,
+    cy: f64,
+    ch: f64,
+    inner_h: f64,
+    bar_w: f64,
+    bar_st: Style,
+    i: int[0..],
+    acc: [SceneNode],
+) -> [SceneNode] = if i >= counts.len { acc } else {
+    pad = PAIR_F64[#histPad];
+    bh = int_to_f64(counts[i]) / int_to_f64(max_c) * inner_h;
+    next = if bh > PAIR_F64[#minBarH] {
+        acc.push(
+            #rect(
+                x: cx + pad + int_to_f64(i) * bar_w,
+                y: cy + ch - pad - bh,
+                width: fmax(1.0, bar_w - 1.0),
+                height: bh,
+                rx: 1.0,
+                style: bar_st,
+            ),
+        )
+    } else { acc };
+    diag_bars_rec(counts, max_c, cx, cy, ch, inner_h, bar_w, bar_st, i + 1, next)
+};
 
 /// Renders a single `PairGrid` diagonal histogram cell inside `(cx, cy, cw, ch)`.
 local build_pair_diag_cell(
@@ -136,40 +161,65 @@ local build_pair_diag_cell(
         style: style_fill_stroke(th.panel_bg, th.grid_color, stroke_width: 1.0),
     );
     h = compute_histogram(col, max(PAIR_CFG[#minDiagBins], bins));
-    max_c = loop {
-        initial i = 0;
-        initial .mx = 1;
-        while i < h.counts.len;
-        mx' = max(mx, h.counts[i]);
-        i' = i + 1;
-    }.mx;
-    b_cnt = max(1, h.counts.len);
+    max_c = max_bin_rec(h.counts, 0, 1);
     pad = PAIR_F64[#histPad];
     inner_w = fmax(PAIR_F64[#minInnerDim], cw - pad * 2.0);
     inner_h = fmax(PAIR_F64[#minInnerDim], ch - pad * 2.0);
-    bar_w = inner_w / int_to_f64(b_cnt);
+    bar_w = inner_w / int_to_f64(max(1, h.counts.len));
     bar_st = style_fill_stroke(
         palette_color(th.palette, 0),
         th.background,
         stroke_width: PAIR_F64[#strokeW],
         opacity: PAIR_F64[#histOpacity],
     );
-    loop {
-        initial i = 0;
-        initial .acc: [SceneNode] = [bg];
-        while i < h.counts.len;
-        cnt = h.counts[i];
-        bh = int_to_f64(cnt) / int_to_f64(max_c) * inner_h;
-        bx = cx + pad + int_to_f64(i) * bar_w;
-        by = cy + ch - pad - bh;
-        if bh > PAIR_F64[#minBarH] {
-            acc' = acc.push(
-                #rect(x: bx, y: by, width: fmax(1.0, bar_w - 1.0), height: bh, rx: 1.0, style: bar_st),
-            );
-        };
-        i' = i + 1;
-    }.acc
+    diag_bars_rec(h.counts, max_c, cx, cy, ch, inner_h, bar_w, bar_st, 0, [bg])
 }
+
+/// Tail-recursively emits off-diagonal scatter circles.
+local pair_dots_rec(
+    xs: [f64],
+    ys: [f64],
+    hue_ids: [int],
+    x_lo: f64,
+    inv_x: f64,
+    y_lo: f64,
+    inv_y: f64,
+    cx: f64,
+    cy: f64,
+    ch: f64,
+    inner_w: f64,
+    inner_h: f64,
+    th: Theme,
+    i: int[0..],
+    acc: [SceneNode],
+) -> [SceneNode] = if i >= xs.len || i >= ys.len { acc } else {
+    pad = PAIR_F64[#scatterPad];
+    px = cx + pad + clamp((xs[i] - x_lo) * inv_x, 0.0, 1.0) * inner_w;
+    py = cy + ch - pad - clamp((ys[i] - y_lo) * inv_y, 0.0, 1.0) * inner_h;
+    st = style_fill_stroke(
+        palette_color(th.palette, at_i(hue_ids, i, 0)),
+        th.background,
+        stroke_width: PAIR_F64[#strokeW],
+        opacity: PAIR_F64[#scatterOpacity],
+    );
+    pair_dots_rec(
+        xs,
+        ys,
+        hue_ids,
+        x_lo,
+        inv_x,
+        y_lo,
+        inv_y,
+        cx,
+        cy,
+        ch,
+        inner_w,
+        inner_h,
+        th,
+        i + 1,
+        acc.push(#circle(cx: px, cy: py, r: PAIR_F64[#dotR], style: st)),
+    )
+};
 
 /// Renders a single `PairGrid` off-diagonal scatter cell inside `(cx, cy, cw, ch)`.
 local build_pair_scatter_cell(
@@ -194,154 +244,141 @@ local build_pair_scatter_cell(
         rx: PAIR_F64[#cellRx],
         style: style_fill_stroke(th.panel_bg, th.grid_color, stroke_width: 1.0),
     );
-    n = min(xs.len, ys.len);
     pad = PAIR_F64[#scatterPad];
     inner_w = fmax(PAIR_F64[#minInnerDim], cw - pad * 2.0);
     inner_h = fmax(PAIR_F64[#minInnerDim], ch - pad * 2.0);
-    inv_x = 1.0 / x_span;
-    inv_y = 1.0 / y_span;
-    loop {
-        initial i = 0;
-        initial .acc: [SceneNode] = [bg];
-        while i < n;
-        xv = at_f(xs, i, x_lo);
-        yv = at_f(ys, i, y_lo);
-        px = cx + pad + clamp((xv - x_lo) * inv_x, 0.0, 1.0) * inner_w;
-        py = cy + ch - pad - clamp((yv - y_lo) * inv_y, 0.0, 1.0) * inner_h;
-        col = palette_color(th.palette, at_i(hue_ids, i, 0));
-        st = style_fill_stroke(
-            col,
-            th.background,
-            stroke_width: PAIR_F64[#strokeW],
-            opacity: PAIR_F64[#scatterOpacity],
-        );
-        acc' = acc.push(#circle(cx: px, cy: py, r: PAIR_F64[#dotR], style: st));
-        i' = i + 1;
-    }.acc
+    pair_dots_rec(
+        xs,
+        ys,
+        hue_ids,
+        x_lo,
+        1.0 / x_span,
+        y_lo,
+        1.0 / y_span,
+        cx,
+        cy,
+        ch,
+        inner_w,
+        inner_h,
+        th,
+        0,
+        [bg],
+    )
 }
 
-/// Emits outer left-row and collision-planned bottom-column variable labels for `PairGrid`.
-local build_pair_outer_labels(
+/// Tail-recursively emits outer left-side row variable labels.
+local pair_left_lbl_rec(
     var_names: [Utf8String],
     d: int,
-    grid_x: f64,
-    grid_y: f64,
-    cell_w: f64,
-    cell_h: f64,
+    gx: f64,
+    gy: f64,
+    ch: f64,
+    sz: f64,
     th: Theme,
-) -> [SceneNode] {
-    sz = fmax(PAIR_F64[#minFont], th.tick_font_size);
-    left_nodes = loop {
-        initial r = 0;
-        initial .acc: [SceneNode] = [];
-        while r < d;
-        lbl = at_s(var_names, r, "");
-        ly = grid_y
-            + int_to_f64(r) * (cell_h + PAIR_F64[#cellGap])
-            + cell_h * 0.5
-            + sz * PAIR_F64[#baselineFrac];
-        acc' = acc.push(
-            #text(
-                x: grid_x - PAIR_F64[#rowLabelDx],
-                y: ly,
-                content: lbl,
-                font_size: sz,
-                font_weight: "bold",
-                fill: th.text_color,
-                anchor: #end,
-                rotate_deg: 0.0,
-            ),
-        );
-        r' = r + 1;
-    }.acc;
-    col_pos = loop {
-        initial c = 0;
-        initial .ps: [f64] = [];
-        while c < d;
-        ps' = ps.push(grid_x + int_to_f64(c) * (cell_w + PAIR_F64[#cellGap]) + cell_w * 0.5);
-        c' = c + 1;
-    }.ps;
-    x_plan = plan_x_ticks(col_pos, var_names, sz, PAIR_F64[#colTickMinGap]);
-    bot_y = grid_y + int_to_f64(d) * cell_h + int_to_f64(d - 1) * PAIR_F64[#cellGap] + PAIR_F64[#colLabelDy];
-    loop {
-        initial k = 0;
-        initial .acc = left_nodes;
-        while k < x_plan.indices.len;
-        c = x_plan.indices[k];
-        acc' = acc.push(
-            #text(
-                x: at_f(col_pos, c, grid_x),
-                y: bot_y,
-                content: at_s(var_names, c, ""),
-                font_size: sz,
-                font_weight: "bold",
-                fill: th.text_color,
-                anchor: x_plan.anchor,
-                rotate_deg: x_plan.rotate_deg,
-            ),
-        );
-        k' = k + 1;
-    }.acc
-}
+    r: int[0..],
+    acc: [SceneNode],
+) -> [SceneNode] = if r >= d { acc } else {
+    ly = gy + int_to_f64(r) * (ch + PAIR_F64[#cellGap]) + ch * 0.5 + sz * PAIR_F64[#baselineFrac];
+    nd = #text(
+        x: gx - PAIR_F64[#rowLabelDx],
+        y: ly,
+        content: at_s(var_names, r, ""),
+        font_size: sz,
+        font_weight: "bold",
+        fill: th.text_color,
+        anchor: #end,
+        rotate_deg: 0.0,
+    );
+    pair_left_lbl_rec(var_names, d, gx, gy, ch, sz, th, r + 1, acc.push(nd))
+};
 
-/// Populates all `d x d` clipped cells of a `PairGrid` onto `base`.
-local populate_pair_cells(
-    base: Scene2D,
-    columns: [[f64]],
+/// Tail-recursively computes column center X coordinates for bottom `PairGrid` labels.
+local pair_col_pos_rec(gx: f64, cw: f64, d: int, c: int[0..], ps: [f64]) -> [f64] = if c >= d { ps } else {
+    pair_col_pos_rec(gx, cw, d, c + 1, ps.push(gx + int_to_f64(c) * (cw + PAIR_F64[#cellGap]) + cw * 0.5))
+};
+
+/// Tail-recursively emits collision-planned bottom column variable labels.
+local pair_bot_lbl_rec(
+    indices: [int],
+    col_pos: [f64],
+    var_names: [Utf8String],
+    gx: f64,
+    bot_y: f64,
+    sz: f64,
+    anchor: TextAnchor,
+    rot: f64,
+    th: Theme,
+    k: int[0..],
+    acc: [SceneNode],
+) -> [SceneNode] = if k >= indices.len { acc } else {
+    c = indices[k];
+    nd = #text(
+        x: at_f(col_pos, c, gx),
+        y: bot_y,
+        content: at_s(var_names, c, ""),
+        font_size: sz,
+        font_weight: "bold",
+        fill: th.text_color,
+        anchor:,
+        rotate_deg: rot,
+    );
+    pair_bot_lbl_rec(indices, col_pos, var_names, gx, bot_y, sz, anchor, rot, th, k + 1, acc.push(nd))
+};
+
+/// Tail-recursively computes per-column `(los, spans)` bounds across `d` variables.
+local col_bounds_rec(cols: [[f64]], d: int, i: int[0..], los: [f64], spans: [f64]) -> ([f64], [f64]) = if i
+    >= d
+    || i >= cols.len { (los, spans) } else {
+    (lo, hi) = min_max_f64(cols[i]);
+    col_bounds_rec(cols, d, i + 1, los.push(lo), spans.push(if hi > lo { hi - lo } else { 1.0 }))
+};
+
+/// Tail-recursively populates row `r` across columns `c in 0..<ctx.d`.
+local pop_row_rec(
+    sc: Scene2D,
+    cols: [[f64]],
     hue_ids: [int],
-    d: int,
-    left_m: f64,
-    top_m: f64,
-    cell_w: f64,
-    cell_h: f64,
+    ctx: PairCtx,
     pcfg: PairGridConfig,
-) -> Scene2D {
-    th = pcfg.theme;
-    bounds = loop {
-        initial i = 0;
-        initial .los: [f64] = [];
-        initial .spans: [f64] = [];
-        while i < d;
-        (lo, hi) = min_max_f64(at_col(columns, i));
-        los' = los.push(lo);
-        spans' = spans.push(if hi > lo { hi - lo } else { 1.0 });
-        i' = i + 1;
+    r: int[0..],
+    c: int[0..],
+) -> Scene2D = if c >= ctx.d || c >= cols.len || r >= cols.len { sc } else {
+    cx = ctx.left_m + int_to_f64(c) * (ctx.cell_w + PAIR_F64[#cellGap]);
+    cy = ctx.top_m + int_to_f64(r) * (ctx.cell_h + PAIR_F64[#cellGap]);
+    nodes = if r == c {
+        build_pair_diag_cell(cols[r], pcfg.diag_bins, cx, cy, ctx.cell_w, ctx.cell_h, pcfg.theme)
+    } else {
+        build_pair_scatter_cell(
+            cols[c],
+            cols[r],
+            at_f(ctx.los, c, 0.0),
+            at_f(ctx.spans, c, 1.0),
+            at_f(ctx.los, r, 0.0),
+            at_f(ctx.spans, r, 1.0),
+            hue_ids,
+            cx,
+            cy,
+            ctx.cell_w,
+            ctx.cell_h,
+            pcfg.theme,
+        )
     };
-    loop {
-        initial r = 0;
-        initial .cur = base;
-        while r < d;
-        cur' = loop {
-            initial c = 0;
-            initial .sc = cur;
-            while c < d;
-            cx = left_m + int_to_f64(c) * (cell_w + PAIR_F64[#cellGap]);
-            cy = top_m + int_to_f64(r) * (cell_h + PAIR_F64[#cellGap]);
-            nodes = if r == c {
-                build_pair_diag_cell(at_col(columns, r), pcfg.diag_bins, cx, cy, cell_w, cell_h, th)
-            } else {
-                build_pair_scatter_cell(
-                    at_col(columns, c),
-                    at_col(columns, r),
-                    at_f(bounds.los, c, 0.0),
-                    at_f(bounds.spans, c, 1.0),
-                    at_f(bounds.los, r, 0.0),
-                    at_f(bounds.spans, r, 1.0),
-                    hue_ids,
-                    cx,
-                    cy,
-                    cell_w,
-                    cell_h,
-                    th,
-                )
-            };
-            clip = ClipBox(x: cx, y: cy, width: cell_w, height: cell_h);
-            sc' = scene_push_group(sc, "pair-" ++ int_to_dec(r) ++ "-" ++ int_to_dec(c), #none, clip, nodes);
-            c' = c + 1;
-        }.sc;
-        r' = r + 1;
-    }.cur
-}
+    clip = ClipBox(x: cx, y: cy, width: ctx.cell_w, height: ctx.cell_h);
+    nxt = scene_push_group(sc, "pair-" ++ int_to_dec(r) ++ "-" ++ int_to_dec(c), #none, clip, nodes);
+    pop_row_rec(nxt, cols, hue_ids, ctx, pcfg, r, c + 1)
+};
+
+/// Tail-recursively populates all `ctx.d` rows of `PairGrid`.
+local pop_grid_rec(
+    cur: Scene2D,
+    cols: [[f64]],
+    hue_ids: [int],
+    ctx: PairCtx,
+    pcfg: PairGridConfig,
+    r: int[0..],
+) -> Scene2D = if r >= ctx.d { cur } else {
+    pop_grid_rec(pop_row_rec(cur, cols, hue_ids, ctx, pcfg, r, 0), cols, hue_ids, ctx, pcfg, r + 1)
+};
 
 /// Renders a publication-grade `D x D` `PairGrid` (diagonal histograms + off-diagonal hue scatter matrix).
 pair_grid(columns: [[f64]], var_names: [Utf8String], hues: [Utf8String], pcfg: PairGridConfig) -> Scene2D {
@@ -354,9 +391,8 @@ pair_grid(columns: [[f64]], var_names: [Utf8String], hues: [Utf8String], pcfg: P
     };
     (hdr_nodes, hdr_y) = render_header_band(hdr_cfg);
     s1 = scene_push_group(s0, "header", #none, #noClip, hdr_nodes);
-    if d == 0 { s1 } else {
-        n_pts = at_col(columns, 0).len;
-        (uniq_hues, hue_ids) = index_hues(hues, n_pts);
+    if columns.len > 0 && var_names.len > 0 {
+        (uniq_hues, hue_ids) = index_hues_rec(hues, columns[0].len, 0, [], []);
         leg_labels = if pcfg.show_legend { uniq_hues } else { [] };
         (leg_nodes, leg_plan) = render_uniform_legend(
             leg_labels,
@@ -368,7 +404,7 @@ pair_grid(columns: [[f64]], var_names: [Utf8String], hues: [Utf8String], pcfg: P
         );
         s2 = if leg_nodes.len > 0 { scene_push_group(s1, "legend", #none, #noClip, leg_nodes) } else { s1 };
         sz = fmax(PAIR_F64[#minFont], th.tick_font_size);
-        left_m = max_label_px(var_names, sz, true) + PAIR_F64[#leftMarginPad];
+        left_m = max_label_px_rec(var_names, sz, true, 0, 0.0) + PAIR_F64[#leftMarginPad];
         top_m = hdr_y
             + if leg_nodes.len > 0 { leg_plan.height + PAIR_F64[#topLegendPad] } else {
                 PAIR_F64[#topHdrPad]
@@ -377,10 +413,31 @@ pair_grid(columns: [[f64]], var_names: [Utf8String], hues: [Utf8String], pcfg: P
         grid_h = fmax(PAIR_F64[#minGridDim], pcfg.height - top_m - PAIR_F64[#bottomMargin]);
         cell_w = (grid_w - int_to_f64(d - 1) * PAIR_F64[#cellGap]) / int_to_f64(d);
         cell_h = (grid_h - int_to_f64(d - 1) * PAIR_F64[#cellGap]) / int_to_f64(d);
-        s3 = populate_pair_cells(s2, columns, hue_ids, d, left_m, top_m, cell_w, cell_h, pcfg);
-        lbls = build_pair_outer_labels(var_names, d, left_m, top_m, cell_w, cell_h, th);
+        (los, spans) = col_bounds_rec(columns, d, 0, [], []);
+        ctx = PairCtx(d:, left_m:, top_m:, cell_w:, cell_h:, los:, spans:);
+        s3 = pop_grid_rec(s2, columns, hue_ids, ctx, pcfg, 0);
+        left_nodes = pair_left_lbl_rec(var_names, d, left_m, top_m, cell_h, sz, th, 0, []);
+        col_pos = pair_col_pos_rec(left_m, cell_w, d, 0, []);
+        xp = plan_x_ticks(col_pos, var_names, sz, PAIR_F64[#colTickMinGap]);
+        bot_y = top_m
+            + int_to_f64(d) * cell_h
+            + int_to_f64(d - 1) * PAIR_F64[#cellGap]
+            + PAIR_F64[#colLabelDy];
+        lbls = pair_bot_lbl_rec(
+            xp.indices,
+            col_pos,
+            var_names,
+            left_m,
+            bot_y,
+            sz,
+            xp.anchor,
+            xp.rotate_deg,
+            th,
+            0,
+            left_nodes,
+        );
         scene_push_group(s3, "pair-labels", #none, #noClip, lbls)
-    }
+    } else { s1 }
 }
 
 /// Renders a Phase 2 `PairGrid` directly to an XML-escaped SVG 1.1 string.

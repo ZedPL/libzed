@@ -15,6 +15,7 @@ import src.charting.scene.{
     Point2D,
     Scene2D,
     SceneNode,
+    Style,
     scene_push_group,
     style_fill,
     style_fill_stroke,
@@ -41,51 +42,110 @@ PLOTS_REL_F64 = {
 /// Relational plot sparse-marker threshold and path precision constants.
 local REL_CFG = { #lineSparseLimit -> 24, #pathDec -> 2 };
 
-/// Collects unique hue labels in first-appearance order (`O(n * k)` for small `k` groups).
-local unique_hues(hues: [Utf8String], n: int) -> [Utf8String] = if hues.len == 0 || n == 0 { [] } else {
-    loop {
-        initial i = 0;
-        initial .out: [Utf8String] = [];
-        while i < n && i < hues.len;
-        h = hues[i];
-        seen = loop {
-            initial j = 0;
-            initial .found = false;
-            while j < out.len && !found;
-            if out[j] == h {
-                found' = true;
-            };
-            j' = j + 1;
-        }.found;
-        if !seen && h.byte_len > 0 {
-            out' = out.push(h);
-        };
-        i' = i + 1;
-    }.out
+/// Safe `[Utf8String]` read with `@sentinel` fallback `""`.
+local rs(xs: [Utf8String], i: int) -> Utf8String = xs[i] else #outOfBounds -> @sentinel "";
+
+/// Tail-recursively checks whether `needle` already appears in `xs`.
+local contains_str_rec(xs: [Utf8String], needle: Utf8String, j: int[0..]) -> bool = if j >= xs.len {
+    false
+} else if xs[j] == needle { true } else { contains_str_rec(xs, needle, j + 1) };
+
+/// Tail-recursively collects unique non-empty hue labels in first-appearance order.
+local unique_hues_rec(hues: [Utf8String], lim: int, i: int[0..], out: [Utf8String]) -> [Utf8String] = if i
+    >= lim { out } else {
+    h = rs(hues, i);
+    next = if h.byte_len > 0 && !contains_str_rec(out, h, 0) { out.push(h) } else { out };
+    unique_hues_rec(hues, lim, i + 1, next)
 };
 
-/// Builds a closed SVG polygon path string from upper points (left-to-right) and lower points (reversed).
-local band_path_d(upper: [Point2D], lower: [Point2D]) -> Utf8String = if upper.len == 0 || lower.len == 0 {
-    ""
+/// Collects unique hue labels in first-appearance order (`O(n * k)` for small `k` groups).
+local unique_hues(hues: [Utf8String], n: int) -> [Utf8String] = unique_hues_rec(
+    hues,
+    min(n, hues.len),
+    0,
+    [],
+);
+
+/// Tail-recursively builds upper-edge SVG path commands for a confidence band.
+local band_up_rec(pts: [Point2D], i: int[0..], acc: [Utf8String]) -> [Utf8String] = if i >= pts.len {
+    acc
 } else {
-    up_parts = loop {
-        initial i = 0;
-        initial .acc: [Utf8String] = [];
-        while i < upper.len;
-        p = upper[i];
-        cmd = if i == 0 { "M " } else { " L " };
-        acc' = acc.push(cmd ++ fmt_f64(p.x, REL_CFG[#pathDec]) ++ " " ++ fmt_f64(p.y, REL_CFG[#pathDec]));
-        i' = i + 1;
-    }.acc;
-    lo_parts = loop {
-        initial i = lower.len - 1;
-        initial .acc = up_parts;
-        while i >= 0;
-        p = lower[i];
-        acc' = acc.push(" L " ++ fmt_f64(p.x, REL_CFG[#pathDec]) ++ " " ++ fmt_f64(p.y, REL_CFG[#pathDec]));
-        i' = i - 1;
-    }.acc;
-    lo_parts.push(" Z").concat("")
+    p = pts[i];
+    cmd = if i == 0 { "M " } else { " L " };
+    band_up_rec(
+        pts,
+        i + 1,
+        acc.push(cmd ++ fmt_f64(p.x, REL_CFG[#pathDec]) ++ " " ++ fmt_f64(p.y, REL_CFG[#pathDec])),
+    )
+};
+
+/// Tail-recursively builds reversed lower-edge SVG path commands for a confidence band.
+local band_lo_rec(pts: [Point2D], i: int, acc: [Utf8String]) -> [Utf8String] = if i < 0 { acc } else {
+    p = pts[i] else #outOfBounds -> @sentinel Point2D(x: 0.0, y: 0.0);
+    band_lo_rec(
+        pts,
+        i - 1,
+        acc.push(" L " ++ fmt_f64(p.x, REL_CFG[#pathDec]) ++ " " ++ fmt_f64(p.y, REL_CFG[#pathDec])),
+    )
+};
+
+/// Builds a closed SVG polygon path string from non-empty upper (left-to-right) and lower (reversed) curves.
+local band_path_d(upper: [Point2D], lower: [Point2D]) -> Utf8String = band_lo_rec(
+    lower,
+    lower.len - 1,
+    band_up_rec(upper, 0, []),
+)
+    .push(" Z")
+    .concat("");
+
+/// Tail-recursively collects contiguous `ys[j]` sharing `xs[j] ~= x0`.
+local collect_same_x_rec(xs: [f64], ys: [f64], x0: f64, j: int[0..], vals: [f64]) -> [f64] = if j >= xs.len
+    || j >= ys.len
+    || fabs(xs[j] - x0) >= PLOTS_REL_F64[#sameXEps] { vals } else {
+    collect_same_x_rec(xs, ys, x0, j + 1, vals.push(ys[j]))
+};
+
+/// Tail-recursively groups `(xs, ys)` runs into mean line + CI band point arrays.
+local build_line_pts_rec(
+    xs: [f64],
+    ys: [f64],
+    x_scale: Scale,
+    y_scale: Scale,
+    i: int[0..],
+    line_pts: [Point2D],
+    hi_pts: [Point2D],
+    lo_pts: [Point2D],
+    has_band: bool,
+) -> ([Point2D], [Point2D], [Point2D], bool) = if i >= xs.len || i >= ys.len {
+    (line_pts, hi_pts, lo_pts, has_band)
+} else {
+    x0 = xs[i];
+    vals = collect_same_x_rec(xs, ys, x0, i, []);
+    sm = group_summary(vals);
+    px = scale_map(x_scale, x0);
+    build_line_pts_rec(
+        xs,
+        ys,
+        x_scale,
+        y_scale,
+        i + max(1, vals.len),
+        line_pts.push(Point2D(x: px, y: scale_map(y_scale, sm.mean))),
+        hi_pts.push(Point2D(x: px, y: scale_map(y_scale, sm.mean + sm.ci_half))),
+        lo_pts.push(Point2D(x: px, y: scale_map(y_scale, sm.mean - sm.ci_half))),
+        has_band || sm.ci_half > 0.0,
+    )
+};
+
+/// Tail-recursively appends circular markers for sparse line series.
+local line_dots_rec(pts: [Point2D], dot_st: Style, k: int[0..], acc: [SceneNode]) -> [SceneNode] = if k
+    >= pts.len { acc } else {
+    p = pts[k];
+    line_dots_rec(
+        pts,
+        dot_st,
+        k + 1,
+        acc.push(#circle(cx: p.x, cy: p.y, r: PLOTS_REL_F64[#lineMarkerR], style: dot_st)),
+    )
 };
 
 /// Builds a polyline, optional 95% CI band, and white-haloed markers (when sparse) for one series.
@@ -99,57 +159,70 @@ local build_line_series(
 ) -> [SceneNode] {
     n = min(xs.len, ys.len);
     if n == 0 { [] } else {
-        st = loop {
-            initial i = 0;
-            initial .line_pts: [Point2D] = [];
-            initial .hi_pts: [Point2D] = [];
-            initial .lo_pts: [Point2D] = [];
-            initial .has_band = false;
-            while i < n;
-            x0 = if i >= 0 && i < xs.len { xs[i] } else { 0.0 };
-            grp = loop {
-                initial j = i;
-                initial .vals: [f64] = [];
-                while j < n
-                    && fabs(if j >= 0 && j < xs.len { xs[j] } else { x0 } - x0) < PLOTS_REL_F64[#sameXEps];
-                vals' = vals.push(if j >= 0 && j < ys.len { ys[j] } else { 0.0 });
-                j' = j + 1;
-            };
-            sm = group_summary(grp.vals);
-            px = scale_map(x_scale, x0);
-            py = scale_map(y_scale, sm.mean);
-            line_pts' = line_pts.push(Point2D(x: px, y: py));
-            hi_pts' = hi_pts.push(Point2D(x: px, y: scale_map(y_scale, sm.mean + sm.ci_half)));
-            lo_pts' = lo_pts.push(Point2D(x: px, y: scale_map(y_scale, sm.mean - sm.ci_half)));
-            if sm.ci_half > 0.0 {
-                has_band' = true;
-            };
-            i' = i + max(1, grp.vals.len);
-        };
+        (line_pts, hi_pts, lo_pts, has_band) = build_line_pts_rec(
+            xs,
+            ys,
+            x_scale,
+            y_scale,
+            0,
+            [],
+            [],
+            [],
+            false,
+        );
         line_node = #polyline(
-            points: st.line_pts,
+            points: line_pts,
             style: style_stroke(color, stroke_width: PLOTS_REL_F64[#lineStrokeW]),
         );
-        base: [SceneNode] = if st.has_band {
+        base: [SceneNode] = if has_band {
             band = #path(
-                d: band_path_d(st.hi_pts, st.lo_pts),
+                d: band_path_d(hi_pts, lo_pts),
                 style: style_fill(color, opacity: PLOTS_REL_F64[#bandOpacity]),
             );
             [band, line_node]
         } else { [line_node] };
-        if st.line_pts.len <= REL_CFG[#lineSparseLimit] {
+        if line_pts.len <= REL_CFG[#lineSparseLimit] {
             dot_st = style_fill_stroke(color, halo_bg, stroke_width: PLOTS_REL_F64[#haloStrokeW]);
-            loop {
-                initial k = 0;
-                initial .acc = base;
-                while k < st.line_pts.len;
-                p = st.line_pts[k];
-                acc' = acc.push(#circle(cx: p.x, cy: p.y, r: PLOTS_REL_F64[#lineMarkerR], style: dot_st));
-                k' = k + 1;
-            }.acc
+            line_dots_rec(line_pts, dot_st, 0, base)
         } else { base }
     }
 }
+
+/// Tail-recursively extracts `(gx, gy)` points belonging to hue group `g_lbl`.
+local extract_hue_xy_rec(
+    xs: [f64],
+    ys: [f64],
+    hues: [Utf8String],
+    g_lbl: Utf8String,
+    i: int[0..],
+    gx: [f64],
+    gy: [f64],
+) -> ([f64], [f64]) = if i >= xs.len || i >= ys.len { (gx, gy) } else if rs(hues, i) == g_lbl {
+    extract_hue_xy_rec(xs, ys, hues, g_lbl, i + 1, gx.push(xs[i]), gy.push(ys[i]))
+} else { extract_hue_xy_rec(xs, ys, hues, g_lbl, i + 1, gx, gy) };
+
+/// Tail-recursively appends `src[i..]` onto `dst`.
+local append_nodes_rec(src: [SceneNode], i: int[0..], dst: [SceneNode]) -> [SceneNode] = if i >= src.len {
+    dst
+} else { append_nodes_rec(src, i + 1, dst.push(src[i])) };
+
+/// Tail-recursively renders all grouped line series onto `acc`.
+local line_groups_rec(
+    groups: [Utf8String],
+    xs: [f64],
+    ys: [f64],
+    hues: [Utf8String],
+    x_scale: Scale,
+    y_scale: Scale,
+    cfg: PlotConfig,
+    g: int[0..],
+    acc: [SceneNode],
+) -> [SceneNode] = if g >= groups.len { acc } else {
+    (gx, gy) = extract_hue_xy_rec(xs, ys, hues, groups[g], 0, [], []);
+    col = palette_color(cfg.theme.palette, g);
+    ser = build_line_series(gx, gy, x_scale, y_scale, col, cfg.theme.background);
+    line_groups_rec(groups, xs, ys, hues, x_scale, y_scale, cfg, g + 1, append_nodes_rec(ser, 0, acc))
+};
 
 /// Renders a publication-grade `lineplot` with `hue` grouping, 95% CI bands, and header-strip legend.
 lineplot(xs: [f64], ys: [f64], hues: [Utf8String], cfg: PlotConfig) -> Scene2D {
@@ -167,38 +240,44 @@ lineplot(xs: [f64], ys: [f64], hues: [Utf8String], cfg: PlotConfig) -> Scene2D {
     base = init_continuous_frame(cfg, box, x_scale, y_scale, "Line plot");
     data_nodes = if groups.len == 0 {
         build_line_series(xs, ys, x_scale, y_scale, palette_color(cfg.theme.palette, 0), cfg.theme.background)
-    } else {
-        loop {
-            initial g = 0;
-            initial .acc: [SceneNode] = [];
-            while g < groups.len;
-            g_lbl = groups[g];
-            filt = loop {
-                initial i = 0;
-                initial .gx: [f64] = [];
-                initial .gy: [f64] = [];
-                while i < n;
-                if if i >= 0 && i < hues.len { hues[i] } else { "" } == g_lbl {
-                    gx' = gx.push(if i >= 0 && i < xs.len { xs[i] } else { 0.0 });
-                    gy' = gy.push(if i >= 0 && i < ys.len { ys[i] } else { 0.0 });
-                };
-                i' = i + 1;
-            };
-            col = palette_color(cfg.theme.palette, g);
-            ser = build_line_series(filt.gx, filt.gy, x_scale, y_scale, col, cfg.theme.background);
-            acc' = loop {
-                initial s_i = 0;
-                initial .a = acc;
-                while s_i < ser.len;
-                a' = a.push(ser[s_i]);
-                s_i' = s_i + 1;
-            }.a;
-            g' = g + 1;
-        }.acc
-    };
+    } else { line_groups_rec(groups, xs, ys, hues, x_scale, y_scale, cfg, 0, []) };
     with_data = scene_push_group(base, "lineplot-data", #none, plot_box_clip(box), data_nodes);
     add_legend(with_data, cfg, box, groups)
 }
+
+/// Tail-recursively finds the index of hue `h` in `groups` (or `0` if absent).
+local find_group_idx_rec(groups: [Utf8String], h: Utf8String, k: int[0..]) -> int = if k >= groups.len {
+    0
+} else if groups[k] == h { k } else { find_group_idx_rec(groups, h, k + 1) };
+
+/// Tail-recursively emits white-haloed scatter circles for `(xs, ys, hues)`.
+local scatter_pts_rec(
+    xs: [f64],
+    ys: [f64],
+    hues: [Utf8String],
+    groups: [Utf8String],
+    x_scale: Scale,
+    y_scale: Scale,
+    cfg: PlotConfig,
+    i: int[0..],
+    acc: [SceneNode],
+) -> [SceneNode] = if i >= xs.len || i >= ys.len { acc } else {
+    g_idx = if groups.len == 0 { 0 } else { find_group_idx_rec(groups, rs(hues, i), 0) };
+    col = palette_color(cfg.theme.palette, g_idx);
+    st = style_fill_stroke(
+        col,
+        cfg.theme.background,
+        stroke_width: 1.0,
+        opacity: PLOTS_REL_F64[#scatterOpacity],
+    );
+    dot = #circle(
+        cx: scale_map(x_scale, xs[i]),
+        cy: scale_map(y_scale, ys[i]),
+        r: PLOTS_REL_F64[#scatterRadius],
+        style: st,
+    );
+    scatter_pts_rec(xs, ys, hues, groups, x_scale, y_scale, cfg, i + 1, acc.push(dot))
+};
 
 /// Renders a publication-grade `scatterplot` with `hue` grouping, white-haloed markers, and header legend.
 scatterplot(xs: [f64], ys: [f64], hues: [Utf8String], cfg: PlotConfig) -> Scene2D {
@@ -214,42 +293,7 @@ scatterplot(xs: [f64], ys: [f64], hues: [Utf8String], cfg: PlotConfig) -> Scene2
     x_scale = scale_new(cfg.x_scale, px_lo, px_hi, box.left, box.left + box.width);
     y_scale = scale_new(cfg.y_scale, py_lo, py_hi, box.top + box.height, box.top);
     base = init_continuous_frame(cfg, box, x_scale, y_scale, "Scatter plot");
-    pts = loop {
-        initial i = 0;
-        initial .acc: [SceneNode] = [];
-        while i < n;
-        xv = if i >= 0 && i < xs.len { xs[i] } else { 0.0 };
-        yv = if i >= 0 && i < ys.len { ys[i] } else { 0.0 };
-        g_idx = if groups.len == 0 { 0 } else {
-            h = if i >= 0 && i < hues.len { hues[i] } else { "" };
-            loop {
-                initial k = 0;
-                initial .found = 0;
-                while k < groups.len;
-                if groups[k] == h {
-                    found' = k;
-                    break;
-                };
-                k' = k + 1;
-            }.found
-        };
-        col = palette_color(cfg.theme.palette, g_idx);
-        st = style_fill_stroke(
-            col,
-            cfg.theme.background,
-            stroke_width: 1.0,
-            opacity: PLOTS_REL_F64[#scatterOpacity],
-        );
-        acc' = acc.push(
-            #circle(
-                cx: scale_map(x_scale, xv),
-                cy: scale_map(y_scale, yv),
-                r: PLOTS_REL_F64[#scatterRadius],
-                style: st,
-            ),
-        );
-        i' = i + 1;
-    }.acc;
+    pts = scatter_pts_rec(xs, ys, hues, groups, x_scale, y_scale, cfg, 0, []);
     with_data = scene_push_group(base, "scatterplot-data", #none, plot_box_clip(box), pts);
     add_legend(with_data, cfg, box, groups)
 }
