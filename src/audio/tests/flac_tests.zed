@@ -1,0 +1,419 @@
+//! Unit tests for `src.audio.flac_codec_core`, `src.audio.flac_frame_sub`, and `src.audio.flac_frame`.
+
+import src.audio.flac_codec_core.{
+    BitReader,
+    BitWriter,
+    FLAC_C,
+    flac_asr,
+    flac_br_fail,
+    flac_br_read,
+    flac_br_unary,
+    flac_bw_n_signed,
+    flac_bw_write,
+    flac_crc_msb,
+    flac_crc_step,
+    flac_fit_lpc,
+    flac_lpc_pred,
+    flac_read_n_signed,
+    flac_read_rice,
+    flac_u8_at,
+    flac_ushl,
+    flac_ushr,
+    flac_write_rice,
+};
+import src.audio.flac_frame.{
+    FlacConfig,
+    FlacFrame,
+    flac_crc16,
+    flac_crc16_step,
+    flac_crc8,
+    flac_decode_frame,
+    flac_encode_frame,
+};
+import src.audio.flac_frame_sub.{
+    flac_at0,
+    flac_decode_subframe,
+    flac_encode_subframe,
+    flac_interleave_stereo,
+    flac_split_stereo,
+};
+
+/// Bounds-checked array write helper returning `buf` unchanged if `idx` is out of range.
+local set_b(buf: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < buf.len { buf.set(idx, v) } else {
+    buf
+};
+
+/// Recomputes and patches the trailing CRC-16 of an encoded FLAC frame.
+local fix_crc16(buf: [int]) -> [int] {
+    pend = buf.len - 2;
+    c16 = flac_crc16(buf, 0, pend);
+    set_b(set_b(buf, pend, bitAnd(shr(c16, 8), 255)), pend + 1, bitAnd(c16, 255))
+}
+
+/// Recomputes and patches header CRC-8 at `crc8_idx` and trailing CRC-16.
+local fix_crcs(buf: [int], crc8_idx: int) -> [int] {
+    c8 = flac_crc8(buf, 0, crc8_idx);
+    fix_crc16(set_b(buf, crc8_idx, c8))
+}
+
+/// Checks bit-exact encode/decode round-trip for a `FlacConfig` and sample buffer.
+local rt_ok(cfg: FlacConfig, xs: [int]) -> bool = match flac_encode_frame(cfg, xs) {
+    (enc is [int]) -> match flac_decode_frame(enc) {
+        (fr is FlacFrame) -> fr.samples.len == xs.len
+            && fr.frame_number == cfg.frame_number
+            && fr.block_size == xs.len / cfg.channels
+            && loop i {
+                initial .eq = true;
+                while i < xs.len && eq;
+                eq' = fr.samples[i] == xs[i];
+            }.eq,
+        _ -> false,
+    },
+    _ -> false,
+};
+
+/// Verifies bit reader/writer, shifts, CRC helpers, LPC fitting, and Rice coding.
+test_flac_core_primitives() -> bool {
+    u8_ok = flac_u8_at([0x1FF], 0) == 255 && flac_u8_at([1], -1) == 0 && flac_u8_at([1], 5) == 0;
+    sh_ok = flac_ushl(7, 0) == 7
+        && flac_ushl(7, 2) == 28
+        && flac_ushr(28, 0) == 28
+        && flac_ushr(28, 2) == 7
+        && flac_asr(-5, 0) == -5
+        && flac_asr(9, 1) == 4
+        && flac_asr(-5, 1) == -3
+        && flac_asr(1, 63) == 0;
+    crc_ok = flac_crc16_step(0, 0xAB) >= 0
+        && flac_crc_step(0, 0xAB, FLAC_C[#crc8Top], FLAC_C[#crc8Mask], 0, FLAC_C[#crc8Poly]) >= 0
+        && flac_crc_msb([1, 2, 3], -2, 10, FLAC_C[#crc8Top], FLAC_C[#crc8Mask], 0, FLAC_C[#crc8Poly]) >= 0;
+    bw0 = BitWriter(bytes: [], acc: 0, bits: 0);
+    bw_noop = flac_bw_write(bw0, 5, 0);
+    bw_s = flac_bw_n_signed(bw_noop, [-5, 5], 2, 8);
+    br_ok = flac_br_read(BitReader(bs: bw_s.bytes, p: 0, lim: 16, err: #ok), 0).val == 0;
+    br_fail0 = flac_br_fail(BitReader(bs: [], p: 0, lim: 0, err: #ok), #truncated);
+    br_err_rd = flac_br_read(br_fail0, 4).br.err is #truncated;
+    br_eof = flac_br_read(BitReader(bs: [0xFF], p: 4, lim: 8, err: #ok), 8).br.err is #truncated;
+    u_ok = flac_br_unary(BitReader(bs: [0x20], p: 0, lim: 8, err: #ok)).val == 2;
+    u_trunc = flac_br_unary(BitReader(bs: [0], p: 0, lim: 8, err: #ok)).br.err is #truncated;
+    zeros130 = loop i {
+        initial .o: [int] = [];
+        while i < 130;
+        o' = o.push(0);
+    }.o;
+    u_corrupt = flac_br_unary(
+        BitReader(bs: zeros130, p: 0, lim: 130 * 8, err: #ok),
+    ).br.err is #corruptResidual;
+    lpc_zero = flac_fit_lpc([0, 0, 0, 0, 0, 0], 2, 16);
+    lpc_24 = flac_fit_lpc([100000, 200000, 300000, 400000, 500000, 600000, 700000, 800000], 3, 24);
+    lpc_alt = flac_fit_lpc([1000, -1000, 1000, -1000, 1000, -1000, 1000, -1000], 2, 16);
+    c200 = loop i {
+        initial .o: [int] = [];
+        while i < 200;
+        o' = o.push(100);
+    }.o;
+    a200 = loop i {
+        initial .o: [int] = [];
+        while i < 200;
+        o' = o.push(if i mod 2 == 0 { 100 } else { -100 });
+    }.o;
+    lpc_pos = flac_fit_lpc(c200, 2, 16);
+    lpc_neg = flac_fit_lpc(a200, 2, 16);
+    pred_ok = flac_lpc_pred([1, 2, 3, 4], 3, [1, -1], 0) == 1;
+    r1_bw = flac_write_rice(bw0, [0, -1, 2, -3, 4, -5, 6, -7], 8, 0, 1, 8);
+    r1_pad = if r1_bw.bits == 0 { r1_bw } else { flac_bw_write(r1_bw, 0, 8 - r1_bw.bits) };
+    r1_rd = flac_read_rice(BitReader(bs: r1_pad.bytes, p: 0, lim: r1_pad.bytes.len * 8, err: #ok), 8, 0);
+    r_bad_m = flac_read_rice(BitReader(bs: [0x80], p: 0, lim: 8, err: #ok), 8, 0).br.err is #corruptResidual;
+    r_bad_po = flac_read_rice(BitReader(bs: [0x1C], p: 0, lim: 8, err: #ok), 8, 0).br.err is #corruptResidual;
+    r_trunc_hdr = flac_read_rice(BitReader(bs: [], p: 0, lim: 0, err: #ok), 8, 0).br.err is #truncated;
+    r_esc1 = flac_read_rice(
+        BitReader(bs: [0x03, 0xC0], p: 0, lim: 16, err: #ok),
+        8,
+        0,
+    ).br.err is #corruptResidual;
+    r_trunc_k = flac_read_rice(BitReader(bs: [0x40], p: 0, lim: 6, err: #ok), 8, 0).br.err is #truncated;
+    r_ns = flac_read_n_signed(BitReader(bs: bw_s.bytes, p: 0, lim: 16, err: #ok), 2, 8);
+    r_ns_trunc = flac_read_n_signed(BitReader(bs: [1], p: 0, lim: 8, err: #ok), 3, 8);
+    r_ns_zero = flac_read_n_signed(BitReader(bs: [1], p: 0, lim: 8, err: #ok), 0, 8);
+    r_big_bw = flac_write_rice(bw0, [100000000, -100000000], 2, 0, 0, 8);
+    u8_ok
+        && sh_ok
+        && crc_ok
+        && br_ok
+        && br_err_rd
+        && br_eof
+        && u_ok
+        && u_trunc
+        && u_corrupt
+        && lpc_zero.len == 2
+        && lpc_24.len == 3
+        && lpc_alt.len == 2
+        && lpc_pos.len == 2
+        && lpc_neg.len == 2
+        && pred_ok
+        && r1_rd.br.err is #ok
+        && r1_rd.res.len == 8
+        && r_bad_m
+        && r_bad_po
+        && r_trunc_hdr
+        && r_esc1
+        && r_trunc_k
+        && r_ns.res.len == 2
+        && r_ns_trunc.br.err is #truncated
+        && r_ns_zero.res.len == 0
+        && r_big_bw.bytes.len >= 0
+}
+
+/// Verifies subframe encoding/decoding modes, stereo decorrelation, and subframe error paths.
+test_flac_subframe_and_stereo() -> bool {
+    bw0 = BitWriter(bytes: [], acc: 0, bits: 0);
+    at0_ok = flac_at0([10, 20], 1) == 20 && flac_at0([10, 20], 5) == 0 && flac_at0([10, 20], -1) == 0;
+    c_bw = flac_encode_subframe(bw0, [-7, -7, -7, -7, -7, -7], 8, FLAC_C[#predAuto], 2, 0);
+    c_dec = flac_decode_subframe(BitReader(bs: c_bw.bytes, p: 0, lim: c_bw.bytes.len * 8, err: #ok), 6, 8);
+    v_bw = flac_encode_subframe(bw0, [1, -2, 3], 8, FLAC_C[#predFixed], 2, 0);
+    v_dec = flac_decode_subframe(BitReader(bs: v_bw.bytes, p: 0, lim: v_bw.bytes.len * 8, err: #ok), 3, 8);
+    e_res = flac_decode_subframe(
+        BitReader(bs: [0x80], p: 0, lim: 8, err: #ok),
+        4,
+        8,
+    ).br.err is #invalidSubframe;
+    e_st = flac_decode_subframe(
+        BitReader(bs: [0x04], p: 0, lim: 8, err: #ok),
+        4,
+        8,
+    ).br.err is #invalidSubframe;
+    e_lpc_pr = flac_decode_subframe(
+        BitReader(bs: [0x40, 0x00, 0xF0, 0x00], p: 0, lim: 32, err: #ok),
+        4,
+        8,
+    ).br.err is #corruptResidual;
+    st_in = [10, 4, -5, 3, 0, -2, 7, 7];
+    (i0, i1) = flac_split_stereo(st_in, FLAC_C[#chIndep], 4);
+    (l0, l1) = flac_split_stereo(st_in, FLAC_C[#chLeftSide], 4);
+    (r0, r1) = flac_split_stereo(st_in, FLAC_C[#chRightSide], 4);
+    (m0, m1) = flac_split_stereo(st_in, FLAC_C[#chMidSide], 4);
+    ok_st = flac_interleave_stereo(i0, i1, FLAC_C[#chIndep], 4)[0] == 10
+        && flac_interleave_stereo(l0, l1, FLAC_C[#chLeftSide], 4)[1] == 4
+        && flac_interleave_stereo(r0, r1, FLAC_C[#chRightSide], 4)[0] == 10
+        && flac_interleave_stereo(m0, m1, FLAC_C[#chMidSide], 4)[1] == 4;
+    at0_ok
+        && c_dec.br.err is #ok
+        && c_dec.sub_type == 0
+        && v_dec.br.err is #ok
+        && v_dec.sub_type == 1
+        && e_res
+        && e_st
+        && e_lpc_pr
+        && ok_st
+}
+
+/// Verifies FLAC frame round-trips across bit depths, rates, channel modes, block sizes, and predictors.
+test_flac_frame_roundtrips() -> bool {
+    c8_const = FlacConfig(
+        sample_rate: 22050,
+        bits_per_sample: 8,
+        channels: 1,
+        channel_mode: FLAC_C[#chMono],
+        predictor_mode: FLAC_C[#predAuto],
+        lpc_order: 2,
+        rice_order: 0,
+        frame_number: 0,
+    );
+    c8_verb = FlacConfig(
+        sample_rate: 44100,
+        bits_per_sample: 8,
+        channels: 1,
+        channel_mode: FLAC_C[#chMono],
+        predictor_mode: FLAC_C[#predVerbatim],
+        lpc_order: 2,
+        rice_order: 0,
+        frame_number: 5,
+    );
+    c16_ls = FlacConfig(
+        sample_rate: 48000,
+        bits_per_sample: 16,
+        channels: 2,
+        channel_mode: FLAC_C[#chLeftSide],
+        predictor_mode: FLAC_C[#predFixed],
+        lpc_order: 4,
+        rice_order: 1,
+        frame_number: 130,
+    );
+    c16_rs = FlacConfig(
+        sample_rate: 96000,
+        bits_per_sample: 16,
+        channels: 2,
+        channel_mode: FLAC_C[#chRightSide],
+        predictor_mode: FLAC_C[#predLpc],
+        lpc_order: 3,
+        rice_order: 0,
+        frame_number: 200,
+    );
+    c24_ms = FlacConfig(
+        sample_rate: 48000,
+        bits_per_sample: 24,
+        channels: 2,
+        channel_mode: FLAC_C[#chMidSide],
+        predictor_mode: FLAC_C[#predLpc],
+        lpc_order: 2,
+        rice_order: 0,
+        frame_number: 10,
+    );
+    c16_indep = FlacConfig(
+        sample_rate: 44100,
+        bits_per_sample: 16,
+        channels: 2,
+        channel_mode: FLAC_C[#chIndep],
+        predictor_mode: FLAC_C[#predAuto],
+        lpc_order: 2,
+        rice_order: 0,
+        frame_number: 2,
+    );
+    big_xs = loop i {
+        initial .o: [int] = [];
+        while i < 260;
+        o' = o.push(i mod 17 - 8);
+    }.o;
+    c16_big = FlacConfig(
+        sample_rate: 44100,
+        bits_per_sample: 16,
+        channels: 1,
+        channel_mode: FLAC_C[#chMono],
+        predictor_mode: FLAC_C[#predFixed],
+        lpc_order: 2,
+        rice_order: 0,
+        frame_number: 3,
+    );
+    st16 = [0, 1, 10, -10, 20, -18, 30, -25, 15, -5, -10, 12, -20, 22, -5, 7];
+    st24 = [1000, -1000, 2500, -2000, 4000, -3500, 6000, -5000, 3000, -2500, 0, 500, -1500, 1500, 500, -500];
+    rt_ok(c8_const, [5, 5, 5, 5, 5, 5, 5, 5])
+        && rt_ok(c8_verb, [1, -2, 3, -4, 5, -6])
+        && rt_ok(c16_ls, st16)
+        && rt_ok(c16_rs, st16)
+        && rt_ok(c24_ms, st24)
+        && rt_ok(c16_indep, st16)
+        && rt_ok(c16_big, big_xs)
+}
+
+/// Verifies fail-closed encode and decode errors on malformed FLAC frames.
+test_flac_frame_errors() -> bool {
+    good_cfg = FlacConfig(
+        sample_rate: 44100,
+        bits_per_sample: 8,
+        channels: 1,
+        channel_mode: FLAC_C[#chMono],
+        predictor_mode: FLAC_C[#predVerbatim],
+        lpc_order: 2,
+        rice_order: 0,
+        frame_number: 1,
+    );
+    bad_bps = FlacConfig(
+        sample_rate: 44100,
+        bits_per_sample: 12,
+        channels: 1,
+        channel_mode: 0,
+        predictor_mode: 0,
+        lpc_order: 2,
+        rice_order: 0,
+        frame_number: 0,
+    );
+    e_cfg = flac_encode_frame(bad_bps, [0, 1]) is #invalidConfig
+        && flac_encode_frame(
+            FlacConfig(
+                sample_rate: 44100,
+                bits_per_sample: 8,
+                channels: 2,
+                channel_mode: 0,
+                predictor_mode: 0,
+                lpc_order: 2,
+                rice_order: 0,
+                frame_number: 0,
+            ),
+            [0, 1],
+        ) is #invalidConfig
+        && flac_encode_frame(
+            FlacConfig(
+                sample_rate: 44100,
+                bits_per_sample: 8,
+                channels: 1,
+                channel_mode: 0,
+                predictor_mode: 5,
+                lpc_order: 2,
+                rice_order: 0,
+                frame_number: 0,
+            ),
+            [0, 1],
+        ) is #invalidConfig
+        && flac_encode_frame(
+            FlacConfig(
+                sample_rate: 44100,
+                bits_per_sample: 8,
+                channels: 1,
+                channel_mode: 0,
+                predictor_mode: 0,
+                lpc_order: 0,
+                rice_order: 0,
+                frame_number: 0,
+            ),
+            [0, 1],
+        ) is #invalidConfig
+        && flac_encode_frame(
+            FlacConfig(
+                sample_rate: 44100,
+                bits_per_sample: 8,
+                channels: 1,
+                channel_mode: 0,
+                predictor_mode: 0,
+                lpc_order: 15,
+                rice_order: 0,
+                frame_number: 0,
+            ),
+            [0, 1],
+        ) is #invalidConfig;
+    e_cnt = flac_encode_frame(good_cfg, []) is #sampleCountMismatch;
+    e_oob_hi = flac_encode_frame(good_cfg, [128, 0]) is #sampleOutOfRange;
+    e_oob_lo = flac_encode_frame(good_cfg, [-129, 0]) is #sampleOutOfRange;
+    e_trunc = flac_decode_frame([0, 1, 2]) is #truncated;
+    short_hdr = fix_crc16([0xFF, 0xF8, 0x69, 0x02, 0xC2, 0x80, 0x00, 0x00]);
+    e_hdr_trunc = flac_decode_frame(short_hdr) is #truncated;
+    base_ok = match flac_encode_frame(good_cfg, [1, 2, 3, 4]) {
+        (base is [int]) -> {
+            e_crc16 = flac_decode_frame(
+                set_b(base, base.len - 1, bitXor(flac_u8_at(base, base.len - 1), 1)),
+            ) is #badFooterCrc16;
+            e_sync = flac_decode_frame(fix_crc16(set_b(base, 0, 0x00))) is #badSync;
+            e_crc8 = flac_decode_frame(
+                fix_crc16(set_b(base, 6, bitXor(flac_u8_at(base, 6), 1))),
+            ) is #badHeaderCrc8;
+            e_hdr_res = flac_decode_frame(
+                fix_crcs(set_b(base, 3, bitOr(flac_u8_at(base, 3), 1)), 6),
+            ) is #invalidHeader;
+            e_hdr_utf8 = flac_decode_frame(fix_crc16(set_b(base, 4, 0xE0))) is #invalidHeader;
+            e_hdr_bs = flac_decode_frame(
+                fix_crc16(set_b(base, 2, bitAnd(flac_u8_at(base, 2), 0x0F))),
+            ) is #invalidHeader;
+            e_hdr_sr = flac_decode_frame(
+                fix_crc16(set_b(base, 2, bitOr(bitAnd(flac_u8_at(base, 2), 0xF0), 0x0F))),
+            ) is #invalidHeader;
+            e_hdr_ch = flac_decode_frame(fix_crc16(set_b(base, 3, 0x70))) is #invalidHeader;
+            e_trail = flac_decode_frame(fix_crc16(base.push(0))) is #corruptResidual;
+            e_bad_sub = flac_decode_frame(fix_crc16(set_b(base, 7, 0x80))) is #invalidSubframe;
+            e_crc16
+                && e_sync
+                && e_crc8
+                && e_hdr_res
+                && e_hdr_utf8
+                && e_hdr_bs
+                && e_hdr_sr
+                && e_hdr_ch
+                && e_trail
+                && e_bad_sub
+        },
+        _ -> false,
+    };
+    e_cfg && e_cnt && e_oob_hi && e_oob_lo && e_trunc && e_hdr_trunc && base_ok
+} test {
+    test_flac_core_primitives() -> true,
+    test_flac_subframe_and_stereo() -> true,
+    test_flac_frame_roundtrips() -> true,
+    test_flac_frame_errors() -> true,
+}

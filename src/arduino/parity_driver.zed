@@ -3,7 +3,7 @@
 //! simulation, and bounded IRQ ring sketch loops across all 4 tiers: zed-kernel (`--interp`), Pre-PE JIT
 //! (`--opt off`), Post-PE JIT (`--opt release`), and stripped AOT ELF.
 
-import src.arduino.boards.{PinMode, board_spec, pin_claim, pin_table_new};
+import src.arduino.boards.{BoardId, PinMode, board_spec, pin_claim, pin_table_new};
 import src.arduino.buses.{
     MockBoardBus,
     bus_attach_i2c_device,
@@ -77,30 +77,164 @@ PARITY_DRIVER_F64 = {
     #servoMidDeg -> 90.0,
 };
 
+/// Returns `true` when every predicate in `flags` holds.
+parity_all_ok(flags: [bool]) -> bool = loop i {
+    initial .ok = true;
+    while i < flags.len;
+    if !flags[i] {
+        ok' = false;
+    };
+}.ok;
+
+/// Converts a boolean verdict into an exit status integer (`1` on pass, `0` on fail).
+parity_bool_to_int(v: bool) -> int = if v { 1 } else { 0 };
+
+/// Returns the first element of `xs`, or `fallback` when empty.
+parity_head_or(xs: [int], fallback: int) -> int = xs[0] else #outOfBounds -> @sentinel fallback;
+
 /// Helper claiming a pin on `bus` or returning `bus` unchanged on failure.
-local claim_or_keep(bus: MockBoardBus, pin: int, mode: PinMode) -> MockBoardBus = match bus_claim_pin(
+parity_claim_or_keep(bus: MockBoardBus, pin: int, mode: PinMode) -> MockBoardBus = match bus_claim_pin(
     bus,
     pin,
     mode,
 ) {
-    #pinOutOfRange -> @sentinel bus,
-    #pinConflict -> @sentinel bus,
-    #unsupportedMode -> @sentinel bus,
+    (#pinOutOfRange | #pinConflict | #unsupportedMode) -> @sentinel bus,
     next_bus -> next_bus,
+};
+
+/// Checks `timer_prescaler` produces `(exp_presc, exp_top)` for `(cpu_hz, target_hz, max_top)`.
+parity_check_timer(
+    cpu_hz: f64,
+    target_hz: f64,
+    max_top: int,
+    exp_presc: int,
+    exp_top: int,
+) -> bool = match timer_prescaler(cpu_hz with units("Hz"), target_hz with units("Hz"), max_top) {
+    (#invalidFreq | #unachievableRate) -> false,
+    cfg -> parity_all_ok([cfg.prescaler == exp_presc, cfg.top == exp_top]),
+};
+
+/// Checks `voltage_divider_mv` matches `exp_mv` within `eps`.
+parity_check_divider(vcc: f64, r1: f64, r2: f64, exp_mv: f64, eps: f64) -> bool = match voltage_divider_mv(
+    vcc with units("V"),
+    r1 with units("Ohm"),
+    r2 with units("Ohm"),
+) {
+    #invalidResistance -> false,
+    mv -> fabs((mv without units("mV")) - exp_mv) < eps,
+};
+
+/// Checks claiming `pin` in `#pwm` on `board` succeeds, rejects duplicate claim, and matches Teensy4 SRAM.
+parity_check_pin_claim(board: BoardId, pin: int) -> bool = match pin_claim(pin_table_new(board), pin, #pwm) {
+    (#pinOutOfRange | #pinConflict | #unsupportedMode) -> false,
+    t1 -> parity_all_ok(
+        [
+            pin_claim(t1, pin, #digitalOut) is #pinConflict,
+            board_spec(#teensy4).sram_bytes == PARITY_DRIVER_CFG[#teensySram],
+        ],
+    ),
+};
+
+/// Applies `pwm_write` or returns `bus` unchanged on error.
+parity_pwm_or_keep(bus: MockBoardBus, pin: int, duty: int) -> MockBoardBus = match pwm_write(bus, pin, duty) {
+    (#pinNotClaimed | #unsupportedMode | #invalidDuty) -> @sentinel bus,
+    b -> b,
+};
+
+/// Applies `bus_set_adc_raw` or returns `bus` unchanged on error.
+parity_adc_or_keep(bus: MockBoardBus, pin: int, raw: int) -> MockBoardBus = match bus_set_adc_raw(
+    bus,
+    pin,
+    raw,
+) {
+    (#pinOutOfRange | #invalidAdc) -> @sentinel bus,
+    b -> b,
+};
+
+/// Checks `analog_read` on `pin` returns `exp_raw`.
+parity_check_adc_read(bus: MockBoardBus, pin: int, exp_raw: int) -> bool = match analog_read(bus, pin) {
+    (#pinNotClaimed | #unsupportedMode | #invalidAdc) -> false,
+    (raw, _mv) -> raw == exp_raw,
+};
+
+/// Checks `serial_read` on `pin` returns a single byte equal to `exp_byte`.
+parity_check_serial_byte(bus: MockBoardBus, pin: int, exp_byte: int) -> bool = match serial_read(
+    bus,
+    pin,
+    1,
+) {
+    (#pinNotClaimed | #unsupportedMode) -> false,
+    (rx, _b) -> parity_all_ok([rx.len == 1, parity_head_or(rx, -1) == exp_byte]),
+};
+
+/// Attaches an I2C slave device or returns `bus` unchanged on invalid address.
+parity_i2c_attach_or_keep(bus: MockBoardBus, addr: int, regs: [int]) -> MockBoardBus = bus_attach_i2c_device(
+    bus,
+    addr,
+    regs,
+)
+    else #invalidAddress -> @sentinel bus;
+
+/// Checks `i2c_transfer` writes `val` to register `0` and reads back `val`.
+parity_check_i2c_rw(bus: MockBoardBus, sda: int, scl: int, addr: int, val: int) -> bool = match i2c_transfer(
+    bus,
+    sda,
+    scl,
+    addr,
+    0,
+    [val],
+    1,
+) {
+    (#pinNotClaimed | #unsupportedMode | #i2cNack | #invalidAddress) -> false,
+    (rx, _b) -> parity_all_ok([rx.len == 1, parity_head_or(rx, -1) == val]),
+};
+
+/// Checks `spi_transfer` returns a single byte equal to `exp_miso`.
+parity_check_spi_byte(
+    bus: MockBoardBus,
+    mosi: int,
+    miso: int,
+    sck: int,
+    tx_byte: int,
+    exp_miso: int,
+) -> bool = match spi_transfer(bus, mosi, miso, sck, [tx_byte]) {
+    (#pinNotClaimed | #unsupportedMode) -> false,
+    (rx, _b) -> parity_all_ok([rx.len == 1, parity_head_or(rx, -1) == exp_miso]),
+};
+
+/// Checks a capacity-`cap` `#rejectFull` IRQ ring accepts one event and rejects overflow when `cap == 1`.
+parity_check_ring(cap: int) -> bool = match irq_ring_new(cap, #rejectFull) {
+    #invalidCapacity -> false,
+    r0 -> {
+        r1 = irq_push(r0, #spiDone(len: 1)) else #ringFull -> @sentinel r0;
+        irq_push(r1, #spiDone(len: PARITY_DRIVER_CFG[#ringIrqLen2])) is #ringFull
+    },
+};
+
+/// Checks `sketch_setup` + `sketch_run_ticks` toggles the LED and advances tick count.
+parity_check_sketch(
+    board: BoardId,
+    led_pin: int,
+    cap: int,
+    ticks: int,
+    tick_us: int,
+) -> bool = match sketch_setup(board, led_pin, cap, #dropOldest) {
+    (#pinOutOfRange | #pinConflict | #unsupportedMode | #invalidCapacity) -> false,
+    st0 -> {
+        st1 = sketch_run_ticks(st0, ticks, tick_us);
+        parity_all_ok([st1.ticks == ticks, st1.led_state, digital_out_level(st1.bus, led_pin)])
+    },
 };
 
 /// Verifies physical-unit calculations and board pin-conflict guards.
 local parity_units_and_boards() -> bool {
-    presc_ok = match timer_prescaler(
-        PARITY_DRIVER_F64[#clk16mHz] with units("Hz"),
-        PARITY_DRIVER_F64[#target1kHz] with units("Hz"),
+    presc_ok = parity_check_timer(
+        PARITY_DRIVER_F64[#clk16mHz],
+        PARITY_DRIVER_F64[#target1kHz],
         PARITY_DRIVER_CFG[#timerMaxTop],
-    ) {
-        #invalidFreq -> false,
-        #unachievableRate -> false,
-        cfg -> cfg.prescaler == PARITY_DRIVER_CFG[#expectedPresc]
-            && cfg.top == PARITY_DRIVER_CFG[#expectedTop],
-    };
+        PARITY_DRIVER_CFG[#expectedPresc],
+        PARITY_DRIVER_CFG[#expectedTop],
+    );
     ohm_ok = fabs(
         (ohms_voltage_mv(
             PARITY_DRIVER_F64[#current20mA] with units("mA"),
@@ -109,104 +243,67 @@ local parity_units_and_boards() -> bool {
             - PARITY_DRIVER_F64[#exp2000mV],
     )
         < PARITY_DRIVER_F64[#parityEps];
-    div_ok = match voltage_divider_mv(
-        PARITY_DRIVER_F64[#vcc5V] with units("V"),
-        PARITY_DRIVER_F64[#res1kOhm] with units("Ohm"),
-        PARITY_DRIVER_F64[#res1kOhm] with units("Ohm"),
-    ) {
-        #invalidResistance -> false,
-        mv -> fabs((mv without units("mV")) - PARITY_DRIVER_F64[#exp2500mV]) < PARITY_DRIVER_F64[#parityEps],
-    };
+    div_ok = parity_check_divider(
+        PARITY_DRIVER_F64[#vcc5V],
+        PARITY_DRIVER_F64[#res1kOhm],
+        PARITY_DRIVER_F64[#res1kOhm],
+        PARITY_DRIVER_F64[#exp2500mV],
+        PARITY_DRIVER_F64[#parityEps],
+    );
     baud_ok = uart_baud_verify(
         PARITY_DRIVER_F64[#clk16mHz] with units("Hz"),
         PARITY_DRIVER_F64[#baud115200] with units("Hz"),
         PARITY_DRIVER_F64[#baudTolPct],
     ) is #baudErrorTooHigh;
-    t0 = pin_table_new(#uno);
-    pin_ok = match pin_claim(t0, PARITY_DRIVER_CFG[#unoPwmPin], #pwm) {
-        #pinOutOfRange -> false,
-        #pinConflict -> false,
-        #unsupportedMode -> false,
-        t1 -> pin_claim(t1, PARITY_DRIVER_CFG[#unoPwmPin], #digitalOut) is #pinConflict
-            && board_spec(#teensy4).sram_bytes == PARITY_DRIVER_CFG[#teensySram],
-    };
-    presc_ok && ohm_ok && div_ok && baud_ok && pin_ok
+    pin_ok = parity_check_pin_claim(#uno, PARITY_DRIVER_CFG[#unoPwmPin]);
+    parity_all_ok([presc_ok, ohm_ok, div_ok, baud_ok, pin_ok])
 }
 
 /// Verifies PWM, ADC, UART, I2C, and SPI deterministic simulation on `MockBoardBus`.
 local parity_hal_and_buses() -> bool {
-    b0 = claim_or_keep(bus_new(#uno), PARITY_DRIVER_CFG[#unoUartRx], #uart);
-    b1 = claim_or_keep(
-        claim_or_keep(b0, PARITY_DRIVER_CFG[#unoPwmOut], #pwm),
+    b0 = parity_claim_or_keep(bus_new(#uno), PARITY_DRIVER_CFG[#unoUartRx], #uart);
+    b1 = parity_claim_or_keep(
+        parity_claim_or_keep(b0, PARITY_DRIVER_CFG[#unoPwmOut], #pwm),
         PARITY_DRIVER_CFG[#unoAdcPin],
         #adc,
     );
-    b2 = claim_or_keep(
-        claim_or_keep(b1, PARITY_DRIVER_CFG[#unoI2cSda], #i2c),
+    b2 = parity_claim_or_keep(
+        parity_claim_or_keep(b1, PARITY_DRIVER_CFG[#unoI2cSda], #i2c),
         PARITY_DRIVER_CFG[#unoI2cScl],
         #i2c,
     );
-    b3 = claim_or_keep(
-        claim_or_keep(
-            claim_or_keep(b2, PARITY_DRIVER_CFG[#unoSpiMosi], #spi),
+    b3 = parity_claim_or_keep(
+        parity_claim_or_keep(
+            parity_claim_or_keep(b2, PARITY_DRIVER_CFG[#unoSpiMosi], #spi),
             PARITY_DRIVER_CFG[#unoSpiMiso],
             #spi,
         ),
         PARITY_DRIVER_CFG[#unoSpiSck],
         #spi,
     );
-    b4 = match pwm_write(b3, PARITY_DRIVER_CFG[#unoPwmOut], PARITY_DRIVER_CFG[#pwmMidDuty]) {
-        #pinNotClaimed -> @sentinel b3,
-        #unsupportedMode -> @sentinel b3,
-        #invalidDuty -> @sentinel b3,
-        b -> b,
-    };
-    b5 = match bus_set_adc_raw(b4, PARITY_DRIVER_CFG[#unoAdcPin], PARITY_DRIVER_CFG[#adcMidRaw]) {
-        #pinOutOfRange -> @sentinel b4,
-        #invalidAdc -> @sentinel b4,
-        b -> b,
-    };
-    adc_ok = match analog_read(b5, PARITY_DRIVER_CFG[#unoAdcPin]) {
-        #pinNotClaimed -> false,
-        #unsupportedMode -> false,
-        #invalidAdc -> false,
-        (raw, _mv) -> raw == PARITY_DRIVER_CFG[#adcMidRaw],
-    };
+    b4 = parity_pwm_or_keep(b3, PARITY_DRIVER_CFG[#unoPwmOut], PARITY_DRIVER_CFG[#pwmMidDuty]);
+    b5 = parity_adc_or_keep(b4, PARITY_DRIVER_CFG[#unoAdcPin], PARITY_DRIVER_CFG[#adcMidRaw]);
+    adc_ok = parity_check_adc_read(b5, PARITY_DRIVER_CFG[#unoAdcPin], PARITY_DRIVER_CFG[#adcMidRaw]);
     b6 = bus_inject_uart_rx(b5, [PARITY_DRIVER_CFG[#uartTestByte]]);
-    uart_ok = match serial_read(b6, PARITY_DRIVER_CFG[#unoUartRx], 1) {
-        #pinNotClaimed -> false,
-        #unsupportedMode -> false,
-        (rx, _b) -> rx.len == 1 && rx[0] == PARITY_DRIVER_CFG[#uartTestByte],
-    };
-    b7 = bus_attach_i2c_device(b6, PARITY_DRIVER_CFG[#i2cAddr], [0, 0]) else #invalidAddress -> @sentinel b6;
-    i2c_ok = match i2c_transfer(
+    uart_ok = parity_check_serial_byte(b6, PARITY_DRIVER_CFG[#unoUartRx], PARITY_DRIVER_CFG[#uartTestByte]);
+    b7 = parity_i2c_attach_or_keep(b6, PARITY_DRIVER_CFG[#i2cAddr], [0, 0]);
+    i2c_ok = parity_check_i2c_rw(
         b7,
         PARITY_DRIVER_CFG[#unoI2cSda],
         PARITY_DRIVER_CFG[#unoI2cScl],
         PARITY_DRIVER_CFG[#i2cAddr],
-        0,
-        [PARITY_DRIVER_CFG[#i2cRegVal]],
-        1,
-    ) {
-        #pinNotClaimed -> false,
-        #unsupportedMode -> false,
-        #i2cNack -> false,
-        #invalidAddress -> false,
-        (rx, _b) -> rx.len == 1 && rx[0] == PARITY_DRIVER_CFG[#i2cRegVal],
-    };
+        PARITY_DRIVER_CFG[#i2cRegVal],
+    );
     b8 = bus_set_spi_miso(b7, [PARITY_DRIVER_CFG[#spiMisoByte]]);
-    spi_ok = match spi_transfer(
+    spi_ok = parity_check_spi_byte(
         b8,
         PARITY_DRIVER_CFG[#unoSpiMosi],
         PARITY_DRIVER_CFG[#unoSpiMiso],
         PARITY_DRIVER_CFG[#unoSpiSck],
-        [PARITY_DRIVER_CFG[#spiMosiByte]],
-    ) {
-        #pinNotClaimed -> false,
-        #unsupportedMode -> false,
-        (rx, _b) -> rx.len == 1 && rx[0] == PARITY_DRIVER_CFG[#spiMisoByte],
-    };
-    adc_ok && uart_ok && i2c_ok && spi_ok
+        PARITY_DRIVER_CFG[#spiMosiByte],
+        PARITY_DRIVER_CFG[#spiMisoByte],
+    );
+    parity_all_ok([adc_ok, uart_ok, i2c_ok, spi_ok])
 }
 
 /// Verifies debounce, NeoPixel, servo, IRQ ring overflow policy, and sketch loop ticks.
@@ -217,48 +314,28 @@ local parity_sketch_and_ring() -> bool {
         PARITY_DRIVER_CFG[#debWindowMs],
     );
     (d2, chg2) = debounce_step(d1, true, PARITY_DRIVER_CFG[#debWindowMs]);
-    misc_ok = !chg
-        && chg2
-        && d2.stable
-        && neopixel_encode_grb(1, PARITY_DRIVER_CFG[#neoG], PARITY_DRIVER_CFG[#neoB]).len
-            == PARITY_DRIVER_CFG[#neoBitLen]
-        && servo_pulse_us(PARITY_DRIVER_F64[#servoMidDeg]) is not #invalidAngle;
-    ring_ok = match irq_ring_new(1, #rejectFull) {
-        #invalidCapacity -> false,
-        r0 -> {
-            r1 = irq_push(r0, #spiDone(len: 1)) else #ringFull -> @sentinel r0;
-            irq_push(r1, #spiDone(len: PARITY_DRIVER_CFG[#ringIrqLen2])) is #ringFull
-        },
-    };
-    sketch_ok = match sketch_setup(
+    misc_ok = parity_all_ok(
+        [
+            !chg,
+            chg2,
+            d2.stable,
+            neopixel_encode_grb(1, PARITY_DRIVER_CFG[#neoG], PARITY_DRIVER_CFG[#neoB]).len
+                == PARITY_DRIVER_CFG[#neoBitLen],
+            servo_pulse_us(PARITY_DRIVER_F64[#servoMidDeg]) is not #invalidAngle,
+        ],
+    );
+    ring_ok = parity_check_ring(1);
+    sketch_ok = parity_check_sketch(
         #uno,
         PARITY_DRIVER_CFG[#unoLedPin],
         PARITY_DRIVER_CFG[#sketchRingCap],
-        #dropOldest,
-    ) {
-        #pinOutOfRange -> false,
-        #pinConflict -> false,
-        #unsupportedMode -> false,
-        #invalidCapacity -> false,
-        st0 -> {
-            st1 = sketch_run_ticks(st0, PARITY_DRIVER_CFG[#sketchTicks], PARITY_DRIVER_CFG[#sketchTickUs]);
-            st1.ticks == PARITY_DRIVER_CFG[#sketchTicks]
-                && st1.led_state
-                && digital_out_level(st1.bus, PARITY_DRIVER_CFG[#unoLedPin])
-        },
-    };
-    misc_ok && ring_ok && sketch_ok
+        PARITY_DRIVER_CFG[#sketchTicks],
+        PARITY_DRIVER_CFG[#sketchTickUs],
+    );
+    parity_all_ok([misc_ok, ring_ok, sketch_ok])
 }
 
-/// Deterministic 4-way parity test (`zedc test`).
-test_arduino_parity_driver() -> bool {
-    parity_units_and_boards() && parity_hal_and_buses() && parity_sketch_and_ring()
-} test { test_arduino_parity_driver() -> true }
-
-/// Deterministic 4-way differential parity entry point (`3` passing stages -> `3`, `0` leaks).
-main() -> int {
-    s1 = if parity_units_and_boards() { 1 } else { 0 };
-    s2 = if parity_hal_and_buses() { 1 } else { 0 };
-    s3 = if parity_sketch_and_ring() { 1 } else { 0 };
-    s1 + s2 + s3
-}
+/// Entry point returning `1` when all differential parity checks pass across all 4 tiers.
+main() -> int = parity_bool_to_int(
+    parity_all_ok([parity_units_and_boards(), parity_hal_and_buses(), parity_sketch_and_ring()]),
+);

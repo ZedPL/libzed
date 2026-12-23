@@ -1,7 +1,8 @@
 //! Pure-Zed hardware-PMU `1x -> 8x` scaling benchmarks and fail-closed negative controls for `libzed.arduino`
 //! (`ZED_BENCH_REQUIRE_PMU=1 zedc bench --require-pmu`, `PortCaps = []`).
 
-import src.arduino.buses.{bus_claim_pin, bus_new, bus_set_spi_miso, spi_transfer};
+import src.arduino.boards.{BoardId};
+import src.arduino.buses.{MockBoardBus, bus_claim_pin, bus_new, bus_set_spi_miso, spi_transfer};
 import src.arduino.hal.{bitmask_write_pin, neopixel_encode_strip};
 import src.arduino.sketch_loop.{sketch_run_ticks, sketch_setup};
 import src.arduino.units.{prescaler_divisor_fast, pwm_duty_ticks};
@@ -42,6 +43,50 @@ local BENCH_CFG = {
 /// Benchmark floating-point duty cycle constants.
 local BENCH_F64 = { #halfDutyPct -> 50.0 };
 
+/// Returns `true` when every predicate in `flags` holds.
+bench_all_ok(flags: [bool]) -> bool = loop i {
+    initial .ok = true;
+    while i < flags.len;
+    if !flags[i] {
+        ok' = false;
+    };
+}.ok;
+
+/// Converts a boolean verdict into an exit status integer (`1` on pass, `0` on fail).
+bench_bool_to_int(v: bool) -> int = if v { 1 } else { 0 };
+
+/// Computes PWM duty ticks or returns `0` sentinel on `#invalidDuty`.
+bench_duty_or_zero(top: int, pct: f64) -> int = pwm_duty_ticks(top, pct) else #invalidDuty -> @sentinel 0;
+
+/// Claims an SPI pin on `bus`, returning `bus` unchanged on failure.
+bench_claim_spi_pin(bus: MockBoardBus, pin: int) -> MockBoardBus = match bus_claim_pin(bus, pin, #spi) {
+    (#pinOutOfRange | #pinConflict | #unsupportedMode) -> @sentinel bus,
+    b -> b,
+};
+
+/// Runs `ticks` sketch ISR cycles on `(board, pin, cap)`, returning `0` on setup failure.
+bench_sketch_ticks(board: BoardId, pin: int, cap: int, ticks: int) -> int = match sketch_setup(
+    board,
+    pin,
+    cap,
+    #dropOldest,
+) {
+    (#pinOutOfRange | #pinConflict | #unsupportedMode | #invalidCapacity) -> 0,
+    st0 -> sketch_run_ticks(st0, ticks, BENCH_CFG[#tickUs]).ticks,
+};
+
+/// Executes an SPI frame transfer and returns received byte count, or `0` on bus error.
+bench_spi_rx_len(bus: MockBoardBus, mosi: int, miso: int, sck: int, tx: [int]) -> int = match spi_transfer(
+    bus,
+    mosi,
+    miso,
+    sck,
+    tx,
+) {
+    (#pinNotClaimed | #unsupportedMode) -> 0,
+    (rx, _b) -> rx.len,
+};
+
 /// Synthesizes `n` deterministic RGB triples (`3 * n` ints) for NeoPixel frame encoding.
 local synth_rgb_triples(n: int) -> [int] = loop {
     initial i = 0;
@@ -68,19 +113,18 @@ bench_o1_hal_step(n: int) -> int {
     m1 = bitmask_write_pin(0, BENCH_CFG[#pinLed], true);
     m2 = bitmask_write_pin(m1, BENCH_CFG[#pinAux], true);
     m3 = bitmask_write_pin(m2, BENCH_CFG[#pinLed], false);
-    duty = pwm_duty_ticks(BENCH_CFG[#timerTop], BENCH_F64[#halfDutyPct]) else #invalidDuty -> @sentinel 0;
+    duty = bench_duty_or_zero(BENCH_CFG[#timerTop], BENCH_F64[#halfDutyPct]);
     presc = prescaler_divisor_fast(BENCH_CFG[#cpuHz], BENCH_CFG[#targetHz], BENCH_CFG[#timerTop]);
     m3 + duty + presc + (n - n)
 }
 
 /// `O(n)` `MustAllocate` hardware-PMU benchmark for deterministic sketch ISR ring-buffer ticks.
-bench_alloc_sketch_isr_ticks(n: int) -> int {
-    ticks = max(BENCH_CFG[#minBatch], n);
-    match sketch_setup(#uno, BENCH_CFG[#pinLed], BENCH_CFG[#ringCap], #dropOldest) {
-        (#pinOutOfRange | #pinConflict | #unsupportedMode | #invalidCapacity) -> 0,
-        st0 -> sketch_run_ticks(st0, ticks, BENCH_CFG[#tickUs]).ticks,
-    }
-}
+bench_alloc_sketch_isr_ticks(n: int) -> int = bench_sketch_ticks(
+    #uno,
+    BENCH_CFG[#pinLed],
+    BENCH_CFG[#ringCap],
+    max(BENCH_CFG[#minBatch], n),
+);
 
 /// `O(n)` `MustAllocate` hardware-PMU benchmark for WS2812B NeoPixel GRB strip encoding.
 bench_alloc_neopixel_encode(n: int) -> int {
@@ -93,24 +137,11 @@ bench_alloc_neopixel_encode(n: int) -> int {
 bench_alloc_spi_frame(n: int) -> int {
     count = max(BENCH_CFG[#minBatch], n);
     tx = synth_spi_bytes(count);
-    b0 = bus_new(#uno);
-    b1 = match bus_claim_pin(b0, BENCH_CFG[#pinMosi], #spi) {
-        (#pinOutOfRange | #pinConflict | #unsupportedMode) -> @sentinel bus_new(#uno),
-        b -> b,
-    };
-    b2 = match bus_claim_pin(b1, BENCH_CFG[#pinMiso], #spi) {
-        (#pinOutOfRange | #pinConflict | #unsupportedMode) -> @sentinel bus_new(#uno),
-        b -> b,
-    };
-    b3 = match bus_claim_pin(b2, BENCH_CFG[#pinSck], #spi) {
-        (#pinOutOfRange | #pinConflict | #unsupportedMode) -> @sentinel bus_new(#uno),
-        b -> b,
-    };
+    b1 = bench_claim_spi_pin(bus_new(#uno), BENCH_CFG[#pinMosi]);
+    b2 = bench_claim_spi_pin(b1, BENCH_CFG[#pinMiso]);
+    b3 = bench_claim_spi_pin(b2, BENCH_CFG[#pinSck]);
     b4 = bus_set_spi_miso(b3, tx);
-    match spi_transfer(b4, BENCH_CFG[#pinMosi], BENCH_CFG[#pinMiso], BENCH_CFG[#pinSck], tx) {
-        (#pinNotClaimed | #unsupportedMode) -> 0,
-        (rx, _b) -> rx.len,
-    }
+    bench_spi_rx_len(b4, BENCH_CFG[#pinMosi], BENCH_CFG[#pinMiso], BENCH_CFG[#pinSck], tx)
 }
 
 /// Fail-closed negative controls verifying `bench_eval_scaling` rejects O(n^2) work regressions, O(1) drift,
@@ -171,12 +202,16 @@ test_pmu_scaling_negative_controls() -> bool {
         #linear,
         #mustAllocate,
     );
-    bench_verdict_passed(pass_lin)
-        && fail_quad is #failWorkRegression
-        && fail_o1_work is #failWorkRegression
-        && fail_o1_alloc is #failUnexpectedAlloc
-        && fail_leak is #failHeapLeak
+    bench_all_ok(
+        [
+            bench_verdict_passed(pass_lin),
+            fail_quad is #failWorkRegression,
+            fail_o1_work is #failWorkRegression,
+            fail_o1_alloc is #failUnexpectedAlloc,
+            fail_leak is #failHeapLeak,
+        ],
+    )
 } test { test_pmu_scaling_negative_controls() -> true }
 
 /// Entry point verifying PMU scaling negative controls (`1` on pass).
-main() -> int = if test_pmu_scaling_negative_controls() { 1 } else { 0 };
+main() -> int = bench_bool_to_int(test_pmu_scaling_negative_controls());
