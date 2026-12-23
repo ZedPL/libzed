@@ -11,6 +11,7 @@ import src.codec.crc.{codec_get_u8, crc32_ieee_slice};
 import src.core.hash.{prng_new};
 import src.fuzz_smt.concolic.{
     PathGuard,
+    SolveResult,
     concolic_generational_candidates,
     trace_new,
     trace_push,
@@ -75,7 +76,14 @@ local PARITY_HDR_TEMPLATE = [90, 80, 75, 84, 0, 0, 0, 1];
 local PARITY_SEED_PAYLOAD = [1, 2, 3, 4, 5, 6];
 
 /// Clamps an arbitrary integer to `int[0..]`.
-local nonneg(x: int) -> int[0..] = if x >= 0 { x } else { 0 };
+local nonneg(x: int) -> int[0..] = max(0, x);
+
+/// Converts a boolean stage check into `1` (pass) or `0` (fail).
+parity_bit(ok: bool) -> int = if ok { 1 } else { 0 };
+
+/// Returns the first concolic candidate or a sentinel unsolved `SolveResult` wrapping `seed`.
+parity_first_cand(cands: [SolveResult], seed: [int]) -> SolveResult = cands[0]
+    else #outOfBounds -> @sentinel SolveResult(solved: false, mutated_buf: seed, flipped_branch: 0);
 
 /// Builds a valid parity packet with magic, `u16_le` payload length, payload bytes, and trailing CRC32.
 local make_parity_pkt(payload: [int]) -> [int] {
@@ -97,7 +105,8 @@ local parity_crash_pred(buf: [int]) -> bool {
         magic_ok = taint_read_u32_le(buf, 0).val == PARITY_CFG[#magicLe];
         len_ok = taint_read_u16_le(buf, PARITY_CFG[#lenOff]).val == crc_off - PARITY_CFG[#hdrLen];
         crc_ok = taint_read_u32_le(buf, crc_off).val == crc32_ieee_slice(buf, 0, crc_off);
-        magic_ok && len_ok && crc_ok && codec_get_u8(buf, PARITY_CFG[#hdrLen]) == PARITY_CFG[#triggerByte]
+        [magic_ok, len_ok, crc_ok, codec_get_u8(buf, PARITY_CFG[#hdrLen]) == PARITY_CFG[#triggerByte]]
+            == [true, true, true, true]
     }
 }
 
@@ -127,7 +136,7 @@ local parity_smt_coupled_stage(seed: [int]) -> int {
     res = lia_solve_conjunction(seed, [g1, g2], PARITY_CFG[#liaFuel]);
     x = codec_get_u8(res.mutated_buf, h0);
     y = codec_get_u8(res.mutated_buf, h0 + 1);
-    if res.solved && x == PARITY_CFG[#wantX] && y == PARITY_CFG[#wantY] { 1 } else { 0 }
+    parity_bit([res.solved, x == PARITY_CFG[#wantX], y == PARITY_CFG[#wantY]] == [true, true, true])
 }
 
 /// Executes the full `libzed.fuzz_smt` + `libzed.smt` pipeline and returns a deterministic digest.
@@ -138,7 +147,7 @@ fuzz_parity_pipeline() -> int {
     ev_l = taint_record_slice(taint_read_u16_le(seed, PARITY_CFG[#lenOff]), PARITY_CFG[#hdrLen], crc_off);
     (crc_ok, ev_c) = taint_check_crc32(seed, taint_read_u32_le(seed, crc_off), 0, crc_off);
     inferred = infer_fields_from_trace(seed, [ev_m, ev_l, ev_c]);
-    infer_score = if crc_ok { inferred.len } else { 0 };
+    infer_score = parity_bit(crc_ok) * inferred.len;
     schema = FormatSchema(
         fields: [
             SchemaField(
@@ -182,22 +191,25 @@ fuzz_parity_pipeline() -> int {
         generation: 0,
     );
     cands = concolic_generational_candidates(seed, trace_push(trace_new(), g), 0);
-    solved_pkt = match cands[0] {
-        #outOfBounds -> seed,
-        sr -> if sr.solved { recompute_schema_fields(sr.mutated_buf, schema) } else { seed },
-    };
-    concolic_score = if parity_crash_pred(solved_pkt) { 1 } else { 0 };
+    sr = parity_first_cand(cands, seed);
+    solved_pkt = recompute_schema_fields(sr.mutated_buf, schema);
+    concolic_score = parity_bit([sr.solved, parity_crash_pred(solved_pkt)] == [true, true]);
     (mut_pkt, _) = mutate_coherent(seed, schema, #mutResizePayload, prng_new(PARITY_CFG[#mutSeed]), seed);
     mut_crc_off = nonneg(mut_pkt.len - PARITY_CFG[#crcLen]);
     mut_ok = taint_read_u32_le(mut_pkt, mut_crc_off).val == crc32_ieee_slice(mut_pkt, 0, mut_crc_off);
-    mut_score = if mut_ok && mut_pkt.len > seed.len { 1 } else { 0 };
+    mut_score = parity_bit([mut_ok, mut_pkt.len > seed.len] == [true, true]);
     e_idx = cov_edge_index(PARITY_CFG[#edgePrev], PARITY_CFG[#edgeCur], PARITY_CFG[#covMask]);
     (corp1, added) = corpus_submit(corpus_new(PARITY_CFG[#covCap]), solved_pkt, [e_idx, e_idx], 1);
     shrunk = shrink_schema_aware(solved_pkt, schema, parity_crash_pred);
-    shrink_score = if added
-        && corp1.entries.len == 1
-        && shrunk.len == PARITY_CFG[#minCrashLen]
-        && cov_bucket(PARITY_CFG[#bucketTwo]) == PARITY_CFG[#bucketTwo] { 1 } else { 0 };
+    shrink_score = parity_bit(
+        [
+            added,
+            corp1.entries.len == 1,
+            shrunk.len == PARITY_CFG[#minCrashLen],
+            cov_bucket(PARITY_CFG[#bucketTwo]) == PARITY_CFG[#bucketTwo],
+        ]
+            == [true, true, true, true],
+    );
     smt_score = parity_smt_coupled_stage(seed);
     smt_score * PARITY_WEIGHTS[#smt]
         + infer_score * PARITY_WEIGHTS[#infer]

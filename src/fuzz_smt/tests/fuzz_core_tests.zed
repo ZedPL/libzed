@@ -1,0 +1,445 @@
+//! Unit tests covering `concolic`, `corpus_shrink`, `mutator`, `taint_infer`, `bench_pmu`, and
+//! `parity_driver` in `libzed.fuzz_smt`.
+
+import src.core.hash.{prng_new};
+import src.fuzz_smt.bench_pmu.{
+    bench_alloc_coherent_mutate,
+    bench_alloc_concolic_solve,
+    bench_alloc_taint_infer,
+    bench_bool_bit,
+    bench_o1_cov_bucket_update,
+};
+import src.fuzz_smt.concolic.{
+    GuardOp,
+    PathGuard,
+    concolic_generational_candidates,
+    negate_guard_op,
+    read_le_width,
+    solve_single_guard,
+    trace_new,
+    trace_push,
+    write_le_bytes,
+};
+import src.fuzz_smt.corpus_shrink.{
+    CovMap,
+    corpus_new,
+    corpus_next_seed,
+    corpus_submit,
+    cov_bucket,
+    cov_edge_index,
+    cov_map_new,
+    cov_record_edges,
+    shrink_ddmin,
+    shrink_schema_aware,
+};
+import src.fuzz_smt.mutator.{
+    FormatSchema,
+    SchemaField,
+    mutate_coherent,
+    recompute_schema_fields,
+    schema_from_inferred,
+};
+import src.fuzz_smt.parity_driver.{fuzz_parity_pipeline, main, parity_bit, parity_first_cand};
+import src.fuzz_smt.taint_infer.{
+    InferredField,
+    TaintedVal,
+    TraceEvent,
+    adler32_slice,
+    infer_fields_from_trace,
+    taint_add,
+    taint_bitand,
+    taint_bitor,
+    taint_bitxor,
+    taint_check_adler32,
+    taint_check_crc32,
+    taint_check_xorsum,
+    taint_cmp_eq,
+    taint_merge,
+    taint_mul,
+    taint_none,
+    taint_read_u16_le,
+    taint_read_u32_le,
+    taint_read_u8,
+    taint_record_index,
+    taint_record_slice,
+    taint_shl,
+    taint_shr,
+    taint_span,
+    taint_sub,
+    xor_sum_slice,
+};
+
+/// Helper to build a `PathGuard` concisely.
+local mk_pg(
+    op: GuardOp,
+    off: int[0..],
+    w: int[1..=4],
+    scale: int,
+    addend: int,
+    ms: int,
+    rhs: int,
+    taken: bool,
+    gen: int[0..],
+) -> PathGuard = PathGuard(
+    branch_id: 1,
+    offset: off,
+    width: w,
+    op:,
+    scale:,
+    addend:,
+    mask_or_shift: ms,
+    rhs:,
+    taken:,
+    generation: gen,
+);
+
+/// Covers all `concolic.zed` operators, scale signs, floor/ceil division, clamping, bitmask, and shift paths.
+test_concolic_branches() -> bool {
+    neg_ok = negate_guard_op(#opEq) == #opNe
+        && negate_guard_op(#opNe) == #opEq
+        && negate_guard_op(#opLt) == #opGe
+        && negate_guard_op(#opLe) == #opGt
+        && negate_guard_op(#opGt) == #opLe
+        && negate_guard_op(#opGe) == #opLt
+        && negate_guard_op(#opBitMaskEq) == #opBitMaskEq
+        && negate_guard_op(#opShiftEq) == #opShiftEq;
+    buf = [10, 20, 30, 40];
+    w3 = write_le_bytes(buf, 0, 3, 66051);
+    r_ok = read_le_width(w3, 0, 1) == 3
+        && read_le_width(w3, 0, 2) == 515
+        && read_le_width(w3, 0, 3) == 66051
+        && read_le_width(write_le_bytes(buf, 0, 4, 16909060), 0, 4) == 16909060;
+    oob = !solve_single_guard(buf, mk_pg(#opEq, 3, 2, 1, 0, 0, 5, true, 0), true).solved;
+    // scale == 0 exercises eval_affine_cmp for all 6 ops.
+    s0_ok = solve_single_guard(buf, mk_pg(#opEq, 0, 1, 0, 5, 0, 5, true, 0), true).solved
+        && solve_single_guard(buf, mk_pg(#opNe, 0, 1, 0, 5, 0, 6, true, 0), true).solved
+        && solve_single_guard(buf, mk_pg(#opLt, 0, 1, 0, 4, 0, 5, true, 0), true).solved
+        && solve_single_guard(buf, mk_pg(#opLe, 0, 1, 0, 5, 0, 5, true, 0), true).solved
+        && solve_single_guard(buf, mk_pg(#opGt, 0, 1, 0, 6, 0, 5, true, 0), true).solved
+        && solve_single_guard(buf, mk_pg(#opGe, 0, 1, 0, 5, 0, 5, true, 0), true).solved;
+    // Affine ops with positive & negative scale, divisible & indivisible, clamp <0 and >255.
+    eq_bad_div = !solve_single_guard(buf, mk_pg(#opEq, 0, 1, 2, 0, 0, 5, true, 0), true).solved;
+    eq_oob_x = !solve_single_guard(buf, mk_pg(#opEq, 0, 1, 1, 0, 0, 300, true, 0), true).solved
+        && !solve_single_guard(buf, mk_pg(#opEq, 0, 1, 1, 10, 0, 5, true, 0), true).solved
+        && solve_single_guard(buf, mk_pg(#opEq, 0, 2, 1, 0, 0, 500, true, 0), true).solved
+        && solve_single_guard(buf, mk_pg(#opEq, 0, 4, 1, 0, 0, 70000, true, 0), true).solved;
+    ne_already = solve_single_guard(buf, mk_pg(#opNe, 0, 1, 1, 0, 0, 99, true, 0), true).solved;
+    ne_cur_lt = solve_single_guard([5], mk_pg(#opNe, 0, 1, 1, 0, 0, 5, true, 0), true).solved;
+    ne_cur_max = solve_single_guard([255], mk_pg(#opNe, 0, 1, 1, 0, 0, 255, true, 0), true).solved;
+    // Floor/ceil with positive & negative scale and remainders, plus clamping.
+    lt_pos = solve_single_guard(buf, mk_pg(#opLt, 0, 1, 2, 0, 0, 7, true, 0), true).solved;
+    lt_neg = solve_single_guard(buf, mk_pg(#opLt, 0, 1, -2, 0, 0, -5, true, 0), true).solved;
+    lt_clamp_lo = !solve_single_guard(buf, mk_pg(#opLt, 0, 1, 2, 10, 0, 5, true, 0), true).solved;
+    le_pos = solve_single_guard(buf, mk_pg(#opLe, 0, 1, 2, 0, 0, 7, true, 0), true).solved;
+    le_neg = solve_single_guard(buf, mk_pg(#opLe, 0, 1, -2, 0, 0, -5, true, 0), true).solved;
+    gt_pos = solve_single_guard(buf, mk_pg(#opGt, 0, 1, 2, 0, 0, 5, true, 0), true).solved;
+    gt_neg = solve_single_guard(buf, mk_pg(#opGt, 0, 1, -2, 0, 0, -5, true, 0), true).solved;
+    gt_clamp_hi = !solve_single_guard(buf, mk_pg(#opGt, 0, 1, 1, 0, 0, 300, true, 0), true).solved;
+    ge_pos = solve_single_guard(buf, mk_pg(#opGe, 0, 1, 2, 0, 0, 5, true, 0), true).solved;
+    ge_neg = solve_single_guard(buf, mk_pg(#opGe, 0, 1, -2, 0, 0, -3, true, 0), true).solved;
+    // Bitmask and shift guard branches.
+    bm_bad = !solve_single_guard(buf, mk_pg(#opBitMaskEq, 0, 1, 1, 0, 15, -1, true, 0), true).solved
+        && !solve_single_guard(buf, mk_pg(#opBitMaskEq, 0, 1, 1, 0, 15, 300, true, 0), true).solved
+        && !solve_single_guard(buf, mk_pg(#opBitMaskEq, 0, 1, 1, 0, 15, 16, true, 0), true).solved;
+    bm_neg = solve_single_guard([10], mk_pg(#opBitMaskEq, 0, 1, 1, 0, 15, 5, false, 0), false).solved
+        && solve_single_guard([10], mk_pg(#opBitMaskEq, 0, 1, 1, 0, 15, 10, false, 0), false).solved;
+    sh_ok = solve_single_guard(buf, mk_pg(#opShiftEq, 0, 1, 1, 0, 16, 0, true, 0), true).solved
+        && !solve_single_guard(buf, mk_pg(#opShiftEq, 0, 1, 1, 0, 4, -1, true, 0), true).solved
+        && !solve_single_guard(buf, mk_pg(#opShiftEq, 0, 1, 1, 0, 4, 20, true, 0), true).solved
+        && solve_single_guard([16], mk_pg(#opShiftEq, 0, 1, 1, 0, 4, 2, false, 0), false).solved
+        && solve_single_guard([16], mk_pg(#opShiftEq, 0, 1, 1, 0, 4, 1, false, 0), false).solved
+        && solve_single_guard([240], mk_pg(#opShiftEq, 0, 1, 1, 0, 4, 15, false, 0), false).solved;
+    // Generational candidates: one below min_gen, one solvable, one unsolvable.
+    tr = trace_push(
+        trace_push(
+            trace_push(trace_new(), mk_pg(#opEq, 0, 1, 1, 0, 0, 5, false, 0)),
+            mk_pg(#opEq, 0, 1, 1, 0, 0, 7, false, 2),
+        ),
+        mk_pg(#opEq, 0, 1, 2, 0, 0, 5, false, 2),
+    );
+    cands = concolic_generational_candidates(buf, tr, 1);
+    neg_ok
+        && r_ok
+        && oob
+        && s0_ok
+        && eq_bad_div
+        && eq_oob_x
+        && ne_already
+        && ne_cur_lt
+        && ne_cur_max
+        && lt_pos
+        && lt_neg
+        && lt_clamp_lo
+        && le_pos
+        && le_neg
+        && gt_pos
+        && gt_neg
+        && gt_clamp_hi
+        && ge_pos
+        && ge_neg
+        && bm_bad
+        && bm_neg
+        && sh_ok
+        && cands.len == 1
+}
+
+/// Predicate that always returns false.
+local pred_false(_xs: [int]) -> bool = false;
+
+/// Predicate that always returns true.
+local pred_true(_xs: [int]) -> bool = true;
+
+/// Predicate requiring byte `42`.
+local pred_has_42(xs: [int]) -> bool = loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    if xs[i] == 42 {
+        hit' = true;
+    };
+}.hit;
+
+/// Predicate requiring both bytes `1` and `2`.
+local pred_has_1_and_2(xs: [int]) -> bool {
+    st = loop i {
+        initial .h1 = false;
+        initial .h2 = false;
+        while i < xs.len;
+        if xs[i] == 1 {
+            h1' = true;
+        };
+        if xs[i] == 2 {
+            h2' = true;
+        };
+    };
+    st.h1 && st.h2
+}
+
+/// Covers `corpus_shrink.zed` buckets, edge hashing, corpus scheduling, ddmin, and schema shrinking.
+test_corpus_shrink_branches() -> bool {
+    b_ok = cov_bucket(0) == 0
+        && cov_bucket(1) == 1
+        && cov_bucket(2) == 2
+        && cov_bucket(3) == 4
+        && cov_bucket(4) == 8
+        && cov_bucket(8) == 16
+        && cov_bucket(16) == 32
+        && cov_bucket(32) == 64
+        && cov_bucket(128) == 128;
+    e_ok = cov_edge_index(12, 34, 255) >= 0;
+    (cm1, nov1) = cov_record_edges(cov_map_new(8), [1, 1, 2, -1]);
+    (_, nov2) = cov_record_edges(cm1, [1, 1]);
+    (_, nov_oob) = cov_record_edges(CovMap(counts: [], size: 4), [1]);
+    c0 = corpus_new(8);
+    empty_ok = corpus_next_seed(c0) is #emptyCorpus;
+    (c1, added0) = corpus_submit(c0, [1, 2], [], 0);
+    (c2, added1) = corpus_submit(c1, [3, 4], [1], 1);
+    (c3, added2) = corpus_submit(c2, [5, 6], [1], 1);
+    next_ok = !(corpus_next_seed(c3) is #emptyCorpus);
+    // ddmin: failing pred, subset reduction (contains 42), complement reduction (contains 1 and 2).
+    fail_dd = shrink_ddmin([1, 2, 3], pred_false);
+    one_dd = shrink_ddmin([9], pred_true);
+    sub_dd = shrink_ddmin([9, 8, 42, 7, 6, 5], pred_has_42);
+    comp_dd = shrink_ddmin([1, 9, 8, 7, 2], pred_has_1_and_2);
+    sc = FormatSchema(fields: [], payload_start: 10, payload_end_pad: 0);
+    sh_fail = shrink_schema_aware([1, 2], sc, pred_false);
+    sh_short = shrink_schema_aware([1, 2], sc, pred_true);
+    b_ok
+        && e_ok
+        && nov1 == 3
+        && nov2 == 0
+        && nov_oob >= 0
+        && one_dd.len == 0
+        && empty_ok
+        && added0
+        && added1
+        && !added2
+        && next_ok
+        && fail_dd.len == 3
+        && sub_dd == [42]
+        && comp_dd == [1, 2]
+        && sh_fail.len == 2
+        && sh_short.len == 2
+}
+
+/// Covers `mutator.zed` schema conversion, recomputation kinds, and edge-case mutations.
+test_mutator_branches() -> bool {
+    infs = [
+        InferredField(
+            kind: #fieldMagic,
+            offset: 0,
+            width: 1,
+            target_start: 0,
+            target_end: 1,
+            expected_val: 65,
+        ),
+        InferredField(
+            kind: #fieldLength,
+            offset: 1,
+            width: 2,
+            target_start: 4,
+            target_end: 0,
+            expected_val: 0,
+        ),
+        InferredField(
+            kind: #fieldOffset,
+            offset: 3,
+            width: 3,
+            target_start: 0,
+            target_end: 0,
+            expected_val: 0,
+        ),
+        InferredField(
+            kind: #fieldCount,
+            offset: 0,
+            width: 4,
+            target_start: 0,
+            target_end: 0,
+            expected_val: 0,
+        ),
+        InferredField(kind: #fieldTag, offset: 0, width: 9, target_start: 0, target_end: 0, expected_val: 0),
+    ];
+    s_conv = schema_from_inferred(infs, 4, 0);
+    sc_full = FormatSchema(
+        fields: [
+            SchemaField(kind: #sfMagic, offset: 0, width: 1, target_start: 0, target_end: 1, fixed_bytes: []),
+            SchemaField(
+                kind: #sfMagic,
+                offset: 0,
+                width: 1,
+                target_start: 0,
+                target_end: 1,
+                fixed_bytes: [90],
+            ),
+            SchemaField(
+                kind: #sfLengthOf,
+                offset: 1,
+                width: 1,
+                target_start: 4,
+                target_end: 6,
+                fixed_bytes: [],
+            ),
+            SchemaField(
+                kind: #sfOffsetTo,
+                offset: 2,
+                width: 1,
+                target_start: 4,
+                target_end: 0,
+                fixed_bytes: [],
+            ),
+            SchemaField(
+                kind: #sfAdler32,
+                offset: 4,
+                width: 4,
+                target_start: 0,
+                target_end: 4,
+                fixed_bytes: [],
+            ),
+            SchemaField(
+                kind: #sfXorSum,
+                offset: 3,
+                width: 1,
+                target_start: 0,
+                target_end: 0,
+                fixed_bytes: [],
+            ),
+        ],
+        payload_start: 4,
+        payload_end_pad: 4,
+    );
+    b_in = [0, 0, 99, 0, 10, 20, 30, 40, 0, 0, 0, 0];
+    b1 = recompute_schema_fields(b_in, sc_full);
+    b_small = recompute_schema_fields([0, 0, 0, 0], sc_full);
+    b_in_ok = recompute_schema_fields([0, 0, 1, 0, 10, 20, 30, 40, 0, 0, 0, 0], sc_full);
+    // Empty payload & empty donor edge cases for mutate_coherent.
+    sc_empty = FormatSchema(fields: [], payload_start: 4, payload_end_pad: 0);
+    rng0 = prng_new(42);
+    (m1, rng1) = mutate_coherent([1, 2], sc_empty, #mutBitflip, rng0, []);
+    (m2, rng2) = mutate_coherent([1, 2], sc_empty, #mutBoundaryInt, rng1, []);
+    (m3, rng3) = mutate_coherent([1, 2], sc_empty, #mutDeleteByte, rng2, []);
+    (m4, rng4) = mutate_coherent([1, 2], sc_empty, #mutSplice, rng3, []);
+    (m5, rng5) = mutate_coherent([1, 2, 3, 4, 5, 6], sc_empty, #mutSplice, rng4, []);
+    (m6, rng6) = mutate_coherent([1, 2, 3, 4, 5, 6], sc_empty, #mutDeleteByte, rng5, []);
+    (m7, _) = mutate_coherent([1, 2, 3, 4, 5, 6], sc_empty, #mutInsertByte, rng6, []);
+    s_conv.fields.len == 5
+        && b1.len == 12
+        && b_small.len == 4
+        && b_in_ok[2] == 1
+        && m1.len == 2
+        && m2.len == 2
+        && m3.len == 2
+        && m4.len == 2
+        && m5.len == 6
+        && m6.len == 5
+        && m7.len == 7
+}
+
+/// Covers all `taint_infer.zed` functions, OOB reads, shifts, merges, classifications, and dedup upgrades.
+test_taint_infer_branches() -> bool {
+    buf = [65, 66, 4, 0, 1, 2, 3, 4];
+    tn = taint_none();
+    sp_a = taint_span(2, 2);
+    sp_b = taint_span(0, 6);
+    m0 = taint_merge(tn, sp_a);
+    m1 = taint_merge(sp_a, tn);
+    m2 = taint_merge(sp_a, sp_b);
+    m3 = taint_merge(sp_b, sp_a);
+    r8_oob = taint_read_u8(buf, 20);
+    r16_oob = taint_read_u16_le(buf, 20);
+    r32_oob = taint_read_u32_le(buf, 20);
+    tv0 = taint_read_u8(buf, 0);
+    tv1 = taint_read_u8(buf, 1);
+    arith_ok = taint_add(tv0, tv1).val == 131
+        && taint_sub(tv1, tv0).val == 1
+        && taint_mul(tv0, tv1).val == 4290
+        && taint_bitand(tv0, tv1).val == 64
+        && taint_bitor(tv0, tv1).val == 67
+        && taint_bitxor(tv0, tv1).val == 3
+        && taint_shr(tv0, 1).val == 32
+        && taint_shr(tv0, 64).val == 0
+        && taint_shl(tv0, 1).val == 130
+        && taint_shl(tv0, 64).val == 0;
+    xs_ok = xor_sum_slice(buf, 0, 100) >= 0 && adler32_slice(buf, 0, 4) > 0;
+    // TraceEvent classification: untainted, evCmpLt, evCmpEq (tag, magic, rem_after len, buf_len len),
+    // evAdler32, evXorSum, evCrc32, evSlice, evIndex, and priority upgrade vs non-upgrade.
+    (_, ev_unt) = taint_cmp_eq(TaintedVal(val: 0, taint: tn), 0);
+    (_, ev_tag) = taint_cmp_eq(tv0, 65);
+    (_, ev_mag) = taint_cmp_eq(taint_read_u16_le(buf, 0), 16961);
+    (_, ev_len_rem) = taint_cmp_eq(taint_read_u16_le(buf, 2), 4);
+    (_, ev_len_tot) = taint_cmp_eq(taint_read_u16_le(buf, 2), 8);
+    ev_lt = TraceEvent(kind: #evCmpLt, lhs: tv1, rhs_val: 100, span_start: 0, span_end: 8);
+    (_, ev_ad) = taint_check_adler32(buf, taint_read_u32_le(buf, 4), 0, 4);
+    (_, ev_xr) = taint_check_xorsum(buf, tv0, 0, 4);
+    (_, ev_cr) = taint_check_crc32(buf, taint_read_u32_le(buf, 4), 0, 4);
+    ev_sl = taint_record_slice(taint_read_u16_le(buf, 2), 4, 8);
+    ev_ix = taint_record_index(tv0, 0, 8);
+    inferred = infer_fields_from_trace(
+        buf,
+        [ev_unt, ev_tag, ev_xr, ev_tag, ev_mag, ev_len_rem, ev_len_tot, ev_lt, ev_ad, ev_cr, ev_sl, ev_ix],
+    );
+    m0.is_tainted
+        && m1.is_tainted
+        && m2.start == 0
+        && m3.len == 6
+        && !r8_oob.taint.is_tainted
+        && !r16_oob.taint.is_tainted
+        && !r32_oob.taint.is_tainted
+        && arith_ok
+        && xs_ok
+        && inferred.len >= 4
+}
+
+/// Covers `bench_pmu.zed` and `parity_driver.zed` helpers and entrypoints.
+test_bench_and_parity_driver() -> bool {
+    b_ok = bench_alloc_taint_infer(2) >= 2
+        && bench_alloc_coherent_mutate(1) == 16
+        && bench_alloc_concolic_solve(2) == 2
+        && bench_o1_cov_bucket_update(5) >= 0
+        && bench_bool_bit(false) == 0
+        && bench_bool_bit(true) == 1;
+    p_ok = fuzz_parity_pipeline() == 13111
+        && main() == 13111
+        && parity_bit(false) == 0
+        && parity_bit(true) == 1
+        && !parity_first_cand([], [1]).solved;
+    b_ok && p_ok
+}

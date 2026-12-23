@@ -6,18 +6,20 @@
 //! weights `256^k`, ensuring exact soundness on overlapping spans, and solves via
 //! `src.smt.theories.lia_simplex` (`lia_solve_int`) with independent `verify_lia_int_model` certification.
 
-import src.core.ds.{fill_bools, fill_ints};
+import src.core.ds.{fill_ints};
 import src.fuzz_smt.concolic.{PathGuard, SolveResult, write_le_bytes};
 import src.smt.theories.lia_farkas.{LinIneq, lin_ineq_ints, verify_lia_int_model};
 import src.smt.theories.lia_simplex.{lia_solve_int};
 
-/// Updates `xs[i] = v` in-place (`RC = 1`) when in bounds, returning `xs` unchanged otherwise.
-local set_i(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len { xs.set(i, v) } else { xs };
+/// Reads `xs[i]`, returning `0` when out of bounds.
+local get_i(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel 0;
 
-/// Updates row `xs[i] = v` in-place (`RC = 1`) when in bounds, returning `xs` unchanged otherwise.
-local set_row(xs: [[int]], i: int, v: [int]) -> [[int]] = if i >= 0 && i < xs.len { xs.set(i, v) } else {
-    xs
-};
+/// Updates `xs[i] = v` in-place (`RC = 1`) when in bounds, returning `xs` unchanged otherwise.
+local set_i(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> @sentinel xs;
+
+/// Reads guard `gs[i]`, returning `def` when out of bounds.
+local guard_at(gs: [PathGuard], i: int, def: PathGuard) -> PathGuard = gs[i]
+    else #outOfBounds -> @sentinel def;
 
 /// Named byte-width upper bounds (`1..=4` bytes unsigned).
 BRIDGE_WIDTH_MAX = { #w1 -> 255, #w2 -> 65535, #w3 -> 16777215, #w4 -> 4294967295 };
@@ -171,10 +173,8 @@ local build_coeff_vec(
         initial .acc = cs;
         while k < t.width;
         slot = off_map.get(t.offset + k) else #notFound -> @sentinel BRIDGE_CONST[#none];
-        if slot >= 0 && slot < acc.len {
-            cur = acc[slot];
-            acc' = acc.set(slot, cur + sign * t.coeff * mult);
-        };
+        cur = get_i(acc, slot);
+        acc' = set_i(acc, slot, cur + sign * t.coeff * mult);
         mult' = mult * BRIDGE_CONST[#byteRadix];
         k' = k + 1;
     }.acc;
@@ -265,7 +265,7 @@ local try_solve_lia_dir(
                     initial .b = buf;
                     while i < offs.len;
                     off_v = max(0, offs[i]);
-                    mv = if i >= 0 && i < model.len { model[i] } else { 0 };
+                    mv = get_i(model, i);
                     b' = write_le_bytes(b, off_v, 1, mv);
                     i' = i + 1;
                 }.b;
@@ -294,53 +294,36 @@ lia_solve_conjunction(buf: [int], guards: [RelGuard], fuel: int[1..]) -> SolveRe
 }
 
 /// Indexes prefix guards `guards[0..<k]` by byte offset into `O(k)` adjacency buckets.
-local build_guard_byte_buckets(guards: [PathGuard], k: int) -> (Map(int, int), [[int]]) {
-    res = loop {
+local build_guard_byte_buckets(guards: [PathGuard], k: int, def: PathGuard) -> Map(int, [int]) {
+    k_lim = min(k, guards.len);
+    loop {
         initial j = 0;
-        initial .off_map: Map(int, int) = Map();
-        initial .buckets: [[int]] = [];
-        while j < k;
-        gj = guards[j];
-        if !(gj is #outOfBounds) {
-            inner = loop {
-                initial d = 0;
-                initial .om = off_map;
-                initial .bs = buckets;
-                while d < gj.width;
-                b = gj.offset + d;
-                match om.get(b) {
-                    #notFound -> {
-                        bi = bs.len;
-                        om' = om.set(b, bi);
-                        bs' = bs.push([j]);
-                    },
-                    bi -> {
-                        empty_row: [int] = [];
-                        row = if bi >= 0 && bi < bs.len { bs[bi] } else { empty_row };
-                        bs_tmp = set_row(bs, bi, empty_row);
-                        bs' = set_row(bs_tmp, bi, row.push(j));
-                    },
-                };
-                d' = d + 1;
-            };
-            off_map' = inner.om;
-            buckets' = inner.bs;
-        };
+        initial .buckets: Map(int, [int]) = Map();
+        while j < k_lim;
+        gj = guard_at(guards, j, def);
+        buckets' = loop {
+            initial d = 0;
+            initial .bm = buckets;
+            while d < gj.width;
+            b = gj.offset + d;
+            empty_r: [int] = [];
+            row = bm.get(b) else #notFound -> @sentinel empty_r;
+            bm' = bm.set(b, row.push(j));
+            d' = d + 1;
+        }.bm;
         j' = j + 1;
-    };
-    (res.off_map, res.buckets)
+    }.buckets
 }
 
 /// Visits all byte buckets covered by `[off, off + width)` and enqueues newly reached guard indices.
 local enqueue_span_neighbors(
     off: int,
     width: int,
-    off_map: Map(int, int),
-    buckets: [[int]],
-    vis_b: [bool],
-    sel: [bool],
+    buckets: Map(int, [int]),
+    vis_b: Map(int, bool),
+    sel: Map(int, bool),
     q: [int],
-) -> ([bool], [bool], [int]) {
+) -> (Map(int, bool), Map(int, bool), [int]) {
     res = loop {
         initial d = 0;
         initial .vb = vis_b;
@@ -348,18 +331,17 @@ local enqueue_span_neighbors(
         initial .qq = q;
         while d < width;
         b = off + d;
-        bi_opt = off_map.get(b);
-        if !(bi_opt is #notFound) && bi_opt >= 0 && bi_opt < vb.len && !vb[bi_opt] {
-            vb' = vb.set(bi_opt, true);
-            empty_row: [int] = [];
-            row = if bi_opt < buckets.len { buckets[bi_opt] } else { empty_row };
+        if vb[b] is #notFound {
+            vb' = vb.set(b, true);
+            empty_r: [int] = [];
+            row = buckets.get(b) else #notFound -> @sentinel empty_r;
             inner = loop {
                 initial r = 0;
                 initial .s2 = sl;
                 initial .q2 = qq;
                 while r < row.len;
                 nb = row[r];
-                if nb >= 0 && nb < s2.len && !s2[nb] {
+                if s2[nb] is #notFound {
                     s2' = s2.set(nb, true);
                     q2' = q2.push(nb);
                 };
@@ -376,16 +358,9 @@ local enqueue_span_neighbors(
 /// Collects the transitive byte-overlap closure of prefix guards `guards[0..<k]` coupled to `target` in
 /// `O(k)`.
 collect_transitive_prefix(guards: [PathGuard], k: int, target: PathGuard) -> [PathGuard] {
-    (off_map, buckets) = build_guard_byte_buckets(guards, k);
-    (vb0, sel0, q0) = enqueue_span_neighbors(
-        target.offset,
-        target.width,
-        off_map,
-        buckets,
-        fill_bools(buckets.len, false),
-        fill_bools(max(0, k), false),
-        [],
-    );
+    buckets = build_guard_byte_buckets(guards, k, target);
+    empty_b: Map(int, bool) = Map();
+    (vb0, sel0, q0) = enqueue_span_neighbors(target.offset, target.width, buckets, empty_b, empty_b, []);
     closed = loop {
         initial head = 0;
         initial .vb = vb0;
@@ -394,25 +369,19 @@ collect_transitive_prefix(guards: [PathGuard], k: int, target: PathGuard) -> [Pa
         while head < q.len;
         cur_j = q[head];
         head' = head + 1;
-        if cur_j >= 0 {
-            gc = guards[cur_j];
-            if !(gc is #outOfBounds) {
-                (vb1, sel1, q1) = enqueue_span_neighbors(gc.offset, gc.width, off_map, buckets, vb, sel, q);
-                vb' = vb1;
-                sel' = sel1;
-                q' = q1;
-            };
-        };
+        gc = guard_at(guards, cur_j, target);
+        (vb1, sel1, q1) = enqueue_span_neighbors(gc.offset, gc.width, buckets, vb, sel, q);
+        vb' = vb1;
+        sel' = sel1;
+        q' = q1;
     }.sel;
+    k_lim = min(k, guards.len);
     loop {
         initial j = 0;
         initial .out: [PathGuard] = [];
-        while j < k;
-        if j >= 0 && j < closed.len && closed[j] {
-            gj = guards[j];
-            if !(gj is #outOfBounds) {
-                out' = out.push(gj);
-            };
+        while j < k_lim;
+        if !(closed[j] is #notFound) {
+            out' = out.push(guard_at(guards, j, target));
         };
         j' = j + 1;
     }.out
