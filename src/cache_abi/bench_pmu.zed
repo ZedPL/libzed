@@ -8,6 +8,7 @@
 //! 4. `bench_o1_handle_validate`: `O(1)` `ExpectZero` (`0 -> 0 B`) scalar handle validation kernel.
 
 import src.cache_abi.handle_table.{
+    HandleTable,
     handle_alloc,
     handle_free,
     handle_get,
@@ -16,8 +17,8 @@ import src.cache_abi.handle_table.{
     handle_table_new,
     handle_validate_o1,
 };
-import src.cache_abi.lru_cache.{digest256_bytes, lru_get, lru_new, lru_put};
-import src.cache_abi.zedi_cutoff.{UnitSpec, unit_graph_build, zedi_apply_edit};
+import src.cache_abi.lru_cache.{LruCache, digest256_bytes, lru_get, lru_new, lru_put};
+import src.cache_abi.zedi_cutoff.{RebuildPlan, UnitGraph, UnitSpec, unit_graph_build, zedi_apply_edit};
 import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
 
 /// Minimum `O(n)` benchmark iteration count to amortize setup overhead.
@@ -59,6 +60,52 @@ local PMU_NEG = {
 /// Clamps [n] to `int[0..]` with minimum `PMU_MIN_N`.
 local clamp_n(n: int) -> int[0..] = if n >= PMU_MIN_N then n else PMU_MIN_N;
 
+/// Unwraps an `lru_put` result, falling back to [fb] on error atoms.
+pmu_unwrap_lru(res: LruCache | #digestMismatch | #oversizedPayload, fb: LruCache) -> LruCache = match res {
+    (#digestMismatch | #oversizedPayload) -> @sentinel fb,
+    x -> x,
+};
+
+/// Counts `1` when [got] is a payload hit, or `0` on `#miss` / `#digestMismatch`.
+pmu_hit_delta(got: [int] | #miss | #digestMismatch) -> int[0..] = match got {
+    (#miss | #digestMismatch) -> 0,
+    _ -> 1,
+};
+
+/// Extracts `(graph, dirty_len)` from [res], falling back to `(fb, 0)` on `#unknownUnit`.
+pmu_unwrap_plan(res: RebuildPlan | #unknownUnit, fb: UnitGraph) -> (UnitGraph, int[0..]) = match res {
+    #unknownUnit -> (fb, 0),
+    p -> (p.graph, p.dirty_units.len),
+};
+
+/// Unwraps a `handle_alloc` result, falling back to `(fb, 0)` on `#tableFull`.
+pmu_unwrap_alloc(res: (HandleTable, int) | #tableFull, fb: HandleTable) -> (HandleTable, int) = res
+    else #tableFull -> @sentinel ((fb, 0));
+
+/// Unwraps a handle read/validation result, falling back to [fb] on handle error atoms.
+pmu_unwrap_val(res: int | #nullHandle | #outOfRange | #staleGeneration, fb: int) -> int = match res {
+    (#nullHandle | #outOfRange | #staleGeneration) -> @sentinel fb,
+    x -> x,
+};
+
+/// Unwraps a handle mutation result, falling back to [fb] on handle error atoms.
+pmu_unwrap_table(
+    res: HandleTable | #nullHandle | #outOfRange | #staleGeneration | #doubleFree,
+    fb: HandleTable,
+) -> HandleTable = match res {
+    (#nullHandle | #outOfRange | #staleGeneration | #doubleFree) -> @sentinel fb,
+    x -> x,
+};
+
+/// Returns `true` iff every boolean in [flags] is `true`.
+pmu_all_true(flags: [bool]) -> bool = loop i {
+    initial .ok = true;
+    while i < flags.len;
+    if !flags[i] {
+        ok' = false;
+    };
+}.ok;
+
 /// `O(n)` benchmark: performs [n] content-addressed LRU put/get/evict operations under strict cap.
 bench_alloc_lru_churn(n: int) -> int {
     cnt = clamp_n(n);
@@ -70,10 +117,10 @@ bench_alloc_lru_churn(n: int) -> int {
         b1 = bitAnd(shr(i, PMU_C[#byteShift]), PMU_C[#byteMask]);
         payload: [int] = [b0, b1, bitXor(b0, b1), bitAnd(b0 + 1, PMU_C[#byteMask])];
         k = digest256_bytes(payload);
-        c1 = match lru_put(c, k, payload) { (#digestMismatch | #oversizedPayload) -> @sentinel c, x -> x };
+        c1 = pmu_unwrap_lru(lru_put(c, k, payload), c);
         (c2, got) = lru_get(c1, k);
         c' = c2;
-        hits' = match got { (#miss | #digestMismatch) -> hits, _ -> hits + 1 };
+        hits' = hits + pmu_hit_delta(got);
     };
     res.hits + res.c.stats.evictions
 }
@@ -97,19 +144,17 @@ bench_alloc_zedi_cutoff_dag(n: int) -> int {
         initial .dirty_sum: int[0..] = 0;
         while i < cnt;
         b = bitAnd(i, PMU_C[#byteMask]);
-        plan_res = zedi_apply_edit(g, i, [b, 1], [bitXor(b, PMU_C[#privXor]), PMU_C[#privTagEdit]]);
-        g' = match plan_res { #unknownUnit -> g, p -> p.graph };
-        dirty_sum' = match plan_res { #unknownUnit -> dirty_sum, p -> dirty_sum + p.dirty_units.len };
+        (g_next, d_len) = pmu_unwrap_plan(
+            zedi_apply_edit(g, i, [b, 1], [bitXor(b, PMU_C[#privXor]), PMU_C[#privTagEdit]]),
+            g,
+        );
+        g' = g_next;
+        dirty_sum' = dirty_sum + d_len;
     };
-    pub_dirty = match zedi_apply_edit(
+    (_, pub_dirty) = pmu_unwrap_plan(
+        zedi_apply_edit(priv.g, 0, [0, PMU_C[#pubBump]], [PMU_C[#privXor], PMU_C[#privTagEdit]]),
         priv.g,
-        0,
-        [0, PMU_C[#pubBump]],
-        [PMU_C[#privXor], PMU_C[#privTagEdit]],
-    ) {
-        #unknownUnit -> 0,
-        p -> p.dirty_units.len,
-    };
+    );
     priv.dirty_sum + pub_dirty
 }
 
@@ -120,116 +165,82 @@ bench_alloc_handle_churn(n: int) -> int {
         initial .t = handle_table_new(PMU_C[#handleCap]);
         initial .acc = 0;
         while i < cnt;
-        alloc_res = handle_alloc(t, i * PMU_C[#payloadMul]);
-        (t1, h) = alloc_res else #tableFull -> @sentinel ((t, 0));
-        v = match handle_get(t1, h) { (#nullHandle | #outOfRange | #staleGeneration) -> @sentinel 0, x -> x };
-        t2 = match handle_set(t1, h, v + 1) {
-            (#nullHandle | #outOfRange | #staleGeneration) -> @sentinel t1,
-            x -> x,
-        };
-        t3 = match handle_free(t2, h) {
-            (#nullHandle | #outOfRange | #staleGeneration | #doubleFree) -> @sentinel t2,
-            x -> x,
-        };
+        (t1, h) = pmu_unwrap_alloc(handle_alloc(t, i * PMU_C[#payloadMul]), t);
+        v = pmu_unwrap_val(handle_get(t1, h), 0);
+        t2 = pmu_unwrap_table(handle_set(t1, h, v + 1), t1);
+        t3 = pmu_unwrap_table(handle_free(t2, h), t2);
         t' = t3;
         acc' = bitXor(acc, v);
     };
-    acc_out = res.acc + res.t.total_frees;
-    acc_out
+    res.acc + res.t.total_frees
 }
 
 /// `O(1)` `ExpectZero` (`0 -> 0 B`) benchmark: zero-allocation scalar handle generation validation.
 bench_o1_handle_validate(n: int) -> int {
-    k = if n >= 0 then n else -n;
-    slot = if k mod PMU_C[#o1Cap] >= 0 then k mod PMU_C[#o1Cap] else 0;
-    gen_raw = k mod PMU_C[#o1GenMod] + 1;
-    gen: int[1..] = if gen_raw >= 1 then gen_raw else 1;
+    k: int[0..] = if n >= 0 then n else -n;
+    slot: int[0..] = k mod PMU_C[#o1Cap];
+    gen: int[1..] = k mod PMU_C[#o1GenMod] + 1;
     h = handle_pack(slot, gen);
-    match handle_validate_o1(h, gen, PMU_C[#o1Cap], true) {
-        (#nullHandle | #outOfRange | #staleGeneration) -> -1,
-        s -> s + gen,
-    }
+    s = pmu_unwrap_val(handle_validate_o1(h, gen, PMU_C[#o1Cap], true), -1);
+    s + gen
 }
+
+/// Evaluates a single `ScalingInput` against expected complexity and allocation classes.
+local pmu_eval_pass(
+    sw: int[0..],
+    lw: int[0..],
+    sb: int[0..],
+    lb: int[0..],
+    live: int[0..],
+    cls: #o1 | #linear,
+    alloc: #expectZero | #mustAllocate,
+) -> bool = bench_verdict_passed(
+    bench_eval_scaling(
+        ScalingInput(small_work: sw, large_work: lw, small_bytes: sb, large_bytes: lb, live_after: live),
+        cls,
+        alloc,
+    ),
+);
 
 /// Fail-closed negative controls verifying `src.sys.pmu` rejects scaling regressions and leaks.
 test_pmu_scaling_negative_controls() -> bool {
-    quad_fail = !bench_verdict_passed(
-        bench_eval_scaling(
-            ScalingInput(
-                small_work: PMU_NEG[#workBase],
-                large_work: PMU_NEG[#workQuad],
-                small_bytes: PMU_NEG[#bytesBase],
-                large_bytes: PMU_NEG[#bytes8k],
-                live_after: 0,
-            ),
-            #linear,
-            #mustAllocate,
-        ),
+    quad_fail = !pmu_eval_pass(
+        PMU_NEG[#workBase],
+        PMU_NEG[#workQuad],
+        PMU_NEG[#bytesBase],
+        PMU_NEG[#bytes8k],
+        0,
+        #linear,
+        #mustAllocate,
     );
-    o1_slow_fail = !bench_verdict_passed(
-        bench_eval_scaling(
-            ScalingInput(
-                small_work: PMU_NEG[#workSmall],
-                large_work: PMU_NEG[#workMed],
-                small_bytes: 0,
-                large_bytes: 0,
-                live_after: 0,
-            ),
-            #o1,
-            #expectZero,
-        ),
+    o1_slow_fail = !pmu_eval_pass(PMU_NEG[#workSmall], PMU_NEG[#workMed], 0, 0, 0, #o1, #expectZero);
+    o1_alloc_fail = !pmu_eval_pass(
+        PMU_NEG[#workSmall],
+        PMU_NEG[#workSmall],
+        0,
+        PMU_NEG[#bytesTiny],
+        0,
+        #o1,
+        #expectZero,
     );
-    o1_alloc_fail = !bench_verdict_passed(
-        bench_eval_scaling(
-            ScalingInput(
-                small_work: PMU_NEG[#workSmall],
-                large_work: PMU_NEG[#workSmall],
-                small_bytes: 0,
-                large_bytes: PMU_NEG[#bytesTiny],
-                live_after: 0,
-            ),
-            #o1,
-            #expectZero,
-        ),
+    leak_fail = !pmu_eval_pass(
+        PMU_NEG[#workSmall],
+        PMU_NEG[#workLinLarge],
+        PMU_NEG[#bytesSmall],
+        PMU_NEG[#bytesMed],
+        1,
+        #linear,
+        #mustAllocate,
     );
-    leak_fail = !bench_verdict_passed(
-        bench_eval_scaling(
-            ScalingInput(
-                small_work: PMU_NEG[#workSmall],
-                large_work: PMU_NEG[#workLinLarge],
-                small_bytes: PMU_NEG[#bytesSmall],
-                large_bytes: PMU_NEG[#bytesMed],
-                live_after: 1,
-            ),
-            #linear,
-            #mustAllocate,
-        ),
+    lin_ok = pmu_eval_pass(
+        PMU_NEG[#workBase],
+        PMU_NEG[#workLin8x],
+        PMU_NEG[#bytesMed],
+        PMU_NEG[#bytes16k],
+        0,
+        #linear,
+        #mustAllocate,
     );
-    lin_ok = bench_verdict_passed(
-        bench_eval_scaling(
-            ScalingInput(
-                small_work: PMU_NEG[#workBase],
-                large_work: PMU_NEG[#workLin8x],
-                small_bytes: PMU_NEG[#bytesMed],
-                large_bytes: PMU_NEG[#bytes16k],
-                live_after: 0,
-            ),
-            #linear,
-            #mustAllocate,
-        ),
-    );
-    o1_ok = bench_verdict_passed(
-        bench_eval_scaling(
-            ScalingInput(
-                small_work: PMU_NEG[#workSmall],
-                large_work: PMU_NEG[#workSmall],
-                small_bytes: 0,
-                large_bytes: 0,
-                live_after: 0,
-            ),
-            #o1,
-            #expectZero,
-        ),
-    );
-    quad_fail && o1_slow_fail && o1_alloc_fail && leak_fail && lin_ok && o1_ok
+    o1_ok = pmu_eval_pass(PMU_NEG[#workSmall], PMU_NEG[#workSmall], 0, 0, 0, #o1, #expectZero);
+    pmu_all_true([quad_fail, o1_slow_fail, o1_alloc_fail, leak_fail, lin_ok, o1_ok])
 }

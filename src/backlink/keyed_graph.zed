@@ -67,7 +67,7 @@ local raw_node(g: KeyedGraph, k: int) -> GraphNode = if k >= 0 && k < g.nodes.le
 };
 
 /// In-place (Perceus `rc == 1`) replacement of slot [k] in `g.nodes`.
-local set_node(g: KeyedGraph, k: int, node: GraphNode) -> KeyedGraph = if k >= 0 && k < g.nodes.len {
+local set_node(g: KeyedGraph, k: int, node: GraphNode) -> KeyedGraph {
     // Unpack all fields before `.set` so Perceus preserves unique `rc == 1` in-place mutation.
     live = g.live;
     free_list = g.free_list;
@@ -75,8 +75,9 @@ local set_node(g: KeyedGraph, k: int, node: GraphNode) -> KeyedGraph = if k >= 0
     edge_count = g.edge_count;
     version = g.version;
     nodes = g.nodes;
-    KeyedGraph(nodes: nodes.set(k, node), live:, free_list:, live_count:, edge_count:, version:)
-} else { g };
+    next_nodes = nodes.set(k, node) else #outOfBounds -> @sentinel nodes;
+    KeyedGraph(nodes: next_nodes, live:, free_list:, live_count:, edge_count:, version:)
+}
 
 /// Takes slot [k] out of `g.nodes` so adjacency buffers drop to Perceus `rc == 1`.
 local take_node(g: KeyedGraph, k: int) -> (KeyedGraph, GraphNode) {
@@ -110,12 +111,9 @@ graph_is_live(g: KeyedGraph, k: int) -> bool = k >= 0 && k < g.live.len && slot_
 graph_insert_node(g: KeyedGraph, label: int) -> (KeyedGraph, int) {
     (new_live, new_free, key) = slot_alloc(g.live, g.free_list);
     node = empty_node(key, label);
-    new_nodes = if key == g.nodes.len { g.nodes.push(node) } else if key >= 0 && key < g.nodes.len {
-        g.nodes.set(key, node)
-    } else { [] };
+    g1 = if key == g.nodes.len { g with { nodes = g.nodes.push(node) } } else { set_node(g, key, node) };
     (
-        g with {
-            nodes = new_nodes,
+        g1 with {
             live = new_live,
             free_list = new_free,
             live_count = g.live_count + 1,
@@ -144,22 +142,20 @@ graph_get_out_target_node(g: KeyedGraph, owner_key: int, out_idx: int) -> GraphN
 
 /// Returns `true` iff [anc] is an ancestor of [descendant] along spanning-tree `parent` pointers.
 local is_tree_ancestor(g: KeyedGraph, anc: int, descendant: int) -> bool {
-    if anc == descendant { true } else {
-        anc_depth = raw_node(g, anc).depth;
-        loop step {
-            initial .cur = descendant;
-            initial .found = false;
-            while step < GRAPH_CFG[#maxAncestorHops]
-                && cur != SLOT_SENTINEL[#none]
-                && !found
-                && raw_node(g, cur).depth >= anc_depth;
-            if cur == anc {
-                found' = true;
-            } else {
-                cur' = raw_node(g, cur).parent;
-            };
-        }.found
-    }
+    anc_depth = raw_node(g, anc).depth;
+    loop step {
+        initial .cur = descendant;
+        initial .found = false;
+        while step < GRAPH_CFG[#maxAncestorHops]
+            && cur != SLOT_SENTINEL[#none]
+            && !found
+            && raw_node(g, cur).depth >= anc_depth;
+        if cur == anc {
+            found' = true;
+        } else {
+            cur' = raw_node(g, cur).parent;
+        };
+    }.found
 }
 
 /// Classifies a newly added directed edge `u -> c` relative to the spanning DAG.
@@ -349,6 +345,20 @@ graph_remove_edge(g: KeyedGraph, u: int, c: int) -> KeyedGraph | #notFound {
     }
 }
 
+/// Removes edge `u[idx]` or returns [g] unchanged on an internal sentinel mismatch.
+local remove_edge_at_or(g: KeyedGraph, u: int, idx: int) -> KeyedGraph = match graph_remove_edge_at(
+    g,
+    u,
+    idx,
+) {
+    (#notFound | #outOfBounds) -> @sentinel g,
+    ng -> ng,
+};
+
+/// Removes node [k] or returns [g] unchanged on an internal sentinel mismatch.
+local remove_node_or(g: KeyedGraph, k: int) -> KeyedGraph = graph_remove_node(g, k)
+    else #notFound -> @sentinel g;
+
 /// Removes node [u] and unlinks every incident edge in O(deg(u)), recycling slot [u] onto `free_list`.
 graph_remove_node(g: KeyedGraph, u: int) -> KeyedGraph | #notFound {
     if !graph_is_live(g, u) { #notFound } else {
@@ -356,19 +366,13 @@ graph_remove_node(g: KeyedGraph, u: int) -> KeyedGraph | #notFound {
             initial .cur = g;
             while raw_node(cur, u).out_edges.len > 0;
             last_i = raw_node(cur, u).out_edges.len - 1;
-            cur' = match graph_remove_edge_at(cur, u, last_i) {
-                (#notFound | #outOfBounds) -> @sentinel cur,
-                ng -> ng,
-            };
+            cur' = remove_edge_at_or(cur, u, last_i);
         }.cur;
         g_in = loop {
             initial .cur = g_out;
             while raw_node(cur, u).backlinks.len > 0;
             last_b = slot_get_bl(raw_node(cur, u).backlinks, raw_node(cur, u).backlinks.len - 1);
-            cur' = match graph_remove_edge_at(cur, last_b.owner, last_b.out_slot) {
-                (#notFound | #outOfBounds) -> @sentinel cur,
-                ng -> ng,
-            };
+            cur' = remove_edge_at_or(cur, last_b.owner, last_b.out_slot);
         }.cur;
         (new_live, new_free) = slot_free(g_in.live, g_in.free_list, u);
         g_dead = set_node(g_in, u, empty_node(u, GRAPH_CFG[#deadLabel]));
@@ -400,7 +404,7 @@ local enqueue_orphans(g: KeyedGraph, kids: [int], q0: [int], qd0: [bool]) -> ([i
 graph_remove_subgraph_postorder(g: KeyedGraph, root: int) -> (KeyedGraph, [int]) | #notFound {
     if !graph_is_live(g, root) { #notFound } else {
         root_kids = slot_out_targets(raw_node(g, root).out_edges);
-        g1 = graph_remove_node(g, root) else #notFound -> @sentinel g;
+        g1 = remove_node_or(g, root);
         (q0, qd0) = enqueue_orphans(
             g1,
             root_kids,
@@ -415,15 +419,13 @@ graph_remove_subgraph_postorder(g: KeyedGraph, root: int) -> (KeyedGraph, [int])
             initial .deleted: [int] = [];
             while head < q.len;
             k = slot_get_int(q, head, SLOT_SENTINEL[#none]);
-            if graph_is_live(cur, k) && raw_node(cur, k).backlinks.len == 0 {
-                kids = slot_out_targets(raw_node(cur, k).out_edges);
-                cg = graph_remove_node(cur, k) else #notFound -> @sentinel cur;
-                (nq, nqd) = enqueue_orphans(cg, kids, q, queued);
-                cur' = cg;
-                q' = nq;
-                queued' = nqd;
-                deleted' = deleted.push(k);
-            };
+            kids = slot_out_targets(raw_node(cur, k).out_edges);
+            cg = remove_node_or(cur, k);
+            (nq, nqd) = enqueue_orphans(cg, kids, q, queued);
+            cur' = cg;
+            q' = nq;
+            queued' = nqd;
+            deleted' = deleted.push(k);
             head' = head + 1;
         };
         (st.cur, st.deleted.push(root))

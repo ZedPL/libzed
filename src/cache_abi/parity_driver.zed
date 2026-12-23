@@ -3,7 +3,17 @@
 //! Exercises all 3 subsystems (`lru_cache`, `zedi_cutoff`, `handle_table`) plus negative controls and returns
 //! deterministic checksum `1111` across `--interp`, `--opt off`, `--opt release`, and stripped AOT ELF.
 
+import src.cache_abi.bench_pmu.{
+    pmu_all_true,
+    pmu_hit_delta,
+    pmu_unwrap_alloc,
+    pmu_unwrap_lru,
+    pmu_unwrap_plan,
+    pmu_unwrap_table,
+    pmu_unwrap_val,
+};
 import src.cache_abi.handle_table.{
+    HandleTable,
     handle_alloc,
     handle_free,
     handle_gen,
@@ -59,6 +69,28 @@ local PARITY_BYTES = {
     #priv3 -> [40],
 };
 
+/// Computes the weighted 4-digit parity checksum from subsystem verdicts.
+parity_score(
+    lru_ok: bool,
+    zedi_ok: bool,
+    h_ok: bool,
+    neg_ok: bool,
+) -> int = (if lru_ok then PARITY_C[#wLru] else 0)
+    + (if zedi_ok then PARITY_C[#wZedi] else 0)
+    + (if h_ok then PARITY_C[#wHandle] else 0)
+    + (if neg_ok then PARITY_C[#wNeg] else 0);
+
+/// Returns `true` iff [res] is `#digestMismatch`.
+parity_is_mismatch(res: [int] | #miss | #digestMismatch) -> bool = match res {
+    #digestMismatch -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff [res] is `#doubleFree` or `#staleGeneration`.
+parity_is_handle_err(
+    res: int | HandleTable | #nullHandle | #outOfRange | #staleGeneration | #doubleFree,
+) -> bool = match res { (#doubleFree | #staleGeneration) -> true, _ -> false };
+
 /// Verifies LRU byte-cap eviction, promotion, and tamper detection.
 local check_lru() -> bool {
     p1: [int] = PARITY_BYTES[#p1];
@@ -68,14 +100,14 @@ local check_lru() -> bool {
     k2 = digest256_bytes(p2);
     k3 = digest256_bytes(p3);
     c0 = lru_new(PARITY_C[#maxEntries], PARITY_C[#maxBytes]);
-    c1 = match lru_put(c0, k1, p1) { (#digestMismatch | #oversizedPayload) -> @sentinel c0, x -> x };
-    c2 = match lru_put(c1, k2, p2) { (#digestMismatch | #oversizedPayload) -> @sentinel c1, x -> x };
+    c1 = pmu_unwrap_lru(lru_put(c0, k1, p1), c0);
+    c2 = pmu_unwrap_lru(lru_put(c1, k2, p2), c1);
     (c3, g1) = lru_get(c2, k1);
-    hit1 = match g1 { (#miss | #digestMismatch) -> false, _ -> true };
-    c4 = match lru_put(c3, k3, p3) { (#digestMismatch | #oversizedPayload) -> @sentinel c3, x -> x };
+    hit1 = pmu_hit_delta(g1) == 1;
+    c4 = pmu_unwrap_lru(lru_put(c3, k3, p3), c3);
     (_, tamper_res) = lru_get(lru_corrupt_payload(c4, k3, p1), k3);
-    tamper_ok = match tamper_res { #digestMismatch -> true, _ -> false };
-    hit1 && lru_contains(c4, k1) && !lru_contains(c4, k2) && lru_contains(c4, k3) && tamper_ok
+    tamper_ok = parity_is_mismatch(tamper_res);
+    pmu_all_true([hit1, lru_contains(c4, k1), !lru_contains(c4, k2), lru_contains(c4, k3), tamper_ok])
 }
 
 /// Verifies `.zedi` private-body `O(1)` cutoff and public-signature transitive cone invalidation.
@@ -108,42 +140,25 @@ local check_zedi() -> bool {
             ),
         ],
     );
-    priv_ok = match zedi_apply_edit(g, 0, PARITY_BYTES[#sig0], PARITY_BYTES[#priv0Edit]) {
-        #unknownUnit -> false,
-        p -> p.cutoff_hit && p.dirty_units.len == 1,
-    };
-    pub_ok = match zedi_apply_edit(g, 0, PARITY_BYTES[#sig0Edit], PARITY_BYTES[#priv0]) {
-        #unknownUnit -> false,
-        p -> !p.cutoff_hit && p.interface_changed && p.dirty_units.len == PARITY_C[#dirtyConeLen],
-    };
-    priv_ok && pub_ok
+    (_, priv_len) = pmu_unwrap_plan(zedi_apply_edit(g, 0, PARITY_BYTES[#sig0], PARITY_BYTES[#priv0Edit]), g);
+    (_, pub_len) = pmu_unwrap_plan(zedi_apply_edit(g, 0, PARITY_BYTES[#sig0Edit], PARITY_BYTES[#priv0]), g);
+    pmu_all_true([priv_len == 1, pub_len == PARITY_C[#dirtyConeLen]])
 }
 
 /// Verifies handle-table alloc/get/free, ABA generation protection, and zero-leak cleanup.
 local check_handles() -> (bool, bool) {
     t0 = handle_table_new(PARITY_C[#handleCap]);
-    (t1, h1) = handle_alloc(t0, PARITY_C[#valA]) else #tableFull -> @sentinel ((t0, 0));
-    t2 = match handle_free(t1, h1) {
-        (#nullHandle | #outOfRange | #staleGeneration | #doubleFree) -> @sentinel t1,
-        x -> x,
-    };
-    df_ok = match handle_free(t2, h1) { #doubleFree -> true, _ -> false };
-    (t3, h2) = handle_alloc(t2, PARITY_C[#valB]) else #tableFull -> @sentinel ((t2, 0));
-    aba_ok = match handle_get(t3, h1) { #staleGeneration -> true, _ -> false };
-    v_ok = match handle_get(t3, h2) {
-        (#nullHandle | #outOfRange | #staleGeneration) -> false,
-        v -> v == PARITY_C[#valB],
-    };
-    t4 = match handle_free(t3, h2) {
-        (#nullHandle | #outOfRange | #staleGeneration | #doubleFree) -> @sentinel t3,
-        x -> x,
-    };
-    o1_ok = match handle_validate_o1(h2, PARITY_C[#expectedGen], PARITY_C[#handleCap], true) {
-        (#nullHandle | #outOfRange | #staleGeneration) -> false,
-        s -> s == handle_slot(h2) && handle_gen(h2) == PARITY_C[#expectedGen],
-    };
+    (t1, h1) = pmu_unwrap_alloc(handle_alloc(t0, PARITY_C[#valA]), t0);
+    t2 = pmu_unwrap_table(handle_free(t1, h1), t1);
+    df_ok = parity_is_handle_err(handle_free(t2, h1));
+    (t3, h2) = pmu_unwrap_alloc(handle_alloc(t2, PARITY_C[#valB]), t2);
+    aba_ok = parity_is_handle_err(handle_get(t3, h1));
+    v_ok = pmu_unwrap_val(handle_get(t3, h2), -1) == PARITY_C[#valB];
+    t4 = pmu_unwrap_table(handle_free(t3, h2), t3);
+    s_o1 = pmu_unwrap_val(handle_validate_o1(h2, PARITY_C[#expectedGen], PARITY_C[#handleCap], true), -1);
+    o1_ok = pmu_all_true([s_o1 == handle_slot(h2), handle_gen(h2) == PARITY_C[#expectedGen]]);
     wrap_ok = handle_next_generation(PARITY_C[#maxGen32]) == 1;
-    (v_ok && handle_table_no_leaks(t4) && o1_ok && wrap_ok, df_ok && aba_ok)
+    (pmu_all_true([v_ok, handle_table_no_leaks(t4), o1_ok, wrap_ok]), pmu_all_true([df_ok, aba_ok]))
 }
 
 /// Entry point for 4-way differential parity verification; returns `1111` when all checks pass.
@@ -151,8 +166,5 @@ main() -> int {
     lru_ok = check_lru();
     zedi_ok = check_zedi();
     (h_ok, neg_ok) = check_handles();
-    (if lru_ok then PARITY_C[#wLru] else 0)
-        + (if zedi_ok then PARITY_C[#wZedi] else 0)
-        + (if h_ok then PARITY_C[#wHandle] else 0)
-        + (if neg_ok then PARITY_C[#wNeg] else 0)
+    parity_score(lru_ok, zedi_ok, h_ok, neg_ok)
 }
