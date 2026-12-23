@@ -1,0 +1,288 @@
+//! Comprehensive strict-coverage unit tests for `libzed.embedded_synth`.
+
+import src.embedded_synth.fixed_cordic.{
+    CORDIC_CONST,
+    FX_CONST,
+    FixedQ16,
+    FixedQ30,
+    McuBudget,
+    cordic_atan2,
+    cordic_hypot,
+    cordic_ln,
+    cordic_sincos,
+    cordic_sincos_scalar,
+    cordic_sqrt,
+    q16_sub_sat,
+    q30_add_sat,
+    q30_from_q16,
+    q30_sub_sat,
+};
+import src.embedded_synth.sdf_graph.{
+    SdfEdge,
+    SdfNode,
+    SdfPipeline,
+    bits_needed_for_range,
+    infer_bitwidths,
+    sdf_solve_schedule,
+};
+import src.embedded_synth.rtl_emit.{emit_firrtl, emit_systemverilog, sim_sdf_cycles};
+import src.embedded_synth.bench_pmu.{
+    bench_alloc_cordic_batch,
+    bench_alloc_sdf_rtl_emit,
+    bench_o1_cordic_sincos,
+    test_pmu_scaling_negative_controls,
+};
+import src.embedded_synth.parity_driver.{
+    check_hyp_cordic_at,
+    check_mcu_budget_at,
+    check_rtl_sim_for,
+    check_sdf_sched_for,
+    main,
+    parity_weight,
+};
+
+/// Covers all remaining `fixed_cordic` functions and boundary/quadrant branches.
+test_fixed_cordic_edges_and_scalar() -> bool {
+    q16_lo = q16_sub_sat(FixedQ16(raw: FX_CONST[#q16Min]), FixedQ16(raw: FX_CONST[#q16One]));
+    q30_hi = q30_add_sat(FixedQ30(raw: FX_CONST[#q30Max]), FixedQ30(raw: FX_CONST[#q30One]));
+    q30_lo = q30_sub_sat(FixedQ30(raw: FX_CONST[#q30Min]), FixedQ30(raw: FX_CONST[#q30One]));
+    q30_neg = q30_from_q16(FixedQ16(raw: -FX_CONST[#q16One]));
+    sat_ok = q16_lo.raw == FX_CONST[#q16Min]
+        && q30_hi.raw == FX_CONST[#q30Max]
+        && q30_lo.raw == FX_CONST[#q30Min]
+        && q30_neg.raw == -FX_CONST[#q30One];
+    pi = CORDIC_CONST[#piQ30];
+    hpi = CORDIC_CONST[#halfPiQ30];
+    s_q1 = cordic_sincos_scalar(hpi div 2, true);
+    c_q1 = cordic_sincos_scalar(hpi div 2, false);
+    s_q2 = cordic_sincos_scalar(hpi + 200000000, true);
+    c_q2 = cordic_sincos_scalar(hpi + 200000000, false);
+    s_q3 = cordic_sincos_scalar(-hpi - 200000000, true);
+    c_q3 = cordic_sincos_scalar(-hpi - 200000000, false);
+    (_, _) = cordic_sincos(FixedQ30(raw: pi + 400000000));
+    (_, _) = cordic_sincos(FixedQ30(raw: -pi - 400000000));
+    sc_ok = s_q1 > 0 && c_q1 > 0 && s_q2 > 0 && c_q2 < 0 && s_q3 < 0 && c_q3 < 0;
+    a0 = cordic_atan2(FixedQ30(raw: 0), FixedQ30(raw: 0));
+    a_q2 = cordic_atan2(FixedQ30(raw: FX_CONST[#q30One]), FixedQ30(raw: -FX_CONST[#q30One]));
+    a_q3 = cordic_atan2(FixedQ30(raw: -FX_CONST[#q30One]), FixedQ30(raw: -FX_CONST[#q30One]));
+    h0 = cordic_hypot(FixedQ30(raw: 0), FixedQ30(raw: 0));
+    h_neg = cordic_hypot(FixedQ30(raw: -FX_CONST[#q30One]), FixedQ30(raw: -FX_CONST[#q30One]));
+    vec_ok = a0.raw == 0 && a_q2.raw > hpi && a_q3.raw < -hpi && h0.raw == 0 && h_neg.raw > FX_CONST[#q30One];
+    ln_small = match cordic_ln(FixedQ30(raw: FX_CONST[#q30Quarter])) {
+        #domainError -> false,
+        v -> v.raw < 0,
+    };
+    sq_zero = match cordic_sqrt(FixedQ30(raw: 0)) { #domainError -> false, v -> v.raw == 0 };
+    sq_small = match cordic_sqrt(FixedQ30(raw: FX_CONST[#q30Quarter])) {
+        #domainError -> false,
+        v -> v.raw > 0 && v.raw < FX_CONST[#q30One],
+    };
+    sat_ok && sc_ok && vec_ok && ln_small && sq_zero && sq_small
+}
+
+/// Covers all `sdf_graph` error paths, `bits_needed_for_range` edge cases, and all `rtl_emit` ops/signedness.
+test_sdf_graph_and_rtl_emit_full_ops() -> bool {
+    bw_ok = bits_needed_for_range(0, -5, false) == 1
+        && bits_needed_for_range(-8, -1, true) == 4
+        && bits_needed_for_range(0, 15, true) == 5
+        && bits_needed_for_range(0, 4611686018427387904, false) == 62
+        && bits_needed_for_range(-4611686018427387904, 4611686018427387904, true) == 62;
+    e_empty = match infer_bitwidths(SdfPipeline(name: "e", nodes: [], edges: [])) {
+        #emptyPipeline -> true,
+        _ -> false,
+    };
+    e_inv_node = match infer_bitwidths(
+        SdfPipeline(
+            name: "n",
+            nodes: [SdfNode(id: 5, name: "x", op: #input, min_val: 0, max_val: 1)],
+            edges: [],
+        ),
+    ) {
+        #invalidNode -> true,
+        _ -> false,
+    };
+    e_inv_rate = match infer_bitwidths(
+        SdfPipeline(
+            name: "r",
+            nodes: [
+                SdfNode(id: 0, name: "a", op: #input, min_val: 0, max_val: 1),
+                SdfNode(id: 1, name: "b", op: #add, min_val: 0, max_val: 1),
+            ],
+            edges: [SdfEdge(src: 0, dst: 1, prod_rate: 0, cons_rate: 1, fifo_cap: 2, init_tokens: 0)],
+        ),
+    ) {
+        #invalidRate -> true,
+        _ -> false,
+    };
+    e_cyc = match infer_bitwidths(
+        SdfPipeline(
+            name: "c",
+            nodes: [
+                SdfNode(id: 0, name: "a", op: #add, min_val: 0, max_val: 1),
+                SdfNode(id: 1, name: "b", op: #add, min_val: 0, max_val: 1),
+            ],
+            edges: [
+                SdfEdge(src: 0, dst: 1, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+                SdfEdge(src: 1, dst: 0, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+            ],
+        ),
+    ) {
+        #cycleDetected -> true,
+        _ -> false,
+    };
+    e_rate_mis = match sdf_solve_schedule(
+        SdfPipeline(
+            name: "m",
+            nodes: [
+                SdfNode(id: 0, name: "a", op: #input, min_val: 0, max_val: 1),
+                SdfNode(id: 1, name: "b", op: #add, min_val: 0, max_val: 1),
+                SdfNode(id: 2, name: "c", op: #add, min_val: 0, max_val: 1),
+            ],
+            edges: [
+                SdfEdge(src: 0, dst: 1, prod_rate: 2, cons_rate: 1, fifo_cap: 4, init_tokens: 0),
+                SdfEdge(src: 0, dst: 2, prod_rate: 1, cons_rate: 1, fifo_cap: 4, init_tokens: 0),
+                SdfEdge(src: 1, dst: 2, prod_rate: 1, cons_rate: 1, fifo_cap: 4, init_tokens: 0),
+            ],
+        ),
+    ) {
+        #rateMismatch -> true,
+        _ -> false,
+    };
+    e_fifo = match sdf_solve_schedule(
+        SdfPipeline(
+            name: "f",
+            nodes: [
+                SdfNode(id: 0, name: "a", op: #input, min_val: 0, max_val: 1),
+                SdfNode(id: 1, name: "b", op: #add, min_val: 0, max_val: 1),
+            ],
+            edges: [SdfEdge(src: 0, dst: 1, prod_rate: 2, cons_rate: 1, fifo_cap: 1, init_tokens: 0)],
+        ),
+    ) {
+        #fifoUnderSized -> true,
+        _ -> false,
+    };
+    full_pipe = SdfPipeline(
+        name: "all_ops",
+        nodes: [
+            SdfNode(id: 0, name: "a", op: #input, min_val: -8, max_val: 7),
+            SdfNode(id: 1, name: "b", op: #input, min_val: -4, max_val: 4),
+            SdfNode(id: 2, name: "k", op: #constVal(val: -3), min_val: 0, max_val: 0),
+            SdfNode(id: 3, name: "s", op: #sub, min_val: 0, max_val: 0),
+            SdfNode(id: 4, name: "p", op: #mul, min_val: 0, max_val: 0),
+            SdfNode(id: 5, name: "l0", op: #shlConst(shift: -1), min_val: 0, max_val: 0),
+            SdfNode(id: 6, name: "l1", op: #shlConst(shift: 40), min_val: 0, max_val: 0),
+            SdfNode(id: 7, name: "r0", op: #shrConst(shift: -1), min_val: 0, max_val: 0),
+            SdfNode(id: 8, name: "r1", op: #shrConst(shift: 40), min_val: 0, max_val: 0),
+            SdfNode(id: 9, name: "m", op: #mux, min_val: 0, max_val: 0),
+            SdfNode(id: 10, name: "y", op: #add, min_val: 0, max_val: 0),
+        ],
+        edges: [
+            SdfEdge(src: 0, dst: 3, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+            SdfEdge(src: 1, dst: 3, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+            SdfEdge(src: 3, dst: 4, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+            SdfEdge(src: 2, dst: 4, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+            SdfEdge(src: 4, dst: 5, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+            SdfEdge(src: 0, dst: 6, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+            SdfEdge(src: 5, dst: 7, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+            SdfEdge(src: 6, dst: 8, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+            SdfEdge(src: 0, dst: 9, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+            SdfEdge(src: 1, dst: 9, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+            SdfEdge(src: 7, dst: 10, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+            SdfEdge(src: 9, dst: 10, prod_rate: 1, cons_rate: 1, fifo_cap: 2, init_tokens: 0),
+        ],
+    );
+    full_ok = match infer_bitwidths(full_pipe) {
+        (#emptyPipeline
+        | #invalidNode
+        | #invalidRate
+        | #cycleDetected
+        | #rateMismatch
+        | #fifoUnderSized) -> false,
+        ws -> {
+            sv = emit_systemverilog(full_pipe, ws);
+            fr = emit_firrtl(full_pipe, ws);
+            tr = sim_sdf_cycles(
+                full_pipe,
+                ws,
+                [[3, -2, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, -4, 0, 0, 0, 0, 0, 0, 0, 0, 0]],
+                3,
+            );
+            tr_empty = sim_sdf_cycles(SdfPipeline(name: "e", nodes: [], edges: []), [], [], 1);
+            sv.len > 100 && fr.len > 100 && tr.len == 3 && tr_empty.len == 1
+        },
+    };
+    bad_src = SdfPipeline(
+        name: "bs",
+        nodes: [SdfNode(id: 0, name: "a", op: #input, min_val: 0, max_val: 1)],
+        edges: [SdfEdge(src: -1, dst: 0, prod_rate: 1, cons_rate: 1, fifo_cap: 1, init_tokens: 0)],
+    );
+    bad_dst = SdfPipeline(
+        name: "bd",
+        nodes: [SdfNode(id: 0, name: "a", op: #input, min_val: 0, max_val: 1)],
+        edges: [SdfEdge(src: 0, dst: 9, prod_rate: 1, cons_rate: 1, fifo_cap: 1, init_tokens: 0)],
+    );
+    bad_cons = SdfPipeline(
+        name: "bc",
+        nodes: [
+            SdfNode(id: 0, name: "a", op: #input, min_val: 0, max_val: 1),
+            SdfNode(id: 1, name: "b", op: #add, min_val: 0, max_val: 1),
+        ],
+        edges: [SdfEdge(src: 0, dst: 1, prod_rate: 1, cons_rate: 0, fifo_cap: 1, init_tokens: 0)],
+    );
+    s_errs = match sdf_solve_schedule(SdfPipeline(name: "e", nodes: [], edges: [])) {
+        #emptyPipeline -> true,
+        _ -> false,
+    }
+        && match sdf_solve_schedule(bad_src) { #invalidNode -> true, _ -> false }
+        && match sdf_solve_schedule(bad_dst) { #invalidNode -> true, _ -> false }
+        && match sdf_solve_schedule(bad_cons) { #invalidRate -> true, _ -> false };
+    sv_oob = emit_systemverilog(bad_dst, []);
+    fr_oob = emit_firrtl(bad_dst, []);
+    bw_ok
+        && e_empty
+        && e_inv_node
+        && e_inv_rate
+        && e_cyc
+        && e_rate_mis
+        && e_fifo
+        && full_ok
+        && s_errs
+        && sv_oob.len > 0
+        && fr_oob.len > 0
+}
+
+/// Smoke-tests `bench_pmu` exported helpers and `parity_driver.main()`.
+test_bench_pmu_and_parity_driver() -> bool {
+    b0 = bench_alloc_cordic_batch(0);
+    b1 = bench_alloc_cordic_batch(1);
+    b2_0 = bench_alloc_sdf_rtl_emit(0);
+    b2 = bench_alloc_sdf_rtl_emit(1);
+    b3 = bench_o1_cordic_sincos(1);
+    b4 = test_pmu_scaling_negative_controls();
+    pw = parity_weight(false, 10) == 0 && parity_weight(true, 10) == 10;
+    empty_p = SdfPipeline(name: "e", nodes: [], edges: []);
+    tiny_p = SdfPipeline(
+        name: "t",
+        nodes: [SdfNode(id: 0, name: "a", op: #input, min_val: 0, max_val: 1)],
+        edges: [],
+    );
+    neg_hyp = !check_hyp_cordic_at(FixedQ30(raw: -1), FixedQ30(raw: -1));
+    over_b = McuBudget(target: #avrAtmega, static_buf_bytes: 4096, stack_frame_bytes: 128, reserve_bytes: 0);
+    small_b = McuBudget(target: #rv32imac, static_buf_bytes: 128, stack_frame_bytes: 64, reserve_bytes: 0);
+    neg_mcu = !check_mcu_budget_at(over_b, small_b);
+    neg_sdf = !check_sdf_sched_for(empty_p) && !check_sdf_sched_for(tiny_p);
+    neg_rtl = !check_rtl_sim_for(empty_p, 2) && !check_rtl_sim_for(tiny_p, 0);
+    p = main();
+    b0 >= 64
+        && b1 >= 64
+        && b2_0 == 0
+        && b2 > 0
+        && b3 != 0
+        && b4
+        && pw
+        && neg_hyp
+        && neg_mcu
+        && neg_sdf
+        && neg_rtl
+        && p == 11111
+}
