@@ -1,0 +1,331 @@
+//! SSA-mode coverage-sealing unit tests for `libzed.ml_ext` Llama modules (`llama_tok`, `llama`).
+
+import src.ml_ext.llama.{
+    KvRingCache,
+    LlamaConfig,
+    LlamaLayer,
+    LlamaModel,
+    QuantMatrix,
+    gqa_attention_step,
+    kv_cache_new,
+    kv_cache_push,
+    llama_forward_step,
+    llama_generate,
+    llama_layer_forward,
+    quant_matrix_from_dense,
+    rms_norm,
+    swiglu_ffn,
+};
+import src.ml_ext.llama_tok.{
+    BpeMerge,
+    BpeVocab,
+    bpe_decode,
+    bpe_encode,
+    online_softmax,
+    prng_next,
+    rms_norm_scalar_o1,
+    rope_angle_o1,
+    sample_greedy,
+    sample_top_k_top_p,
+    silu_f64,
+};
+import src.tensor.quant.{Q8_0Block};
+
+/// Covers `llama_tok` uncovered function `rms_norm_scalar_o1`, `silu_f64`, and all edge branches.
+test_llama_tok_edge_cases() -> bool {
+    rn = rms_norm_scalar_o1(2.0, 0.5, 4.0, 0.0);
+    ra = rope_angle_o1(3, 1, 0, 10000.0);
+    s_lo = silu_f64(-800.0);
+    s_hi = silu_f64(1.0);
+    p0 = prng_next(0);
+    pn = prng_next(-7);
+    pm = prng_next(2147483647);
+    sm0 = online_softmax([]);
+    sg0 = sample_greedy([]);
+    st_empty = sample_top_k_top_p([], 1.0, 2, 0.9, 1);
+    st_cold = sample_top_k_top_p([1.0, 2.0], 0.0, 2, 0.9, 1);
+    st_k0 = sample_top_k_top_p([0.1, 0.2, 0.3], 1.0, 0, 0.0, 7);
+    st_kbig = sample_top_k_top_p([0.1, 0.2, 0.3], 1.0, 99, 2.0, 13);
+    st_p1 = sample_top_k_top_p([1.0, 1.0, 1.0, 1.0], 1.0, 4, 1.0, 12345);
+    v_empty = BpeVocab(tokens: [[65]], merges: []);
+    v_one = BpeVocab(tokens: [[65], [66]], merges: [BpeMerge(left: 65, right: 66, merged: 2)]);
+    be1 = bpe_encode(v_one, [65]);
+    be2 = bpe_encode(v_empty, [65, 66]);
+    bd_oob = bpe_decode(v_one, [-1, 0, 99]);
+    fabs(rn - 0.5) < 1.0e-9
+        && ra > 0.0
+        && s_lo == 0.0
+        && s_hi > 0.5
+        && p0.u > 0.0
+        && pn.u > 0.0
+        && pm.u > 0.0
+        && sm0.len == 0
+        && sg0 == 0
+        && st_empty.token_id == 0
+        && st_cold.token_id == 1
+        && st_k0.token_id >= 0
+        && st_kbig.token_id >= 0
+        && st_p1.token_id >= 0
+        && be1.len == 1
+        && be2.len == 2
+        && bd_oob.len == 1
+}
+
+/// Builds a tiny valid `f64`-mode `QuantMatrix` of shape `(rows, cols)` filled with [val].
+local make_f64_qm(rows: int, cols: int, val: f64) -> QuantMatrix {
+    d = loop i {
+        initial .out: [f64] = [];
+        while i < rows * cols;
+        out' = out.push(val);
+    }.out;
+    QuantMatrix(mode: #f64, rows:, cols:, dense: d, q8: [], q4: [], q4k: [])
+}
+
+/// Builds a tiny 1-head `LlamaLayer` with customizable projection matrices for error-path testing.
+local mk_layer(
+    ones: [f64],
+    ok2: QuantMatrix,
+    wq: QuantMatrix,
+    wk: QuantMatrix,
+    wv: QuantMatrix,
+    wo: QuantMatrix,
+    wg: QuantMatrix,
+) -> LlamaLayer = LlamaLayer(
+    attn_norm: ones,
+    wq:,
+    wk:,
+    wv:,
+    wo:,
+    ffn_norm: ones,
+    w_gate: wg,
+    w_up: ok2,
+    w_down: ok2,
+);
+
+/// Covers `llama` error paths (`quant_matrix_from_dense`, `rms_norm`, `kv_cache_new`, `kv_cache_push`,
+/// `gqa_attention_step`, `swiglu_ffn`, `llama_layer_forward`, `llama_forward_step`, `llama_generate`).
+test_llama_error_and_edge_paths() -> bool {
+    nan = 0.0 / 0.0;
+    r32 = loop i {
+        initial .out: [f64] = [];
+        while i < 32;
+        out' = out.push(0.1 * f64(i - 16));
+    }.out;
+    r32_nan = loop i {
+        initial .out: [f64] = [];
+        while i < 32;
+        out' = out.push(if i == 0 then nan else 0.1);
+    }.out;
+    r256 = loop i {
+        initial .out: [f64] = [];
+        while i < 256;
+        out' = out.push(0.01 * f64(i mod 17 - 8));
+    }.out;
+    r256_nan = loop i {
+        initial .out: [f64] = [];
+        while i < 256;
+        out' = out.push(if i == 0 then nan else 0.01);
+    }.out;
+    q_ok = quant_matrix_from_dense(1, 32, r32, #q8_0) is QuantMatrix
+        && quant_matrix_from_dense(1, 32, r32, #q4_0) is QuantMatrix
+        && quant_matrix_from_dense(1, 256, r256, #q4_k) is QuantMatrix;
+    q_bad = quant_matrix_from_dense(0, 4, [1.0], #f64) is #shapeMismatch
+        && quant_matrix_from_dense(1, 0, [1.0], #f64) is #shapeMismatch
+        && quant_matrix_from_dense(1, 4, [1.0], #f64) is #shapeMismatch
+        && quant_matrix_from_dense(1, 3, [1.0, 2.0, 3.0], #q8_0) is #shapeMismatch
+        && quant_matrix_from_dense(1, 3, [1.0, 2.0, 3.0], #q4_0) is #shapeMismatch
+        && quant_matrix_from_dense(1, 3, [1.0, 2.0, 3.0], #q4_k) is #shapeMismatch;
+    q_nan = quant_matrix_from_dense(1, 32, r32_nan, #q8_0) is #nonFinite
+        && quant_matrix_from_dense(1, 32, r32_nan, #q4_0) is #nonFinite
+        && quant_matrix_from_dense(1, 256, r256_nan, #q4_k) is #nonFinite;
+    rn_edge = rms_norm([], [], 1.0e-5).len == 0
+        && rms_norm([1.0, 2.0], [1.0, 1.0], 0.0).len == 2
+        && rms_norm([1.0, 2.0], [1.0, 1.0], nan).len == 2;
+    c_zero = kv_cache_new(0, 0, 0);
+    bad_c = KvRingCache(
+        max_window: 2,
+        n_kv_heads: 1,
+        head_dim: 2,
+        count: 2,
+        write_pos: -1,
+        k_slots: [],
+        v_slots: [],
+    );
+    c_pushed = kv_cache_push(bad_c, [1.0, 1.0], [1.0, 1.0]);
+    gqa0 = gqa_attention_step([1.0, 1.0], bad_c, 0);
+    gqa_hd0 = gqa_attention_step(
+        [1.0, 1.0],
+        KvRingCache(
+            max_window: 1,
+            n_kv_heads: 0,
+            head_dim: 0,
+            count: 0,
+            write_pos: 0,
+            k_slots: [],
+            v_slots: [],
+        ),
+        1,
+    );
+    gqa_oob = gqa_attention_step([1.0, 1.0], bad_c, 1);
+
+    cfg = LlamaConfig(
+        dim: 2,
+        hidden_dim: 2,
+        n_heads: 1,
+        n_kv_heads: 1,
+        vocab_size: 2,
+        max_window: 2,
+        rope_theta: 10000.0,
+        rms_eps: 1.0e-5,
+    );
+    ok2 = make_f64_qm(2, 2, 0.25);
+    bad2 = make_f64_qm(2, 3, 0.25);
+    q8_chk = QuantMatrix(
+        mode: #q8_0,
+        rows: 2,
+        cols: 2,
+        dense: [],
+        q8: [[Q8_0Block(d_f16: 0, qs: [])]],
+        q4: [],
+        q4k: [],
+    );
+    ones = [1.0, 1.0];
+    nans = [nan, 1.0];
+    c0 = kv_cache_new(2, 1, 2);
+    sw_err = swiglu_ffn(ones, ok2, bad2, ok2) is #shapeMismatch
+        && swiglu_ffn(nans, ok2, q8_chk, ok2) is #nonFinite;
+    lf_err = llama_layer_forward(
+        ones,
+        mk_layer(ones, ok2, bad2, ok2, ok2, ok2, ok2),
+        cfg,
+        c0,
+        0,
+    ) is #shapeMismatch
+        && llama_layer_forward(
+            nans,
+            mk_layer(ones, ok2, q8_chk, ok2, ok2, ok2, ok2),
+            cfg,
+            c0,
+            0,
+        ) is #nonFinite
+        && llama_layer_forward(
+            ones,
+            mk_layer(ones, ok2, ok2, bad2, ok2, ok2, ok2),
+            cfg,
+            c0,
+            0,
+        ) is #shapeMismatch
+        && llama_layer_forward(
+            nans,
+            mk_layer(ones, ok2, ok2, q8_chk, ok2, ok2, ok2),
+            cfg,
+            c0,
+            0,
+        ) is #nonFinite
+        && llama_layer_forward(
+            ones,
+            mk_layer(ones, ok2, ok2, ok2, bad2, ok2, ok2),
+            cfg,
+            c0,
+            0,
+        ) is #shapeMismatch
+        && llama_layer_forward(
+            nans,
+            mk_layer(ones, ok2, ok2, ok2, q8_chk, ok2, ok2),
+            cfg,
+            c0,
+            0,
+        ) is #nonFinite
+        && llama_layer_forward(
+            ones,
+            mk_layer(ones, ok2, ok2, ok2, ok2, bad2, ok2),
+            cfg,
+            c0,
+            0,
+        ) is #shapeMismatch
+        && llama_layer_forward(
+            nans,
+            mk_layer(ones, ok2, ok2, ok2, ok2, q8_chk, ok2),
+            cfg,
+            c0,
+            0,
+        ) is #nonFinite
+        && llama_layer_forward(
+            ones,
+            mk_layer(ones, ok2, ok2, ok2, ok2, ok2, bad2),
+            cfg,
+            c0,
+            0,
+        ) is #shapeMismatch
+        && llama_layer_forward(
+            nans,
+            mk_layer(ones, ok2, ok2, ok2, ok2, ok2, q8_chk),
+            cfg,
+            c0,
+            0,
+        ) is #nonFinite;
+
+    emb = [[0.5, -0.5], [-0.5, 0.5]];
+    emb_nan = [[nan, -0.5], [-0.5, 0.5]];
+    m_ok = LlamaModel(
+        cfg:,
+        tok_emb: emb,
+        layers: [mk_layer(ones, ok2, ok2, ok2, ok2, ok2, ok2)],
+        final_norm: ones,
+        lm_head: ok2,
+    );
+    m_sh = LlamaModel(
+        cfg:,
+        tok_emb: emb,
+        layers: [mk_layer(ones, ok2, bad2, ok2, ok2, ok2, ok2)],
+        final_norm: ones,
+        lm_head: ok2,
+    );
+    m_nf = LlamaModel(
+        cfg:,
+        tok_emb: emb_nan,
+        layers: [mk_layer(ones, ok2, q8_chk, ok2, ok2, ok2, ok2)],
+        final_norm: ones,
+        lm_head: ok2,
+    );
+    m_lm_sh = LlamaModel(
+        cfg:,
+        tok_emb: emb,
+        layers: [mk_layer(ones, ok2, ok2, ok2, ok2, ok2, ok2)],
+        final_norm: ones,
+        lm_head: bad2,
+    );
+    m_lm_nf = LlamaModel(
+        cfg:,
+        tok_emb: emb,
+        layers: [mk_layer(ones, ok2, ok2, ok2, ok2, ok2, ok2)],
+        final_norm: nans,
+        lm_head: q8_chk,
+    );
+
+    fs_err = llama_forward_step(m_ok, -1, 0, [c0]) is #shapeMismatch
+        && llama_forward_step(m_ok, 99, 0, [c0]) is #shapeMismatch
+        && llama_forward_step(m_ok, 0, 0, []) is #shapeMismatch
+        && llama_forward_step(m_sh, 0, 0, [c0]) is #shapeMismatch
+        && llama_forward_step(m_nf, 0, 0, [c0]) is #nonFinite
+        && llama_forward_step(m_lm_sh, 0, 0, [c0]) is #shapeMismatch
+        && llama_forward_step(m_lm_nf, 0, 0, [c0]) is #nonFinite;
+    gen_ok = llama_generate(m_ok, 0, 2, 0.0, 2, 0.9, 1) is [int]
+        && llama_generate(m_ok, 0, 2, 0.8, 2, 0.9, 1) is [int]
+        && llama_generate(m_sh, 0, 1, 0.8, 2, 0.9, 1) is #shapeMismatch
+        && llama_generate(m_nf, 0, 1, 0.8, 2, 0.9, 1) is #nonFinite;
+
+    q_ok
+        && q_bad
+        && q_nan
+        && rn_edge
+        && c_zero.max_window == 1
+        && c_pushed.count == 2
+        && gqa0.len == 0
+        && gqa_hd0.len == 0
+        && gqa_oob.len == 2
+        && sw_err
+        && lf_err
+        && fs_err
+        && gen_ok
+}

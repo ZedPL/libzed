@@ -11,6 +11,7 @@ import src.ml_ext.llama.{
     gqa_attention_step,
     kv_cache_new,
     kv_cache_push,
+    QuantMatrix,
     quant_matrix_from_dense,
     quant_matvec,
     rms_norm,
@@ -40,17 +41,17 @@ PARITY_SPEC = {
 };
 
 /// Quantizes a float into a deterministic signed micro-unit integer for exact 4-way parity comparison.
-local micro(x: f64) -> int {
+micro(x: f64) -> int {
     v = x * PARITY_SPEC[#scaleInt];
-    if v >= 0.0 then loop {
-        initial .k = 0;
-        while f64(k + 1) <= v + 0.5 && k < 100000000;
-        k' = k + 1;
-    }.k else -loop {
-        initial .k = 0;
-        while f64(k + 1) <= -v + 0.5 && k < 100000000;
-        k' = k + 1;
-    }.k
+    s = if v >= 0.0 then 1 else -1;
+    s * (int(fabs(v) + 0.5) else #notFinite -> @sentinel 0)
+}
+
+/// Encodes and decodes [file] for parity checksum evaluation.
+parity_gguf_eval(file: GgufFile) -> int {
+    raw = gguf_encode(file) else _ -> @sentinel [];
+    dec = gguf_decode(raw) else _ -> @sentinel file;
+    raw.len * 1000 + dec.kv.len * 100 + dec.tensors.len * 10 + get_int(dec.tensor_data, 5)
 }
 
 /// Runs the GGUF v3 encode/decode parity stage and returns a deterministic byte checksum.
@@ -67,21 +68,14 @@ local run_gguf_stage() -> int {
         out' = out.push(bitAnd(i * 7 + 3, 255));
     }.out;
     file = GgufFile(version: GGUF_SPEC[#version3], alignment: 32, kv: kvs, tensors: ts, tensor_data: payload);
-    match gguf_encode(file) {
-        #badMagic -> -1,
-        #unsupportedVersion -> -2,
-        #truncated -> -3,
-        #alignmentViolation -> -4,
-        #duplicateTensor -> -5,
-        raw -> match gguf_decode(raw) {
-            #badMagic -> -11,
-            #unsupportedVersion -> -12,
-            #truncated -> -13,
-            #alignmentViolation -> -14,
-            #duplicateTensor -> -15,
-            dec -> raw.len * 1000 + dec.kv.len * 100 + dec.tensors.len * 10 + get_int(dec.tensor_data, 5),
-        },
-    }
+    parity_gguf_eval(file)
+}
+
+/// Quantizes [mat_dense] to `Q8_0` and evaluates `quant_matvec` against [attn].
+parity_quant_proj(rows: int, cols: int, mat_dense: [f64], attn: [f64]) -> [f64] {
+    qm = quant_matrix_from_dense(rows, cols, mat_dense, #q8_0)
+        else _ -> @sentinel QuantMatrix(mode: #f64, rows: 1, cols: 1, dense: [0.0], q8: [], q4: [], q4k: []);
+    quant_matvec(qm, attn) else _ -> @sentinel [0.0]
 }
 
 /// Runs the quantized `Q8_0` Llama attention + RoPE + BPE + sampling stage.
@@ -116,13 +110,7 @@ local run_llama_stage() -> int {
         while idx < PARITY_SPEC[#rows] * d;
         out' = out.push(0.25 * cos(f64(idx * 5 + 2)));
     }.out;
-    logits = match quant_matrix_from_dense(PARITY_SPEC[#rows], d, mat_dense, #q8_0) {
-        #shapeMismatch -> [0.0],
-        #nonFinite -> [0.0],
-        qm -> {
-            quant_matvec(qm, attn) else #shapeMismatch -> @sentinel [0.0], #nonFinite -> @sentinel [0.0]
-        },
-    };
+    logits = parity_quant_proj(PARITY_SPEC[#rows], d, mat_dense, attn);
     sr = sample_top_k_top_p(logits, 0.7, 3, 0.9, PARITY_SPEC[#seed]);
     base_toks = loop b {
         initial .out: [[int]] = [];
