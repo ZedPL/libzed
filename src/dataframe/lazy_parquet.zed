@@ -8,6 +8,7 @@
 //!    zero intermediate filtered or projected `DataFrame` materialization.
 
 import src.dataframe.ops.{df_filter, df_select};
+import src.dataframe.sort.{sort_get_int, sort_set_int};
 import src.dataframe.types.{
     Column,
     DataFrame,
@@ -200,11 +201,11 @@ local row_matches_cols(pcols: [Column], preds: [Pred], r: int) -> bool = loop i 
     initial .ok = true;
     while ok && i < preds.len;
     pr = preds[i];
-    c = if i < pcols.len { pcols[i] } else { col_int_dense("", []) };
+    c = pcols[i] else #outOfBounds -> @sentinel col_int_dense("", []);
     if !col_is_valid(c, r) {
         ok' = false;
     } else {
-        v = if r >= 0 && r < c.ints.len { c.ints[r] } else { 0 };
+        v = sort_get_int(c.ints, r);
         if !wire_eval_pred(v, pr.op, pr.rhs) {
             ok' = false;
         };
@@ -285,12 +286,12 @@ local run_fused_groupby_kernel(
                 initial .cs = g_step.cs;
                 initial .vs = g_step.vs;
                 while a < n_aggs;
-                ac = if a < acols.len { acols[a] } else { col_int_dense("", []) };
+                ac = acols[a] else #outOfBounds -> @sentinel col_int_dense("", []);
                 if col_is_valid(ac, r) {
                     slot = g_step.gid * n_aggs + a;
-                    v = if r >= 0 && r < ac.ints.len { ac.ints[r] } else { 0 };
-                    pc = if slot >= 0 && slot < cs.len { cs[slot] } else { 0 };
-                    pv = if slot >= 0 && slot < vs.len { vs[slot] } else { 0 };
+                    v = sort_get_int(ac.ints, r);
+                    pc = sort_get_int(cs, slot);
+                    pv = sort_get_int(vs, slot);
                     ag = aggs[a];
                     nv = match ag.op {
                         #lAggCount -> pc + 1,
@@ -298,12 +299,8 @@ local run_fused_groupby_kernel(
                         #lAggMin -> if pc == 0 || v < pv { v } else { pv },
                         #lAggMax -> if pc == 0 || v > pv { v } else { pv },
                     };
-                    if slot >= 0 && slot < cs.len {
-                        cs' = cs.set(slot, pc + 1);
-                    };
-                    if slot >= 0 && slot < vs.len {
-                        vs' = vs.set(slot, nv);
-                    };
+                    cs' = sort_set_int(cs, slot, pc + 1);
+                    vs' = sort_set_int(vs, slot, nv);
                 };
             };
             cnts' = upd.cs;
@@ -337,8 +334,8 @@ local build_groupby_output(
             initial .fl: [bool] = [];
             while g < ng;
             slot = g * n_aggs + a;
-            c_g = if slot >= 0 && slot < cnts.len { cnts[slot] } else { 0 };
-            v_g = if slot >= 0 && slot < vals.len { vals[slot] } else { 0 };
+            c_g = sort_get_int(cnts, slot);
+            v_g = sort_get_int(vals, slot);
             vs' = vs.push(if ag.op == #lAggCount { c_g } else { v_g });
             fl' = fl.push(ag.op == #lAggCount || c_g > 0);
         };
@@ -352,17 +349,14 @@ local build_groupby_output(
 /// Resolves columns and runs the fused filter + GroupBy execution path.
 local exec_fused_groupby(df: DataFrame, preds: [Pred], keys: [Utf8String], aggs: [LazyAgg]) -> DataFrame
     | DfError = match resolve_cols(df, pred_col_names(preds), true) {
-    #columnNotFound -> #columnNotFound,
-    #typeMismatch -> #typeMismatch,
-    pcols -> match resolve_cols(df, keys, false) {
-        #columnNotFound -> #columnNotFound,
-        #typeMismatch -> #typeMismatch,
-        kcols -> match resolve_cols(df, agg_col_names(aggs), true) {
-            #columnNotFound -> #columnNotFound,
-            #typeMismatch -> #typeMismatch,
-            acols -> run_fused_groupby_kernel(df.n_rows, pcols, preds, kcols, acols, aggs),
+    (pcols is [Column]) -> match resolve_cols(df, keys, false) {
+        (kcols is [Column]) -> match resolve_cols(df, agg_col_names(aggs), true) {
+            (acols is [Column]) -> run_fused_groupby_kernel(df.n_rows, pcols, preds, kcols, acols, aggs),
+            e -> e,
         },
+        e -> e,
     },
+    e -> e,
 };
 
 /// Materializes the scan source (`DataFrame`, Arrow IPC, or Parquet) with projection pruning.
@@ -414,10 +408,7 @@ local exec_optimized_plan(opt: LazyPlan, base: DataFrame) -> DataFrame | DfError
         match st.err { #ok -> st.cur, e -> e }
     } else {
         match apply_pushed_filters(base, opt.pushed_filters) {
-            #columnNotFound -> #columnNotFound,
-            #lengthMismatch -> #lengthMismatch,
-            #typeMismatch -> #typeMismatch,
-            filtered -> {
+            (filtered is DataFrame) -> {
                 last_proj = loop i {
                     initial .cols: [Utf8String] = [];
                     while i < opt.steps.len;
@@ -428,6 +419,7 @@ local exec_optimized_plan(opt: LazyPlan, base: DataFrame) -> DataFrame | DfError
                 }.cols;
                 if last_proj.len == 0 { filtered } else { df_select(filtered, last_proj) }
             },
+            e -> e,
         }
     }
 }
@@ -464,10 +456,10 @@ lazy_fused_scan_int(
                     initial .mn = 0;
                     initial .mx = 0;
                     while r < df.n_rows;
-                    fv = if r < fc.ints.len { fc.ints[r] } else { 0 };
+                    fv = sort_get_int(fc.ints, r);
                     if col_is_valid(fc, r) && wire_eval_pred(fv, op, rhs) {
                         if col_is_valid(ac, r) {
-                            av = if r < ac.ints.len { ac.ints[r] } else { 0 };
+                            av = sort_get_int(ac.ints, r);
                             sv' = sv + av;
                             mn' = if m == 0 || av < mn { av } else { mn };
                             mx' = if m == 0 || av > mx { av } else { mx };

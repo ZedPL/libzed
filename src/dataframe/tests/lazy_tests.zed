@@ -1,0 +1,156 @@
+//! Coverage tests for `lazy_parquet` and `lazy_parquet_bench_pmu`.
+
+import src.dataframe.lazy_parquet.{
+    LazyAgg,
+    lazy_collect,
+    lazy_from_arrow,
+    lazy_from_df,
+    lazy_from_parquet,
+    lazy_fused_scan_int,
+    lazy_groupby,
+    lazy_optimize,
+    lazy_project,
+    lazy_where,
+};
+import src.dataframe.lazy_parquet_bench_pmu;
+import src.dataframe.types.{
+    Column,
+    DataFrame,
+    col_cat_from_strs,
+    col_int,
+    col_int_dense,
+    col_str_dense,
+    df_empty,
+    df_new,
+};
+import src.dataframe.wire_arrow.{df_from_arrow_ipc, df_to_arrow_ipc};
+import src.dataframe.wire_common.{FusedScanResult};
+import src.dataframe.wire_parquet.{df_from_parquet_pages, df_to_parquet_pages};
+
+/// Unwraps a valid `DataFrame` fixture or returns `df_empty()`.
+local must_df(cols: [Column]) -> DataFrame = match df_new(cols) {
+    (d is DataFrame) -> d,
+    _ -> @sentinel df_empty(),
+};
+
+/// Unwraps a valid nullable integer `Column` fixture.
+local must_int(name: Utf8String, vs: [int], fl: [bool]) -> Column = match col_int(name, vs, fl) {
+    (c is Column) -> c,
+    _ -> @sentinel col_int_dense(name, []),
+};
+
+/// Tests `lazy_parquet` optimizer edge cases, fused groupby errors/nulls, and fused scan.
+test_lazy_parquet_edges() -> bool {
+    bench_ok = lazy_parquet_bench_pmu.main() == 0;
+    df = must_df(
+        [
+            col_str_dense("grp", ["a", "a", "a", "b", "b"]),
+            must_int("k", [10, 20, 30, 40, 50], [true, false, true, true, true]),
+            must_int("v", [50, 5, 10, 90, 0], [true, true, true, false, false]),
+        ],
+    );
+    aggs = [
+        LazyAgg(col: "v", op: #lAggCount, alias: "c"),
+        LazyAgg(col: "v", op: #lAggSum, alias: "s"),
+        LazyAgg(col: "v", op: #lAggMin, alias: "mn"),
+        LazyAgg(col: "v", op: #lAggMax, alias: "mx"),
+    ];
+    p1 = lazy_project(
+        lazy_where(
+            lazy_groupby(lazy_where(lazy_from_df(df), "k", #ge, 10), ["grp", "grp", ""], aggs),
+            "c",
+            #ge,
+            1,
+        ),
+        ["grp", "s", "mn", "mx"],
+    );
+    opt1 = lazy_optimize(p1);
+    opt2 = lazy_optimize(opt1);
+    idemp_ok = opt2.optimized && opt1.fused_groupby;
+    gb_ok = match lazy_collect(
+        lazy_project(
+            lazy_groupby(lazy_where(lazy_from_df(df), "k", #ge, 10), ["grp"], aggs),
+            ["grp", "c", "s", "mn", "mx"],
+        ),
+    ) {
+        (out is DataFrame) -> out.n_rows == 2 && out.cols.len == 5,
+        _ -> false,
+    };
+    unb_ok = match lazy_collect(lazy_from_df(df)) {
+        (out is DataFrame) -> out.n_rows == 5 && out.cols.len == 3,
+        _ -> false,
+    };
+    one_sum = [LazyAgg(col: "v", op: #lAggSum, alias: "s")];
+    errs_ok = [
+        lazy_collect(lazy_where(lazy_from_df(df), "nope", #eq, 1)) is #columnNotFound,
+        lazy_collect(lazy_where(lazy_from_df(df), "grp", #eq, 1)) is #typeMismatch,
+        lazy_collect(lazy_from_arrow("BAD".bytes())) is #truncated,
+        lazy_collect(lazy_from_parquet("BAD".bytes())) is #truncated,
+        lazy_collect(
+            lazy_groupby(lazy_where(lazy_from_df(df), "nope", #eq, 1), ["grp"], one_sum),
+        ) is #columnNotFound,
+        lazy_collect(
+            lazy_groupby(lazy_where(lazy_from_df(df), "grp", #eq, 1), ["grp"], one_sum),
+        ) is #typeMismatch,
+        lazy_collect(lazy_groupby(lazy_from_df(df), ["nope"], one_sum)) is #columnNotFound,
+        lazy_collect(
+            lazy_groupby(lazy_from_df(df), ["grp"], [LazyAgg(col: "nope", op: #lAggSum, alias: "s")]),
+        ) is #columnNotFound,
+        lazy_collect(
+            lazy_groupby(lazy_from_df(df), ["grp"], [LazyAgg(col: "grp", op: #lAggSum, alias: "s")]),
+        ) is #typeMismatch,
+    ]
+        == [true, true, true, true, true, true, true, true, true];
+    g_emp = match lazy_collect(lazy_groupby(lazy_from_df(df), [], [])) {
+        (out is DataFrame) -> out.cols.len == 0,
+        _ -> false,
+    };
+    scan_errs = [
+        lazy_fused_scan_int(lazy_from_df(df), -1, #ge, 0, 2) is #badSchema,
+        lazy_fused_scan_int(lazy_from_df(df), 9, #ge, 0, 2) is #badSchema,
+        lazy_fused_scan_int(lazy_from_df(df), 1, #ge, 0, -1) is #badSchema,
+        lazy_fused_scan_int(lazy_from_df(df), 1, #ge, 0, 9) is #badSchema,
+        lazy_fused_scan_int(lazy_from_df(df), 0, #ge, 0, 2) is #badColumnKind,
+        lazy_fused_scan_int(lazy_from_df(df), 1, #ge, 0, 0) is #badColumnKind,
+    ]
+        == [true, true, true, true, true, true];
+    df_sc = must_df(
+        [
+            must_int("k", [10, 20, 30, 40], [true, false, true, true]),
+            must_int("v", [50, 99, 10, 90], [true, true, true, true]),
+        ],
+    );
+    fs_df = match lazy_fused_scan_int(lazy_from_df(df_sc), 0, #ge, 10, 1) {
+        (r is FusedScanResult) -> r.matched == 3 && r.min_val == 10 && r.max_val == 90 && r.sum_val == 150,
+        _ -> false,
+    };
+    fs_arw = match lazy_fused_scan_int(lazy_from_arrow(df_to_arrow_ipc(df_sc)), 0, #ge, 10, 1) {
+        (r is FusedScanResult) -> r.matched == 3 && r.sum_val == 150,
+        _ -> false,
+    };
+    fs_par = match lazy_fused_scan_int(lazy_from_parquet(df_to_parquet_pages(df_sc, 2)), 0, #ge, 10, 1) {
+        (r is FusedScanResult) -> r.matched == 3 && r.sum_val == 150,
+        _ -> false,
+    };
+    cat_c = match col_cat_from_strs("c", ["x", "y"], [true, true]) {
+        (c is Column) -> c,
+        _ -> @sentinel col_int_dense("c", [0, 1]),
+    };
+    df_cat = must_df([cat_c]);
+    cat_ok = df_from_arrow_ipc(df_to_arrow_ipc(df_cat)) is DataFrame
+        && df_from_parquet_pages(df_to_parquet_pages(df_cat, 2)) is DataFrame;
+    bench_ok
+        && idemp_ok
+        && gb_ok
+        && unb_ok
+        && errs_ok
+        && g_emp
+        && scan_errs
+        && fs_df
+        && fs_arw
+        && fs_par
+        && cat_ok
+}
+
+/// Runs all lazy parquet coverage tests.
+main() -> int = if test_lazy_parquet_edges() { 0 } else { 1 };

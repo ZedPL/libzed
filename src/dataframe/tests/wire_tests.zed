@@ -1,0 +1,325 @@
+//! Coverage tests for `wire_common`, `wire_arrow`, and `wire_parquet`.
+
+import src.codec.base.{
+    rev_write_bytes,
+    rev_write_u16,
+    rev_write_u32,
+    rev_write_u64,
+    rev_write_u8,
+    rev_writer_finish_bytes,
+    rev_writer_new,
+};
+import src.codec.crc.{crc32_ieee_bytes};
+import src.dataframe.types.{
+    Column,
+    DataFrame,
+    col_bool_dense,
+    col_float_dense,
+    col_int,
+    col_int_dense,
+    col_str_dense,
+    df_empty,
+    df_new,
+};
+import src.dataframe.wire_arrow.{
+    arrow_fused_scan_int,
+    df_from_arrow_ipc,
+    df_from_arrow_ipc_projected,
+    df_to_arrow_ipc,
+};
+import src.dataframe.wire_common.{
+    FusedScanResult,
+    wire_decode_str_vec,
+    wire_eval_pred,
+    wire_i64_le,
+    wire_kind_to_tag,
+    wire_match_magic4,
+    wire_read_str,
+    wire_rev_write_str,
+    wire_rev_write_valid,
+    wire_tag_to_kind,
+    wire_want_col,
+    wire_zone_may_match,
+};
+import src.dataframe.wire_parquet.{
+    df_from_parquet_pages,
+    df_from_parquet_pages_projected,
+    df_to_parquet_pages,
+    parquet_fused_scan_int,
+};
+
+/// Unwraps a valid `DataFrame` fixture or returns `df_empty()`.
+local must_df(cols: [Column]) -> DataFrame = match df_new(cols) {
+    (d is DataFrame) -> d,
+    _ -> @sentinel df_empty(),
+};
+
+/// Unwraps a valid nullable integer `Column` fixture.
+local must_int(name: Utf8String, vs: [int], fl: [bool]) -> Column = match col_int(name, vs, fl) {
+    (c is Column) -> c,
+    _ -> @sentinel col_int_dense(name, []),
+};
+
+/// Builds a CRC-valid `ARW1` frame with custom header fields and body bytes.
+local make_arw(ver: int, n_rows: int, n_cols: int, body: Bytes) -> Bytes {
+    crc = crc32_ieee_bytes(body);
+    w0 = rev_write_u32(rev_write_bytes(rev_writer_new(), body), crc, #little);
+    w1 = rev_write_u32(rev_write_u32(w0, n_cols, #little), n_rows, #little);
+    rev_writer_finish_bytes(rev_write_bytes(rev_write_u16(w1, ver, #little), "ARW1".bytes()))
+}
+
+/// Builds a `PAR1` frame with custom header fields, body bytes, and footer magic.
+local make_par(ver: int, n_rows: int, n_cols: int, pr: int, body: Bytes, ftr: Utf8String) -> Bytes {
+    w0 = rev_write_bytes(rev_write_bytes(rev_writer_new(), ftr.bytes()), body);
+    w1 = rev_write_u32(rev_write_u32(rev_write_u32(w0, pr, #little), n_cols, #little), n_rows, #little);
+    rev_writer_finish_bytes(rev_write_bytes(rev_write_u16(w1, ver, #little), "PAR1".bytes()))
+}
+
+/// Builds a 1-column `ARW1` frame with directory offset `off` followed by `col_body`.
+local arw1(n_rows: int, off: int, col_body: Bytes) -> Bytes = make_arw(
+    1,
+    n_rows,
+    1,
+    rev_writer_finish_bytes(rev_write_u32(rev_write_bytes(rev_writer_new(), col_body), off, #little)),
+);
+
+/// Builds a 1-column `PAR1` frame with directory offset `off` followed by `col_body`.
+local par1(n_rows: int, off: int, col_body: Bytes) -> Bytes = make_par(
+    1,
+    n_rows,
+    1,
+    4,
+    rev_writer_finish_bytes(rev_write_u32(rev_write_bytes(rev_writer_new(), col_body), off, #little)),
+    "PAR1",
+);
+
+/// Builds a minimal column header `u32 name_len || name || u8 kind_tag || u32 meta_u32 || tail`.
+local col_hdr(name: Utf8String, tag: int, meta: int, tail: Bytes) -> Bytes = rev_writer_finish_bytes(
+    wire_rev_write_str(
+        rev_write_u8(rev_write_u32(rev_write_bytes(rev_writer_new(), tail), meta, #little), tag),
+        name,
+    ),
+);
+
+/// Builds a Parquet page with given `cnt`, `blen`, `crc`, and `body`.
+local par_page(cnt: int, blen: int, crc: int, body: Bytes) -> Bytes {
+    w0 = rev_write_u32(rev_write_bytes(rev_writer_new(), body), crc, #little);
+    w1 = rev_write_u8(rev_write_u64(rev_write_u64(w0, 0, #little), 0, #little), 0);
+    rev_writer_finish_bytes(rev_write_u32(rev_write_u32(w1, blen, #little), cnt, #little))
+}
+
+/// Tests `wire_common` predicates, zone-maps, readers, tags, and string vector decoder.
+test_wire_common() -> bool {
+    p_ok = [
+        wire_eval_pred(5, #eq, 5),
+        !wire_eval_pred(5, #eq, 6),
+        wire_eval_pred(5, #ne, 6),
+        !wire_eval_pred(5, #ne, 5),
+        wire_eval_pred(4, #lt, 5),
+        !wire_eval_pred(5, #lt, 5),
+        wire_eval_pred(5, #le, 5),
+        !wire_eval_pred(6, #le, 5),
+        wire_eval_pred(6, #gt, 5),
+        !wire_eval_pred(5, #gt, 5),
+        wire_eval_pred(5, #ge, 5),
+        !wire_eval_pred(4, #ge, 5),
+    ]
+        == [true, true, true, true, true, true, true, true, true, true, true, true];
+    z_ok = [
+        wire_zone_may_match(#eq, 5, 1, 10),
+        !wire_zone_may_match(#eq, 11, 1, 10),
+        wire_zone_may_match(#ne, 5, 1, 10),
+        !wire_zone_may_match(#ne, 5, 5, 5),
+        wire_zone_may_match(#lt, 5, 1, 10),
+        !wire_zone_may_match(#lt, 1, 5, 10),
+        wire_zone_may_match(#le, 5, 5, 10),
+        !wire_zone_may_match(#le, 4, 5, 10),
+        wire_zone_may_match(#gt, 5, 1, 10),
+        !wire_zone_may_match(#gt, 10, 1, 10),
+        wire_zone_may_match(#ge, 10, 1, 10),
+        !wire_zone_may_match(#ge, 11, 1, 10),
+    ]
+        == [true, true, true, true, true, true, true, true, true, true, true, true];
+    neg_b = rev_writer_finish_bytes(rev_write_u64(rev_writer_new(), -42, #little));
+    i64_ok = wire_i64_le(neg_b, 0) == -42 && wire_read_str(neg_b, 0, 0) == "";
+    m_ok = !wire_match_magic4(neg_b, -1, 0, 0, 0, 0) && !wire_match_magic4(neg_b, 6, 0, 0, 0, 0);
+    k_ok = [
+        wire_kind_to_tag(#colInt),
+        wire_kind_to_tag(#colFloat),
+        wire_kind_to_tag(#colBool),
+        wire_kind_to_tag(#colStr),
+        wire_kind_to_tag(#colCat),
+    ]
+        == [0, 1, 2, 3, 4];
+    t_ok = wire_tag_to_kind(0) is #colInt
+        && wire_tag_to_kind(1) is #colFloat
+        && wire_tag_to_kind(2) is #colBool
+        && wire_tag_to_kind(3) is #colStr
+        && wire_tag_to_kind(4) is #colCat
+        && wire_tag_to_kind(9) is #badColumnKind;
+    w_ok = wire_want_col([], "a") && wire_want_col(["a"], "a") && !wire_want_col(["a"], "b");
+    v0 = rev_writer_finish_bytes(wire_rev_write_valid(rev_writer_new(), col_int_dense("a", []), 0, 0));
+    sv2 = rev_writer_finish_bytes(rev_write_u32(rev_writer_new(), 1, #little));
+    sv3 = rev_writer_finish_bytes(rev_write_u32(rev_write_u32(rev_writer_new(), 10, #little), 1, #little));
+    sv_ok = wire_decode_str_vec(Bytes(), 0) is #truncated
+        && wire_decode_str_vec(sv2, 0) is #truncated
+        && wire_decode_str_vec(sv3, 0) is #truncated;
+    p_ok && z_ok && i64_ok && m_ok && k_ok && t_ok && w_ok && v0.len == 4 && sv_ok
+}
+
+/// Tests `wire_arrow` error paths, projection pruning, and fused scan.
+test_wire_arrow() -> bool {
+    bad_n = rev_writer_finish_bytes(rev_write_u32(rev_writer_new(), 50, #little));
+    short_h = rev_writer_finish_bytes(wire_rev_write_str(rev_writer_new(), "a"));
+    z_dict = rev_writer_finish_bytes(rev_write_u32(rev_writer_new(), 0, #little));
+    errs_ok = [
+        df_from_arrow_ipc("ARW".bytes()) is #truncated,
+        df_from_arrow_ipc(make_par(1, 0, 0, 4, Bytes(), "PAR1")) is #badMagic,
+        df_from_arrow_ipc(make_arw(2, 0, 0, Bytes())) is #unsupportedVersion,
+        df_from_arrow_ipc(make_arw(1, 1, 5, Bytes())) is #truncated,
+        df_from_arrow_ipc(arw1(1, 999, Bytes())) is #truncated,
+        df_from_arrow_ipc(arw1(1, 22, bad_n)) is #truncated,
+        df_from_arrow_ipc(arw1(1, 22, short_h)) is #truncated,
+        df_from_arrow_ipc(arw1(1, 22, col_hdr("a", 9, 0, Bytes()))) is #badColumnKind,
+        df_from_arrow_ipc(arw1(1, 22, col_hdr("a", 0, 99, Bytes()))) is #truncated,
+        df_from_arrow_ipc(arw1(1, 22, col_hdr("a", 0, 0, Bytes()))) is #truncated,
+        df_from_arrow_ipc(arw1(1, 22, col_hdr("a", 1, 0, Bytes()))) is #truncated,
+        df_from_arrow_ipc(arw1(1, 22, col_hdr("a", 2, 0, Bytes()))) is #truncated,
+        df_from_arrow_ipc(arw1(1, 22, col_hdr("a", 3, 0, Bytes()))) is #truncated,
+        df_from_arrow_ipc(arw1(1, 22, col_hdr("a", 4, 0, Bytes()))) is #truncated,
+        df_from_arrow_ipc(arw1(1, 22, col_hdr("a", 4, 0, z_dict))) is #truncated,
+        df_from_arrow_ipc(arw1(2, 22, col_hdr("a", 3, 0, z_dict))) is #badSchema,
+    ]
+        == [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true];
+    z0 = match df_from_arrow_ipc(make_arw(1, 0, 0, Bytes())) {
+        (d is DataFrame) -> d.cols.len == 0,
+        _ -> false,
+    };
+    df_all = must_df(
+        [
+            must_int("k", [10, 20, 30, 40], [true, false, true, true]),
+            must_int("v", [50, 10, 5, 90], [true, true, false, true]),
+            col_str_dense("s", ["a", "b", "c", "d"]),
+            col_float_dense("f", [1.0, 2.0, 3.0, 4.0]),
+            col_bool_dense("b", [true, false, true, false]),
+        ],
+    );
+    arw_b = df_to_arrow_ipc(df_all);
+    proj0 = match df_from_arrow_ipc_projected(arw_b, ["missing"]) {
+        (d is DataFrame) -> d.cols.len == 0,
+        _ -> false,
+    };
+    scan_errs = [
+        arrow_fused_scan_int("AR".bytes(), 0, #gt, 0, 1) is #truncated,
+        arrow_fused_scan_int(make_par(1, 0, 0, 4, Bytes(), "PAR1"), 0, #gt, 0, 1) is #badMagic,
+        arrow_fused_scan_int(arw_b, -1, #gt, 0, 1) is #badSchema,
+        arrow_fused_scan_int(arw_b, 9, #gt, 0, 1) is #badSchema,
+        arrow_fused_scan_int(arw_b, 0, #gt, 0, -1) is #badSchema,
+        arrow_fused_scan_int(arw_b, 0, #gt, 0, 9) is #badSchema,
+        arrow_fused_scan_int(arw_b, 2, #gt, 0, 1) is #badColumnKind,
+        arrow_fused_scan_int(arw_b, 0, #gt, 0, 2) is #badColumnKind,
+        arrow_fused_scan_int(arw1(2, 22, col_hdr("a", 0, 0, Bytes())), 0, #ge, 0, 0) is #truncated,
+    ]
+        == [true, true, true, true, true, true, true, true, true];
+    df_mm = must_df(
+        [
+            must_int("k", [10, 20, 30, 40], [true, false, true, true]),
+            must_int("v", [50, 99, 10, 90], [true, true, true, true]),
+        ],
+    );
+    s1 = match arrow_fused_scan_int(df_to_arrow_ipc(df_mm), 0, #ge, 10, 1) {
+        (r is FusedScanResult) -> r.matched == 3 && r.min_val == 10 && r.max_val == 90 && r.sum_val == 150,
+        _ -> false,
+    };
+    s2 = match arrow_fused_scan_int(arw_b, 0, #ge, 10, 1) {
+        (r is FusedScanResult) -> r.matched == 2 && r.sum_val == 140,
+        _ -> false,
+    };
+    dup_arw_b = rev_writer_finish_bytes(
+        rev_write_u32(
+            rev_write_u32(rev_write_bytes(rev_writer_new(), col_hdr("a", 0, 0, Bytes())), 26, #little),
+            26,
+            #little,
+        ),
+    );
+    dup_arw = df_from_arrow_ipc(make_arw(1, 0, 2, dup_arw_b)) is #badSchema;
+    errs_ok && z0 && proj0 && scan_errs && s1 && s2 && dup_arw
+}
+
+/// Tests `wire_parquet` error paths, 0-row pages, and zone-map fused scan.
+test_wire_parquet() -> bool {
+    bad_n = rev_writer_finish_bytes(rev_write_u32(rev_writer_new(), 50, #little));
+    short_h = rev_writer_finish_bytes(wire_rev_write_str(rev_writer_new(), "a"));
+    str_pb = rev_writer_finish_bytes(rev_write_u32(rev_writer_new(), 0, #little));
+    str_pg = par_page(1, str_pb.len, crc32_ieee_bytes(str_pb), str_pb);
+    errs_ok = [
+        df_from_parquet_pages("PAR1".bytes()) is #truncated,
+        df_from_parquet_pages(make_arw(1, 0, 0, "1234".bytes())) is #badMagic,
+        df_from_parquet_pages(make_par(1, 0, 0, 4, Bytes(), "BAD!")) is #badMagic,
+        df_from_parquet_pages(make_par(2, 0, 0, 4, Bytes(), "PAR1")) is #unsupportedVersion,
+        df_from_parquet_pages(make_par(1, 1, 9, 4, Bytes(), "PAR1")) is #truncated,
+        df_from_parquet_pages(par1(1, 999, Bytes())) is #truncated,
+        df_from_parquet_pages(par1(1, 22, bad_n)) is #truncated,
+        df_from_parquet_pages(par1(1, 22, short_h)) is #truncated,
+        df_from_parquet_pages(par1(1, 22, col_hdr("a", 9, 0, Bytes()))) is #badColumnKind,
+        df_from_parquet_pages(par1(1, 22, col_hdr("a", 4, 0, Bytes()))) is #truncated,
+        df_from_parquet_pages(par1(1, 22, col_hdr("a", 0, 1, Bytes()))) is #truncated,
+        df_from_parquet_pages(par1(1, 22, col_hdr("a", 0, 1, par_page(1, 999, 0, Bytes())))) is #truncated,
+        df_from_parquet_pages(par1(1, 22, col_hdr("a", 3, 1, str_pg))) is #truncated,
+        df_from_parquet_pages(par1(5, 22, col_hdr("a", 0, 0, Bytes()))) is #badSchema,
+    ]
+        == [true, true, true, true, true, true, true, true, true, true, true, true, true, true];
+    z0 = match df_from_parquet_pages(make_par(1, 0, 0, 4, Bytes(), "PAR1")) {
+        (d is DataFrame) -> d.cols.len == 0,
+        _ -> false,
+    };
+    z_rows = match df_from_parquet_pages(df_to_parquet_pages(must_df([col_int_dense("a", [])]), 4)) {
+        (d is DataFrame) -> d.n_rows == 0 && d.cols.len == 1,
+        _ -> false,
+    };
+    df_np = must_df(
+        [
+            must_int("k", [0, 0, 10, 20, 30, 40], [false, false, true, true, true, false]),
+            must_int("v", [1, 2, 50, 10, 90, 5], [true, true, true, true, false, true]),
+            col_str_dense("s", ["a", "b", "c", "d", "e", "f"]),
+        ],
+    );
+    par_b = df_to_parquet_pages(df_np, 2);
+    proj0 = match df_from_parquet_pages_projected(par_b, ["none"]) {
+        (d is DataFrame) -> d.cols.len == 0,
+        _ -> false,
+    };
+    scan_errs = [
+        parquet_fused_scan_int("PA".bytes(), 0, #gt, 0, 1) is #truncated,
+        parquet_fused_scan_int(make_arw(1, 0, 0, "1234".bytes()), 0, #gt, 0, 1) is #badMagic,
+        parquet_fused_scan_int(make_par(1, 0, 0, 4, Bytes(), "BAD!"), 0, #gt, 0, 1) is #badMagic,
+        parquet_fused_scan_int(par_b, -1, #gt, 0, 1) is #badSchema,
+        parquet_fused_scan_int(par_b, 9, #gt, 0, 1) is #badSchema,
+        parquet_fused_scan_int(par_b, 0, #gt, 0, -1) is #badSchema,
+        parquet_fused_scan_int(par_b, 0, #gt, 0, 9) is #badSchema,
+        parquet_fused_scan_int(par_b, 2, #gt, 0, 1) is #badColumnKind,
+        parquet_fused_scan_int(par_b, 0, #gt, 0, 2) is #badColumnKind,
+    ]
+        == [true, true, true, true, true, true, true, true, true];
+    s_ok = match parquet_fused_scan_int(par_b, 0, #ge, 10, 1) {
+        (r is FusedScanResult) -> r.matched == 2 && r.min_val == 10 && r.max_val == 50 && r.sum_val == 60,
+        _ -> false,
+    };
+    dup_par_b = rev_writer_finish_bytes(
+        rev_write_u32(
+            rev_write_u32(rev_write_bytes(rev_writer_new(), col_hdr("a", 0, 0, Bytes())), 26, #little),
+            26,
+            #little,
+        ),
+    );
+    dup_par = df_from_parquet_pages(make_par(1, 0, 2, 4, dup_par_b, "PAR1")) is #badSchema;
+    z_str_pb = rev_writer_finish_bytes(
+        rev_write_u32(rev_write_u32(rev_writer_new(), 0, #little), 0, #little),
+    );
+    z_str_pg = par_page(1, z_str_pb.len, crc32_ieee_bytes(z_str_pb), z_str_pb);
+    bad_str_len = df_from_parquet_pages(par1(1, 22, col_hdr("a", 3, 1, z_str_pg))) is #badSchema;
+    errs_ok && z0 && z_rows && proj0 && scan_errs && s_ok && dup_par && bad_str_len
+}
+
+/// Runs all wire codec coverage tests.
+main() -> int = if test_wire_common() && test_wire_arrow() && test_wire_parquet() { 0 } else { 1 };
