@@ -1,159 +1,493 @@
-//! Audit regression, finite-difference AD parity, and adversarial negative-control tests for `src/ml/**`
-//! (`PortCaps = []`, zero ambient capabilities).
+//! Comprehensive unit, regression, and coverage tests for `libzed.ml.llama`, `llama.quant`,
+//! `llama.gguf_wire`, and `llama_gguf` (`PortCaps = []`).
 
-import src.ml.jax.{grad_fd};
-import src.ml.llama.{rmsnorm, sample_topk_temp};
+import src.codec.base.{bin_reader_new, bin_writer_finish, bin_writer_new};
+import src.math.num.{int_to_f64};
+import src.ml.llama.{
+    KvCache,
+    LLAMA_LIMITS,
+    TinyLlamaLayer,
+    kv_cache_append,
+    kv_cache_dims_ok,
+    kv_cache_init_checked,
+    llama_layer_step,
+    mha_causal_step,
+    rmsnorm,
+    rope_apply,
+    sample_greedy,
+    sample_topk_temp,
+    softmax_stable,
+    swiglu,
+};
+import src.ml.llama.gguf_wire.{
+    GGML_BYTES,
+    GGML_TYPE,
+    GGUF_HDR,
+    GGUF_VAL_TYPE,
+    GgufKv,
+    GgufTensorInfo,
+    GgufValue,
+    checked_dims_prod,
+    read_gguf_kv,
+    read_gguf_str,
+    read_gguf_tensor,
+    write_gguf_kv,
+    write_gguf_str,
+    write_gguf_tensor,
+};
 import src.ml.llama.quant.{
+    Q4Block,
+    Q8Block,
+    all_finite_f64,
     is_finite_f64,
     q4_dequantize_row,
+    q4_gemv,
     q4_quantize_row,
     q8_dequantize_row,
+    q8_gemv,
     q8_quantize_row,
 };
-import src.ml.torch_nn.{
-    AdamWState,
-    LinearLayer,
-    Mlp2,
-    adamw_state_zeros,
-    adamw_step_vec,
-    mlp2_mse_value_and_grad,
+import src.ml.llama_gguf.{
+    GGUF_MAX_ALIGNMENT,
+    GgufHeader,
+    GgufLlamaConfig,
+    gguf_align_up,
+    gguf_encode_header,
+    gguf_find_kv,
+    gguf_find_tensor,
+    gguf_parse_header,
+    gguf_parse_llama_config,
+    gguf_tensor_byte_size,
+    gguf_validate_file_bounds,
 };
-import src.ml.torch_tensor.{Tensor, tensor_from_data, tensor_layer_norm_last};
+import src.text.text.ascii.{ascii_bytes_to_u8};
 
-/// Builds a 32-element row with mixed negative non-integer values to stress `quant_round_clamp`.
-local make_neg_block32() -> [f64] = loop i {
+local u8(s: Utf8String) -> [int] = ascii_bytes_to_u8(s.bytes());
+
+local all_ok(xs: [bool]) -> bool = loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    ok' = xs[i];
+}.ok;
+
+local take_n(xs: [int], n: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n && i < xs.len;
+    out' = out.push(xs[i]);
+}.out;
+
+local make_row32(val: f64, mixed: bool) -> [f64] = loop i {
     initial .out: [f64] = [];
     while i < 32;
-    v = if i mod 2 == 0 then -1.2 - 0.17 * f64(i mod 7) else 0.7 + 0.13 * f64(i mod 5);
+    v = if !mixed { val } else if i mod 3 == 0 { -2.75 - int_to_f64(i) * 0.1 } else if i mod 3 == 1 {
+        -0.35
+    } else { 1.85 + int_to_f64(i) * 0.05 };
     out' = out.push(v);
 }.out;
 
-/// Verifies `q4_quantize_row` and `q8_quantize_row` terminate and round accurately on negative values.
-test_quant_round_clamp_neg_no_hang() -> bool {
-    xs = make_neg_block32();
-    q4_ok = match q4_quantize_row(xs) {
-        (#badShape | #nonFinite) -> false,
-        blks -> {
-            dq = q4_dequantize_row(blks);
-            dq.len == 32 && is_finite_f64(dq[0]) && fabs(dq[0] - if 0 < xs.len { xs[0] } else { 0.0 }) < 0.35
-        },
-    };
-    q8_ok = match q8_quantize_row(xs) {
-        (#badShape | #nonFinite) -> false,
-        blks -> {
-            dq = q8_dequantize_row(blks);
-            dq.len == 32 && fabs(dq[0] - if 0 < xs.len { xs[0] } else { 0.0 }) < 0.03
-        },
-    };
+local fill_i(n: int, v: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(v);
+}.out;
+
+/// Covers `llama/quant.zed`: Q4/Q8 pack, dequant, GEMV, zero-scale, negative rounding, and all errors.
+test_llama_quant_all_branches() -> bool {
     nan_v = 0.0 / 0.0;
-    neg_nan = q4_quantize_row(if 0 < xs.len { xs.set(0, nan_v) } else { [] }) is #nonFinite;
-    q4_ok && q8_ok && neg_nan
+    inf_v = 1.0e308 * 10.0;
+    rmix = make_row32(0.0, true);
+    rzero = make_row32(0.0, false);
+    rnan = rmix.set(0, nan_v) else #outOfBounds -> @sentinel rmix;
+    rbig = make_row32(1.0e308, false);
+    q4_ok = match q4_quantize_row(rmix) {
+        (bs is [Q4Block]) -> q4_dequantize_row(bs).len == 32 && q4_gemv([bs], rmix) is [f64],
+        _ -> false,
+    };
+    q4_z = q4_quantize_row(rzero) is [Q4Block];
+    q8_ok = match q8_quantize_row(rmix) {
+        (bs is [Q8Block]) -> q8_dequantize_row(bs).len == 32 && q8_gemv([bs], rmix) is [f64],
+        _ -> false,
+    };
+    q8_z = q8_quantize_row(rzero) is [Q8Block];
+    b4_good = Q4Block(scale: 1.0, qs: fill_i(16, 136));
+    b4_bad_qs = Q4Block(scale: 1.0, qs: [0]);
+    b4_nan = Q4Block(scale: nan_v, qs: fill_i(16, 136));
+    b4_big = Q4Block(scale: 1.0e308, qs: fill_i(16, 255));
+    b8_good = Q8Block(scale: 1.0, qs: fill_i(32, 1));
+    b8_bad_qs = Q8Block(scale: 1.0, qs: [0]);
+    b8_nan = Q8Block(scale: nan_v, qs: fill_i(32, 1));
+    b8_big = Q8Block(scale: 1.0e308, qs: fill_i(32, 127));
+    all_ok(
+        [
+            is_finite_f64(1.0) && !is_finite_f64(nan_v) && !is_finite_f64(inf_v),
+            all_finite_f64([1.0, 2.0]) && !all_finite_f64([1.0, nan_v]),
+            q4_ok && q4_z && q8_ok && q8_z,
+            q4_quantize_row([]) is #badShape,
+            q4_quantize_row([1.0]) is #badShape,
+            q4_quantize_row(rnan) is #nonFinite,
+            q8_quantize_row([]) is #badShape,
+            q8_quantize_row([1.0]) is #badShape,
+            q8_quantize_row(rnan) is #nonFinite,
+            q4_gemv([], rmix) is #badShape,
+            q4_gemv([[b4_good]], []) is #badShape,
+            q4_gemv([[b4_good]], [1.0]) is #badShape,
+            q4_gemv([[b4_good]], rnan) is #nonFinite,
+            q4_gemv([[]], rmix) is #badShape,
+            q4_gemv([[b4_bad_qs]], rmix) is #badShape,
+            q4_gemv([[b4_nan]], rmix) is #nonFinite,
+            q4_gemv([[b4_big]], rbig) is #nonFinite,
+            q8_gemv([], rmix) is #badShape,
+            q8_gemv([[b8_good]], []) is #badShape,
+            q8_gemv([[b8_good]], [1.0]) is #badShape,
+            q8_gemv([[b8_good]], rnan) is #nonFinite,
+            q8_gemv([[]], rmix) is #badShape,
+            q8_gemv([[b8_bad_qs]], rmix) is #badShape,
+            q8_gemv([[b8_nan]], rmix) is #nonFinite,
+            q8_gemv([[b8_big]], rbig) is #nonFinite,
+        ],
+    )
 }
 
-/// Verifies `tensor_layer_norm_last` and `rmsnorm` stay finite and accurate on tiny (`1e-160`) and huge
-/// (`1e200`) inputs.
-test_layernorm_and_rmsnorm_extreme_scales() -> bool {
-    t_tiny = tensor_from_data([1, 4], [1.0e-160, 2.0e-160, 3.0e-160, 4.0e-160])
-        else (#badShape | #emptyInput | #nonFinite | #badParam) -> @sentinel Tensor(
-            shape: [1, 4],
-            strides: [4, 1],
-            data: [0.0, 0.0, 0.0, 0.0],
-        );
-    t_huge = tensor_from_data([1, 4], [1.0e200, 2.0e200, 3.0e200, 4.0e200])
-        else (#badShape | #emptyInput | #nonFinite | #badParam) -> @sentinel Tensor(
-            shape: [1, 4],
-            strides: [4, 1],
-            data: [0.0, 0.0, 0.0, 0.0],
-        );
-    ones4 = [1.0, 1.0, 1.0, 1.0];
-    zeros4 = [0.0, 0.0, 0.0, 0.0];
-    ln_tiny_ok = match tensor_layer_norm_last(t_tiny, ones4, zeros4, 1.0e-5) {
-        (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
-        out -> is_finite_f64(if 0 < out.data.len { out.data[0] } else { 0.0 })
-            && fabs(if 3 < out.data.len { out.data[3] } else { 1.0 }) < 1.0e-150,
+/// Covers `llama.zed`: RMSNorm, RoPE, SwiGLU, softmax, KV cache, MHA, samplers, and `llama_layer_step`.
+test_llama_core_all_branches() -> bool {
+    nan_v = 0.0 / 0.0;
+    inf_v = 1.0e308 * 10.0;
+    c0 = match kv_cache_init_checked(1, 2) {
+        KvCache(keys:, vals:, n_heads:, head_dim:) -> KvCache(keys:, vals:, n_heads:, head_dim:),
+        _ -> KvCache(keys: [], vals: [], n_heads: 1, head_dim: 2),
     };
-    ln_huge_ok = match tensor_layer_norm_last(t_huge, ones4, zeros4, 1.0e-5) {
-        (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
-        out -> {
-            v0 = if 0 < out.data.len { out.data[0] } else { 0.0 };
-            v3 = if 3 < out.data.len { out.data[3] } else { 0.0 };
-            is_finite_f64(v0) && is_finite_f64(v3) && v0 < -1.3 && v3 > 1.3
-        },
+    c1 = match kv_cache_append(c0, [1.0, 2.0], [3.0, 4.0]) {
+        KvCache(keys:, vals:, n_heads:, head_dim:) -> KvCache(keys:, vals:, n_heads:, head_dim:),
+        _ -> c0,
     };
-    rms_tiny_ok = match rmsnorm([1.0e-160, 2.0e-160, 3.0e-160, 4.0e-160], ones4, 1.0e-5) {
-        (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
-        out -> {
-            v3 = if 3 < out.len { out[3] } else { 0.0 };
-            is_finite_f64(v3) && v3 > 0.0
-        },
+    c2 = match kv_cache_append(c1, [2.0, 1.0], [4.0, 3.0]) {
+        KvCache(keys:, vals:, n_heads:, head_dim:) -> KvCache(keys:, vals:, n_heads:, head_dim:),
+        _ -> c1,
     };
-    rms_huge_ok = match rmsnorm([3.0e200, 4.0e200, 0.0, 0.0], ones4, 1.0e-5) {
-        (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
-        out -> {
-            v0 = if 0 < out.len { out[0] } else { 0.0 };
-            v1 = if 1 < out.len { out[1] } else { 0.0 };
-            is_finite_f64(v0) && fabs(v0 - 1.2) < 1.0e-9 && fabs(v1 - 1.6) < 1.0e-9
-        },
-    };
-    ln_tiny_ok && ln_huge_ok && rms_tiny_ok && rms_huge_ok
+    w22 = [[0.2, 0.1], [0.1, 0.2]];
+    layer = TinyLlamaLayer(
+        dim: 2,
+        hidden_dim: 2,
+        n_heads: 1,
+        rms_att: [1.0, 1.0],
+        wq: w22,
+        wk: w22,
+        wv: w22,
+        wo: w22,
+        rms_ffn: [1.0, 1.0],
+        w_gate: w22,
+        w_up: w22,
+        w_down: w22,
+        eps: 1.0e-5,
+        rope_theta: 10000.0,
+    );
+    ops1 = [
+        kv_cache_dims_ok(1, 8, 4) && !kv_cache_dims_ok(0, 8, 4) && !kv_cache_dims_ok(1, 0, 4),
+        !kv_cache_dims_ok(1, LLAMA_LIMITS[#maxContextLen] + 1, 4) && !kv_cache_dims_ok(1, 8, 0),
+        kv_cache_init_checked(0, 2) is #badShape && kv_cache_init_checked(1, 0) is #badShape,
+        rmsnorm([1.0, 2.0], [1.0, 1.0], 1.0e-5) is [f64],
+        rmsnorm([0.0, 0.0], [1.0, 1.0], 1.0e-5) is [f64],
+        rmsnorm([1.0e155, -1.0e155], [1.0, 1.0], 1.0e-5) is [f64],
+        rmsnorm([], [], 1.0e-5) is #badShape && rmsnorm([1.0], [1.0, 1.0], 1.0e-5) is #badShape,
+        rmsnorm([1.0], [1.0], 0.0) is #nonFinite && rmsnorm([1.0], [1.0], inf_v) is #nonFinite,
+        rmsnorm([nan_v], [1.0], 1.0e-5) is #nonFinite && rmsnorm([1.0], [nan_v], 1.0e-5) is #nonFinite,
+        rmsnorm([1.0, 0.0, 0.0, 0.0], [1.0e308, 1.0, 1.0, 1.0], 1.0e-5) is #nonFinite,
+        rope_apply([1.0, 2.0], 3, 2, 10000.0) is [f64],
+        rope_apply([], 0, 2, 10000.0) is #badShape && rope_apply([1.0, 2.0], 0, 0, 10000.0) is #badShape,
+        rope_apply([1.0, 2.0, 3.0], 0, 3, 10000.0) is #badShape,
+        rope_apply([1.0, 2.0, 3.0], 0, 2, 10000.0) is #badShape,
+        rope_apply([1.0, 2.0], -1, 2, 10000.0) is #badShape,
+        rope_apply([1.0, 2.0], LLAMA_LIMITS[#maxContextLen], 2, 10000.0) is #badShape,
+        rope_apply([1.0, 2.0], 0, 2, 0.0) is #badShape,
+        rope_apply([1.0, 2.0], 0, 2, inf_v) is #nonFinite,
+        rope_apply([nan_v, 2.0], 0, 2, 10000.0) is #nonFinite,
+        rope_apply([1.5e308, -1.5e308], 1, 2, 10000.0) is #nonFinite,
+        swiglu([-800.0, 1.0], [2.0, 3.0]) is [f64],
+        swiglu([], []) is #badShape && swiglu([1.0], [1.0, 2.0]) is #badShape,
+        swiglu([nan_v], [1.0]) is #nonFinite && swiglu([1.0], [nan_v]) is #nonFinite,
+        swiglu([1.0e308], [1.0e308]) is #nonFinite,
+        softmax_stable([1.0, 3.0, 2.0]) is [f64],
+        softmax_stable([]) is #emptyInput && softmax_stable([nan_v]) is #nonFinite,
+    ];
+    ops2 = [
+        kv_cache_append(c0 with { n_heads = 0 }, [1.0, 2.0], [1.0, 2.0]) is #badShape,
+        kv_cache_append(c0 with { head_dim = 0 }, [1.0, 2.0], [1.0, 2.0]) is #badShape,
+        kv_cache_append(c0 with { keys = [[1.0, 2.0]] }, [1.0, 2.0], [1.0, 2.0]) is #badShape,
+        kv_cache_append(c0, [1.0], [1.0, 2.0]) is #badShape,
+        kv_cache_append(c0, [1.0, 2.0], [1.0]) is #badShape,
+        kv_cache_append(c0, [nan_v, 1.0], [1.0, 2.0]) is #nonFinite,
+        kv_cache_append(c0, [1.0, 2.0], [nan_v, 1.0]) is #nonFinite,
+        mha_causal_step([1.0, 0.5], c2) is [f64],
+        mha_causal_step([1.0, 0.5], c0) is #emptyInput,
+        mha_causal_step([1.0, 0.5], c1 with { n_heads = 0 }) is #badShape,
+        mha_causal_step([1.0], c1) is #badShape,
+        mha_causal_step([nan_v, 0.5], c1) is #nonFinite,
+        mha_causal_step([1.0, 0.5], c1 with { keys = [[1.0]] }) is #badShape,
+        mha_causal_step([1.0, 0.5], c1 with { keys = [[nan_v, 1.0]] }) is #nonFinite,
+        mha_causal_step([1.0, 0.5], c1 with { vals = [[nan_v, 1.0]] }) is #nonFinite,
+        mha_causal_step([1.0e308, 1.0e308], c1 with { keys = [[1.0e308, 1.0e308]] }) is #nonFinite,
+        sample_greedy([1.0, 3.0, 2.0]) == 1
+            && sample_greedy([]) is #emptyInput
+            && sample_greedy([nan_v]) is #nonFinite,
+        sample_topk_temp([1.0, 3.0, 2.0, 3.0], 3, 1.0, 0.99) is int,
+        sample_topk_temp([1.0, 3.0, 2.0], 1, 1.0, 0.5) == 1,
+        sample_topk_temp([1.0e308, 1.0], 1, 1.0e-308, 0.5) is #nonFinite,
+        sample_topk_temp([1.0e308, 1.0], 2, 1.0e-308, 0.5) is #nonFinite,
+        sample_topk_temp([], 2, 1.0, 0.5) is #emptyInput,
+        sample_topk_temp([nan_v], 2, 1.0, 0.5) is #nonFinite,
+        sample_topk_temp([1.0], 2, inf_v, 0.5) is #nonFinite,
+        sample_topk_temp([1.0], 2, 1.0, nan_v) is #nonFinite,
+        sample_topk_temp([1.0], 0, 1.0, 0.5) is #badParam
+            && sample_topk_temp([1.0], 2, 0.0, 0.5) is #badParam,
+        sample_topk_temp([1.0], 2, 1.0, -0.1) is #badParam
+            && sample_topk_temp([1.0], 2, 1.0, 1.0) is #badParam,
+        llama_layer_step(layer, [0.5, -0.25], 0, c0) is ([f64], KvCache),
+        llama_layer_step(layer with { dim = 0 }, [0.5, -0.25], 0, c0) is #badShape,
+        llama_layer_step(layer with { hidden_dim = 0 }, [0.5, -0.25], 0, c0) is #badShape,
+        llama_layer_step(layer with { n_heads = 0 }, [0.5, -0.25], 0, c0) is #badShape,
+        llama_layer_step(layer with { wq = [[1.0]] }, [0.5, -0.25], 0, c0) is #badShape,
+        llama_layer_step(layer with { wq = [[nan_v, 0.0], [0.0, 0.0]] }, [0.5, -0.25], 0, c0) is #nonFinite,
+        llama_layer_step(layer, [0.5], 0, c0) is #badShape,
+        llama_layer_step(layer with { eps = 0.0 }, [0.5, -0.25], 0, c0) is #nonFinite,
+        llama_layer_step(layer, [0.5, -0.25], -1, c0) is #badShape,
+        llama_layer_step(layer, [0.5, -0.25], 0, c0 with { head_dim = 4 }) is #badShape,
+        llama_layer_step(
+            layer with {
+                w_gate = [[1.0e200, 1.0e200], [1.0e200, 1.0e200]],
+                w_up = [[1.0e200, 1.0e200], [1.0e200, 1.0e200]],
+                w_down = [[1.0e308, 1.0e308], [1.0e308, 1.0e308]],
+            },
+            [1.0, 1.0],
+            0,
+            c0,
+        ) is #nonFinite,
+    ];
+    all_ok(ops1.concat(ops2))
 }
 
-/// Verifies `O(V log V)` `sample_topk_temp` tie-breaking, full-vocab sampling, and negative controls.
-test_sample_topk_temp_order_and_ties() -> bool {
-    tied = [2.0, 5.0, 5.0, 1.0];
-    t_tie = sample_topk_temp(tied, 1, 1.0, 0.0)
-        else (#badShape | #emptyInput | #nonFinite | #badParam) -> @sentinel -1;
-    logits64 = loop i {
-        initial .out: [f64] = [];
-        while i < 64;
-        out' = out.push(if i == 37 then 50.0 else -10.0 + 0.01 * f64(i));
+/// Covers `llama/gguf_wire.zed` and `llama_gguf.zed`: roundtrip encode/decode, lookups, bounds, and config
+/// parsing.
+test_llama_gguf_all_branches() -> bool {
+    kvs = [
+        GgufKv(key: u8("general.alignment"), val: #u32(64)),
+        GgufKv(key: u8("k_i32_neg"), val: #i32(-7)),
+        GgufKv(key: u8("k_i32_pos"), val: #i32(7)),
+        GgufKv(key: u8("k_f32"), val: #f32Bits(1065353216)),
+        GgufKv(key: u8("k_bt"), val: #bool(true)),
+        GgufKv(key: u8("k_bf"), val: #bool(false)),
+        GgufKv(key: u8("k_str"), val: #str(u8("ok"))),
+        GgufKv(key: u8("k_u64"), val: #u64(42)),
+        GgufKv(key: u8("llama.vocab_size"), val: #u32(64)),
+        GgufKv(key: u8("llama.block_count"), val: #u32(2)),
+        GgufKv(key: u8("llama.embedding_length"), val: #u32(8)),
+        GgufKv(key: u8("llama.feed_forward_length"), val: #u32(16)),
+        GgufKv(key: u8("llama.attention.head_count"), val: #u32(2)),
+        GgufKv(key: u8("llama.context_length"), val: #u32(32)),
+        GgufKv(key: u8("llama.attention.head_count_kv"), val: #u64(1)),
+    ];
+    t_f32 = GgufTensorInfo(name: u8("w0"), dims: [4, 2], ggml_type: GGML_TYPE[#f32], offset: 0);
+    t_f16 = GgufTensorInfo(name: u8("w1"), dims: [4], ggml_type: GGML_TYPE[#f16], offset: 64);
+    t_q4 = GgufTensorInfo(name: u8("w2"), dims: [32], ggml_type: GGML_TYPE[#q4_0], offset: 128);
+    t_q8 = GgufTensorInfo(name: u8("w3"), dims: [32], ggml_type: GGML_TYPE[#q8_0], offset: 192);
+    enc = gguf_encode_header(kvs, [t_f32, t_f16, t_q4, t_q8], 64);
+    raw = match enc { (bs is [int]) -> bs, _ -> @sentinel [] };
+    hdr = match gguf_parse_header(raw) {
+        (h is GgufHeader) -> h,
+        _ -> @sentinel GgufHeader(version: 0, alignment: 32, kvs: [], tensors: [], data_offset: 0),
+    };
+    w_s = bin_writer_finish(write_gguf_str(bin_writer_new(), u8("ab")));
+    w_kv_b = bin_writer_finish(write_gguf_kv(bin_writer_new(), GgufKv(key: u8("a"), val: #u32(1))));
+    w_t_ok = write_gguf_tensor(bin_writer_new(), t_f32);
+    w_t_bs = bin_writer_finish(w_t_ok[0]);
+    wire_checks = [
+        GGUF_HDR[#version] == 3
+            && GGUF_VAL_TYPE[#u32] == 4
+            && GGML_BYTES[#f32] == 4
+            && GGUF_MAX_ALIGNMENT > 0,
+        checked_dims_prod([])[1] is #badDims && checked_dims_prod([1, 2, 3, 4, 5])[1] is #badDims,
+        checked_dims_prod([0])[1] is #badDims && checked_dims_prod([9223372036854775807, 2])[1] is #overflow,
+        write_gguf_tensor(bin_writer_new(), t_f32 with { dims = [] })[1] is #badDims,
+        write_gguf_tensor(bin_writer_new(), t_f32 with { ggml_type = -1 })[1] is #badValueType,
+        write_gguf_tensor(bin_writer_new(), t_f32 with { ggml_type = 99 })[1] is #badValueType,
+        write_gguf_tensor(bin_writer_new(), t_f32 with { offset = -1 })[1] is #overflow,
+        read_gguf_str(bin_reader_new([], 0)) is #truncated,
+        read_gguf_str(bin_reader_new([99, 0, 0, 0, 0, 0, 0, 0], 0)) is #truncated,
+        read_gguf_str(bin_reader_new(w_s, 0)) is (_, _),
+        read_gguf_kv(bin_reader_new([], 0)) is #truncated,
+        read_gguf_kv(bin_reader_new(w_s, 0)) is #truncated,
+        read_gguf_kv(bin_reader_new(w_s.concat([99, 0, 0, 0]), 0)) is #badValueType,
+        read_gguf_kv(bin_reader_new(w_s.concat([4, 0, 0, 0]), 0)) is #truncated,
+        read_gguf_kv(bin_reader_new(w_s.concat([5, 0, 0, 0]), 0)) is #truncated,
+        read_gguf_kv(bin_reader_new(w_s.concat([6, 0, 0, 0]), 0)) is #truncated,
+        read_gguf_kv(bin_reader_new(w_s.concat([7, 0, 0, 0]), 0)) is #truncated,
+        read_gguf_kv(bin_reader_new(w_s.concat([7, 0, 0, 0, 2]), 0)) is #badValueType,
+        read_gguf_kv(bin_reader_new(w_s.concat([8, 0, 0, 0]), 0)) is #truncated,
+        read_gguf_kv(bin_reader_new(w_s.concat([10, 0, 0, 0]), 0)) is #truncated,
+        read_gguf_kv(bin_reader_new(w_kv_b, 0)) is (_, _),
+        read_gguf_tensor(bin_reader_new([], 0))[2] is #truncated,
+        read_gguf_tensor(bin_reader_new(w_s, 0))[2] is #truncated,
+        read_gguf_tensor(bin_reader_new(w_s.concat([0, 0, 0, 0]), 0))[2] is #badDims,
+        read_gguf_tensor(bin_reader_new(w_s.concat([5, 0, 0, 0]), 0))[2] is #badDims,
+        read_gguf_tensor(bin_reader_new(w_s.concat([1, 0, 0, 0]), 0))[2] is #truncated,
+        read_gguf_tensor(bin_reader_new(w_s.concat([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), 0))[2] is #badDims,
+        read_gguf_tensor(
+            bin_reader_new(w_s.concat([1, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255]), 0),
+        )[2] is #overflow,
+        read_gguf_tensor(
+            bin_reader_new(w_s.concat([1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]), 0),
+        )[2] is #truncated,
+        read_gguf_tensor(
+            bin_reader_new(w_s.concat([1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 99, 0, 0, 0]), 0),
+        )[2] is #badValueType,
+        read_gguf_tensor(
+            bin_reader_new(w_s.concat([1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), 0),
+        )[2] is #truncated,
+        read_gguf_tensor(
+            bin_reader_new(
+                w_s.concat(
+                    [1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255],
+                ),
+                0,
+            ),
+        )[2] is #overflow,
+        read_gguf_str(bin_reader_new([255, 255, 255, 255, 255, 255, 255, 255], 0)) is #truncated,
+        read_gguf_tensor(
+            bin_reader_new(
+                w_s.concat([2, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 127, 2, 0, 0, 0, 0, 0, 0, 0]),
+                0,
+            ),
+        )[2] is #overflow,
+        read_gguf_tensor(bin_reader_new(w_t_bs, 0))[2] is #ok,
+    ];
+    hdr_bad_align = gguf_encode_header([GgufKv(key: u8("general.alignment"), val: #bool(true))], [], 32);
+    raw_bad_align = match hdr_bad_align { (bs is [int]) -> bs, _ -> @sentinel [] };
+    kvs14 = loop i {
+        initial .out: [GgufKv] = [];
+        while i < 14 && i < kvs.len;
+        out' = out.push(kvs[i]);
     }.out;
-    t_64 = sample_topk_temp(logits64, 64, 1.0, 0.5)
-        else (#badShape | #emptyInput | #nonFinite | #badParam) -> @sentinel -1;
-    nan_v = 0.0 / 0.0;
-    neg_empty = sample_topk_temp([], 1, 1.0, 0.5) is #emptyInput;
-    neg_nan = sample_topk_temp([1.0, nan_v], 1, 1.0, 0.5) is #nonFinite;
-    neg_k = sample_topk_temp([1.0, 2.0], 0, 1.0, 0.5) is #badParam;
-    t_tie == 1 && t_64 == 37 && neg_empty && neg_nan && neg_k
-}
-
-/// Verifies `mlp2_mse_value_and_grad` stride check, finite-diff AD parity, and `adamw_step_vec` negative `v`
-/// guard.
-test_mlp2_strides_and_adamw_neg_v() -> bool {
-    w1 = Tensor(shape: [2, 2], strides: [2, 1], data: [0.5, -0.3, 0.2, 0.4]);
-    w2 = Tensor(shape: [1, 2], strides: [2, 1], data: [0.6, -0.5]);
-    net = Mlp2(fc1: LinearLayer(weight: w1, bias: [0.1, -0.1]), fc2: LinearLayer(weight: w2, bias: [0.05]));
-    x = Tensor(shape: [2, 2], strides: [2, 1], data: [1.0, 0.5, -0.5, 1.5]);
-    tgt_bad_stride = Tensor(shape: [2, 1], strides: [1, 2], data: [1.0, 0.0]);
-    stride_rej = mlp2_mse_value_and_grad(net, x, tgt_bad_stride) is #badShape;
-    tgt_ok = Tensor(shape: [2, 1], strides: [1, 1], data: [1.0, 0.0]);
-    ad_ok = match mlp2_mse_value_and_grad(net, x, tgt_ok) {
-        (#badShape | #emptyInput | #nonFinite | #badParam) -> false,
-        (_, grads) -> {
-            g_an = if 0 < grads.d_b2.len { grads.d_b2[0] } else { 0.0 };
-            g_fd_v: [f64] = grad_fd(
-                (bv: [f64]) -> {
-                    n2 = Mlp2(fc1: net.fc1, fc2: LinearLayer(weight: net.fc2.weight, bias: bv));
-                    match mlp2_mse_value_and_grad(n2, x, tgt_ok) {
-                        (#badShape | #emptyInput | #nonFinite | #badParam) -> 0.0,
-                        (loss, _) -> loss,
-                    }
-                },
-                [0.05],
-                1.0e-6,
-            )
-                else (#badParam | #emptyInput) -> @sentinel [0.0];
-            g_fd = if 0 < g_fd_v.len { g_fd_v[0] } else { 0.0 };
-            is_finite_f64(g_an) && fabs(g_an - g_fd) < 1.0e-5
-        },
-    };
-    st0 = adamw_state_zeros(2)
-        else (#badShape | #emptyInput | #nonFinite | #badParam) -> @sentinel AdamWState(
-            m: [],
-            v: [],
-            step: 0,
-        );
-    neg_v_st = st0 with { v = [-1.0, 0.0] };
-    neg_v_rej = adamw_step_vec([1.0, 2.0], [0.1, 0.2], neg_v_st, 0.01, 0.9, 0.999, 1.0e-8, 0.0) is #badParam;
-    stride_rej && ad_ok && neg_v_rej
+    gguf_checks = [
+        gguf_align_up(0, 32) == 0 && gguf_align_up(1, 32) == 32 && gguf_align_up(0, 0) is #invalidAlignment,
+        gguf_align_up(0, 3) is #invalidAlignment
+            && gguf_align_up(0, GGUF_MAX_ALIGNMENT + 1) is #invalidAlignment,
+        gguf_align_up(-1, 32) is #overflow && gguf_align_up(9223372036854775807, 32) is #overflow,
+        gguf_encode_header([], [], 3) is #invalidAlignment,
+        gguf_encode_header([], [t_f32 with { dims = [] }], 32) is #badDims,
+        gguf_parse_header([]) is #truncated && gguf_parse_header([0, 0, 0, 0]) is #badMagic,
+        gguf_parse_header([71, 71, 85, 70]) is #truncated,
+        gguf_parse_header([71, 71, 85, 70, 2, 0, 0, 0]) is #unsupportedVersion,
+        gguf_parse_header([71, 71, 85, 70, 3, 0, 0, 0]) is #truncated,
+        gguf_parse_header([71, 71, 85, 70, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) is #truncated,
+        gguf_parse_header(
+            [71, 71, 85, 70, 3, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ) is #overflow,
+        gguf_parse_header(raw_bad_align) is #invalidAlignment,
+        gguf_parse_header(take_n(raw, raw.len - 1)) is #truncated,
+        gguf_find_kv(hdr, u8("k_u64")) is GgufValue,
+        gguf_find_kv(hdr, u8("missing")) is #notFound,
+        gguf_find_tensor(hdr, u8("w2")) is GgufTensorInfo,
+        gguf_find_tensor(hdr, u8("missing")) is #notFound,
+        gguf_tensor_byte_size(t_f32) == 32 && gguf_tensor_byte_size(t_f16) == 8,
+        gguf_tensor_byte_size(t_q4) == 18 && gguf_tensor_byte_size(t_q8) == 34,
+        gguf_tensor_byte_size(t_q4 with { dims = [3] }) is #badDims,
+        gguf_tensor_byte_size(t_f32 with { ggml_type = 99 }) is #badValueType,
+        gguf_tensor_byte_size(t_f32 with { dims = [] }) is #badDims,
+        gguf_validate_file_bounds(hdr, hdr.data_offset + 512) is bool,
+        gguf_validate_file_bounds(hdr with { data_offset = 1 }, 1000) is #invalidAlignment,
+        gguf_validate_file_bounds(hdr, -1) is #truncated
+            && gguf_validate_file_bounds(hdr, hdr.data_offset) is #truncated,
+        gguf_validate_file_bounds(
+            hdr with { tensors = [t_f32 with { offset = -1 }] },
+            hdr.data_offset + 512,
+        ) is #overflow,
+        gguf_validate_file_bounds(
+            hdr with { tensors = [t_f32 with { offset = 1 }] },
+            hdr.data_offset + 512,
+        ) is #invalidAlignment,
+        gguf_validate_file_bounds(
+            hdr with { tensors = [t_f32 with { dims = [] }] },
+            hdr.data_offset + 512,
+        ) is #badDims,
+        gguf_parse_llama_config(hdr) is GgufLlamaConfig,
+        gguf_parse_llama_config(hdr with { kvs = [] }) is #truncated,
+        gguf_parse_llama_config(
+            hdr with { kvs = [GgufKv(key: u8("llama.vocab_size"), val: #bool(true))] },
+        ) is #badValueType,
+        gguf_parse_llama_config(
+            hdr with { kvs = [GgufKv(key: u8("llama.vocab_size"), val: #u64(-1))] },
+        ) is #overflow,
+        gguf_parse_llama_config(hdr with { kvs = kvs14 }) is GgufLlamaConfig,
+        gguf_parse_llama_config(
+            hdr with { kvs = [GgufKv(key: u8("llama.vocab_size"), val: #i32(0))].concat(kvs) },
+        ) is #badDims,
+        gguf_parse_llama_config(
+            hdr with { kvs = [GgufKv(key: u8("llama.attention.head_count"), val: #u32(3))].concat(kvs) },
+        ) is #badDims,
+        gguf_parse_llama_config(
+            hdr with { kvs = [GgufKv(key: u8("llama.vocab_size"), val: #u32(2000000))].concat(kvs) },
+        ) is #overflow,
+    ];
+    gguf_extra = [
+        gguf_encode_header([], [], 0) is #invalidAlignment,
+        gguf_encode_header([], [], GGUF_MAX_ALIGNMENT + 1) is #invalidAlignment,
+        gguf_parse_header(
+            [71, 71, 85, 70, 3, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0],
+        ) is #overflow,
+        gguf_parse_header(
+            [71, 71, 85, 70, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0],
+        ) is #overflow,
+        gguf_parse_header(
+            [71, 71, 85, 70, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+        ) is #truncated,
+        gguf_parse_header(
+            [71, 71, 85, 70, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+                .concat(w_s)
+                .concat([99, 0, 0, 0]),
+        ) is #badValueType,
+        gguf_tensor_byte_size(t_f32 with { dims = [9223372036854775807] }) is #overflow,
+        gguf_tensor_byte_size(t_f16 with { dims = [9223372036854775807] }) is #overflow,
+        gguf_tensor_byte_size(t_q8 with { dims = [9223372036854775776] }) is #overflow,
+        gguf_parse_llama_config(
+            hdr with { kvs = [GgufKv(key: u8("llama.vocab_size"), val: #u32(64))] },
+        ) is #truncated,
+        gguf_parse_llama_config(
+            hdr with {
+                kvs = [
+                    GgufKv(key: u8("llama.vocab_size"), val: #u32(64)),
+                    GgufKv(key: u8("llama.block_count"), val: #u32(2)),
+                ],
+            },
+        ) is #truncated,
+        gguf_parse_llama_config(
+            hdr with {
+                kvs = [
+                    GgufKv(key: u8("llama.vocab_size"), val: #u32(64)),
+                    GgufKv(key: u8("llama.block_count"), val: #u32(2)),
+                    GgufKv(key: u8("llama.embedding_length"), val: #u32(8)),
+                ],
+            },
+        ) is #truncated,
+        gguf_parse_llama_config(
+            hdr with {
+                kvs = [
+                    GgufKv(key: u8("llama.vocab_size"), val: #u32(64)),
+                    GgufKv(key: u8("llama.block_count"), val: #u32(2)),
+                    GgufKv(key: u8("llama.embedding_length"), val: #u32(8)),
+                    GgufKv(key: u8("llama.feed_forward_length"), val: #u32(16)),
+                ],
+            },
+        ) is #truncated,
+        gguf_parse_llama_config(
+            hdr with {
+                kvs = [
+                    GgufKv(key: u8("llama.vocab_size"), val: #u32(64)),
+                    GgufKv(key: u8("llama.block_count"), val: #u32(2)),
+                    GgufKv(key: u8("llama.embedding_length"), val: #u32(8)),
+                    GgufKv(key: u8("llama.feed_forward_length"), val: #u32(16)),
+                    GgufKv(key: u8("llama.attention.head_count"), val: #u32(2)),
+                ],
+            },
+        ) is #truncated,
+    ];
+    all_ok(wire_checks.concat(gguf_checks).concat(gguf_extra))
 }

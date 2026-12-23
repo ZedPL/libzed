@@ -16,17 +16,37 @@ import src.ml.xgboost_hist.{
     xgb_hist_predict,
     xgb_hist_predict_raw,
 };
-import src.ml.xgboost_hist.ad_obj.{ad_oracle_huber, ad_oracle_logistic, ad_oracle_mse, ad_oracle_poisson};
+import src.ml.xgboost_hist.ad_obj.{
+    ad_grad_hess_batch,
+    ad_oracle_huber,
+    ad_oracle_logistic,
+    ad_oracle_mse,
+    ad_oracle_poisson,
+    clamp_hess,
+};
 import src.ml.xgboost_hist.kernel.{
     FeatureHist,
     OptF64,
     build_feature_hist_deterministic,
     build_hist_range,
+    build_quantile_bins,
     eval_split_both_dirs,
+    find_best_hist_split,
+    find_best_split_from_hist,
+    get_opt,
     hist_subtract,
     quantize_matrix,
+    reduce_hist_tree,
     xgb_leaf_score,
     xgb_leaf_weight,
+};
+import src.ml.xgboost_hist_bench_pmu.{
+    bench_alloc_xgb_hist_det_ncore_linear,
+    bench_alloc_xgb_hist_range_linear,
+    bench_o1_xgb_hist_leaf_weight,
+    bench_o1_xgb_hist_split_gain,
+    bench_ologn_zero_xgb_hist_bin_search,
+    test_pmu_scaling_negative_controls,
 };
 import src.ml_unified.common.{get_f, range_i, sigmoid, to_f64};
 
@@ -301,4 +321,96 @@ test_negative_controls_fail_closed() -> bool {
         && e_sub
         && e_base
         && e_tree
+}
+
+/// Covers remaining kernel, AD-oracle, booster, and PMU-benchmark helper branches.
+test_xgboost_hist_edge_and_pmu_branches() -> bool {
+    // ad_obj: clamp_hess floor and mismatched batch lengths
+    ch_ok = clamp_hess(0.0) > 0.0 && clamp_hess(2.0) == 2.0;
+    (bg1, bh1) = ad_grad_hess_batch(ad_oracle_mse, [1.0, 2.0], [1.0]);
+    (bg2, bh2) = ad_grad_hess_batch(ad_oracle_mse, [1.0], [1.0, 2.0]);
+    batch_ok = bg1.len == 1 && bh1.len == 1 && bg2.len == 1 && bh2.len == 1;
+
+    // kernel: get_opt out-of-bounds, zero denom leaf weight/score, quantile edge cases
+    opt_oob = get_opt([[1.0]], -1, 0) is #missing
+        && get_opt([[1.0]], 5, 0) is #missing
+        && get_opt([[1.0]], 0, -1) is #missing
+        && get_opt([[1.0]], 0, 5) is #missing;
+    z_ok = xgb_leaf_weight(1.0, 0.0, 0.0, 0.0) == 0.0 && xgb_leaf_score(1.0, 0.0, 0.0, 0.0) == 0.0;
+    qb1 = build_quantile_bins([[1.0]], 1, 1);
+    qb_dup = build_quantile_bins([[1.0], [1.0], [1.0]], 1, 4);
+    zh = reduce_hist_tree([], 2);
+    qmat = quantize_matrix([[1.0], [2.0]], 1, 4);
+    dh_empty = build_feature_hist_deterministic(qmat, [0.1, 0.2], [1.0, 1.0], [], 0, 0);
+    dh_w0 = build_feature_hist_deterministic(qmat, [0.1, 0.2], [1.0, 1.0], [0, 1], 0, 0);
+    dh_oob = build_feature_hist_deterministic(qmat, [0.1, 0.2], [1.0, 1.0], [0, 1], 99, 1);
+    hr_oob = build_hist_range([0], [0.1], [1.0], [99], 0, 1, 2);
+    cfg_zero_mcw = xgb_hist_default_config(#mse, 0) with { min_child_weight = 0.0 };
+    sp0 = split_params_of(cfg_zero_mcw);
+    (_, _, _) = eval_split_both_dirs(-2.0, 2.0, 1.0, 1.0, 0.0, 0.0, 0.0, sp0, #none);
+    no_edge_split = find_best_split_from_hist(dh_empty, 0, [], 0.0, 0.0, 0.0, sp0, #none);
+    oob_split = find_best_hist_split(sp0, qmat, [0.1, 0.2], [1.0, 1.0], [0, 1], [99], 0.3, 2.0);
+    kern_ok = opt_oob
+        && z_ok
+        && qb1.len == 1
+        && qb_dup.len == 1
+        && zh.g_bins.len == 2
+        && !no_edge_split.found
+        && dh_w0.g_bins.len > 0
+        && dh_oob.g_bins.len == 1
+        && hr_oob.h_miss == 0.0
+        && !oob_split.found;
+
+    // xgboost_hist: objectives (#huber, #poisson, #binaryLogistic extremes), subsampling, bad configs
+    xs2: [[OptF64]] = [[1.0, 2.0], [2.0, 1.0], [3.0, 4.0], [4.0, 3.0]];
+    ys_zero = [0.0, 0.0, 0.0, 0.0];
+    ys_one = [1.0, 1.0, 1.0, 1.0];
+    ys_pos = [1.0, 2.0, 3.0, 4.0];
+    cfg_sub = xgb_hist_default_config(#huber, 1) with {
+        n_estimators = 2,
+        max_depth = 2,
+        subsample = 0.5,
+        colsample_bytree = 0.5,
+    };
+    cfg_p = xgb_hist_default_config(#poisson, 1) with { n_estimators = 2, max_depth = 2 };
+    cfg_l = xgb_hist_default_config(#binaryLogistic, 1) with { n_estimators = 2, max_depth = 2 };
+    ok_h = match xgb_hist_fit(cfg_sub, xs2, ys_pos) {
+        (#emptyInput | #badShape | #badParam) -> false,
+        b -> xgb_hist_predict(b, [[]]).len == 1,
+    };
+    ok_p0 = xgb_hist_fit(cfg_p, xs2, ys_zero) is HistBooster;
+    ok_p1 = xgb_hist_fit(cfg_p, xs2, ys_pos) is HistBooster;
+    ok_l0 = xgb_hist_fit(cfg_l, xs2, ys_zero) is HistBooster;
+    ok_l1 = xgb_hist_fit(cfg_l, xs2, ys_one) is HistBooster;
+    e_empty_row = xgb_hist_fit(cfg_p, [[]], [1.0]) is #badShape;
+    e_zero_est = xgb_hist_fit(cfg_p with { n_estimators = 0 }, xs2, ys_pos) is #badParam;
+    e_zero_dep = xgb_hist_fit(cfg_p with { max_depth = 0 }, xs2, ys_pos) is #badParam;
+    e_zero_col = xgb_hist_fit(cfg_p with { colsample_bytree = 0.0 }, xs2, ys_pos) is #badParam;
+
+    // xgboost_hist_bench_pmu smoke tests
+    pmu_ok = bench_o1_xgb_hist_leaf_weight(16) == 0
+        && bench_o1_xgb_hist_leaf_weight(15) == 1
+        && bench_o1_xgb_hist_split_gain(16) == 1
+        && bench_o1_xgb_hist_split_gain(15) == 0
+        && bench_ologn_zero_xgb_hist_bin_search(1) >= 0
+        && bench_ologn_zero_xgb_hist_bin_search(16) >= 0
+        && bench_alloc_xgb_hist_range_linear(4).len == 8
+        && bench_alloc_xgb_hist_range_linear(20).len == 8
+        && bench_alloc_xgb_hist_det_ncore_linear(4).len == 8
+        && bench_alloc_xgb_hist_det_ncore_linear(20).len == 8
+        && test_pmu_scaling_negative_controls();
+
+    ch_ok
+        && batch_ok
+        && kern_ok
+        && ok_h
+        && ok_p0
+        && ok_p1
+        && ok_l0
+        && ok_l1
+        && e_empty_row
+        && e_zero_est
+        && e_zero_dep
+        && e_zero_col
+        && pmu_ok
 }
