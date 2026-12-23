@@ -1,0 +1,222 @@
+//! Strict unit and edge-case coverage tests for `libzed.compress.ring_xxh32` and `lz4_frame`.
+//!
+//! Imports the real production modules directly to exercise ring wrap-around, XXH32 stripe/tail/byte paths,
+//! LZ4 block/frame compression, extended lengths, uncompressed fallback, and every error branch.
+
+import src.compress.lz4_frame.{
+    LZ4_CFG,
+    lz4_compress_block,
+    lz4_decode_frame,
+    lz4_decompress_block,
+    lz4_decompress_block_stream,
+    lz4_encode_frame,
+};
+import src.compress.ring_xxh32.{
+    RING_C,
+    RingBuf,
+    RingCopyOut,
+    copy_literals_ring,
+    copy_match_ring,
+    get_u8,
+    push_slice,
+    push_u16_le,
+    push_u32_le,
+    read_u16_le,
+    read_u32_le,
+    ring_cap_for,
+    ring_get_back,
+    ring_new,
+    ring_push,
+    u32_wrap,
+    xxh32,
+};
+
+/// Generates a repeating byte pattern of length `n` with period `period`.
+local make_pattern(n: int, period: int[1..], base: int) -> [int] = loop i {
+    initial .b: [int] = [];
+    while i < n;
+    b' = b.push(bitAnd(base + i mod period, 255));
+}.b;
+
+/// Generates a pseudo-random incompressible byte sequence of length `n`.
+local make_incompressible(n: int) -> [int] = loop i {
+    initial .b: [int] = [];
+    initial .x = 13579;
+    while i < n;
+    nx = bitAnd(x * 1103515245 + 12345, 2147483647);
+    b' = b.push(bitAnd(shr(nx, 16), 255));
+    x' = nx;
+}.b;
+
+/// Covers `ring_xxh32`: byte I/O, OOB fallback, ring wrap-around, bad offset, and XXH32 >= 16 bytes.
+test_ring_xxh32_full_coverage() -> bool {
+    // get_u8 in-bounds & OOB; u16/u32 LE round-trip
+    buf = push_u32_le(push_u16_le([], 0x1234), 0x89ABCDEF);
+    io_ok = get_u8(buf, -1) == 0
+        && get_u8(buf, 99) == 0
+        && read_u16_le(buf, 0) == 0x1234
+        && read_u32_le(buf, 2) == 0x89ABCDEF
+        && u32_wrap(0x100000005) == 5
+        && push_slice([], buf, 0, 2).len == 2;
+    // ring_cap_for and ring_new scaling + ring_push fill & wrap-around
+    cap_ok = ring_cap_for(10, 1024) == 64 && ring_cap_for(100, 1024) == 128 && ring_cap_for(5000, 256) == 256;
+    r0 = ring_new(128);
+    // Fill past 128 to cover filled == cap branch in ring_push
+    r_full = loop k {
+        initial .r = r0;
+        while k < 140;
+        r' = ring_push(r, k);
+    }.r;
+    wrap_ok = r_full.filled == 128
+        && match ring_get_back(r_full, 1) { #badOffset -> false, v -> v == 139 }
+        && ring_get_back(r_full, 0) is #badOffset
+        && ring_get_back(r_full, 129) is #badOffset;
+    // Corrupted empty RingBuf hits @sentinel OOB paths in ring_push and ring_get_back
+    bad_r = RingBuf(buf: [], mask: 63, pos: 1, filled: 1);
+    oob_r_ok = ring_push(bad_r, 7).buf.len == 0
+        && match ring_get_back(bad_r, 1) { #badOffset -> false, v -> v == 0 };
+    // copy_literals_ring and copy_match_ring (success + #badOffset)
+    c1 = copy_literals_ring([], ring_new(64), [10, 20, 30], 0, 3);
+    c_ok = match copy_match_ring(c1.out, c1.ring, 2, 6) {
+        #badOffset -> false,
+        RingCopyOut(out: o, ring: _) -> o.len == 9,
+    };
+    c_bad = copy_match_ring(c1.out, c1.ring, 99, 4) is #badOffset;
+    // XXH32: empty (0), short with 4-byte + 1-byte tails (7), >=16-byte stripe + 4-byte + 1-byte (23)
+    h0 = xxh32([], 0) == 0x02CC5D05;
+    h7 = xxh32([1, 2, 3, 4, 5, 6, 7], 0) != xxh32([1, 2, 3, 4, 5, 6, 8], 0);
+    h23 = xxh32(make_pattern(23, 7, 65), 42) != 0;
+    io_ok && cap_ok && wrap_ok && oob_r_ok && c_ok && c_bad && h0 && h7 && h23 && RING_C[#minRingCap] == 64
+} test { test_ring_xxh32_full_coverage() -> true }
+
+/// Covers `lz4_frame` block compression/decompression, extended lengths (>= 15, >= 270), and errors.
+test_lz4_block_full_coverage() -> bool {
+    // Empty, tiny (< 13), normal repeating, long literal run (>= 15 and >= 270), long match (>= 270)
+    b_empty = lz4_compress_block([]);
+    d_empty = match lz4_decompress_block(b_empty, 64) { (xs is [int]) -> xs.len == 0, _ -> false };
+    tiny = [1, 2, 3, 4, 5];
+    d_tiny = match lz4_decompress_block(lz4_compress_block(tiny), 64) {
+        (xs is [int]) -> xs.len == 5,
+        _ -> false,
+    };
+    // 300 incompressible bytes + 300 identical bytes to trigger >= 255 extended literal & match lengths
+    long_src = make_incompressible(300).concat(make_pattern(300, 1, 88)).concat([1, 2, 3, 4, 5, 6]);
+    long_comp = lz4_compress_block(long_src);
+    d_long = match lz4_decompress_block(long_comp, 1024) {
+        (xs is [int]) -> xs.len == long_src.len && xxh32(xs, 0) == xxh32(long_src, 0),
+        _ -> false,
+    };
+    // Match ends exactly at end of block (token with match, no trailing literals)
+    exact_blk = [0x40, 65, 66, 67, 68, 4, 0];
+    d_exact = match lz4_decompress_block_stream(exact_blk, ring_new(64), 64) {
+        RingCopyOut(out: o, ring: _) -> o.len == 8,
+        _ -> false,
+    };
+    // Error paths: truncated ext lit len, truncated literals, lit outputOverflow, truncated offset, truncated
+    // ext match len, dist == 0 (#corruptBlock), match outputOverflow, badOffset (#corruptBlock)
+    e_ext_lit = lz4_decompress_block([0xF0], 64) is #truncated;
+    e_lit_trunc = lz4_decompress_block([0x50, 1, 2], 64) is #truncated;
+    e_lit_ovf = lz4_decompress_block([0x50, 1, 2, 3, 4, 5], 3) is #outputOverflow;
+    e_off_trunc = lz4_decompress_block([0x10, 65, 1], 64) is #truncated;
+    e_ext_ml = lz4_decompress_block([0x1F, 65, 1, 0], 64) is #truncated;
+    e_zero_dist = lz4_decompress_block([0x10, 65, 0, 0], 64) is #corruptBlock;
+    e_ml_ovf = lz4_decompress_block([0x10, 65, 1, 0], 3) is #outputOverflow;
+    e_bad_off = lz4_decompress_block([0x10, 65, 9, 0], 64) is #corruptBlock;
+    d_empty
+        && d_tiny
+        && d_long
+        && d_exact
+        && e_ext_lit
+        && e_lit_trunc
+        && e_lit_ovf
+        && e_off_trunc
+        && e_ext_ml
+        && e_zero_dist
+        && e_ml_ovf
+        && e_bad_off
+} test { test_lz4_block_full_coverage() -> true }
+
+/// Covers `lz4_frame` framing: compressed + uncompressed blocks, block/content checksums, and errors.
+test_lz4_frame_full_coverage() -> bool {
+    // Compressible frame round-trip + bad content checksum
+    comp_src = make_pattern(64, 4, 64);
+    fr_comp = lz4_encode_frame(comp_src);
+    ok_comp = match lz4_decode_frame(fr_comp, 128) {
+        (xs is [int]) -> xs.len == 64 && xxh32(xs, 0) == xxh32(comp_src, 0),
+        _ -> false,
+    };
+    fr_bad_cchk = fr_comp.set(fr_comp.len - 1, bitXor(get_u8(fr_comp, fr_comp.len - 1), 1))
+        else #outOfBounds -> @sentinel fr_comp;
+    e_cchk_bad = lz4_decode_frame(fr_bad_cchk, 128) is #checksumMismatch;
+    // Uncompressible frame (triggers uncompressed block fallback in lz4_encode_frame)
+    incomp = make_incompressible(32);
+    fr_uncomp = lz4_encode_frame(incomp);
+    ok_uncomp = match lz4_decode_frame(fr_uncomp, 128) {
+        (xs is [int]) -> xs.len == 32 && xxh32(xs, 0) == xxh32(incomp, 0),
+        _ -> false,
+    };
+    // Uncompressed block overflow
+    e_uncomp_ovf = lz4_decode_frame(fr_uncomp, 10) is #outputOverflow;
+    // Frame header error paths: truncated, badMagic, bad version, reserved FLG bit, reserved BD bit,
+    // truncated optional fields (csize + dict), headerChecksumMismatch
+    e_trunc = lz4_decode_frame([1, 2, 3], 64) is #truncated;
+    e_magic = lz4_decode_frame([0, 0, 0, 0, 0, 0, 0], 64) is #badMagic;
+    magic = push_u32_le([], LZ4_CFG[#frameMagic]);
+    e_ver = lz4_decode_frame(magic.concat([0x00, 0x40, 0]), 64) is #badHeader;
+    e_res_flg = lz4_decode_frame(magic.concat([0x42, 0x40, 0]), 64) is #badHeader;
+    e_res_bd = lz4_decode_frame(magic.concat([0x64, 0x41, 0]), 64) is #badHeader;
+    e_hdr_trunc = lz4_decode_frame(magic.concat([0x6D, 0x40, 0]), 64) is #badHeader;
+    e_hc = lz4_decode_frame(magic.concat([0x64, 0x40, 0]), 64) is #headerChecksumMismatch;
+    // Frame with block checksum + content size + dict id (FLG = 0x79: ver=1, bchk=1, csize=1, cchk=0, dict=1)
+    // and valid header checksum, valid block checksum, no content checksum -> #ok
+    hdr_fields = [0x79, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4];
+    hc = bitAnd(shr(xxh32(hdr_fields, 0), 8), 255);
+    raw_blk = [65, 66, 67, 68];
+    bchk = xxh32(raw_blk, 0);
+    fr_bchk_ok = push_u32_le(
+        push_u32_le(
+            push_u32_le(magic.concat(hdr_fields).push(hc), bitOr(4, LZ4_CFG[#uncompFlag])).concat(raw_blk),
+            bchk,
+        ),
+        0,
+    );
+    ok_bchk = match lz4_decode_frame(fr_bchk_ok, 64) {
+        (xs is [int]) -> xs.len == 4 && get_u8(xs, 0) == 65,
+        _ -> false,
+    };
+    // Bad block checksum
+    fr_bchk_bad = push_u32_le(
+        push_u32_le(
+            push_u32_le(magic.concat(hdr_fields).push(hc), bitOr(4, LZ4_CFG[#uncompFlag])).concat(raw_blk),
+            bchk + 1,
+        ),
+        0,
+    );
+    e_bchk = lz4_decode_frame(fr_bchk_bad, 64) is #checksumMismatch;
+    // Truncated block header, truncated block body, truncated content checksum, corrupt compressed block in
+    // frame
+    hdr_cchk = [0x64, 0x40];
+    hc_cchk = bitAnd(shr(xxh32(hdr_cchk, 0), 8), 255);
+    base_fr = magic.concat(hdr_cchk).push(hc_cchk);
+    e_blk_hdr_trunc = lz4_decode_frame(base_fr.concat([1, 2]), 64) is #truncated;
+    e_blk_body_trunc = lz4_decode_frame(push_u32_le(base_fr, 10).concat([1, 2]), 64) is #truncated;
+    e_cchk_trunc = lz4_decode_frame(push_u32_le(base_fr, 0).concat([1, 2]), 64) is #truncated;
+    e_blk_err = lz4_decode_frame(push_u32_le(base_fr, 4).concat([0x10, 65, 0, 0]), 64) is #corruptBlock;
+    ok_comp
+        && e_cchk_bad
+        && ok_uncomp
+        && e_uncomp_ovf
+        && e_trunc
+        && e_magic
+        && e_ver
+        && e_res_flg
+        && e_res_bd
+        && e_hdr_trunc
+        && e_hc
+        && ok_bchk
+        && e_bchk
+        && e_blk_hdr_trunc
+        && e_blk_body_trunc
+        && e_cchk_trunc
+        && e_blk_err
+} test { test_lz4_frame_full_coverage() -> true }

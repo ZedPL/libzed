@@ -1,0 +1,500 @@
+//! Strict unit and edge-case coverage tests for `libzed.compiler_ext`.
+//!
+//! Imports the real production modules (`labeled_uf`, `spec_budget`, `ctor_ban`, `bench_pmu`, and
+//! `parity_driver`) to verify every branch, overflow guard, ELF64/Mach-O 64 error path, and driver.
+
+import src.compiler_ext.bench_pmu.{
+    bench_alloc_elf64_section_scan,
+    bench_alloc_labeled_uf_ops,
+    bench_alloc_spec_budget_batch,
+    bench_o1_uf_diff_compressed,
+    test_pmu_scaling_negative_controls,
+};
+import src.compiler_ext.ctor_ban.{
+    AuditPolicy,
+    BinaryAuditOk,
+    BinaryAuditReport,
+    audit_binary_ctors,
+    audit_binary_strict,
+    audit_elf64,
+    audit_macho64,
+};
+import src.compiler_ext.labeled_uf.{
+    LabeledUf,
+    uf_check_bounds_implied,
+    uf_diff,
+    uf_diff_compressed_o1,
+    uf_find,
+    uf_new,
+    uf_relate,
+};
+import src.compiler_ext.parity_driver;
+import src.compiler_ext.spec_budget.{
+    SpecBudgetConfig,
+    SpecBudgetState,
+    SpecRequest,
+    check_json_depth,
+    check_split_assertions,
+    spec_budget_new,
+    spec_budget_request,
+};
+
+/// Appends a 16-bit little-endian unsigned integer to `out`.
+local push_u16(out: [int], v: int) -> [int] = out.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+
+/// Appends a 32-bit little-endian unsigned integer to `out`.
+local push_u32(out: [int], v: int) -> [int] = push_u16(push_u16(out, v), shr(v, 16));
+
+/// Appends a 64-bit little-endian unsigned integer to `out`.
+local push_u64(out: [int], v: int) -> [int] = push_u32(push_u32(out, v), shr(v, 32));
+
+/// Appends `n` zero bytes to `out`.
+local push_zeros(out: [int], n: int) -> [int] = loop k {
+    initial .b = out;
+    while k < n;
+    b' = b.push(0);
+}.b;
+
+/// Builds a 64-byte ELF64 section header entry.
+local make_shdr(name_off: int, sh_type: int, sh_off: int, sh_size: int) -> [int] {
+    h0 = push_u32(push_u32([], name_off), sh_type);
+    h1 = push_u64(push_u64(push_u64(push_u64(h0, 0), 0), sh_off), sh_size);
+    push_zeros(h1, 24)
+}
+
+/// Builds a minimal ELF64 image with a null section, one payload section, and a shstrtab section.
+local make_elf64_image(sh_type: int, sec_name: [int], payload: [int]) -> [int] {
+    strtab = [0].concat(sec_name).concat([0]);
+    pay_off = 64;
+    str_off = pay_off + payload.len;
+    sh_off = str_off + strtab.len;
+    hdr0 = [127, 69, 76, 70, 2, 1, 1, 0];
+    hdr1 = push_zeros(hdr0, 32);
+    hdr2 = push_u64(hdr1, sh_off);
+    hdr3 = push_zeros(hdr2, 10);
+    hdr4 = push_u16(push_u16(push_u16(hdr3, 64), 3), 2);
+    s0 = make_shdr(0, 0, 0, 0);
+    s1 = make_shdr(1, sh_type, pay_off, payload.len);
+    s2 = make_shdr(0, 3, str_off, strtab.len);
+    hdr4.concat(payload).concat(strtab).concat(s0).concat(s1).concat(s2)
+}
+
+/// Builds a 16-byte fixed-width padded ASCII field for Mach-O section names.
+local pad16(name: [int]) -> [int] = push_zeros(name, max(0, 16 - name.len));
+
+/// Builds a minimal Mach-O 64 image with one `LC_SEGMENT_64` containing one section.
+local make_macho64_image(sect_name: [int], flags: int, extra_cmd: bool) -> [int] {
+    sect = pad16(sect_name).concat(pad16([95, 95, 68, 65, 84, 65])).concat(push_zeros([], 32));
+    sect_full = push_zeros(push_u32(sect, flags), 12);
+    seg_hdr = push_zeros(push_u32(push_u32([], 25), 72 + 80), 56);
+    seg_cmd = push_zeros(push_u32(seg_hdr, 1), 4).concat(sect_full);
+    extra: [int] = if extra_cmd { push_u32(push_u32([], 1), 8) } else { [] };
+    ncmds = if extra_cmd then 2 else 1;
+    cmds = extra.concat(seg_cmd);
+    hdr = push_u32(push_u32(push_u32(push_u32([207, 250, 237, 254], 0), 0), 0), ncmds);
+    push_zeros(push_u32(hdr, cmds.len), 8).concat(cmds)
+}
+
+/// Covers `labeled_uf` rank ordering, path compression, bounds checks, and overflow/out-of-range paths.
+test_labeled_uf_full_coverage() -> bool {
+    big_off = 4611686018427387903;
+    big = 6000000000000000000;
+    uf0 = uf_new(6);
+    // Out-of-range guards
+    oor_find = uf_find(uf0, 99)[1] == 99;
+    oor_rel = uf_relate(uf0, 99, 0, 1) is #outOfRange;
+    oor_rel2 = uf_relate(uf0, 0, 99, 1) is #outOfRange;
+    oor_diff = uf_diff(uf0, 99, 0)[1] is #outOfRange;
+    oor_diff2 = uf_diff(uf0, 0, 99)[1] is #outOfRange;
+    // Rank ==, rank <, rank > merges + path compression
+    u1 = match uf_relate(uf0, 0, 1, 5) { (u is LabeledUf) -> u, _ -> @sentinel uf0 };
+    u2 = match uf_relate(u1, 2, 0, 3) { (u is LabeledUf) -> u, _ -> @sentinel u1 };
+    u3 = match uf_relate(u2, 3, 4, 7) { (u is LabeledUf) -> u, _ -> @sentinel u2 };
+    u4 = match uf_relate(u3, 5, 3, 2) { (u is LabeledUf) -> u, _ -> @sentinel u3 };
+    u5 = match uf_relate(u4, 2, 5, 11) { (u is LabeledUf) -> u, _ -> @sentinel u4 };
+    // Same-root consistent and contradictory relations
+    same_ok = uf_relate(u5, 0, 1, 5) is LabeledUf;
+    same_bad = uf_relate(u5, 0, 1, 6) is #contradiction;
+    // Bounds implied: unrelated, below, inside, above
+    b_unrel = !uf_check_bounds_implied(u2, 0, 4, 0, 10)[1];
+    b_in = uf_check_bounds_implied(u5, 0, 1, 4, 6)[1];
+    b_lo = !uf_check_bounds_implied(u5, 0, 1, 6, 10)[1];
+    b_hi = !uf_check_bounds_implied(u5, 0, 1, 0, 4)[1];
+    // Overflow checks: checked_add (+/-), checked_sub (+/-), check_offset (+/-)
+    ov_pos = uf_relate(uf0, 0, 1, big_off + 1) is #offsetOverflow;
+    ov_neg = uf_relate(uf0, 0, 1, -big_off - 1) is #offsetOverflow;
+    ov_o1 = uf_diff_compressed_o1(1, big, 1, -big) is #unrelated;
+    ov_o1_neg = uf_diff_compressed_o1(1, -big, 1, big) is #unrelated;
+    ov_o1_unrel = uf_diff_compressed_o1(1, 5, 2, 5) is #unrelated;
+    ok_o1 = match uf_diff_compressed_o1(1, 10, 1, 4) { #unrelated -> false, d -> d == 6 };
+    // Corrupted potentials to cover overflow branches inside uf_find, uf_relate, uf_diff
+    bad_uf = LabeledUf(size: 3, parent: [1, 2, 2], rank: [0, 1, 2], pot: [big, big, 0]);
+    f_bad = uf_find(bad_uf, 0);
+    r_bad_add = uf_relate(
+        LabeledUf(size: 3, parent: [1, 1, 2], rank: [0, 1, 0], pot: [-big, 0, 0]),
+        0,
+        2,
+        big_off,
+    ) is #offsetOverflow;
+    r_bad_same = uf_relate(
+        LabeledUf(size: 3, parent: [2, 2, 2], rank: [0, 0, 1], pot: [big, -big, 0]),
+        0,
+        1,
+        0,
+    ) is #offsetOverflow;
+    d_bad = uf_diff(
+        LabeledUf(size: 3, parent: [2, 2, 2], rank: [0, 0, 1], pot: [big, -big, 0]),
+        0,
+        1,
+    )[1] is #unrelated;
+    // Corrupted negative parent to hit clamp_nn negative arm
+    neg_p = uf_find(LabeledUf(size: 2, parent: [-1, 1], rank: [0, 0], pot: [0, 0]), 0);
+    // 2-hop non-overflowing chain to exercise two-pass path compression
+    chain_uf = LabeledUf(size: 3, parent: [1, 2, 2], rank: [0, 1, 2], pot: [3, 4, 0]);
+    c_find = uf_find(chain_uf, 0);
+    // uf_relate / uf_diff overflow on x and y finds, checked_add(+/-), and check_offset(delta)
+    r_ovf_x = uf_relate(bad_uf, 0, 2, 1) is #offsetOverflow;
+    r_ovf_y = uf_relate(bad_uf, 2, 0, 1) is #offsetOverflow;
+    d_ovf_x = uf_diff(bad_uf, 0, 2)[1] is #unrelated;
+    d_ovf_y = uf_diff(bad_uf, 2, 0)[1] is #unrelated;
+    r_ovf_add_pos = uf_relate(
+        LabeledUf(size: 4, parent: [2, 3, 2, 3], rank: [0, 0, 1, 1], pot: [0, big, 0, 0]),
+        0,
+        1,
+        big_off,
+    ) is #offsetOverflow;
+    r_ovf_add_neg = uf_relate(
+        LabeledUf(size: 4, parent: [2, 3, 2, 3], rank: [0, 0, 1, 1], pot: [0, -big, 0, 0]),
+        0,
+        1,
+        -big_off,
+    ) is #offsetOverflow;
+    r_ovf_delta = uf_relate(
+        LabeledUf(size: 4, parent: [2, 3, 2, 3], rank: [0, 0, 1, 1], pot: [0, 10, 0, 0]),
+        0,
+        1,
+        big_off,
+    ) is #offsetOverflow;
+    oor_find
+        && oor_rel
+        && oor_rel2
+        && oor_diff
+        && oor_diff2
+        && same_ok
+        && same_bad
+        && b_unrel
+        && b_in
+        && b_lo
+        && b_hi
+        && ov_pos
+        && ov_neg
+        && ov_o1
+        && ov_o1_neg
+        && ov_o1_unrel
+        && ok_o1
+        && f_bad[1] == 0
+        && r_bad_add
+        && r_bad_same
+        && d_bad
+        && neg_p[1] == 0
+        && c_find[1] == 2
+        && c_find[2] == 7
+        && r_ovf_x
+        && r_ovf_y
+        && d_ovf_x
+        && d_ovf_y
+        && r_ovf_add_pos
+        && r_ovf_add_neg
+        && r_ovf_delta
+} test { test_labeled_uf_full_coverage() -> true }
+
+/// Covers `spec_budget` power-of-2 clamping, rehashing, collisions, overflow, JSON depth, and linters.
+test_spec_budget_full_coverage() -> bool {
+    cfg = SpecBudgetConfig(max_clones_per_fn: 3, max_growth_bps: 20000, max_depth: 2);
+    st0 = spec_budget_new(cfg, 4, 100, 1);
+    // Out-of-range fn_id
+    r_oor = spec_budget_request(st0, SpecRequest(fn_id: 9, sig_digest: 1, depth: 0, ir_nodes: 5));
+    // Depth exceeded
+    r_dep = spec_budget_request(st0, SpecRequest(fn_id: 0, sig_digest: 1, depth: 3, ir_nodes: 5));
+    // Admit, dedup, and trigger rehash + bucket collisions across multiple digests
+    st_batch = loop i {
+        initial .s = st0;
+        while i < 6;
+        res = spec_budget_request(
+            s,
+            SpecRequest(fn_id: i mod 4, sig_digest: i * 16 + 1, depth: 1, ir_nodes: 5),
+        );
+        s' = res[0];
+    }.s;
+    r_dup = spec_budget_request(st_batch, SpecRequest(fn_id: 0, sig_digest: 1, depth: 1, ir_nodes: 5));
+    // Hit max_clones_per_fn
+    s_c1 = spec_budget_request(st0, SpecRequest(fn_id: 0, sig_digest: 10, depth: 0, ir_nodes: 5))[0];
+    s_c2 = spec_budget_request(s_c1, SpecRequest(fn_id: 0, sig_digest: 11, depth: 0, ir_nodes: 5))[0];
+    s_c3 = spec_budget_request(s_c2, SpecRequest(fn_id: 0, sig_digest: 12, depth: 0, ir_nodes: 5))[0];
+    r_clones = spec_budget_request(s_c3, SpecRequest(fn_id: 0, sig_digest: 13, depth: 0, ir_nodes: 5));
+    // Hit IR budget exceeded + overflow branches
+    r_ir = spec_budget_request(st0, SpecRequest(fn_id: 0, sig_digest: 99, depth: 0, ir_nodes: 500));
+    big = 9000000000000000000;
+    st_big = spec_budget_new(cfg, 2, big, 16);
+    r_base_ov = spec_budget_request(st_big, SpecRequest(fn_id: 0, sig_digest: 2, depth: 0, ir_nodes: 1));
+    r_big_ov = spec_budget_request(st_big, SpecRequest(fn_id: 0, sig_digest: 1, depth: 0, ir_nodes: big));
+    st_empty_b = SpecBudgetState(
+        cfg:,
+        max_fns: 2,
+        base_ir_nodes: 100,
+        current_ir_nodes: 100,
+        fn_clones: [0, 0],
+    );
+    r_empty_b = spec_budget_request(st_empty_b, SpecRequest(fn_id: 0, sig_digest: 5, depth: 0, ir_nodes: 5));
+    // JSON depth: escapes (\" and \\), {}, [], depth exceeded, empty close, mismatch, unclosed string/brace
+    j_ok = match check_json_depth([123, 34, 92, 34, 92, 92, 34, 58, 91, 93, 44, 91, 93, 125], 2) {
+        (#maxDepthExceeded | #unbalancedJson) -> false,
+        d -> d == 2,
+    };
+    j_deep = check_json_depth([123, 91, 123, 125, 93, 125], 2) is #maxDepthExceeded;
+    j_empty_close = check_json_depth([125], 2) is #unbalancedJson
+        && check_json_depth([93], 2) is #unbalancedJson
+        && check_json_depth([91, 97], 2) is #unbalancedJson;
+    j_mismatch = check_json_depth([123, 93], 2) is #unbalancedJson;
+    j_mismatch2 = check_json_depth([91, 125], 2) is #unbalancedJson;
+    j_unclosed_str = check_json_depth([34, 97], 2) is #unbalancedJson;
+    j_unclosed_obj = check_json_depth([123, 91, 93], 2) is #unbalancedJson;
+    // Split assertions: // comment, /* */ comment, strings with escapes, char lit, &&, ||, single &, |, /, *
+    // "a && b || c & d | e / f * g // a && b\n/* c || d */ \"x && \\\"y\" 'z'"
+    src = [
+        97,
+        38,
+        38,
+        98,
+        124,
+        124,
+        99,
+        38,
+        100,
+        124,
+        101,
+        47,
+        102,
+        42,
+        103,
+        47,
+        47,
+        38,
+        38,
+        10,
+        47,
+        42,
+        42,
+        124,
+        124,
+        42,
+        47,
+        34,
+        92,
+        34,
+        38,
+        38,
+        34,
+        39,
+        92,
+        39,
+        39,
+    ];
+    n_split = check_split_assertions(src);
+    r_oor[1] is #monomorphicFallback
+        && r_dep[1] is #monomorphicFallback
+        && r_dup[1] is #deduplicated
+        && r_clones[1] is #monomorphicFallback
+        && r_ir[1] is #monomorphicFallback
+        && r_big_ov[1] is #monomorphicFallback
+        && r_base_ov[1] is #admitted
+        && r_empty_b[1] is #monomorphicFallback
+        && j_ok
+        && j_deep
+        && j_empty_close
+        && j_mismatch
+        && j_mismatch2
+        && j_unclosed_str
+        && j_unclosed_obj
+        && n_split == 2
+} test { test_spec_budget_full_coverage() -> true }
+
+/// Covers `ctor_ban` ELF64, Mach-O 64, dynamic entries, section names, waivers, and error paths.
+test_ctor_ban_full_coverage() -> bool {
+    strict = AuditPolicy();
+    iso = AuditPolicy(isolate: true);
+    waive_init = AuditPolicy(waived_kinds: [#initArray, #modInitFunc]);
+    // Dispatcher errors
+    e_short = audit_binary_ctors([1, 2], strict) is #truncated
+        && audit_binary_strict([1, 2], strict) is #truncated
+        && audit_binary_strict([1, 2, 3, 4, 5], strict) is #badHeader;
+    e_bad_magic = audit_binary_ctors([1, 2, 3, 4, 5], strict) is #badHeader;
+    // ELF64 header/table errors
+    e_elf_short = audit_elf64([127, 69, 76, 70], strict) is #truncated;
+    e_elf_bad = audit_elf64(push_zeros([0, 0, 0, 0], 60), strict) is #badHeader;
+    e_elf_zero_sh = match audit_elf64(push_zeros([127, 69, 76, 70, 2, 1], 58), strict) {
+        BinaryAuditReport(status: #ok, sections_scanned: 0) -> true,
+        _ -> false,
+    };
+    // ELF64 truncated section table
+    bad_sh_elf = push_u16(
+        push_u16(push_u64(push_zeros([127, 69, 76, 70, 2, 1], 34), 64).concat(push_zeros([], 10)), 64),
+        5,
+    ).concat([0, 0]);
+    e_elf_sh_trunc = audit_elf64(bad_sh_elf, strict) is #truncated;
+    // ELF64 SHT_INIT_ARRAY, SHT_PREINIT_ARRAY, SHT_FINI_ARRAY
+    e_sht_init = audit_binary_strict(make_elf64_image(14, [46, 120], []), strict) is #forbiddenCtor;
+    e_sht_pre = audit_binary_strict(make_elf64_image(16, [46, 120], []), strict) is #forbiddenCtor;
+    e_sht_fini = audit_binary_strict(make_elf64_image(15, [46, 120], []), strict) is #forbiddenCtor;
+    // ELF64 named sections: .init_array.0, .preinit_array, .ctors, .fini_array, .dtors, clean .text
+    e_nm_init = audit_binary_strict(
+        make_elf64_image(1, [46, 105, 110, 105, 116, 95, 97, 114, 114, 97, 121, 46, 48], []),
+        strict,
+    ) is #forbiddenCtor;
+    e_nm_pre = audit_binary_strict(
+        make_elf64_image(1, [46, 112, 114, 101, 105, 110, 105, 116, 95, 97, 114, 114, 97, 121], []),
+        strict,
+    ) is #forbiddenCtor;
+    e_nm_ctors = audit_binary_strict(
+        make_elf64_image(1, [46, 99, 116, 111, 114, 115], []),
+        strict,
+    ) is #forbiddenCtor;
+    e_nm_fini = audit_binary_strict(
+        make_elf64_image(1, [46, 102, 105, 110, 105, 95, 97, 114, 114, 97, 121], []),
+        strict,
+    ) is #forbiddenCtor;
+    e_nm_dtors = audit_binary_strict(
+        make_elf64_image(1, [46, 100, 116, 111, 114, 115], []),
+        strict,
+    ) is #forbiddenCtor;
+    e_clean = audit_binary_strict(make_elf64_image(1, [46, 116, 101, 120, 116], []), strict) is BinaryAuditOk;
+    // ELF64 SHT_DYNAMIC entries: other tag + DT_INIT(12), DT_FINI(13), DT_INIT_ARRAY(25), DT_FINI_ARRAY(26),
+    // DT_PREINIT_ARRAY(32), DT_NULL(0)
+    dyn_other = push_u64(push_u64([], 99), 0);
+    dyn_null = push_u64(push_u64([], 0), 0);
+    e_dyn_init = audit_binary_strict(
+        make_elf64_image(6, [46, 100], dyn_other.concat(push_u64(push_u64([], 12), 1))),
+        strict,
+    ) is #forbiddenCtor;
+    e_dyn_fini = audit_binary_strict(
+        make_elf64_image(6, [46, 100], push_u64(push_u64([], 13), 1)),
+        strict,
+    ) is #forbiddenCtor;
+    e_dyn_ia = audit_binary_strict(
+        make_elf64_image(6, [46, 100], push_u64(push_u64([], 25), 1)),
+        strict,
+    ) is #forbiddenCtor;
+    e_dyn_fa = audit_binary_strict(
+        make_elf64_image(6, [46, 100], push_u64(push_u64([], 26), 1)),
+        strict,
+    ) is #forbiddenCtor;
+    e_dyn_pia = audit_binary_strict(
+        make_elf64_image(6, [46, 100], push_u64(push_u64([], 32), 1)),
+        strict,
+    ) is #forbiddenCtor;
+    e_dyn_clean = audit_binary_strict(
+        make_elf64_image(6, [46, 100], dyn_other.concat(dyn_null)),
+        strict,
+    ) is BinaryAuditOk;
+    // Waivers (isolate & waived_kinds)
+    e_waived_iso = audit_binary_strict(make_elf64_image(14, [46, 120], []), iso) is BinaryAuditOk;
+    e_waived_kind = audit_binary_strict(make_elf64_image(14, [46, 120], []), waive_init) is BinaryAuditOk;
+    // Mach-O 64: truncated, bad magic, non-LC_SEGMENT_64 skip, S_MOD_INIT_FUNC, S_MOD_TERM_FUNC, names, clean
+    m_short = audit_macho64([207, 250], strict) is #truncated;
+    m_bad = audit_macho64(push_zeros([1, 2, 3, 4], 28), strict) is #badHeader;
+    m_init_flag = audit_binary_strict(make_macho64_image([95, 95, 116], 9, true), strict) is #forbiddenCtor;
+    m_term_flag = audit_binary_strict(make_macho64_image([95, 95, 116], 10, false), strict) is #forbiddenCtor;
+    m_init_nm = audit_binary_strict(
+        make_macho64_image([95, 95, 109, 111, 100, 95, 105, 110, 105, 116, 95, 102, 117, 110, 99], 0, false),
+        strict,
+    ) is #forbiddenCtor;
+    m_term_nm = audit_binary_strict(
+        make_macho64_image([95, 95, 109, 111, 100, 95, 116, 101, 114, 109, 95, 102, 117, 110, 99], 0, false),
+        strict,
+    ) is #forbiddenCtor;
+    m_clean = audit_binary_strict(
+        make_macho64_image([95, 95, 116, 101, 120, 116], 0, true),
+        strict,
+    ) is BinaryAuditOk;
+    m_waived = audit_binary_strict(make_macho64_image([95, 95, 116], 9, false), waive_init) is BinaryAuditOk;
+    // Dynamic section waived & truncated
+    e_dyn_waived = audit_binary_strict(
+        make_elf64_image(6, [46, 100], push_u64(push_u64([], 12), 1)),
+        iso,
+    ) is BinaryAuditOk;
+    // ELF64 with shstrndx >= shnum (bad shstrtab) and shstrndx == 0
+    elf_no_str = push_u16(
+        push_u16(push_u16(push_zeros(push_u64(push_zeros([127, 69, 76, 70, 2, 1], 34), 64), 10), 64), 1),
+        0,
+    ).concat(make_shdr(0, 1, 0, 0));
+    e_elf_nostr = audit_elf64(elf_no_str, strict) is BinaryAuditReport;
+    elf_bad_str = push_u16(
+        push_u16(push_u16(push_zeros(push_u64(push_zeros([127, 69, 76, 70, 2, 1], 34), 64), 10), 64), 1),
+        5,
+    ).concat(make_shdr(0, 1, 0, 0));
+    e_elf_badstr = audit_elf64(elf_bad_str, strict) is #truncated;
+    // Mach-O truncated sizeofcmds, bad cmdsize < 8, truncated LC_SEGMENT_64
+    m_hdr_big = push_zeros(
+        push_u32(push_u32(push_u32(push_u32(push_u32([207, 250, 237, 254], 0), 0), 0), 1), 999),
+        8,
+    );
+    m_trunc_cmds = audit_macho64(m_hdr_big, strict) is #truncated;
+    m_bad_csz = push_zeros(
+        push_u32(push_u32(push_u32(push_u32(push_u32([207, 250, 237, 254], 0), 0), 0), 1), 8),
+        8,
+    ).concat(push_u32(push_u32([], 1), 4));
+    m_csz_err = audit_macho64(m_bad_csz, strict) is #truncated;
+    m_bad_seg = push_zeros(
+        push_u32(push_u32(push_u32(push_u32(push_u32([207, 250, 237, 254], 0), 0), 0), 1), 16),
+        8,
+    ).concat(push_zeros(push_u32(push_u32([], 25), 16), 8));
+    m_seg_err = audit_macho64(m_bad_seg, strict) is #truncated;
+    e_short
+        && e_bad_magic
+        && e_elf_short
+        && e_elf_bad
+        && e_elf_zero_sh
+        && e_elf_sh_trunc
+        && e_sht_init
+        && e_sht_pre
+        && e_sht_fini
+        && e_nm_init
+        && e_nm_pre
+        && e_nm_ctors
+        && e_nm_fini
+        && e_nm_dtors
+        && e_clean
+        && e_dyn_init
+        && e_dyn_fini
+        && e_dyn_ia
+        && e_dyn_fa
+        && e_dyn_pia
+        && e_dyn_clean
+        && e_waived_iso
+        && e_waived_kind
+        && m_short
+        && m_bad
+        && m_init_flag
+        && m_term_flag
+        && m_init_nm
+        && m_term_nm
+        && m_clean
+        && m_waived
+        && e_dyn_waived
+        && e_elf_nostr
+        && e_elf_badstr
+        && m_trunc_cmds
+        && m_csz_err
+        && m_seg_err
+} test { test_ctor_ban_full_coverage() -> true }
+
+/// Covers `bench_pmu` exported harnesses and `parity_driver.main()`.
+test_compiler_ext_bench_and_parity() -> bool {
+    b1 = bench_alloc_labeled_uf_ops(8) > 0 && bench_alloc_labeled_uf_ops(64) > 0;
+    b2 = bench_alloc_elf64_section_scan(8) > 0;
+    b3 = bench_alloc_spec_budget_batch(8) > 0;
+    b4 = bench_o1_uf_diff_compressed(8) > 0;
+    b5 = test_pmu_scaling_negative_controls();
+    p = parity_driver.main() == 1111;
+    b1 && b2 && b3 && b4 && b5 && p
+} test { test_compiler_ext_bench_and_parity() -> true }

@@ -1,22 +1,45 @@
 //! Pure-Zed hardware-PMU `1x -> 8x` scaling benchmarks and fail-closed negative controls for `libzed.cluster`
 //! (`ZED_BENCH_REQUIRE_PMU=1 zedc bench --dot-assign --require-pmu`).
 
-import src.cluster.calm.{DagNode, plan_calm_barriers};
+import src.cluster.calm.{BarrierPlan, DagNode, plan_calm_barriers};
 import src.cluster.frontier.{time_cmp_raw, time_le_raw, time_new};
 import src.cluster.hash_sync.{
     ManifestOffer,
     UnitDigest,
     VerifiedPayload,
+    WorkerCache,
     compute_unit_digest,
     phase1_diff_missing,
     phase2_verify_and_install,
     worker_cache_new,
 };
-import src.cluster.partition.{ZDelta, cluster_reduce_deltas};
+import src.cluster.partition.{KeyWeight, ZDelta, cluster_reduce_deltas};
 import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
 
 /// Number of virtual workers used in the partitioned DBSP scaling benchmark.
 CLUSTER_BENCH_CFG = { #workers -> 4, #nonMonoStride -> 8 };
+
+/// Total constant map converting a boolean check into a `0`/`1` score without branch bloat.
+BOOL_SCORE = { true -> 1, false -> 0 };
+
+/// Unwraps a partitioned reduction result, returning `-1` on `#invalidWorkers`.
+local kw_len_or_err(res: [KeyWeight] | #invalidWorkers) -> int = match res {
+    #invalidWorkers -> -1,
+    xs -> xs.len,
+};
+
+/// Unwraps a CALM barrier plan, returning `-1` on invalid or cyclic graphs.
+local plan_barriers_or_err(res: BarrierPlan | #invalidGraph | #unstratifiedCycle) -> int = match res {
+    #invalidGraph -> -1,
+    #unstratifiedCycle -> -1,
+    plan -> plan.barrier_nodes.len,
+};
+
+/// Unwraps a verified Phase-2 cache install, returning `fallback` on `#digestMismatch`.
+local cache_or_fallback(
+    res: WorkerCache | #digestMismatch,
+    fallback: WorkerCache,
+) -> WorkerCache = match res { #digestMismatch -> @sentinel fallback, c -> c };
 
 /// Synthesizes `n` deterministic keyed DBSP Z-set deltas.
 local synth_deltas(n: int) -> [ZDelta] {
@@ -58,18 +81,16 @@ local synth_manifest_offer(n: int) -> ManifestOffer {
 
 /// `O(1)` `ExpectZero` hardware-PMU benchmark for antichain timestamp comparison (`0 -> 0 B`, `<= 1.5x`).
 bench_o1_frontier_cmp(n: int) -> int {
-    ok1 = if time_cmp_raw(3, 2, 3, 5) == #lt { 1 } else { 0 };
-    ok2 = if time_cmp_raw(3, 5, 4, 1) == #incomparable { 1 } else { 0 };
-    ok3 = if time_le_raw(3, 2, 3, 5) { 1 } else { 0 };
+    ok1 = BOOL_SCORE[time_cmp_raw(3, 2, 3, 5) == #lt];
+    ok2 = BOOL_SCORE[time_cmp_raw(3, 5, 4, 1) == #incomparable];
+    ok3 = BOOL_SCORE[time_le_raw(3, 2, 3, 5)];
     ok1 + ok2 + ok3 + (n - n)
 }
 
 /// `O(n)` `MustAllocate` hardware-PMU benchmark for partitioned Z-set delta routing and reduction.
 bench_alloc_partition_reduce(n: int) -> int {
     ds = synth_deltas(max(16, n));
-    out = cluster_reduce_deltas(ds, CLUSTER_BENCH_CFG[#workers], #consistentHash)
-        else #invalidWorkers -> @sentinel [];
-    out.len
+    kw_len_or_err(cluster_reduce_deltas(ds, CLUSTER_BENCH_CFG[#workers], #consistentHash))
 }
 
 /// Synthesizes `n` deterministic keyed DBSP Z-set deltas with `K = n` distinct keys (no modulo collapse).
@@ -90,19 +111,13 @@ local synth_distinct_deltas(n: int) -> [ZDelta] {
 /// `K = n` distinct keys (verifying elimination of `O(n * K)` / `RC=2` quadratic scaling).
 bench_alloc_partition_reduce_distinct(n: int) -> int {
     ds = synth_distinct_deltas(max(16, n));
-    out = cluster_reduce_deltas(ds, CLUSTER_BENCH_CFG[#workers], #consistentHash)
-        else #invalidWorkers -> @sentinel [];
-    out.len
+    kw_len_or_err(cluster_reduce_deltas(ds, CLUSTER_BENCH_CFG[#workers], #consistentHash))
 }
 
 /// `O(n)` `MustAllocate` hardware-PMU benchmark for CALM barrier placement over an `n`-node DAG.
 bench_alloc_calm_barriers(n: int) -> int {
     dag = synth_calm_dag(max(16, n));
-    match plan_calm_barriers(dag) {
-        #invalidGraph -> 0,
-        #unstratifiedCycle -> 0,
-        plan -> plan.barrier_nodes.len,
-    }
+    plan_barriers_or_err(plan_calm_barriers(dag))
 }
 
 /// `O(n)` `MustAllocate` hardware-PMU benchmark for 2-phase hash-sync diffing over `n` units.
@@ -120,7 +135,7 @@ bench_alloc_hash_sync_diff(n: int) -> int {
         acc' = acc.push(VerifiedPayload(unit_id: i, expected_digest: d, words: ws));
         i' = i + 1;
     }.acc;
-    c1 = phase2_verify_and_install(c0, warm_payloads) else #digestMismatch -> @sentinel c0;
+    c1 = cache_or_fallback(phase2_verify_and_install(c0, warm_payloads), c0);
     phase1_diff_missing(c1, offer).missing_ids.len
 }
 
@@ -170,12 +185,19 @@ test_pmu_scaling_negative_controls() -> bool {
         #linear,
         #mustAllocate,
     );
-    bench_verdict_passed(pass_lin)
-        && fail_quad is #failWorkRegression
-        && fail_o1_work is #failWorkRegression
-        && fail_o1_alloc is #failUnexpectedAlloc
-        && fail_leak is #failHeapLeak
+    c0 = worker_cache_new();
+    err_checks = BOOL_SCORE[kw_len_or_err(#invalidWorkers) == -1]
+        + BOOL_SCORE[plan_barriers_or_err(#invalidGraph) == -1]
+        + BOOL_SCORE[plan_barriers_or_err(#unstratifiedCycle) == -1]
+        + BOOL_SCORE[cache_or_fallback(#digestMismatch, c0).count == 0];
+    s = BOOL_SCORE[bench_verdict_passed(pass_lin)]
+        + BOOL_SCORE[fail_quad is #failWorkRegression]
+        + BOOL_SCORE[fail_o1_work is #failWorkRegression]
+        + BOOL_SCORE[fail_o1_alloc is #failUnexpectedAlloc]
+        + BOOL_SCORE[fail_leak is #failHeapLeak]
+        + err_checks;
+    s == 9
 }
 
 /// Entry point verifying PMU scaling negative controls (`1` on pass).
-main() -> int = if test_pmu_scaling_negative_controls() { 1 } else { 0 };
+main() -> int = BOOL_SCORE[test_pmu_scaling_negative_controls()];

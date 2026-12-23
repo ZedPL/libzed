@@ -1,0 +1,206 @@
+//! Comprehensive coverage tests for `libzed.cluster`, covering `frontier`, `partition`, `calm`, `hash_sync`,
+//! `faults`, `bench_pmu`, and `parity_driver`.
+
+import src.cluster.bench_pmu;
+import src.cluster.bench_pmu.{
+    bench_alloc_calm_barriers,
+    bench_alloc_hash_sync_diff,
+    bench_alloc_partition_reduce,
+    bench_alloc_partition_reduce_distinct,
+    bench_o1_frontier_cmp,
+    test_pmu_scaling_negative_controls,
+};
+import src.cluster.calm.{DagNode, op_is_monotone, op_monotonicity, plan_calm_barriers};
+import src.cluster.faults.{checkpoint_create, evaluate_quorum, recover_from_lost, worker_execute_shard};
+import src.cluster.frontier.{
+    cap_frontier,
+    cap_tracker_new,
+    cap_update,
+    frontier_empty,
+    frontier_insert,
+    frontier_less_equal,
+    time_new,
+};
+import src.cluster.hash_sync.{
+    ManifestOffer,
+    UnitDigest,
+    VerifiedPayload,
+    WorkerCache,
+    cache_contains,
+    compute_unit_digest,
+    phase1_diff_missing,
+    phase2_verify_and_install,
+    worker_cache_new,
+};
+import src.cluster.parity_driver;
+import src.cluster.parity_driver.{test_cluster_parity_driver};
+import src.cluster.partition.{
+    KeyWeight,
+    ZDelta,
+    cluster_reduce_deltas,
+    consolidate_kw,
+    merge_zsets,
+    reduce_shard,
+    route_key,
+};
+
+/// Covers remaining `frontier.zed` branches: zero-delta, underflow, positive update, and
+/// `frontier_less_equal` false.
+test_frontier_edge_branches() -> bool {
+    t0 = time_new(0, 0);
+    t1 = time_new(1, 0);
+    t2 = time_new(0, 1);
+    tr0 = cap_tracker_new();
+    tr_zero = cap_update(tr0, t0, 0) else #negativeCapability -> @sentinel tr0;
+    tr1 = cap_update(tr_zero, t0, 3) else #negativeCapability -> @sentinel tr0;
+    tr2 = cap_update(tr1, t0, -1) else #negativeCapability -> @sentinel tr1;
+    underflow = cap_update(tr2, t0, -5) is #negativeCapability;
+    f_a = frontier_insert(frontier_empty(), t1);
+    f_b = frontier_insert(frontier_empty(), t2);
+    not_le = !frontier_less_equal(f_a, f_b);
+    cf = cap_frontier(tr2);
+    underflow && not_le && cf.minimal.len == 1 && tr2.entries.len == 1
+}
+
+/// Covers remaining `faults.zed` branches: healthy shard execution, duplicate/out-of-range lost IDs, invalid
+/// workers.
+test_faults_edge_branches() -> bool {
+    t1 = time_new(1, 0);
+    ds = [ZDelta(key: 4, weight: 2, time: t1), ZDelta(key: 4, weight: 3, time: t1)];
+    ok_exec = match worker_execute_shard(ds, false) {
+        #lost -> false,
+        res -> res.len == 1 && res[0].weight == 5,
+    };
+    bad_q = evaluate_quorum(0, []) is #invalidWorkers;
+    dedup_q = match evaluate_quorum(4, [-1, 1, 1, 9]) {
+        #invalidWorkers -> false,
+        h -> h.mode == #degraded && h.healthy_workers == 3 && h.lost_workers.len == 1,
+    };
+    ckpt = checkpoint_create(1, []);
+    bad_rec = recover_from_lost(ckpt, ds, 0, [], #consistentHash) is #invalidWorkers;
+    ok_exec && bad_q && dedup_q && bad_rec
+}
+
+/// Covers remaining `calm.zed` branches: invalid node IDs, negative and out-of-range inputs.
+test_calm_invalid_graphs() -> bool {
+    bad_id = [DagNode(id: 5, op: #map, inputs: [])];
+    bad_neg = [DagNode(id: 0, op: #map, inputs: [-1])];
+    bad_oob = [DagNode(id: 0, op: #map, inputs: [2])];
+    r1 = plan_calm_barriers(bad_id) is #invalidGraph;
+    r2 = plan_calm_barriers(bad_neg) is #invalidGraph;
+    r3 = plan_calm_barriers(bad_oob) is #invalidGraph;
+    r4 = op_monotonicity(#map) == #monotone && !op_is_monotone(#negate);
+    r1 && r2 && r3 && r4
+}
+
+/// Covers `hash_sync.zed` growth, duplicate installation, full-table probe exhaustion, and empty bucket
+/// fallback.
+test_hash_sync_growth_and_dups() -> bool {
+    c0 = worker_cache_new();
+    payloads = loop {
+        initial i = 0;
+        initial .acc: [VerifiedPayload] = [];
+        while i < 12;
+        ws = [i + 1, i * 7 + 3];
+        d = compute_unit_digest(i, ws);
+        acc' = acc.push(VerifiedPayload(unit_id: i, expected_digest: d, words: ws));
+        i' = i + 1;
+    }.acc;
+    ws0 = [1, 3];
+    d0 = compute_unit_digest(0, ws0);
+    payloads2 = payloads.push(VerifiedPayload(unit_id: 0, expected_digest: d0, words: ws0));
+    full_c = WorkerCache(cap: 2, count: 2, buckets: [10, 20], verified_units: [], bytes_received: 0);
+    full_miss = !cache_contains(full_c, 99);
+    empty_c = WorkerCache(cap: 2, count: 0, buckets: [], verified_units: [], bytes_received: 0);
+    empty_miss = !cache_contains(empty_c, 99);
+    match phase2_verify_and_install(c0, payloads2) {
+        #digestMismatch -> false,
+        c1 -> {
+            offer = ManifestOffer(epoch: 2, units: [UnitDigest(unit_id: 0, digest: d0)]);
+            miss = phase1_diff_missing(c1, offer);
+            c1.cap >= 32
+                && c1.count == 12
+                && cache_contains(c1, d0)
+                && !cache_contains(c1, 99999999)
+                && miss.missing_ids.len == 0
+                && full_miss
+                && empty_miss
+        },
+    }
+}
+
+/// Covers remaining `partition.zed` branches: `route_key` edge cases, `reduce_shard`, `consolidate_kw`,
+/// `merge_zsets`.
+test_partition_edge_branches() -> bool {
+    bad_w = route_key(5, 0, #consistentHash) is #invalidWorkers;
+    hash_k = route_key(5, 4, #consistentHash) else #invalidWorkers -> @sentinel -1;
+    bad_span = route_key(5, 4, #range(min_key: 10, max_key: 5)) else #invalidWorkers -> @sentinel -1;
+    low_k = route_key(0, 4, #range(min_key: 10, max_key: 20)) else #invalidWorkers -> @sentinel -1;
+    high_k = route_key(25, 4, #range(min_key: 10, max_key: 20)) else #invalidWorkers -> @sentinel -1;
+    mid_k = route_key(15, 4, #range(min_key: 10, max_key: 20)) else #invalidWorkers -> @sentinel -1;
+    t = time_new(1, 0);
+    single = reduce_shard([ZDelta(key: 1, weight: 7, time: t)]);
+    empty_c = consolidate_kw([]);
+    cancel_c = consolidate_kw(
+        [
+            KeyWeight(key: 1, weight: 3),
+            KeyWeight(key: 1, weight: -3),
+            KeyWeight(key: 2, weight: 5),
+            KeyWeight(key: 3, weight: 2),
+            KeyWeight(key: 3, weight: -2),
+        ],
+    );
+    merged = merge_zsets(
+        [KeyWeight(key: 1, weight: 2), KeyWeight(key: 5, weight: 3)],
+        [KeyWeight(key: 2, weight: 4)],
+    );
+    empty_r = cluster_reduce_deltas([], 2, #consistentHash) else #invalidWorkers -> @sentinel [];
+    rng_ds = [
+        ZDelta(key: 5, weight: 1, time: t),
+        ZDelta(key: 15, weight: 2, time: t),
+        ZDelta(key: 25, weight: 3, time: t),
+    ];
+    rng_ok = cluster_reduce_deltas(rng_ds, 4, #range(min_key: 10, max_key: 20))
+        else #invalidWorkers -> @sentinel [];
+    rng_bad = cluster_reduce_deltas(rng_ds, 4, #range(min_key: 20, max_key: 10))
+        else #invalidWorkers -> @sentinel [];
+    bad_w
+        && hash_k >= 0
+        && bad_span == 0
+        && low_k == 0
+        && high_k == 3
+        && mid_k >= 0
+        && single.len == 1
+        && empty_c.len == 0
+        && cancel_c.len == 1
+        && cancel_c[0].key == 2
+        && merged.len == 3
+        && empty_r.len == 0
+        && rng_ok.len == 3
+        && rng_bad.len == 3
+}
+
+/// Smoke-tests exported helpers and `main` entry points in `bench_pmu.zed` and `parity_driver.zed`.
+test_cluster_bench_and_parity() -> bool {
+    b1 = bench_o1_frontier_cmp(16);
+    b2 = bench_alloc_partition_reduce(16);
+    b3 = bench_alloc_partition_reduce_distinct(16);
+    b4 = bench_alloc_calm_barriers(16);
+    b5 = bench_alloc_hash_sync_diff(16);
+    p1 = test_pmu_scaling_negative_controls();
+    p2 = test_cluster_parity_driver();
+    m1 = bench_pmu.main();
+    m2 = parity_driver.main();
+    b1 == 3 && b2 > 0 && b3 == 16 && b4 > 0 && b5 == 8 && p1 && p2 && m1 == 1 && m2 == 4
+}
+
+/// Entry point running all cluster coverage tests (`6` on pass).
+main() -> int {
+    r1 = if test_frontier_edge_branches() { 1 } else { 0 };
+    r2 = if test_faults_edge_branches() { 1 } else { 0 };
+    r3 = if test_calm_invalid_graphs() { 1 } else { 0 };
+    r4 = if test_hash_sync_growth_and_dups() { 1 } else { 0 };
+    r5 = if test_partition_edge_branches() { 1 } else { 0 };
+    r6 = if test_cluster_bench_and_parity() { 1 } else { 0 };
+    r1 + r2 + r3 + r4 + r5 + r6
+}

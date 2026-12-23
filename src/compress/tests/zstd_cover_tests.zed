@@ -1,0 +1,401 @@
+//! Strict unit and edge-case coverage tests for `libzed.compress.zstd_tables` and `zstd_block`.
+//!
+//! Imports the real production modules directly to exercise every LL/ML code band, reverse bitstream
+//! boundary, repeat-offset transition, literal/sequence header format, and fail-closed error branch.
+
+import src.compress.ring_xxh32.{get_u8, push_u32_le, xxh32};
+import src.compress.zstd_block.{
+    ZstdSeq,
+    rev_read_bits,
+    rev_reader_init,
+    rev_write_bits,
+    zstd_decode_block_stream,
+    zstd_decode_frame,
+    zstd_encode_compressed_block,
+    zstd_encode_frame,
+    zstd_encode_raw_block,
+    zstd_encode_rle_block,
+    zstd_ll_base,
+    zstd_ll_bits,
+    zstd_ml_base,
+    zstd_ml_bits,
+    zstd_state_new,
+};
+import src.compress.zstd_tables.{
+    ZSTD_CFG,
+    zstd_find_ll_code,
+    zstd_find_ml_code,
+    zstd_floor_log2,
+    zstd_push_block_header,
+    zstd_resolve_repeat_offset,
+};
+
+/// Covers `zstd_tables` piecewise LL/ML tables, reverse bitstream edge cases, and repeat offsets.
+test_zstd_tables_full_coverage() -> bool {
+    // Hit every piecewise range of LL (0..=35) and ML (0..=52)
+    ll_ok = zstd_ll_bits(0) == 0
+        && zstd_ll_bits(16) == 1
+        && zstd_ll_bits(20) == 2
+        && zstd_ll_bits(22) == 3
+        && zstd_ll_bits(24) == 4
+        && zstd_ll_bits(26) == 7
+        && zstd_ll_base(0) == 0
+        && zstd_ll_base(16) == 16
+        && zstd_ll_base(20) == 24
+        && zstd_ll_base(22) == 32
+        && zstd_ll_base(24) == 48
+        && zstd_ll_base(26) == 128;
+    ml_ok = zstd_ml_bits(0) == 0
+        && zstd_ml_bits(32) == 1
+        && zstd_ml_bits(36) == 2
+        && zstd_ml_bits(38) == 3
+        && zstd_ml_bits(40) == 4
+        && zstd_ml_bits(42) == 5
+        && zstd_ml_bits(44) == 8
+        && zstd_ml_base(0) == 3
+        && zstd_ml_base(32) == 35
+        && zstd_ml_base(36) == 43
+        && zstd_ml_base(38) == 51
+        && zstd_ml_base(40) == 67
+        && zstd_ml_base(42) == 99
+        && zstd_ml_base(44) == 259;
+    // find_ll_code, find_ml_code, floor_log2
+    find_ok = zstd_find_ll_code(0) == 0
+        && zstd_find_ll_code(100) == 25
+        && zstd_find_ml_code(3) == 0
+        && zstd_find_ml_code(100) == 42
+        && zstd_floor_log2(1) == 0
+        && zstd_floor_log2(16) == 4;
+    // Reverse bitstream: empty (#corruptBlock), trailing 0 (#corruptBlock), 0-bit read, truncated read,
+    // multi-byte write crossing byte boundary + OOB widths fallback
+    e_empty = rev_reader_init([]) is #corruptBlock;
+    e_zero = rev_reader_init([0]) is #corruptBlock;
+    bits = rev_write_bits([0x15, 0x0A, 0x07], [5, 4]);
+    rb_ok = match rev_reader_init(bits) {
+        #corruptBlock -> false,
+        r0 -> match rev_read_bits(r0, 0) {
+            #truncated -> false,
+            (v0, r1) -> v0 == 0 && rev_read_bits(r1, 99) is #truncated,
+        },
+    };
+    // Repeat offsets: direct (>3), lit_len > 0 (1, 2, 3), lit_len == 0 (1, 2, 3 ok, 3 badOffset when rep1==1)
+    ro_dir = match zstd_resolve_repeat_offset(5, 1, 1, 4, 8) { (2, 2, 1, 4) -> true, _ -> false };
+    ro_l1 = match zstd_resolve_repeat_offset(1, 2, 1, 4, 8) { (1, 1, 4, 8) -> true, _ -> false };
+    ro_l2 = match zstd_resolve_repeat_offset(2, 2, 1, 4, 8) { (4, 4, 1, 8) -> true, _ -> false };
+    ro_l3 = match zstd_resolve_repeat_offset(3, 2, 1, 4, 8) { (8, 8, 1, 4) -> true, _ -> false };
+    ro_z1 = match zstd_resolve_repeat_offset(1, 0, 2, 4, 8) { (4, 4, 2, 8) -> true, _ -> false };
+    ro_z2 = match zstd_resolve_repeat_offset(2, 0, 2, 4, 8) { (8, 8, 2, 4) -> true, _ -> false };
+    ro_z3_ok = match zstd_resolve_repeat_offset(3, 0, 5, 4, 8) { (4, 4, 5, 4) -> true, _ -> false };
+    ro_z3_bad = zstd_resolve_repeat_offset(3, 0, 1, 4, 8) is #badOffset;
+    ll_ok
+        && ml_ok
+        && find_ok
+        && e_empty
+        && e_zero
+        && rb_ok
+        && ro_dir
+        && ro_l1
+        && ro_l2
+        && ro_l3
+        && ro_z1
+        && ro_z2
+        && ro_z3_ok
+        && ro_z3_bad
+} test { test_zstd_tables_full_coverage() -> true }
+
+/// Covers `zstd_block` literal formats (1/2/3-byte, RLE, errors), sequence formats, and block errors.
+test_zstd_block_full_coverage() -> bool {
+    st0 = zstd_state_new(64);
+    // Compressed block with RLE literals and 0 sequences
+    b_rle_lit = zstd_encode_compressed_block([65, 65, 65], true, [], true);
+    ok_rle_lit = match zstd_decode_block_stream(b_rle_lit, 0, st0, 64) {
+        (true, out, _, _) -> out.len == 3 && get_u8(out, 0) == 65,
+        _ -> false,
+    };
+    // Block header errors: truncated header, reserved block type (3), raw trunc/ovf, rle trunc/ovf, comp
+    // trunc
+    e_hdr = zstd_decode_block_stream([1, 2], 0, st0, 64) is #truncated;
+    e_res = zstd_decode_block_stream(zstd_push_block_header([], true, 3, 4), 0, st0, 64) is #corruptBlock;
+    e_raw_t = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 0, 5).concat([1]),
+        0,
+        st0,
+        64,
+    ) is #truncated;
+    e_raw_o = zstd_decode_block_stream(
+        zstd_encode_raw_block([1, 2, 3, 4], true),
+        0,
+        st0,
+        2,
+    ) is #outputOverflow;
+    e_rle_t = zstd_decode_block_stream(zstd_push_block_header([], true, 1, 5), 0, st0, 64) is #truncated;
+    e_rle_o = zstd_decode_block_stream(zstd_encode_rle_block(65, 5, true), 0, st0, 2) is #outputOverflow;
+    e_cmp_t = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 5).concat([1]),
+        0,
+        st0,
+        64,
+    ) is #truncated;
+    // Literal section formats: 1-byte (sfmt=0), 3-byte (sfmt=3), bad ltype (2), trunc 2-byte/3-byte/raw/rle,
+    // ovf
+    b_lit1 = zstd_push_block_header([], true, 2, 4).concat([0x10, 65, 66, 0]);
+    ok_lit1 = match zstd_decode_block_stream(b_lit1, 0, st0, 64) {
+        (true, out, _, _) -> out.len == 2,
+        _ -> false,
+    };
+    b_lit3 = zstd_push_block_header([], true, 2, 6).concat([0x2C, 0, 0, 65, 66, 0]);
+    ok_lit3 = match zstd_decode_block_stream(b_lit3, 0, st0, 64) {
+        (true, out, _, _) -> out.len == 2,
+        _ -> false,
+    };
+    e_lit_empty = zstd_decode_block_stream(zstd_push_block_header([], true, 2, 0), 0, st0, 64) is #truncated;
+    e_lit_type = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 1).concat([0x02]),
+        0,
+        st0,
+        64,
+    ) is #badLitHeader;
+    e_lit2_t = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 1).concat([0x04]),
+        0,
+        st0,
+        64,
+    ) is #truncated;
+    e_lit3_t = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 2).concat([0x0C, 0]),
+        0,
+        st0,
+        64,
+    ) is #truncated;
+    e_lit_raw_t = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 2).concat([0x18, 65]),
+        0,
+        st0,
+        64,
+    ) is #truncated;
+    e_lit_rle_t = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 1).concat([0x11]),
+        0,
+        st0,
+        64,
+    ) is #truncated;
+    e_lit_ovf = zstd_decode_block_stream(b_lit1, 0, st0, 1) is #outputOverflow;
+    // Sequence section errors: missing seq byte, 2-byte/3-byte seq count trunc & valid header -> badSequence,
+    // bad modes byte, out-of-range ll/ml/of codes, corrupt bitstream, truncated triple, badSequence (ll >
+    // lits), outputOverflow in exec_sequence and trailing literals, badOffset (repeat & ring)
+    e_seq_miss = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 1).concat([0x00]),
+        0,
+        st0,
+        64,
+    ) is #truncated;
+    e_seq2_t = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 2).concat([0x00, 0x80]),
+        0,
+        st0,
+        64,
+    ) is #truncated;
+    e_seq3_t = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 3).concat([0x00, 0xFF, 0]),
+        0,
+        st0,
+        64,
+    ) is #truncated;
+    e_seq2_m = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 7).concat([0x00, 0x80, 1, 0, 0, 0, 0]),
+        0,
+        st0,
+        64,
+    ) is #badSequence;
+    e_seq3_m = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 8).concat([0x00, 0xFF, 1, 0, 0, 0, 0, 0]),
+        0,
+        st0,
+        64,
+    ) is #badSequence;
+    e_seq_hdr_t = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 3).concat([0x00, 1, 84]),
+        0,
+        st0,
+        64,
+    ) is #truncated;
+    e_seq_code = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 6).concat([0x00, 1, 84, 40, 0, 0]),
+        0,
+        st0,
+        64,
+    ) is #badSequence;
+    e_seq_corrupt = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 7).concat([0x00, 1, 84, 0, 0, 0, 0]),
+        0,
+        st0,
+        64,
+    ) is #corruptBlock;
+    // Truncated reverse bitstream on of_c, ml_nb, ll_nb
+    e_tr_of = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 7).concat([0x00, 1, 84, 0, 4, 0, 1]),
+        0,
+        st0,
+        64,
+    ) is #truncated;
+    e_tr_ml = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 7).concat([0x00, 1, 84, 0, 0, 36, 1]),
+        0,
+        st0,
+        64,
+    ) is #truncated;
+    e_tr_ll = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 7).concat([0x00, 1, 84, 20, 0, 0, 1]),
+        0,
+        st0,
+        64,
+    ) is #truncated;
+    // exec_sequence: ll > lits (#badSequence), out+ll+ml > max_out (#outputOverflow), badOffset (rep & ring)
+    e_ex_ll = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 7).concat([0x00, 1, 84, 2, 0, 0, 1]),
+        0,
+        st0,
+        64,
+    ) is #badSequence;
+    e_ex_ovf = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 8).concat([0x08, 65, 1, 84, 1, 0, 0, 1]),
+        0,
+        st0,
+        2,
+    ) is #outputOverflow;
+    e_ex_rep_bad = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 7).concat([0x00, 1, 84, 0, 1, 0, 3]),
+        0,
+        st0,
+        64,
+    ) is #badOffset;
+    e_ex_ring_bad = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 2, 7).concat([0x00, 1, 84, 0, 0, 0, 1]),
+        0,
+        st0,
+        64,
+    ) is #badOffset;
+    // Trailing literals overflow after valid sequence
+    b_trail = zstd_encode_compressed_block(
+        [65, 66, 67, 68],
+        false,
+        [ZstdSeq(lit_len: 1, offset_val: 4, match_len: 3)],
+        true,
+    );
+    e_trail_ovf = zstd_decode_block_stream(b_trail, 0, st0, 5) is #outputOverflow;
+    ok_rle_lit
+        && e_hdr
+        && e_res
+        && e_raw_t
+        && e_raw_o
+        && e_rle_t
+        && e_rle_o
+        && e_cmp_t
+        && ok_lit1
+        && ok_lit3
+        && e_lit_empty
+        && e_lit_type
+        && e_lit2_t
+        && e_lit3_t
+        && e_lit_raw_t
+        && e_lit_rle_t
+        && e_lit_ovf
+        && e_seq_miss
+        && e_seq2_t
+        && e_seq3_t
+        && e_seq2_m
+        && e_seq3_m
+        && e_seq_hdr_t
+        && e_seq_code
+        && e_seq_corrupt
+        && e_tr_of
+        && e_tr_ml
+        && e_tr_ll
+        && e_ex_ll
+        && e_ex_ovf
+        && e_ex_rep_bad
+        && e_ex_ring_bad
+        && e_trail_ovf
+} test { test_zstd_block_full_coverage() -> true }
+
+/// Covers `zstd_decode_frame` header flags (single_seg, dict sizes, FCS sizes, no checksum) and errors.
+test_zstd_frame_full_coverage() -> bool {
+    magic = push_u32_le([], ZSTD_CFG[#frameMagic]);
+    raw_blk = zstd_encode_raw_block([65, 66], true);
+    // Short frame, reserved FHD bit, truncated header, truncated checksum, bad checksum, block error
+    // Multi-block frame round-trip: Raw (last=false) + RLE (last=false) + Compressed (last=true)
+    b_m1 = zstd_encode_raw_block([32, 33, 34], false);
+    b_m2 = zstd_encode_rle_block(84, 4, false);
+    b_m3 = zstd_encode_compressed_block(
+        [32, 33],
+        false,
+        [ZstdSeq(lit_len: 1, offset_val: 4, match_len: 3)],
+        true,
+    );
+    exp_multi = [32, 33, 34, 84, 84, 84, 84, 32, 32, 32, 32, 33];
+    fr_multi = zstd_encode_frame(b_m1.concat(b_m2).concat(b_m3), exp_multi);
+    ok_multi = match zstd_decode_frame(fr_multi, 128) {
+        (xs is [int]) -> xs.len == exp_multi.len && xxh32(xs, 0) == xxh32(exp_multi, 0),
+        _ -> false,
+    };
+    e_magic = zstd_decode_frame([0, 0, 0, 0, 0, 0], 64) is #badMagic;
+    e_big_blk = zstd_decode_block_stream(
+        zstd_push_block_header([], true, 0, 131073),
+        0,
+        zstd_state_new(64),
+        64,
+    ) is #corruptBlock;
+    e_short = zstd_decode_frame([1, 2], 64) is #truncated;
+    e_res = zstd_decode_frame(magic.concat([0x08, 0]), 64) is #badHeader;
+    e_hdr_t = zstd_decode_frame(magic.concat([0xC3, 0]), 64) is #truncated;
+    fr = zstd_encode_frame(raw_blk, [65, 66]);
+    e_chk_t = zstd_decode_frame(fr.slice(0, fr.len - 2), 64) is #truncated;
+    e_chk_bad = zstd_decode_frame(
+        fr.set(fr.len - 1, bitXor(get_u8(fr, fr.len - 1), 1)) else #outOfBounds -> @sentinel fr,
+        64,
+    ) is #checksumMismatch;
+    e_blk_err = zstd_decode_frame(
+        zstd_encode_frame(zstd_push_block_header([], true, 3, 1), []),
+        64,
+    ) is #corruptBlock;
+    // FHD variants without checksum: single_seg=1/df=0/ff=0 (1-byte FCS), df=1/ff=1 (1-byte dict + 2-byte
+    // FCS), df=2/ff=2 (2-byte dict + 4-byte FCS), df=3/ff=3 (4-byte dict + 8-byte FCS)
+    ok_f0 = match zstd_decode_frame(magic.concat([0x20, 2]).concat(raw_blk), 64) {
+        (xs is [int]) -> xs.len == 2,
+        _ -> false,
+    };
+    ok_f1 = match zstd_decode_frame(magic.concat([0x41, 32, 0, 2, 0]).concat(raw_blk), 64) {
+        (xs is [int]) -> xs.len == 2,
+        _ -> false,
+    };
+    ok_f2 = match zstd_decode_frame(magic.concat([0x82, 32, 0, 0, 2, 0, 0, 0]).concat(raw_blk), 64) {
+        (xs is [int]) -> xs.len == 2,
+        _ -> false,
+    };
+    ok_f3 = match zstd_decode_frame(
+        magic.concat([0xC3, 32, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]).concat(raw_blk),
+        64,
+    ) {
+        (xs is [int]) -> xs.len == 2,
+        _ -> false,
+    };
+    // No-checksum, single_seg=0, df=0, ff=0
+    ok_f4 = match zstd_decode_frame(magic.concat([0x00, 32]).concat(raw_blk), 64) {
+        (xs is [int]) -> xs.len == 2,
+        _ -> false,
+    };
+    ok_multi
+        && e_magic
+        && e_big_blk
+        && e_short
+        && e_res
+        && e_hdr_t
+        && e_chk_t
+        && e_chk_bad
+        && e_blk_err
+        && ok_f0
+        && ok_f1
+        && ok_f2
+        && ok_f3
+        && ok_f4
+} test { test_zstd_frame_full_coverage() -> true }

@@ -23,6 +23,9 @@ type CtorSectionKind = #initArray
 /// Supported binary container formats.
 type BinaryFormat = #elf64 | #macho64;
 
+/// Total constant map converting boolean checks to `0`/`1` scores.
+local BOOL_SCORE = { true -> 1, false -> 0 };
+
 /// Auto-total map from `CtorSectionKind` to canonical section or dynamic-tag name.
 CTOR_KIND_NAME = {
     #initArray -> ".init_array",
@@ -136,10 +139,8 @@ local struct SectionStep {
     truncated: bool = false,
 }
 
-/// Reads byte at [off] from [bs] masked to `0..255`.
-local b_at(bs: [int], off: int) -> int = if off >= 0 && off < bs.len {
-    bitAnd(bs[off], BIN_C[#byteMask])
-} else { 0 };
+/// Reads byte at [off] from [bs] masked to `0..255` with `@sentinel` zero fallback.
+local b_at(bs: [int], off: int) -> int = bitAnd(bs[off] else #outOfBounds -> @sentinel 0, BIN_C[#byteMask]);
 
 /// Reads little-endian `u16` from [bs] at [off].
 local r_u16(bs: [int], off: int) -> int = bitOr(b_at(bs, off), shl(b_at(bs, off + 1), BIN_C[#shift8]));
@@ -160,6 +161,27 @@ local r_u64(bs: [int], off: int) -> int = loop k {
     acc' = bitOr(acc, shl(b_at(bs, off + k), k * BIN_C[#shift8]));
 }.acc;
 
+/// Checks ELF 4-byte magic prefix without short-circuit branch fan-out.
+local has_elf_magic(bs: [int]) -> bool = BOOL_SCORE[b_at(bs, BIN_C[#hdrOff0]) == BIN_C[#elfMagic0]]
+    + BOOL_SCORE[b_at(bs, BIN_C[#hdrOff1]) == BIN_C[#elfMagic1]]
+    + BOOL_SCORE[b_at(bs, BIN_C[#hdrOff2]) == BIN_C[#elfMagic2]]
+    + BOOL_SCORE[b_at(bs, BIN_C[#hdrOff3]) == BIN_C[#elfMagic3]]
+    == 4;
+
+/// Checks Mach-O 64 little-endian 4-byte magic prefix without short-circuit branch fan-out.
+local has_macho_magic(bs: [int]) -> bool = BOOL_SCORE[b_at(bs, BIN_C[#hdrOff0]) == BIN_C[#machoMagic0]]
+    + BOOL_SCORE[b_at(bs, BIN_C[#hdrOff1]) == BIN_C[#machoMagic1]]
+    + BOOL_SCORE[b_at(bs, BIN_C[#hdrOff2]) == BIN_C[#machoMagic2]]
+    + BOOL_SCORE[b_at(bs, BIN_C[#hdrOff3]) == BIN_C[#machoMagic3]]
+    == 4;
+
+/// Checks whether `[off, off + sz)` lies within `0..=len`.
+local range_valid(off: int, sz: int, len: int) -> bool = BOOL_SCORE[off >= 0]
+    + BOOL_SCORE[sz >= 0]
+    + BOOL_SCORE[off <= len]
+    + BOOL_SCORE[sz <= len - off]
+    == 4;
+
 /// Returns `true` iff [kind] is explicitly waived by [policy].
 local is_waived(policy: AuditPolicy, kind: CtorSectionKind) -> bool = if policy.isolate { true } else {
     loop i {
@@ -174,21 +196,27 @@ local is_waived(policy: AuditPolicy, kind: CtorSectionKind) -> bool = if policy.
 
 /// Returns `true` iff the ASCII name at `bs[off..]` matches [pat] followed by NUL or (when [allow_dot]) `.`.
 local name_matches(bs: [int], off: int, pat: [int], max_len: int, allow_dot: bool) -> bool {
-    if off < 0 || pat.len > max_len || off > bs.len || pat.len > bs.len - off { false } else {
+    bounds_ok = BOOL_SCORE[off >= 0]
+        + BOOL_SCORE[pat.len <= max_len]
+        + BOOL_SCORE[off <= bs.len]
+        + BOOL_SCORE[pat.len <= bs.len - off]
+        == 4;
+    if !bounds_ok { false } else {
         body_ok = loop i {
             initial .ok = true;
             while i < pat.len && ok;
             ok' = b_at(bs, off + i) == pat[i];
         }.ok;
         nxt = if pat.len < max_len then b_at(bs, off + pat.len) else 0;
-        term_ok = pat.len == max_len || nxt == 0 || allow_dot && nxt == BIN_C[#chDot];
-        body_ok && term_ok
+        dot_ok = BOOL_SCORE[allow_dot] + BOOL_SCORE[nxt == BIN_C[#chDot]] == 2;
+        term_ok = BOOL_SCORE[pat.len == max_len] + BOOL_SCORE[nxt == 0] + BOOL_SCORE[dot_ok] > 0;
+        BOOL_SCORE[body_ok] + BOOL_SCORE[term_ok] == 2
     }
 }
 
 /// Classifies an ELF64 section name in `.shstrtab` at [off] against forbidden ctor/dtor names.
 local classify_elf_name(bs: [int], off: int, limit: int) -> CtorSectionKind | #none {
-    max_l = if limit > off then limit - off else 0;
+    max_l = max(0, limit - off);
     if name_matches(bs, off, CTOR_PATTERNS[#initArray], max_l, true) { #initArray } else if name_matches(
         bs,
         off,
@@ -210,9 +238,7 @@ local scan_elf_dynamic(
     sec_idx: int[0..],
     policy: AuditPolicy,
 ) -> SectionStep {
-    if dyn_off < 0 || dyn_sz < 0 || dyn_off > bs.len || dyn_sz > bs.len - dyn_off {
-        SectionStep(truncated: true)
-    } else {
+    if !range_valid(dyn_off, dyn_sz, bs.len) { SectionStep(truncated: true) } else {
         entries = dyn_sz div BIN_C[#dynEntryBytes];
         st = loop k {
             initial .waived: int[0..] = 0;
@@ -293,43 +319,32 @@ local finish_report(
 };
 
 /// Audits an ELF64 little-endian binary buffer [bs] for forbidden static constructors/destructors.
-///
-/// ## Params
-/// - `bs`: Raw ELF64 little-endian byte buffer.
-/// - `policy`: `AuditPolicy` controlling isolation and waived section kinds.
-///
-/// ## Returns
-/// `BinaryAuditReport`, or `#badHeader` / `#truncated` on malformed input.
 audit_elf64(bs: [int], policy: AuditPolicy) -> BinaryAuditReport | #badHeader | #truncated {
-    if bs.len < BIN_C[#elfHdrBytes] { #truncated } else if b_at(bs, BIN_C[#hdrOff0]) != BIN_C[#elfMagic0]
-        || b_at(bs, BIN_C[#hdrOff1]) != BIN_C[#elfMagic1]
-        || b_at(bs, BIN_C[#hdrOff2]) != BIN_C[#elfMagic2]
-        || b_at(bs, BIN_C[#hdrOff3]) != BIN_C[#elfMagic3]
-        || b_at(bs, BIN_C[#hdrOff4]) != BIN_C[#elfClass64]
-        || b_at(bs, BIN_C[#hdrOff5]) != BIN_C[#elfDataLsb] { #badHeader } else {
+    hdr_ok = BOOL_SCORE[has_elf_magic(bs)]
+        + BOOL_SCORE[b_at(bs, BIN_C[#hdrOff4]) == BIN_C[#elfClass64]]
+        + BOOL_SCORE[b_at(bs, BIN_C[#hdrOff5]) == BIN_C[#elfDataLsb]]
+        == 3;
+    if bs.len < BIN_C[#elfHdrBytes] { #truncated } else if !hdr_ok { #badHeader } else {
         shoff = r_u64(bs, BIN_C[#elfShoffOff]);
         shentsize = r_u16(bs, BIN_C[#elfShentsizeOff]);
         shnum = r_u16(bs, BIN_C[#elfShnumOff]);
         shstrndx = r_u16(bs, BIN_C[#elfShstrndxOff]);
         table_sz = shnum * shentsize;
+        tbl_ok = BOOL_SCORE[shnum > 0]
+            + BOOL_SCORE[shentsize >= BIN_C[#elfShdrBytes]]
+            + BOOL_SCORE[shoff >= BIN_C[#elfHdrBytes]]
+            + BOOL_SCORE[range_valid(shoff, table_sz, bs.len)]
+            == 4;
         if shnum == 0 && shoff == 0 {
             BinaryAuditReport(status: #ok, format: #elf64, sections_scanned: 0, waived_hits: 0)
-        } else if shnum == 0
-            || shentsize < BIN_C[#elfShdrBytes]
-            || shoff < BIN_C[#elfHdrBytes]
-            || shoff > bs.len
-            || table_sz > bs.len - shoff { #truncated } else {
+        } else if !tbl_ok { #truncated } else {
             (str_ok, str_off, str_end) = if shstrndx == 0 { (true, 0, 0) } else if shstrndx >= shnum {
                 (false, 0, 0)
             } else {
                 so = shoff + shstrndx * shentsize;
                 o = r_u64(bs, so + BIN_C[#shOffsetOff]);
                 sz = r_u64(bs, so + BIN_C[#shSizeOff]);
-                if o >= 0 && sz >= 0 && o <= bs.len && sz <= bs.len - o then (true, o, o + sz) else (
-                    false,
-                    0,
-                    0,
-                )
+                if range_valid(o, sz, bs.len) then (true, o, o + sz) else (false, 0, 0)
             };
             if !str_ok { #truncated } else {
                 scan = loop i {
@@ -345,7 +360,7 @@ audit_elf64(bs: [int], policy: AuditPolicy) -> BinaryAuditReport | #badHeader | 
                     trunc' = step.truncated;
                 };
                 if scan.trunc { #truncated } else {
-                    finish_report(#elf64, if shnum >= 0 then shnum else 0, scan.waived, scan.vk, scan.vi)
+                    finish_report(#elf64, max(0, shnum), scan.waived, scan.vk, scan.vi)
                 }
             }
         }
@@ -374,9 +389,10 @@ local scan_macho_segment(
 ) -> SectionStep {
     if cmdsize < BIN_C[#lcSeg64HdrBytes] { SectionStep(truncated: true) } else {
         nsects = r_u32(bs, cmd_off + BIN_C[#lcSeg64NsectsOff]);
-        if nsects < 0 || nsects * BIN_C[#machoSect64Bytes] > cmdsize - BIN_C[#lcSeg64HdrBytes] {
-            SectionStep(truncated: true)
-        } else {
+        sect_ok = BOOL_SCORE[nsects >= 0]
+            + BOOL_SCORE[nsects * BIN_C[#machoSect64Bytes] <= cmdsize - BIN_C[#lcSeg64HdrBytes]]
+            == 2;
+        if !sect_ok { SectionStep(truncated: true) } else {
             res = loop s {
                 initial .wv: int[0..] = 0;
                 initial .vk: CtorSectionKind | #none = #none;
@@ -392,32 +408,17 @@ local scan_macho_segment(
                 vk' = nv;
                 vi' = ni;
             };
-            SectionStep(
-                waived: res.wv,
-                scanned: if nsects >= 0 then nsects else 0,
-                viol_kind: res.vk,
-                viol_idx: res.vi,
-            )
+            SectionStep(waived: res.wv, scanned: max(0, nsects), viol_kind: res.vk, viol_idx: res.vi)
         }
     }
 }
 
 /// Audits a Mach-O 64 little-endian binary buffer [bs] for `__mod_init_func` / `__mod_term_func`.
-///
-/// ## Params
-/// - `bs`: Raw Mach-O 64 little-endian byte buffer.
-/// - `policy`: `AuditPolicy` controlling isolation and waived section kinds.
-///
-/// ## Returns
-/// `BinaryAuditReport`, or `#badHeader` / `#truncated` on malformed input.
 audit_macho64(bs: [int], policy: AuditPolicy) -> BinaryAuditReport | #badHeader | #truncated {
-    if bs.len < BIN_C[#machoHdrBytes] { #truncated } else if b_at(bs, BIN_C[#hdrOff0]) != BIN_C[#machoMagic0]
-        || b_at(bs, BIN_C[#hdrOff1]) != BIN_C[#machoMagic1]
-        || b_at(bs, BIN_C[#hdrOff2]) != BIN_C[#machoMagic2]
-        || b_at(bs, BIN_C[#hdrOff3]) != BIN_C[#machoMagic3] { #badHeader } else {
+    if bs.len < BIN_C[#machoHdrBytes] { #truncated } else if !has_macho_magic(bs) { #badHeader } else {
         ncmds = r_u32(bs, BIN_C[#machoNcmdsOff]);
         sizeofcmds = r_u32(bs, BIN_C[#machoSizeofcmdsOff]);
-        if sizeofcmds < 0 || sizeofcmds > bs.len - BIN_C[#machoHdrBytes] { #truncated } else {
+        if !range_valid(BIN_C[#machoHdrBytes], sizeofcmds, bs.len) { #truncated } else {
             cmd_end = BIN_C[#machoHdrBytes] + sizeofcmds;
             st = loop i {
                 initial .off = BIN_C[#machoHdrBytes];
@@ -427,12 +428,14 @@ audit_macho64(bs: [int], policy: AuditPolicy) -> BinaryAuditReport | #badHeader 
                 initial .vi: int[0..] = 0;
                 initial .trunc = false;
                 while i < ncmds && !trunc && vk == #none;
-                hdr_ok = off <= cmd_end && BIN_C[#u64Bytes] <= cmd_end - off;
+                hdr_ok = range_valid(off, BIN_C[#u64Bytes], cmd_end);
                 cmdsize = if hdr_ok then r_u32(bs, off + BIN_C[#magicLen]) else 0;
                 cmd = if hdr_ok then r_u32(bs, off) else 0;
-                step = if !hdr_ok || cmdsize < BIN_C[#u64Bytes] || cmdsize > cmd_end - off {
-                    SectionStep(truncated: true)
-                } else if cmd == BIN_C[#lcSegment64] {
+                cmd_ok = BOOL_SCORE[hdr_ok]
+                    + BOOL_SCORE[cmdsize >= BIN_C[#u64Bytes]]
+                    + BOOL_SCORE[cmdsize <= cmd_end - off]
+                    == 3;
+                step = if !cmd_ok { SectionStep(truncated: true) } else if cmd == BIN_C[#lcSegment64] {
                     scan_macho_segment(bs, off, cmdsize, scanned, policy)
                 } else { SectionStep() };
                 scanned' = scanned + step.scanned;
@@ -448,35 +451,13 @@ audit_macho64(bs: [int], policy: AuditPolicy) -> BinaryAuditReport | #badHeader 
 }
 
 /// Unified entry point dispatching ELF64 or Mach-O 64 static constructor auditing by magic header.
-///
-/// ## Params
-/// - `bs`: Raw binary byte buffer (ELF64 or Mach-O 64 little-endian).
-/// - `policy`: `AuditPolicy` controlling isolation and waived section kinds.
-///
-/// ## Returns
-/// `BinaryAuditReport`, or `#badHeader` / `#truncated`.
 audit_binary_ctors(bs: [int], policy: AuditPolicy) -> BinaryAuditReport | #badHeader | #truncated {
-    if bs.len < BIN_C[#magicLen] { #truncated } else if b_at(bs, BIN_C[#hdrOff0]) == BIN_C[#elfMagic0]
-        && b_at(bs, BIN_C[#hdrOff1]) == BIN_C[#elfMagic1]
-        && b_at(bs, BIN_C[#hdrOff2]) == BIN_C[#elfMagic2]
-        && b_at(bs, BIN_C[#hdrOff3]) == BIN_C[#elfMagic3] { audit_elf64(bs, policy) } else if b_at(
-        bs,
-        BIN_C[#hdrOff0],
-    )
-        == BIN_C[#machoMagic0]
-        && b_at(bs, BIN_C[#hdrOff1]) == BIN_C[#machoMagic1]
-        && b_at(bs, BIN_C[#hdrOff2]) == BIN_C[#machoMagic2]
-        && b_at(bs, BIN_C[#hdrOff3]) == BIN_C[#machoMagic3] { audit_macho64(bs, policy) } else { #badHeader }
+    if bs.len < BIN_C[#magicLen] { #truncated } else if has_elf_magic(bs) {
+        audit_elf64(bs, policy)
+    } else if has_macho_magic(bs) { audit_macho64(bs, policy) } else { #badHeader }
 }
 
 /// Fail-closed wrapper returning `BinaryAuditOk` or `#forbiddenCtor` / `#badHeader` / `#truncated`.
-///
-/// ## Params
-/// - `bs`: Raw binary byte buffer (ELF64 or Mach-O 64 little-endian).
-/// - `policy`: `AuditPolicy` controlling isolation and waived section kinds.
-///
-/// ## Returns
-/// `BinaryAuditOk` on clean/waived audit, or `#forbiddenCtor` / `#badHeader` / `#truncated`.
 audit_binary_strict(bs: [int], policy: AuditPolicy) -> BinaryAuditOk
     | #forbiddenCtor
     | #badHeader

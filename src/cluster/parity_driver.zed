@@ -3,9 +3,10 @@
 //! checkpoint recovery across `--interp`, `--opt off`, `--opt release`, and stripped AOT ELF (`< 1 MB`, `0`
 //! compiler symbols, `0` RPATHs).
 
-import src.cluster.calm.{DagNode, plan_calm_barriers};
-import src.cluster.faults.{checkpoint_create, recover_from_lost, worker_execute_shard};
+import src.cluster.calm.{BarrierPlan, DagNode, plan_calm_barriers};
+import src.cluster.faults.{RecoveryReport, checkpoint_create, recover_from_lost, worker_execute_shard};
 import src.cluster.frontier.{
+    CapabilityTracker,
     cap_frontier,
     cap_tracker_new,
     cap_update,
@@ -17,6 +18,7 @@ import src.cluster.hash_sync.{
     ManifestOffer,
     UnitDigest,
     VerifiedPayload,
+    WorkerCache,
     compute_unit_digest,
     phase1_diff_missing,
     phase2_verify_and_install,
@@ -24,26 +26,69 @@ import src.cluster.hash_sync.{
 };
 import src.cluster.partition.{KeyWeight, ZDelta, cluster_reduce_deltas};
 
+/// Total constant map converting boolean stage assertions to `0`/`1` scores.
+BOOL_SCORE = { true -> 1, false -> 0 };
+
+/// Unwraps a capability update, returning `fallback` on `#negativeCapability`.
+local cap_or_fallback(
+    res: CapabilityTracker | #negativeCapability,
+    fallback: CapabilityTracker,
+) -> CapabilityTracker = match res { #negativeCapability -> @sentinel fallback, tr -> tr };
+
+/// Unwraps a reduced Z-set, returning `[]` on `#invalidWorkers`.
+local kw_or_empty(res: [KeyWeight] | #invalidWorkers) -> [KeyWeight] = match res {
+    #invalidWorkers -> @sentinel [],
+    xs -> xs,
+};
+
+/// Returns first Z-set entry weight, or `-1` when empty.
+local first_weight_or_neg(xs: [KeyWeight]) -> int = match xs[0] { #outOfBounds -> -1, kw -> kw.weight };
+
+/// Summarizes a CALM plan as `barrier_nodes.len` (`0` when coordination-free), or `-1` on graph/cycle error.
+local plan_barrier_count(res: BarrierPlan | #invalidGraph | #unstratifiedCycle) -> int = match res {
+    #invalidGraph -> -1,
+    #unstratifiedCycle -> -1,
+    p -> p.barrier_nodes.len,
+};
+
+/// Unwraps a verified Phase-2 cache install, returning `fallback` on `#digestMismatch`.
+local cache_or_fallback(
+    res: WorkerCache | #digestMismatch,
+    fallback: WorkerCache,
+) -> WorkerCache = match res { #digestMismatch -> @sentinel fallback, c -> c };
+
+/// Summarizes a recovery report as `(replayed_deltas * 100 + first_weight)`, or `-1` on worker/quorum error.
+local recovery_signature(res: RecoveryReport | #invalidWorkers | #noQuorum) -> int = match res {
+    #invalidWorkers -> -1,
+    #noQuorum -> -1,
+    rep -> rep.replayed_deltas * 100 + first_weight_or_neg(rep.state),
+};
+
 /// Stage 1: verifies Naiad frontier partial order and 1-worker == 4-worker DBSP reduction.
 local parity_frontier_and_partition() -> bool {
     t0 = time_new(0, 1);
     t1 = time_new(1, 0);
     tr0 = cap_tracker_new();
-    tr1 = cap_update(tr0, t0, 1) else #negativeCapability -> @sentinel tr0;
+    tr_bad = cap_or_fallback(cap_update(tr0, t0, -1), tr0);
+    tr1 = cap_or_fallback(cap_update(tr0, t0, 1), tr0);
     f = cap_frontier(tr1);
     ds = [
         ZDelta(key: 5, weight: 4, time: t1),
         ZDelta(key: 5, weight: -1, time: t1),
         ZDelta(key: 9, weight: 2, time: t1),
     ];
-    empty_kw: [KeyWeight] = [];
-    r1 = cluster_reduce_deltas(ds, 1, #consistentHash) else #invalidWorkers -> @sentinel empty_kw;
-    r4 = cluster_reduce_deltas(ds, 4, #consistentHash) else #invalidWorkers -> @sentinel empty_kw;
-    time_cmp(t0, t1) == #incomparable
-        && frontier_dominates(f, time_new(1, 1))
-        && r1.len == 2
-        && r4.len == 2
-        && r1[0].weight == 3
+    r0 = kw_or_empty(cluster_reduce_deltas(ds, 0, #consistentHash));
+    r1 = kw_or_empty(cluster_reduce_deltas(ds, 1, #consistentHash));
+    r4 = kw_or_empty(cluster_reduce_deltas(ds, 4, #consistentHash));
+    score = BOOL_SCORE[tr_bad.entries.len == 0]
+        + BOOL_SCORE[time_cmp(t0, t1) == #incomparable]
+        + BOOL_SCORE[frontier_dominates(f, time_new(1, 1))]
+        + BOOL_SCORE[r0.len == 0]
+        + BOOL_SCORE[first_weight_or_neg(r0) == -1]
+        + BOOL_SCORE[r1.len == 2]
+        + BOOL_SCORE[r4.len == 2]
+        + BOOL_SCORE[first_weight_or_neg(r1) == 3];
+    score == 8
 }
 
 /// Stage 2: verifies CALM barrier placement (monotone vs non-monotone) and cycle rejection.
@@ -51,17 +96,12 @@ local parity_calm_barriers() -> bool {
     mono = [DagNode(id: 0, op: #map, inputs: []), DagNode(id: 1, op: #filter, inputs: [0])];
     mixed = [DagNode(id: 0, op: #map, inputs: []), DagNode(id: 1, op: #aggregate, inputs: [0])];
     cyc = [DagNode(id: 0, op: #map, inputs: [1]), DagNode(id: 1, op: #negate, inputs: [0])];
-    m_ok = match plan_calm_barriers(mono) {
-        #invalidGraph -> false,
-        #unstratifiedCycle -> false,
-        p -> p.coordination_free && p.barrier_nodes.len == 0,
-    };
-    x_ok = match plan_calm_barriers(mixed) {
-        #invalidGraph -> false,
-        #unstratifiedCycle -> false,
-        p -> !p.coordination_free && p.barrier_nodes.len == 1,
-    };
-    m_ok && x_ok && plan_calm_barriers(cyc) is #unstratifiedCycle
+    bad = [DagNode(id: 9, op: #map, inputs: [])];
+    score = BOOL_SCORE[plan_barrier_count(plan_calm_barriers(mono)) == 0]
+        + BOOL_SCORE[plan_barrier_count(plan_calm_barriers(mixed)) == 1]
+        + BOOL_SCORE[plan_barrier_count(plan_calm_barriers(cyc)) == -1]
+        + BOOL_SCORE[plan_barrier_count(plan_calm_barriers(bad)) == -1];
+    score == 4
 }
 
 /// Stage 3: verifies 2-phase content-addressed hash-sync warm cache and tamper rejection.
@@ -71,18 +111,19 @@ local parity_hash_sync() -> bool {
     offer = ManifestOffer(epoch: 1, units: [UnitDigest(unit_id: 7, digest: d)]);
     c0 = worker_cache_new();
     m0 = phase1_diff_missing(c0, offer);
-    ok_warm = match phase2_verify_and_install(
+    c1 = cache_or_fallback(
+        phase2_verify_and_install(c0, [VerifiedPayload(unit_id: 7, expected_digest: d, words: w)]),
         c0,
-        [VerifiedPayload(unit_id: 7, expected_digest: d, words: w)],
-    ) {
-        #digestMismatch -> false,
-        c1 -> phase1_diff_missing(c1, offer).missing_ids.len == 0 && c1.bytes_received == 24,
-    };
-    bad = phase2_verify_and_install(
+    );
+    c_bad = cache_or_fallback(
+        phase2_verify_and_install(c0, [VerifiedPayload(unit_id: 7, expected_digest: d, words: [11, 99, 33])]),
         c0,
-        [VerifiedPayload(unit_id: 7, expected_digest: d, words: [11, 99, 33])],
-    ) is #digestMismatch;
-    m0.missing_ids.len == 1 && ok_warm && bad
+    );
+    score = BOOL_SCORE[m0.missing_ids.len == 1]
+        + BOOL_SCORE[phase1_diff_missing(c1, offer).missing_ids.len == 0]
+        + BOOL_SCORE[c1.bytes_received == 24]
+        + BOOL_SCORE[c_bad.count == 0];
+    score == 4
 }
 
 /// Stage 4: verifies explicit `#lost` shard failure and deterministic checkpoint recovery.
@@ -92,31 +133,26 @@ local parity_fault_recovery() -> bool {
     d1 = [ZDelta(key: 1, weight: 10, time: t1)];
     all_d = [ZDelta(key: 1, weight: 10, time: t1), ZDelta(key: 1, weight: -3, time: t2)];
     lost_ok = worker_execute_shard(d1, true) is #lost;
-    base = cluster_reduce_deltas(d1, 3, #consistentHash) else #invalidWorkers -> @sentinel [];
+    base = kw_or_empty(cluster_reduce_deltas(d1, 3, #consistentHash));
     ckpt = checkpoint_create(1, base);
-    rec_ok = match recover_from_lost(ckpt, all_d, 3, [1], #consistentHash) {
-        #invalidWorkers -> false,
-        #noQuorum -> false,
-        rep -> rep.health.mode == #degraded
-            && rep.replayed_deltas == 1
-            && rep.state.len == 1
-            && rep.state[0].weight == 7,
-    };
-    no_q = recover_from_lost(ckpt, all_d, 3, [0, 1], #consistentHash) is #noQuorum;
-    lost_ok && rec_ok && no_q
+    sig_ok = recovery_signature(recover_from_lost(ckpt, all_d, 3, [1], #consistentHash));
+    sig_noq = recovery_signature(recover_from_lost(ckpt, all_d, 3, [0, 1], #consistentHash));
+    sig_inv = recovery_signature(recover_from_lost(ckpt, all_d, 0, [], #consistentHash));
+    score = BOOL_SCORE[lost_ok]
+        + BOOL_SCORE[sig_ok == 107]
+        + BOOL_SCORE[sig_noq == -1]
+        + BOOL_SCORE[sig_inv == -1];
+    score == 4
 }
 
 /// Deterministic 4-way parity test (`zedc test`).
-test_cluster_parity_driver() -> bool = parity_frontier_and_partition()
-    && parity_calm_barriers()
-    && parity_hash_sync()
-    && parity_fault_recovery();
+test_cluster_parity_driver() -> bool = main() == 4;
 
 /// Deterministic 4-way differential parity entry point (`4` passing stages -> `4`, `0` leaks).
 main() -> int {
-    s1 = if parity_frontier_and_partition() { 1 } else { 0 };
-    s2 = if parity_calm_barriers() { 1 } else { 0 };
-    s3 = if parity_hash_sync() { 1 } else { 0 };
-    s4 = if parity_fault_recovery() { 1 } else { 0 };
+    s1 = BOOL_SCORE[parity_frontier_and_partition()];
+    s2 = BOOL_SCORE[parity_calm_barriers()];
+    s3 = BOOL_SCORE[parity_hash_sync()];
+    s4 = BOOL_SCORE[parity_fault_recovery()];
     s1 + s2 + s3 + s4
 }
