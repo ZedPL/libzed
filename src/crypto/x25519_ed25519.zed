@@ -1,32 +1,71 @@
 //! Constant-time `@cryptosafe` RFC 7748 `X25519` Montgomery ladder and RFC 8032 `Ed25519` signatures in pure
 //! Zed (`PortCaps = []`).
 //!
-//! Zero secret-dependent branches, loop bounds, or table indexing. Field arithmetic uses 16-limb radix-2^16
-//! arithmetic modulo `2^255 - 19`, delegating FIPS 180-4 `SHA-512` to `src.crypto.hkdf_blake3`.
+//! Zero secret-dependent branches, loop bounds, or table indexing. Field arithmetic uses Ref10 10-limb
+//! `src.crypto.x25519_fe` modulo `2^255 - 19`, delegating FIPS 180-4 `SHA-512` to `src.crypto.hkdf_blake3`.
 
-import src.crypto.aead_chacha_poly.{ct_bytes_eq, ct_select, hex_to_bytes};
+import src.crypto.aead_chacha_poly.{ct_bytes_eq, ct_select};
 import src.crypto.hkdf_blake3.{sha512};
-
-local M16 = 65535;
-
-local D_HEX = "a3785913ca4deb75abd841414d0a700098e879777940c78c73fe6f2bee6c0352";
-
-local D2_HEX = "59f1b226949bd6eb56b183829a14e00030d1f3eef2808e19e7fcdf56dcd90624";
-
-local I_HEX = "b0a00e4a271beec478e42fad0618432fa7d7fb3d99004d2b0bdfc14f8024832b";
-
-local BX_HEX = "1ad5258f602d56c9b2a7259560c72c695cdcd6fd31e2a4c0fe536ecdd3366921";
-
-local BY_HEX = "5866666666666666666666666666666666666666666666666666666666666666";
-
-local L_HEX = "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010";
+import src.crypto.x25519_fe.{
+    BT_FE,
+    BX_FE,
+    BY_FE,
+    D2_FE,
+    D_FE,
+    FE_ONE,
+    FE_ZERO,
+    Fe,
+    I_FE,
+    ct_zero32,
+    fe_add,
+    fe_gb,
+    fe_inv,
+    fe_mul,
+    fe_mul_a24,
+    fe_pack,
+    fe_pow2523,
+    fe_sel,
+    fe_sub,
+    fe_unpack,
+};
 
 /// Extended twisted Edwards point `(X : Y : Z : T)` on Ed25519 with `x = X/Z, y = Y/Z, xy = T/Z`.
-struct EdPt { x: [int], y: [int], z: [int], t: [int] }
+struct EdPt { x: Fe, y: Fe, z: Fe, t: Fe }
 
-/// Constant-time bounds-checked byte read from [bs] at [idx], defaulting to `0`.
-@cryptosafe
-local gb(bs: [int], idx: int) -> int = if idx >= 0 && idx < bs.len { bitAnd(bs[idx], 255) } else { 0 };
+local L_BYTES = [
+    237,
+    211,
+    245,
+    92,
+    26,
+    99,
+    18,
+    88,
+    214,
+    156,
+    247,
+    162,
+    222,
+    249,
+    222,
+    20,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    16,
+];
 
 /// Constant-time bounds-checked limb read from [ws] at [idx], defaulting to `0`.
 @cryptosafe
@@ -41,7 +80,7 @@ local sw(ws: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < ws.len { w
 local slice_b(bs: [int], off: int, n: int) -> [int] = loop i {
     initial .o: [int] = [];
     while i < n;
-    o' = o.push(gb(bs, off + i));
+    o' = o.push(fe_gb(bs, off + i));
 }.o;
 
 /// Concatenates byte slices [a] and [b] into a single `[int]` slice.
@@ -49,155 +88,10 @@ local slice_b(bs: [int], off: int, n: int) -> [int] = loop i {
 local concat_b(a: [int], b: [int]) -> [int] = loop i {
     initial .o = a;
     while i < b.len;
-    o' = o.push(gb(b, i));
+    o' = o.push(fe_gb(b, i));
 }.o;
 
-// --- 1. GF(2^255 - 19) Constant-Time 16-Limb Radix-2^16 Field Arithmetic ---
-
-/// Constructs a 16-limb `GF(2^255 - 19)` field element with low limbs [v0], [v1].
-@cryptosafe
-local fe_c(v0: int, v1: int) -> [int] = loop i {
-    initial .o: [int] = [];
-    while i < 16;
-    o' = o.push(if i == 0 { v0 } else if i == 1 { v1 } else { 0 });
-}.o;
-
-/// Decodes a hex string [h] into a 16-limb `GF(2^255 - 19)` field element.
-@cryptosafe
-local fe_hex(h: Utf8String) -> [int] {
-    bs = hex_to_bytes(h);
-    loop i {
-        initial .o: [int] = [];
-        while i < 16;
-        o' = o.push(gb(bs, shl(i, 1)) + shl(gb(bs, shl(i, 1) + 1), 8));
-    }.o
-}
-
-/// Limb-wise addition of field elements [a] and [b].
-@cryptosafe
-local fe_add(a: [int], b: [int]) -> [int] = loop i {
-    initial .o: [int] = [];
-    while i < 16;
-    o' = o.push(gw(a, i) + gw(b, i));
-}.o;
-
-/// Limb-wise subtraction of field elements [a] and [b].
-@cryptosafe
-local fe_sub(a: [int], b: [int]) -> [int] = loop i {
-    initial .o: [int] = [];
-    while i < 16;
-    o' = o.push(gw(a, i) - gw(b, i));
-}.o;
-
-/// Propagates carries across 16 radix-2^16 limbs of [inp] modulo `2^255 - 19`.
-@cryptosafe
-local fe_car(inp: [int]) -> [int] = loop i {
-    initial .o = inp;
-    while i < 16;
-    v = gw(o, i) + 65536;
-    c = shr(v, 16);
-    o1 = sw(o, i, v - shl(c, 16));
-    nxt = if i < 15 then i + 1 else 0;
-    cur_nxt = gw(o1, nxt);
-    o' = sw(o1, nxt, cur_nxt + (if i < 15 then c - 1 else 38 * (c - 1)));
-}.o;
-
-/// Constant-time multiplication of field elements [a] and [b] modulo `2^255 - 19`.
-@cryptosafe
-local fe_mul(a: [int], b: [int]) -> [int] {
-    folded = loop k {
-        initial .o: [int] = [];
-        while k < 16;
-        s_lo = loop i {
-            initial .acc = 0;
-            while i <= k;
-            acc' = acc + gw(a, i) * gw(b, k - i);
-        }.acc;
-        s_hi = loop i {
-            initial .acc = 0;
-            while i < 15 - k;
-            j = k + 1 + i;
-            acc' = acc + gw(a, j) * gw(b, k + 16 - j);
-        }.acc;
-        o' = o.push(s_lo + 38 * s_hi);
-    }.o;
-    fe_car(fe_car(folded))
-}
-
-/// Constant-time conditional select returning [b] when [bit] is `1` else [a].
-@cryptosafe
-local fe_sel(bit: int, a: [int], b: [int]) -> [int] {
-    m = -bitAnd(bit, 1);
-    loop i {
-        initial .o: [int] = [];
-        while i < 16;
-        o' = o.push(ct_select(m, gw(a, i), gw(b, i)));
-    }.o
-}
-
-/// Constant-time modular inversion of [z] via Fermat exponentiation `z^(p - 2)`.
-@cryptosafe
-local fe_inv(z: [int]) -> [int] = loop s {
-    initial .c = z;
-    while s < 254;
-    idx = 253 - s;
-    sq = fe_mul(c, c);
-    c' = if idx != 2 && idx != 4 then fe_mul(sq, z) else sq;
-}.c;
-
-/// Constant-time exponentiation `z^((p - 5) / 8)` for Ed25519 square-root decompression.
-@cryptosafe
-local fe_pow2523(z: [int]) -> [int] = loop s {
-    initial .c = z;
-    while s < 251;
-    sq = fe_mul(c, c);
-    c' = if 250 - s != 1 then fe_mul(sq, z) else sq;
-}.c;
-
-/// Unpacks 32 little-endian bytes [bs] into a 16-limb field element (clearing bit 255).
-@cryptosafe
-local fe_unpack(bs: [int]) -> [int] = loop i {
-    initial .o: [int] = [];
-    while i < 16;
-    hi0 = gb(bs, shl(i, 1) + 1);
-    o' = o.push(gb(bs, shl(i, 1)) + shl(if i == 15 then bitAnd(hi0, 127) else hi0, 8));
-}.o;
-
-/// Canonicalizes and packs 16-limb field element [n] into 32 little-endian bytes.
-@cryptosafe
-local fe_pack(n: [int]) -> [int] {
-    t_fin = loop pass {
-        initial .t = fe_car(fe_car(fe_car(n)));
-        while pass < 2;
-        sub = loop i {
-            initial .m: [int] = [];
-            initial .bor = 0;
-            while i < 16;
-            sk = if i == 0 { 65517 } else if i == 15 { 32767 } else { 65535 };
-            diff = gw(t, i) - sk - bor;
-            bor' = bitAnd(shr(diff, 16), 1);
-            m' = m.push(bitAnd(diff, M16));
-        };
-        t' = fe_sel(1 - sub.bor, sub.m, t);
-    }.t;
-    loop i {
-        initial .o: [int] = [];
-        while i < 16;
-        v = gw(t_fin, i);
-        o' = o.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
-    }.o
-}
-
-/// Constant-time check that 32-byte slice [bs] is all zeros.
-@cryptosafe
-local ct_zero32(bs: [int]) -> bool = loop i {
-    initial .d = 0;
-    while i < 32;
-    d' = bitOr(d, gb(bs, i));
-}.d
-    == 0;
-
-// --- 2. RFC 7748 X25519 Constant-Time Montgomery Ladder ---
+// --- 1. RFC 7748 X25519 Constant-Time Montgomery Ladder ---
 
 /// RFC 7748 `X25519(scalar, u_bytes)` with scalar clamping and fail-closed `#lowOrderPoint` check.
 @cryptosafe
@@ -206,21 +100,20 @@ x25519_scalarmult(scalar: [int], u_bytes: [int]) -> [int] | #invalidKeyLen | #lo
         e0 = loop i {
             initial .e: [int] = [];
             while i < 32;
-            b = gb(scalar, i);
+            b = fe_gb(scalar, i);
             e' = e.push(
                 if i == 0 { bitAnd(b, 248) } else if i == 31 { bitOr(bitAnd(b, 127), 64) } else { b },
             );
         }.e;
         x1 = fe_unpack(u_bytes);
-        a24 = fe_c(56129, 1);
         st = loop step {
-            initial .x2 = fe_c(1, 0);
-            initial .z2 = fe_c(0, 0);
+            initial .x2 = FE_ONE;
+            initial .z2 = FE_ZERO;
             initial .x3 = x1;
-            initial .z3 = fe_c(1, 0);
+            initial .z3 = FE_ONE;
             while step < 255;
             bi = 254 - step;
-            kt = bitAnd(shr(gb(e0, shr(bi, 3)), bitAnd(bi, 7)), 1);
+            kt = bitAnd(shr(fe_gb(e0, shr(bi, 3)), bitAnd(bi, 7)), 1);
             sx2 = fe_sel(kt, x3, x2);
             sz2 = fe_sel(kt, z3, z2);
             sx3 = fe_sel(kt, x2, x3);
@@ -233,7 +126,7 @@ x25519_scalarmult(scalar: [int], u_bytes: [int]) -> [int] | #invalidKeyLen | #lo
             b_sq = fe_mul(bb, bb);
             ee = fe_sub(a_sq, b_sq);
             nx2 = fe_mul(a_sq, b_sq);
-            nz2 = fe_mul(ee, fe_add(a_sq, fe_mul(a24, ee)));
+            nz2 = fe_mul(ee, fe_add(a_sq, fe_mul_a24(ee)));
             nx3 = fe_mul(fe_add(da, cb), fe_add(da, cb));
             nz3 = fe_mul(x1, fe_mul(fe_sub(da, cb), fe_sub(da, cb)));
             x2' = fe_sel(kt, nx3, nx2);
@@ -257,23 +150,34 @@ x25519_public_key(scalar: [int]) -> [int] | #invalidKeyLen {
     match x25519_scalarmult(scalar, base) { (#invalidKeyLen | #lowOrderPoint) -> #invalidKeyLen, pk -> pk }
 }
 
-// --- 3. RFC 8032 Ed25519 Point Ops, Scalar Reduction & Sign/Verify ---
+// --- 2. RFC 8032 Ed25519 Point Ops, Scalar Reduction & Sign/Verify ---
 
 /// Returns the Ed25519 base point `B` in extended twisted Edwards coordinates.
 @cryptosafe
-local ed_base() -> EdPt {
-    bx = fe_hex(BX_HEX);
-    by = fe_hex(BY_HEX);
-    EdPt(x: bx, y: by, z: fe_c(1, 0), t: fe_mul(bx, by))
+local ed_base() -> EdPt = EdPt(x: BX_FE, y: BY_FE, z: FE_ONE, t: BT_FE);
+
+/// Constant-time extended Edwards point doubling (`dbl-2008-hwcd`, `a = -1`).
+@cryptosafe
+local ed_dbl(p: EdPt) -> EdPt {
+    a = fe_mul(p.x, p.x);
+    b = fe_mul(p.y, p.y);
+    zz = fe_mul(p.z, p.z);
+    c = fe_add(zz, zz);
+    h = fe_add(a, b);
+    xy = fe_add(p.x, p.y);
+    e = fe_sub(h, fe_mul(xy, xy));
+    g = fe_sub(a, b);
+    f = fe_add(c, g);
+    EdPt(x: fe_mul(e, f), y: fe_mul(g, h), z: fe_mul(f, g), t: fe_mul(e, h))
 }
 
-/// Complete constant-time addition of extended Edwards points [p] and [q].
+/// Complete constant-time addition of [p] with precomputed point terms `(q_ymx, q_ypx, q_td2, q_2z)`.
 @cryptosafe
-local ed_add(p: EdPt, q: EdPt) -> EdPt {
-    a = fe_mul(fe_sub(p.y, p.x), fe_sub(q.y, q.x));
-    b = fe_mul(fe_add(p.y, p.x), fe_add(q.y, q.x));
-    c = fe_mul(fe_mul(p.t, q.t), fe_hex(D2_HEX));
-    d = fe_mul(fe_mul(p.z, q.z), fe_c(2, 0));
+local ed_add_pre(p: EdPt, q_ymx: Fe, q_ypx: Fe, q_td2: Fe, q_2z: Fe) -> EdPt {
+    a = fe_mul(fe_sub(p.y, p.x), q_ymx);
+    b = fe_mul(fe_add(p.y, p.x), q_ypx);
+    c = fe_mul(p.t, q_td2);
+    d = fe_mul(p.z, q_2z);
     e = fe_sub(b, a);
     f = fe_sub(d, c);
     g = fe_add(d, c);
@@ -281,22 +185,54 @@ local ed_add(p: EdPt, q: EdPt) -> EdPt {
     EdPt(x: fe_mul(e, f), y: fe_mul(g, h), z: fe_mul(f, g), t: fe_mul(e, h))
 }
 
+/// Complete constant-time addition of extended Edwards points [p] and [q].
+@cryptosafe
+local ed_add(p: EdPt, q: EdPt) -> EdPt = ed_add_pre(
+    p,
+    fe_sub(q.y, q.x),
+    fe_add(q.y, q.x),
+    fe_mul(q.t, D2_FE),
+    fe_add(q.z, q.z),
+);
+
 /// Constant-time 256-bit scalar multiplication `[sc] * [p]` on Ed25519.
 @cryptosafe
-local ed_mul(p: EdPt, sc: [int]) -> EdPt = loop s {
-    initial .r = EdPt(x: fe_c(0, 0), y: fe_c(1, 0), z: fe_c(1, 0), t: fe_c(0, 0));
-    while s < 256;
-    idx = 255 - s;
-    bit = bitAnd(shr(gb(sc, shr(idx, 3)), bitAnd(idx, 7)), 1);
-    dbl = ed_add(r, r);
-    add = ed_add(dbl, p);
-    r' = EdPt(
-        x: fe_sel(bit, add.x, dbl.x),
-        y: fe_sel(bit, add.y, dbl.y),
-        z: fe_sel(bit, add.z, dbl.z),
-        t: fe_sel(bit, add.t, dbl.t),
-    );
-}.r;
+local ed_mul(p: EdPt, sc: [int]) -> EdPt {
+    q_ymx = fe_sub(p.y, p.x);
+    q_ypx = fe_add(p.y, p.x);
+    q_td2 = fe_mul(p.t, D2_FE);
+    q_2z = fe_add(p.z, p.z);
+    loop s {
+        initial .r = EdPt(x: FE_ZERO, y: FE_ONE, z: FE_ONE, t: FE_ZERO);
+        while s < 256;
+        idx = 255 - s;
+        bit = bitAnd(shr(fe_gb(sc, shr(idx, 3)), bitAnd(idx, 7)), 1);
+        dbl = ed_dbl(r);
+        add = ed_add_pre(dbl, q_ymx, q_ypx, q_td2, q_2z);
+        r' = EdPt(
+            x: fe_sel(bit, add.x, dbl.x),
+            y: fe_sel(bit, add.y, dbl.y),
+            z: fe_sel(bit, add.z, dbl.z),
+            t: fe_sel(bit, add.t, dbl.t),
+        );
+    }.r
+}
+
+/// Public-input-only 256-bit scalar multiplication `[sc] * [p]` for Ed25519 signature verification.
+local ed_mul_pub(p: EdPt, sc: [int]) -> EdPt {
+    q_ymx = fe_sub(p.y, p.x);
+    q_ypx = fe_add(p.y, p.x);
+    q_td2 = fe_mul(p.t, D2_FE);
+    q_2z = fe_add(p.z, p.z);
+    loop s {
+        initial .r = EdPt(x: FE_ZERO, y: FE_ONE, z: FE_ONE, t: FE_ZERO);
+        while s < 256;
+        idx = 255 - s;
+        bit = bitAnd(shr(fe_gb(sc, shr(idx, 3)), bitAnd(idx, 7)), 1);
+        dbl = ed_dbl(r);
+        r' = if bit == 1 { ed_add_pre(dbl, q_ymx, q_ypx, q_td2, q_2z) } else { dbl };
+    }.r
+}
 
 /// Encodes extended Edwards point [p] into its canonical 32-byte RFC 8032 representation.
 @cryptosafe
@@ -304,20 +240,20 @@ local ed_pack(p: EdPt) -> [int] {
     zi = fe_inv(p.z);
     tx = fe_pack(fe_mul(p.x, zi));
     ty = fe_pack(fe_mul(p.y, zi));
-    ty31 = gb(ty, 31);
-    sw(ty, 31, bitXor(ty31, shl(bitAnd(gb(tx, 0), 1), 7)))
+    ty31 = fe_gb(ty, 31);
+    sw(ty, 31, bitXor(ty31, shl(bitAnd(fe_gb(tx, 0), 1), 7)))
 }
 
 /// Decodes 32-byte point [bs] into an extended Edwards point, rejecting off-curve encodings.
 local ed_unpack(bs: [int]) -> EdPt | #invalidPoint {
-    sign = shr(gb(bs, 31), 7);
-    b31 = gb(bs, 31);
+    sign = shr(fe_gb(bs, 31), 7);
+    b31 = fe_gb(bs, 31);
     yb = sw(bs, 31, bitAnd(b31, 127));
     y = fe_unpack(yb);
     if !ct_bytes_eq(fe_pack(y), yb) { #invalidPoint } else {
         y2 = fe_mul(y, y);
-        u = fe_sub(y2, fe_c(1, 0));
-        v = fe_add(fe_mul(y2, fe_hex(D_HEX)), fe_c(1, 0));
+        u = fe_sub(y2, FE_ONE);
+        v = fe_add(fe_mul(y2, D_FE), FE_ONE);
         v3 = fe_mul(fe_mul(v, v), v);
         v7 = fe_mul(fe_mul(v3, v3), v);
         x0 = fe_mul(fe_mul(u, v3), fe_pow2523(fe_mul(u, v7)));
@@ -325,11 +261,11 @@ local ed_unpack(bs: [int]) -> EdPt | #invalidPoint {
         ok_p = ct_zero32(fe_pack(fe_sub(vx2, u)));
         ok_n = ct_zero32(fe_pack(fe_add(vx2, u)));
         if !ok_p && !ok_n { #invalidPoint } else {
-            x1 = if ok_p then x0 else fe_mul(x0, fe_hex(I_HEX));
+            x1 = if ok_p then x0 else fe_mul(x0, I_FE);
             xp = fe_pack(x1);
             if ct_zero32(xp) && sign == 1 { #invalidPoint } else {
-                x2 = if bitAnd(gb(xp, 0), 1) != sign then fe_sub(fe_c(0, 0), x1) else x1;
-                EdPt(x: x2, y:, z: fe_c(1, 0), t: fe_mul(x2, y))
+                x2 = if bitAnd(fe_gb(xp, 0), 1) != sign then fe_sub(FE_ZERO, x1) else x1;
+                EdPt(x: x2, y:, z: FE_ONE, t: fe_mul(x2, y))
             }
         }
     }
@@ -338,7 +274,6 @@ local ed_unpack(bs: [int]) -> EdPt | #invalidPoint {
 /// Constant-time reduction of 64-limb little-endian integer array modulo Ed25519 group order `L`.
 @cryptosafe
 local sc_mod_l(x_in: [int]) -> [int] {
-    lv = hex_to_bytes(L_HEX);
     x1 = loop step {
         initial .x = x_in;
         while step < 32;
@@ -349,7 +284,7 @@ local sc_mod_l(x_in: [int]) -> [int] {
             initial .car = 0;
             while j < 16;
             idx = i - 32 + j;
-            v = gw(u, idx) - 16 * xi * gw(lv, j) + car;
+            v = gw(u, idx) - 16 * xi * gw(L_BYTES, j) + car;
             c = shr(v + 128, 8);
             u' = sw(u, idx, v - shl(c, 8));
             car' = c;
@@ -371,7 +306,7 @@ local sc_mod_l(x_in: [int]) -> [int] {
         initial .x = sw(x2, 31, x2_31 - shl(ctop, 4));
         while j < 16;
         xj = gw(x, j);
-        x' = sw(x, j, xj - ctop * gw(lv, j));
+        x' = sw(x, j, xj - ctop * gw(L_BYTES, j));
     }.x;
     x5 = loop pass {
         initial .x = x4;
@@ -392,7 +327,7 @@ local sc_mod_l(x_in: [int]) -> [int] {
             initial .u = x;
             initial .car = 0;
             while i < 32;
-            v = gw(u, i) + neg * gw(lv, i) + car;
+            v = gw(u, i) + neg * gw(L_BYTES, i) + car;
             u' = sw(u, i, if i < 31 then bitAnd(v, 255) else v);
             car' = if i < 31 then shr(v, 8) else 0;
         }.u;
@@ -404,7 +339,7 @@ local sc_mod_l(x_in: [int]) -> [int] {
             initial .s: [int] = [];
             initial .bor = 0;
             while i < 32;
-            d = gw(x, i) - gw(lv, i) - bor;
+            d = gw(x, i) - gw(L_BYTES, i) - bor;
             bor' = bitAnd(shr(d, 8), 1);
             s' = s.push(bitAnd(d, 255));
         };
@@ -423,7 +358,7 @@ local sc_mod_l(x_in: [int]) -> [int] {
 local clamp_ed(h: [int]) -> [int] = loop i {
     initial .s: [int] = [];
     while i < 32;
-    b = gb(h, i);
+    b = fe_gb(h, i);
     s' = s.push(if i == 0 { bitAnd(b, 248) } else if i == 31 { bitOr(bitAnd(b, 63), 64) } else { b });
 }.s;
 
@@ -446,17 +381,17 @@ ed25519_sign(seed: [int], msg: [int]) -> [int] | #invalidKeyLen {
         s64 = loop i {
             initial .x: [int] = [];
             while i < 64;
-            x' = x.push(if i < 32 then gb(r_sc, i) else 0);
+            x' = x.push(if i < 32 then fe_gb(r_sc, i) else 0);
         }.x;
         s_acc = loop i {
             initial .x = s64;
             while i < 32;
-            ki = gb(k_sc, i);
+            ki = fe_gb(k_sc, i);
             x' = loop j {
                 initial .u = x;
                 while j < 32;
                 uij = gw(u, i + j);
-                u' = sw(u, i + j, uij + ki * gb(a, j));
+                u' = sw(u, i + j, uij + ki * fe_gb(a, j));
             }.u;
         }.x;
         concat_b(r_enc, sc_mod_l(s_acc))
@@ -472,13 +407,12 @@ ed25519_verify(pub_key: [int], msg: [int], sig: [int]) -> bool
     if pub_key.len != 32 { #invalidKeyLen } else if sig.len != 64 { #invalidSigLen } else {
         r_enc = slice_b(sig, 0, 32);
         s_enc = slice_b(sig, 32, 32);
-        lv = hex_to_bytes(L_HEX);
         cmp = loop step {
             initial .res = 0;
             while step < 32 && res == 0;
             idx = 31 - step;
-            si = gb(s_enc, idx);
-            li = gw(lv, idx);
+            si = fe_gb(s_enc, idx);
+            li = gw(L_BYTES, idx);
             res' = if si < li { -1 } else if si > li { 1 } else { 0 };
         }.res;
         if cmp >= 0 { #badSignature } else {
@@ -488,8 +422,8 @@ ed25519_verify(pub_key: [int], msg: [int], sig: [int]) -> bool
                     #invalidPoint -> #invalidPoint,
                     r_pt -> {
                         k_sc = sc_mod_l(sha512(concat_b(concat_b(r_enc, pub_key), msg)));
-                        lhs = ed_pack(ed_mul(ed_base(), s_enc));
-                        rhs = ed_pack(ed_add(r_pt, ed_mul(a_pt, k_sc)));
+                        lhs = ed_pack(ed_mul_pub(ed_base(), s_enc));
+                        rhs = ed_pack(ed_add(r_pt, ed_mul_pub(a_pt, k_sc)));
                         if ct_bytes_eq(lhs, rhs) then true else #badSignature
                     },
                 },
