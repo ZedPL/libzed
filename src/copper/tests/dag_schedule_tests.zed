@@ -1,0 +1,132 @@
+//! Comprehensive unit tests for `src.copper.dag_schedule`.
+
+import src.copper.copperlist.{CopperEdge, CopperGraph, CopperNode};
+import src.copper.traj_opt.{traj_cost_grad};
+import src.copper.dag_schedule.{
+    dag_critical_path_within,
+    dag_reversed_level_order,
+    dag_schedule_compile,
+    dag_schedule_digest,
+    dag_step_parallel_invariant,
+    dag_within_budget,
+    dag_workspace_new,
+    dag_workspace_step,
+};
+
+/// Builds a valid diamond robotics DAG with unequal branch budgets and depths.
+local diamond_graph() -> CopperGraph = CopperGraph(
+    nodes: [
+        CopperNode(id: 0, kind: #src, slot: #imu, budget_us: 100, gain_u: 2),
+        CopperNode(id: 1, kind: #task, slot: #pose, budget_us: 300, gain_u: 3),
+        CopperNode(id: 2, kind: #task, slot: #control, budget_us: 150, gain_u: 4),
+        CopperNode(id: 3, kind: #task, slot: #twist, budget_us: 50, gain_u: 2),
+        CopperNode(id: 4, kind: #task, slot: #control, budget_us: 120, gain_u: 5),
+        CopperNode(id: 5, kind: #sink, slot: #telemetry, budget_us: 80, gain_u: 1),
+    ],
+    edges: [
+        CopperEdge(src: 0, dst: 1, slot: #imu),
+        CopperEdge(src: 0, dst: 2, slot: #imu),
+        CopperEdge(src: 2, dst: 3, slot: #control),
+        CopperEdge(src: 1, dst: 4, slot: #pose),
+        CopperEdge(src: 3, dst: 4, slot: #twist),
+        CopperEdge(src: 4, dst: 5, slot: #control),
+    ],
+);
+
+/// Exercises every `dag_schedule_compile` fail-closed error path.
+test_dag_compile_errors() -> bool {
+    // Verify DAG scheduler validation and determinism.
+    bad_node = CopperGraph(
+        nodes: [CopperNode(id: 2, kind: #src, slot: #imu, budget_us: 100, gain_u: 1)],
+        edges: [],
+    );
+    bad_edge = CopperGraph(
+        nodes: [CopperNode(id: 0, kind: #src, slot: #imu, budget_us: 100, gain_u: 1)],
+        edges: [CopperEdge(src: 0, dst: 3, slot: #imu)],
+    );
+    bad_src = CopperGraph(
+        nodes: [CopperNode(id: 0, kind: #src, slot: #imu, budget_us: 100, gain_u: 1)],
+        edges: [CopperEdge(src: 3, dst: 0, slot: #imu)],
+    );
+    sink_out = CopperGraph(
+        nodes: [
+            CopperNode(id: 0, kind: #sink, slot: #telemetry, budget_us: 100, gain_u: 1),
+            CopperNode(id: 1, kind: #task, slot: #pose, budget_us: 100, gain_u: 1),
+        ],
+        edges: [CopperEdge(src: 0, dst: 1, slot: #telemetry)],
+    );
+    src_in = CopperGraph(
+        nodes: [
+            CopperNode(id: 0, kind: #task, slot: #pose, budget_us: 100, gain_u: 1),
+            CopperNode(id: 1, kind: #src, slot: #imu, budget_us: 100, gain_u: 1),
+        ],
+        edges: [CopperEdge(src: 0, dst: 1, slot: #pose)],
+    );
+    bad_slot = CopperGraph(
+        nodes: [
+            CopperNode(id: 0, kind: #src, slot: #imu, budget_us: 100, gain_u: 1),
+            CopperNode(id: 1, kind: #sink, slot: #telemetry, budget_us: 100, gain_u: 1),
+        ],
+        edges: [CopperEdge(src: 0, dst: 1, slot: #pose)],
+    );
+    dup_edge = CopperGraph(
+        nodes: [
+            CopperNode(id: 0, kind: #src, slot: #imu, budget_us: 100, gain_u: 1),
+            CopperNode(id: 1, kind: #sink, slot: #telemetry, budget_us: 100, gain_u: 1),
+        ],
+        edges: [CopperEdge(src: 0, dst: 1, slot: #imu), CopperEdge(src: 0, dst: 1, slot: #imu)],
+    );
+    cycle_g = CopperGraph(
+        nodes: [
+            CopperNode(id: 0, kind: #task, slot: #pose, budget_us: 100, gain_u: 1),
+            CopperNode(id: 1, kind: #task, slot: #control, budget_us: 100, gain_u: 1),
+        ],
+        edges: [CopperEdge(src: 0, dst: 1, slot: #pose), CopperEdge(src: 1, dst: 0, slot: #control)],
+    );
+    e1 = match dag_schedule_compile(bad_node) { #invalidEdge -> true, _ -> false };
+    e2 = match dag_schedule_compile(bad_edge) { #invalidEdge -> true, _ -> false }
+        && match dag_schedule_compile(bad_src) { #invalidEdge -> true, _ -> false };
+    e3 = match dag_schedule_compile(sink_out) { #invalidRoleEdge -> true, _ -> false };
+    e4 = match dag_schedule_compile(src_in) { #invalidRoleEdge -> true, _ -> false };
+    e5 = match dag_schedule_compile(bad_slot) { #slotMismatch -> true, _ -> false };
+    e6 = match dag_schedule_compile(dup_edge) { #duplicateEdge -> true, _ -> false };
+    e7 = match dag_schedule_compile(cycle_g) { #cycleDetected -> true, _ -> false };
+    e1 && e2 && e3 && e4 && e5 && e6 && e7
+} test { test_dag_compile_errors() -> true }
+
+/// Exercises schedule compilation, budget checks, workspace stepping, and parallel invariance.
+test_dag_schedule_run_and_empty() -> bool {
+    ok_main = match dag_schedule_compile(diamond_graph()) {
+        (#invalidEdge | #invalidRoleEdge | #slotMismatch | #duplicateEdge | #cycleDetected) -> false,
+        sched -> {
+            ws0 = dag_workspace_new(sched);
+            ws1 = dag_workspace_step(sched, ws0, 0, 1000, 42);
+            rev = dag_reversed_level_order(sched);
+            dig = dag_schedule_digest(sched.order, sched.nodes, sched.edges);
+            // Corrupt wavefront levels so child nodes run before their parents (negative control).
+            bad_levels_sched = sched with { levels = [3, 2, 2, 1, 0, 0] };
+            dag_within_budget(sched, 1000)
+                && !dag_within_budget(sched, 500)
+                && dag_critical_path_within(sched, 700)
+                && !dag_critical_path_within(sched, 400)
+                && ws1.ticks_executed == 1
+                && rev.len == sched.nodes.len
+                && dig == sched.plan_digest
+                && dag_step_parallel_invariant(sched, 1, 2000, 77)
+                && !dag_step_parallel_invariant(bad_levels_sched, 1, 2000, 77)
+        },
+    };
+    ok_empty = match dag_schedule_compile(CopperGraph(nodes: [], edges: [])) {
+        (#invalidEdge | #invalidRoleEdge | #slotMismatch | #duplicateEdge | #cycleDetected) -> false,
+        esched -> {
+            ews0 = dag_workspace_new(esched);
+            ews1 = dag_workspace_step(esched, ews0, 0, 1000, 10);
+            ews_oob = dag_workspace_step(esched with { order = [-1] }, ews0, 0, 1000, 10);
+            ews1.last_record.step_budget_us == 1000
+                && ews_oob.ticks_executed == 1
+                && dag_step_parallel_invariant(esched, 0, 1000, 10)
+        },
+    };
+    (g0, _, _) = traj_cost_grad(0.5, 0.2, 0.1);
+    fabs(g0) > 0.0 && ok_main && ok_empty
+} test { test_dag_schedule_run_and_empty() -> true }

@@ -96,6 +96,13 @@ local PMU_MIN_N: int[1..] = 16;
 /// Clamps [n] to `int[0..]` with minimum `PMU_MIN_N`.
 local clamp_n(n: int) -> int[0..] = if n >= PMU_MIN_N then n else PMU_MIN_N;
 
+/// Converts finite float [x] to `int`, returning `0` on `#notFinite`.
+bench_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+/// Appends [rec] into [cl], returning an empty `CopperList` on `#nonMonotonicTime`.
+bench_push_or_empty(cl: CopperList, rec: CopperCycleRecord) -> CopperList = copperlist_push(cl, rec)
+    else #nonMonotonicTime -> @sentinel CopperList();
+
 /// Builds a 4-node acyclic robotics graph for `CopperList` throughput benchmarks.
 local bench_graph() -> CopperGraph = CopperGraph(
     nodes: [
@@ -117,10 +124,10 @@ local bench_graph() -> CopperGraph = CopperGraph(
     ],
 );
 
-/// `O(n)` benchmark: executes [n] deterministic `CopperList` control ticks with ring-buffer writes.
-bench_alloc_copperlist_ticks(n: int) -> int {
+/// Compiles [g] and executes [n] deterministic `CopperList` ticks, returning `0` if compilation fails.
+bench_plan_ticks(g: CopperGraph, n: int) -> int {
     cnt = clamp_n(n);
-    match copper_plan_compile(bench_graph()) {
+    match copper_plan_compile(g) {
         (#cycleDetected | #invalidEdge) -> 0,
         plan -> loop i {
             initial .cl = copperlist_new(PMU_C[#ringCap]);
@@ -128,10 +135,13 @@ bench_alloc_copperlist_ticks(n: int) -> int {
             while i < cnt;
             rec = copper_plan_step(plan, i, (i + 1) * PMU_C[#dtUs], PMU_C[#sensorBase] + i);
             acc' = bitXor(acc, rec.digest);
-            cl' = copperlist_push(cl, rec) else #nonMonotonicTime -> @sentinel CopperList();
+            cl' = bench_push_or_empty(cl, rec);
         }.acc,
     }
 }
+
+/// `O(n)` benchmark: executes [n] deterministic `CopperList` control ticks with ring-buffer writes.
+bench_alloc_copperlist_ticks(n: int) -> int = bench_plan_ticks(bench_graph(), n);
 
 /// `O(n)` benchmark: executes [n] `SE(3)` twist integrations paired with compiler-AD EKF updates.
 bench_alloc_ekf_lie_traj(n: int) -> int {
@@ -157,8 +167,21 @@ bench_alloc_ekf_lie_traj(n: int) -> int {
         );
         st' = ekf_update(ekf_predict(st, PMU_C[#ctrlU], PMU_C[#dtSec], q_proc), z, PMU_C[#rMeas]);
     };
-    int((res.st.x0 + res.pose.pos.x) * PMU_C[#scaleOut]) else #notFinite -> @sentinel 0
+    bench_to_int((res.st.x0 + res.pose.pos.x) * PMU_C[#scaleOut])
 }
+
+/// Decodes flight-log bytes [raw] and returns the record count, or `-1` on decode failure.
+bench_decode_len(raw: [int]) -> int = match flight_log_decode(raw) {
+    (#badMagic | #badVersion | #truncated | #badChecksum) -> -1,
+    decoded -> decoded.len,
+};
+
+/// Returns `true` iff every boolean flag in [xs] is `true`.
+bench_all_ok(xs: [bool]) -> bool = loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    ok' = xs[i];
+}.ok;
 
 /// `O(n)` benchmark: encodes and fail-closed decodes [n] `CopperCycleRecord` binary flight-log frames.
 bench_alloc_flight_log_roundtrip(n: int) -> int {
@@ -176,10 +199,7 @@ bench_alloc_flight_log_roundtrip(n: int) -> int {
         )
     };
     raw = flight_log_encode(recs);
-    match flight_log_decode(raw) {
-        (#badMagic | #badVersion | #truncated | #badChecksum) -> -1,
-        decoded -> decoded.len,
-    }
+    bench_decode_len(raw)
 }
 
 /// `O(1)` `ExpectZero` (`0 -> 0 B`) benchmark: zero-allocation scalar quaternion rotation + PID step.
@@ -198,88 +218,67 @@ bench_o1_quat_pid_step(n: int) -> int {
     tz = PMU_C[#two] * (qx * vy - qy * vx);
     rx = vx + qw * tx + (qy * tz - qz * ty);
     u = pid_step_o1_scalar(PMU_C[#o1Err] + eps, PMU_C[#o1Prev], PMU_C[#o1Integ], PMU_C[#dtSec]);
-    int((rx + u) * PMU_C[#scaleOut]) else #notFinite -> @sentinel 0
+    bench_to_int((rx + u) * PMU_C[#scaleOut])
 }
+
+/// Evaluates one synthetic scaling input against expected complexity and allocation classes.
+local bench_scaling_ok(
+    sw: int[0..],
+    lw: int[0..],
+    sb: int[0..],
+    lb: int[0..],
+    live: int[0..],
+    cls: #linear | #o1,
+    alloc: #mustAllocate | #expectZero,
+) -> bool = bench_verdict_passed(
+    bench_eval_scaling(
+        ScalingInput(small_work: sw, large_work: lw, small_bytes: sb, large_bytes: lb, live_after: live),
+        cls,
+        alloc,
+    ),
+);
 
 /// Fail-closed negative controls verifying `src.sys.pmu` rejects scaling regressions and leaks.
 test_pmu_scaling_negative_controls() -> bool {
-    quad_fail = !bench_verdict_passed(
-        bench_eval_scaling(
-            ScalingInput(
-                small_work: PMU_NEG[#workBase],
-                large_work: PMU_NEG[#workQuad],
-                small_bytes: PMU_NEG[#bytesBase],
-                large_bytes: PMU_NEG[#bytes8k],
-                live_after: 0,
-            ),
-            #linear,
-            #mustAllocate,
-        ),
+    // Reject quadratic blow-up, O(1) slowdown, O(1) heap allocation, and post-run leaks.
+    quad_fail = !bench_scaling_ok(
+        PMU_NEG[#workBase],
+        PMU_NEG[#workQuad],
+        PMU_NEG[#bytesBase],
+        PMU_NEG[#bytes8k],
+        0,
+        #linear,
+        #mustAllocate,
     );
-    o1_slow_fail = !bench_verdict_passed(
-        bench_eval_scaling(
-            ScalingInput(
-                small_work: PMU_NEG[#workSmall],
-                large_work: PMU_NEG[#workMed],
-                small_bytes: 0,
-                large_bytes: 0,
-                live_after: 0,
-            ),
-            #o1,
-            #expectZero,
-        ),
+    o1_slow_fail = !bench_scaling_ok(PMU_NEG[#workSmall], PMU_NEG[#workMed], 0, 0, 0, #o1, #expectZero);
+    o1_alloc_fail = !bench_scaling_ok(
+        PMU_NEG[#workSmall],
+        PMU_NEG[#workSmall],
+        0,
+        PMU_NEG[#bytesTiny],
+        0,
+        #o1,
+        #expectZero,
     );
-    o1_alloc_fail = !bench_verdict_passed(
-        bench_eval_scaling(
-            ScalingInput(
-                small_work: PMU_NEG[#workSmall],
-                large_work: PMU_NEG[#workSmall],
-                small_bytes: 0,
-                large_bytes: PMU_NEG[#bytesTiny],
-                live_after: 0,
-            ),
-            #o1,
-            #expectZero,
-        ),
+    leak_fail = !bench_scaling_ok(
+        PMU_NEG[#workSmall],
+        PMU_NEG[#workLinLarge],
+        PMU_NEG[#bytesSmall],
+        PMU_NEG[#bytesMed],
+        1,
+        #linear,
+        #mustAllocate,
     );
-    leak_fail = !bench_verdict_passed(
-        bench_eval_scaling(
-            ScalingInput(
-                small_work: PMU_NEG[#workSmall],
-                large_work: PMU_NEG[#workLinLarge],
-                small_bytes: PMU_NEG[#bytesSmall],
-                large_bytes: PMU_NEG[#bytesMed],
-                live_after: 1,
-            ),
-            #linear,
-            #mustAllocate,
-        ),
+    // Accept valid linear and O(1) zero-allocation scaling baselines.
+    lin_ok = bench_scaling_ok(
+        PMU_NEG[#workBase],
+        PMU_NEG[#workLin8x],
+        PMU_NEG[#bytesMed],
+        PMU_NEG[#bytes16k],
+        0,
+        #linear,
+        #mustAllocate,
     );
-    lin_ok = bench_verdict_passed(
-        bench_eval_scaling(
-            ScalingInput(
-                small_work: PMU_NEG[#workBase],
-                large_work: PMU_NEG[#workLin8x],
-                small_bytes: PMU_NEG[#bytesMed],
-                large_bytes: PMU_NEG[#bytes16k],
-                live_after: 0,
-            ),
-            #linear,
-            #mustAllocate,
-        ),
-    );
-    o1_ok = bench_verdict_passed(
-        bench_eval_scaling(
-            ScalingInput(
-                small_work: PMU_NEG[#workSmall],
-                large_work: PMU_NEG[#workSmall],
-                small_bytes: 0,
-                large_bytes: 0,
-                live_after: 0,
-            ),
-            #o1,
-            #expectZero,
-        ),
-    );
-    quad_fail && o1_slow_fail && o1_alloc_fail && leak_fail && lin_ok && o1_ok
+    o1_ok = bench_scaling_ok(PMU_NEG[#workSmall], PMU_NEG[#workSmall], 0, 0, 0, #o1, #expectZero);
+    bench_all_ok([quad_fail, o1_slow_fail, o1_alloc_fail, leak_fail, lin_ok, o1_ok])
 }

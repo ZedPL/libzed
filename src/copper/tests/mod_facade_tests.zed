@@ -1,0 +1,226 @@
+//! Comprehensive unit tests for the public `src.copper.facade` entrypoint (`PortCaps = []`).
+
+import src.copper.copperlist.{CopperEdge, CopperGraph, CopperNode, copper_cycle_digest};
+import src.copper.facade.{
+    COPPER_VERSION,
+    copper_default_runtime,
+    copper_run_demo_mission,
+    copper_verify_parallel_determinism,
+};
+import src.copper.flight_recorder.{copper_demo_graph, copper_runtime_step};
+import src.copper.traj_opt.{traj_cost_grad};
+
+/// Verifies `COPPER_VERSION` and `copper_default_runtime` with default and explicit ring capacities.
+test_facade_version_and_default_runtime() -> bool {
+    // Keep probe backend aligned with AD-enabled `copper_test.zed`.
+    (g0, _, _) = traj_cost_grad(0.5, 0.2, 0.1);
+    // Check semantic version constant exposed by the public facade.
+    ver_ok = fabs(g0) > 0.0 && COPPER_VERSION == "0.1.0";
+
+    // Initialize default runtime (capacity 16) and step once to verify live readiness.
+    def_ok = match copper_default_runtime() {
+        (#invalidEdge | #invalidRoleEdge | #slotMismatch | #duplicateEdge | #cycleDetected) -> false,
+        rt0 -> {
+            step_ok = match copper_runtime_step(rt0, 0, 1000, 15) {
+                #nonMonotonicTime -> false,
+                rt1 -> {
+                    // Exact hand-derived telemetry oracle for demo graph at `sensor_u = 15`: src=60 ->
+                    // pose=117, ctrl1=77 -> fusion=146 (ctrl=223) -> sink=153.
+                    r = rt1.workspace.last_record;
+                    rt1.workspace.ticks_executed == 1
+                        && r.sensor_u == 15
+                        && r.estimate_u == 117
+                        && r.control_u == 223
+                        && r.actuator_u == 153
+                        && r.digest == copper_cycle_digest(r)
+                },
+            };
+            rt0.schedule.nodes.len == 5
+                && rt0.schedule.edges.len == 5
+                && rt0.schedule.total_budget_us == 840
+                && rt0.recorder.ring.capacity == 16
+                && rt0.workspace.ticks_executed == 0
+                && rt0.schedule.plan_digest == rt0.recorder.plan_digest
+                && step_ok
+        },
+    };
+
+    // Initialize runtime with explicit smaller ring capacity and verify schedule parity.
+    cap_ok = match copper_default_runtime(4) {
+        (#invalidEdge | #invalidRoleEdge | #slotMismatch | #duplicateEdge | #cycleDetected) -> false,
+        rt_sm -> rt_sm.recorder.ring.capacity == 4
+            && rt_sm.schedule.total_budget_us == 840
+            && rt_sm.schedule.plan_digest == rt_sm.recorder.plan_digest,
+    };
+
+    ver_ok && def_ok && cap_ok
+} test { test_facade_version_and_default_runtime() -> true }
+
+/// Verifies `copper_run_demo_mission` determinism, input sensitivity, ring wrap-around, budget checks, and
+/// empty-mission handling.
+test_facade_run_demo_mission() -> bool {
+    // Run canonical mission with default parameters and verify replay, byte framing, and determinism.
+    m1_ok = match copper_run_demo_mission([10, 25, -7, 42]) {
+        (#invalidEdge
+        | #invalidRoleEdge
+        | #slotMismatch
+        | #duplicateEdge
+        | #cycleDetected
+        | #nonMonotonicTime
+        | #badMagic
+        | #badVersion
+        | #truncated
+        | #badChecksum
+        | #planDigestMismatch
+        | #nonMonotonicReplay) -> false,
+        s1 -> {
+            // Re-run identical sensors to verify bit-exact digest and CRC32 repeatability.
+            rep_ok = match copper_run_demo_mission([10, 25, -7, 42]) {
+                (#invalidEdge
+                | #invalidRoleEdge
+                | #slotMismatch
+                | #duplicateEdge
+                | #cycleDetected
+                | #nonMonotonicTime
+                | #badMagic
+                | #badVersion
+                | #truncated
+                | #badChecksum
+                | #planDigestMismatch
+                | #nonMonotonicReplay) -> false,
+                s2 -> s1.ring_digest == s2.ring_digest
+                    && s1.plan_digest == s2.plan_digest
+                    && s1.crc32 == s2.crc32,
+            };
+            // Perturb one sensor reading to confirm digest and CRC32 actually depend on inputs.
+            sens_ok = match copper_run_demo_mission([10, 25, -7, 43]) {
+                (#invalidEdge
+                | #invalidRoleEdge
+                | #slotMismatch
+                | #duplicateEdge
+                | #cycleDetected
+                | #nonMonotonicTime
+                | #badMagic
+                | #badVersion
+                | #truncated
+                | #badChecksum
+                | #planDigestMismatch
+                | #nonMonotonicReplay) -> false,
+                s3 -> s1.ring_digest != s3.ring_digest
+                    && s1.crc32 != s3.crc32
+                    && s1.plan_digest == s3.plan_digest,
+            };
+            s1.ticks_executed == 4
+                && s1.retained_records == 4
+                && s1.sealed_bytes_len == 246
+                && s1.within_budget
+                && s1.replay_wire_exact
+                && s1.replay_resim_exact
+                && s1.crc32 != 0
+                && rep_ok
+                && sens_ok
+        },
+    };
+
+    // Exercise explicit ring wrap-around (`ring_cap = 2`) and tight deadline (`500 < 840`).
+    m2_ok = match copper_run_demo_mission([10, 20, 30], 2, 500, 500) {
+        (#invalidEdge
+        | #invalidRoleEdge
+        | #slotMismatch
+        | #duplicateEdge
+        | #cycleDetected
+        | #nonMonotonicTime
+        | #badMagic
+        | #badVersion
+        | #truncated
+        | #badChecksum
+        | #planDigestMismatch
+        | #nonMonotonicReplay) -> false,
+        s_wrap -> s_wrap.ticks_executed == 3
+            && s_wrap.retained_records == 2
+            && s_wrap.sealed_bytes_len == 134
+            && !s_wrap.within_budget
+            && s_wrap.replay_wire_exact
+            && s_wrap.replay_resim_exact,
+    };
+
+    // Exercise empty sensor stream (header + trailer only = 22 bytes).
+    m3_ok = match copper_run_demo_mission([]) {
+        (#invalidEdge
+        | #invalidRoleEdge
+        | #slotMismatch
+        | #duplicateEdge
+        | #cycleDetected
+        | #nonMonotonicTime
+        | #badMagic
+        | #badVersion
+        | #truncated
+        | #badChecksum
+        | #planDigestMismatch
+        | #nonMonotonicReplay) -> false,
+        s_empty -> s_empty.ticks_executed == 0
+            && s_empty.retained_records == 0
+            && s_empty.sealed_bytes_len == 22
+            && s_empty.within_budget
+            && s_empty.replay_wire_exact
+            && s_empty.replay_resim_exact,
+    };
+
+    m1_ok && m2_ok && m3_ok
+} test { test_facade_run_demo_mission() -> true }
+
+/// Verifies `copper_verify_parallel_determinism` on valid graphs and all 5 fail-closed compile errors
+/// (including cycle negative control).
+test_facade_verify_parallel_determinism() -> bool {
+    // Positive controls: canonical diamond robotics graph (positive & negative samples) and empty graph.
+    demo = copper_demo_graph();
+    pos_ok = copper_verify_parallel_determinism(demo, 42)
+        && copper_verify_parallel_determinism(demo, -19)
+        && copper_verify_parallel_determinism(CopperGraph(nodes: [], edges: []), 0);
+
+    // Negative control 1: cyclic graph (`#cycleDetected`).
+    cyc_g = CopperGraph(
+        nodes: [
+            CopperNode(id: 0, kind: #task, slot: #pose, budget_us: 100, gain_u: 1),
+            CopperNode(id: 1, kind: #task, slot: #control, budget_us: 100, gain_u: 1),
+        ],
+        edges: [CopperEdge(src: 0, dst: 1, slot: #pose), CopperEdge(src: 1, dst: 0, slot: #control)],
+    );
+    // Negative control 2: malformed node ID (`#invalidEdge`).
+    bad_edge = CopperGraph(
+        nodes: [CopperNode(id: 2, kind: #src, slot: #imu, budget_us: 100, gain_u: 1)],
+        edges: [],
+    );
+    // Negative control 3: `#sink` with outgoing edge (`#invalidRoleEdge`).
+    bad_role = CopperGraph(
+        nodes: [
+            CopperNode(id: 0, kind: #sink, slot: #telemetry, budget_us: 100, gain_u: 1),
+            CopperNode(id: 1, kind: #task, slot: #pose, budget_us: 100, gain_u: 1),
+        ],
+        edges: [CopperEdge(src: 0, dst: 1, slot: #telemetry)],
+    );
+    // Negative control 4: edge slot mismatch (`#slotMismatch`).
+    bad_slot = CopperGraph(
+        nodes: [
+            CopperNode(id: 0, kind: #src, slot: #imu, budget_us: 100, gain_u: 1),
+            CopperNode(id: 1, kind: #sink, slot: #telemetry, budget_us: 100, gain_u: 1),
+        ],
+        edges: [CopperEdge(src: 0, dst: 1, slot: #pose)],
+    );
+    // Negative control 5: duplicate edge (`#duplicateEdge`).
+    dup_edge = CopperGraph(
+        nodes: [
+            CopperNode(id: 0, kind: #src, slot: #imu, budget_us: 100, gain_u: 1),
+            CopperNode(id: 1, kind: #sink, slot: #telemetry, budget_us: 100, gain_u: 1),
+        ],
+        edges: [CopperEdge(src: 0, dst: 1, slot: #imu), CopperEdge(src: 0, dst: 1, slot: #imu)],
+    );
+
+    neg_ok = !copper_verify_parallel_determinism(cyc_g, 10)
+        && !copper_verify_parallel_determinism(bad_edge, 10)
+        && !copper_verify_parallel_determinism(bad_role, 10)
+        && !copper_verify_parallel_determinism(bad_slot, 10)
+        && !copper_verify_parallel_determinism(dup_edge, 10);
+
+    pos_ok && neg_ok
+} test { test_facade_verify_parallel_determinism() -> true }

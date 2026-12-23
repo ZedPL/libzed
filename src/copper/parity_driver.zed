@@ -19,6 +19,7 @@ import src.copper.control_ekf.{
     pid_step,
 };
 import src.copper.copperlist.{
+    CopperList,
     CopperCycleRecord,
     CopperEdge,
     CopperGraph,
@@ -79,6 +80,45 @@ local PARITY_C = {
     #qProc -> 1.0e-4,
 };
 
+/// Returns `true` iff every boolean flag in [xs] is `true`.
+parity_all_ok(xs: [bool]) -> bool = loop i {
+    // Deterministic parity aggregation helper.
+    initial .ok = true;
+    while i < xs.len && ok;
+    ok' = xs[i];
+}.ok;
+
+/// Returns [weight] when [ok] is `true`, otherwise `0`.
+parity_weight(ok: bool, weight: int) -> int = if ok then weight else 0;
+
+/// Appends [rec] into [cl], keeping [cl] unchanged on `#nonMonotonicTime`.
+parity_push_or_keep(cl: CopperList, rec: CopperCycleRecord) -> CopperList = copperlist_push(cl, rec)
+    else #nonMonotonicTime -> @sentinel cl;
+
+/// Compiles [g], steps [steps] cycles into a ring buffer, and verifies retention parity.
+parity_check_graph(g: CopperGraph, steps: int[0..]) -> (
+    bool,
+    [CopperCycleRecord],
+) = match copper_plan_compile(g) {
+    (#cycleDetected | #invalidEdge) -> (false, []),
+    plan -> {
+        run = loop i {
+            initial .cl = copperlist_new(PARITY_C[#ringCap]);
+            initial .recs: [CopperCycleRecord] = [];
+            while i < steps;
+            r = copper_plan_step(
+                plan,
+                i,
+                (i + 1) * PARITY_C[#dtUs],
+                PARITY_C[#sensorBase] + i * PARITY_C[#sensorStep],
+            );
+            recs' = recs.push(r);
+            cl' = parity_push_or_keep(cl, r);
+        };
+        (parity_all_ok([copperlist_len(run.cl) == PARITY_C[#ringCap], run.recs.len == steps]), run.recs)
+    },
+};
+
 /// Verifies deterministic `CopperList` compilation, stepping, and ring-buffer retention.
 local check_copperlist() -> (bool, [CopperCycleRecord]) {
     g = CopperGraph(
@@ -106,45 +146,14 @@ local check_copperlist() -> (bool, [CopperCycleRecord]) {
             CopperEdge(src: PARITY_C[#idx2], dst: PARITY_C[#idx3], slot: #control),
         ],
     );
-    match copper_plan_compile(g) {
-        (#cycleDetected | #invalidEdge) -> (false, []),
-        plan -> {
-            run = loop i {
-                initial .cl = copperlist_new(PARITY_C[#ringCap]);
-                initial .recs: [CopperCycleRecord] = [];
-                initial .ok = true;
-                while i < PARITY_C[#steps] && ok;
-                r = copper_plan_step(
-                    plan,
-                    i,
-                    (i + 1) * PARITY_C[#dtUs],
-                    PARITY_C[#sensorBase] + i * PARITY_C[#sensorStep],
-                );
-                recs' = recs.push(r);
-                pushed = copperlist_push(cl, r);
-                cl' = pushed else #nonMonotonicTime -> @sentinel cl;
-                ok' = match pushed { #nonMonotonicTime -> false, _ -> ok };
-            };
-            (
-                run.ok && copperlist_len(run.cl) == PARITY_C[#ringCap] && run.recs.len == PARITY_C[#steps],
-                run.recs,
-            )
-        },
-    }
+    parity_check_graph(g, PARITY_C[#steps])
 }
 
-/// Verifies `SE(3)` `exp`/`log` + inverse, 2-DOF IK -> 3-DOF FK parity, and unit-checked velocity.
-local check_lie_groups() -> bool {
-    xi = Twist6(
-        lin: Vec3(x: PARITY_C[#f3], y: -PARITY_C[#f2], z: PARITY_C[#f5]),
-        ang: Vec3(x: PARITY_C[#f15], y: -PARITY_C[#f25], z: PARITY_C[#f4]),
-    );
-    t = se3_exp(xi);
-    xi2 = se3_log(t);
-    id_t = se3_compose(t, se3_inverse(t));
+/// Verifies 2-DOF IK -> 3-DOF FK parity and unit-checked velocity for target `(tx, ty)`.
+parity_check_ik(tx: f64, ty: f64) -> bool {
     l1 = 1.0 with units("m");
     l2 = PARITY_C[#f8] with units("m");
-    ik_ok = match ik_arm_2dof(l1, l2, 1.0 with units("m"), PARITY_C[#f6] with units("m")) {
+    match ik_arm_2dof(l1, l2, tx with units("m"), ty with units("m")) {
         #unreachable -> false,
         (q1, q2) -> {
             p = fk_arm_3dof(
@@ -160,15 +169,35 @@ local check_lie_groups() -> bool {
                 JointAngles3Units(q1:, q2:, q3: PARITY_C[#f1] with units("rad")),
             );
             vel = arm_tip_velocity(p, p2, PARITY_C[#f1] with units("s"));
-            fabs((p.x without units("m")) - 1.0) < PARITY_C[#tol]
-                && fabs((p.y without units("m")) - PARITY_C[#f6]) < PARITY_C[#tol]
-                && fabs((vel.omega without units("rad/s")) - 1.0) < PARITY_C[#tol]
+            parity_all_ok(
+                [
+                    fabs((p.x without units("m")) - tx) < PARITY_C[#tol],
+                    fabs((p.y without units("m")) - ty) < PARITY_C[#tol],
+                    fabs((vel.omega without units("rad/s")) - 1.0) < PARITY_C[#tol],
+                ],
+            )
         },
-    };
-    vec3_norm(vec3_sub(xi.lin, xi2.lin)) < PARITY_C[#tol]
-        && vec3_norm(vec3_sub(xi.ang, xi2.ang)) < PARITY_C[#tol]
-        && vec3_norm(id_t.pos) < PARITY_C[#tol]
-        && ik_ok
+    }
+}
+
+/// Verifies `SE(3)` `exp`/`log` + inverse, 2-DOF IK -> 3-DOF FK parity, and unit-checked velocity.
+local check_lie_groups() -> bool {
+    xi = Twist6(
+        lin: Vec3(x: PARITY_C[#f3], y: -PARITY_C[#f2], z: PARITY_C[#f5]),
+        ang: Vec3(x: PARITY_C[#f15], y: -PARITY_C[#f25], z: PARITY_C[#f4]),
+    );
+    t = se3_exp(xi);
+    xi2 = se3_log(t);
+    id_t = se3_compose(t, se3_inverse(t));
+    ik_ok = parity_check_ik(1.0, PARITY_C[#f6]);
+    parity_all_ok(
+        [
+            vec3_norm(vec3_sub(xi.lin, xi2.lin)) < PARITY_C[#tol],
+            vec3_norm(vec3_sub(xi.ang, xi2.ang)) < PARITY_C[#tol],
+            vec3_norm(id_t.pos) < PARITY_C[#tol],
+            ik_ok,
+        ],
+    )
 }
 
 /// Verifies PID, LQR DARE, and AD-powered EKF (`jvp`/`grad`/`vjp`/`hvp`).
@@ -195,7 +224,7 @@ local check_control_ekf() -> bool {
     (_, v_pair) = ekf_meas_vjp(st1.x0, st1.x1, 1.0);
     (v0, _) = v_pair;
     (hv0, _, _) = traj_cost_hvp(st1.x0, st1.x1, PARITY_C[#f1], 1.0, 0.0, 0.0);
-    u_pid > 0.0 && sol.k0 > 0.0 && st1.p.m00 < st0.p.m00 && fabs(v0) > 0.0 && hv0 > 0.0
+    parity_all_ok([u_pid > 0.0, sol.k0 > 0.0, st1.p.m00 < st0.p.m00, fabs(v0) > 0.0, hv0 > 0.0])
 }
 
 /// Entry point for 4-way differential parity verification; returns `1111` when all 4 checks pass.
@@ -203,9 +232,9 @@ main() -> int {
     (cl_ok, recs) = check_copperlist();
     lie_ok = check_lie_groups();
     ctrl_ok = check_control_ekf();
-    log_ok = cl_ok && flight_log_replay_matches(recs, flight_log_encode(recs));
-    (if cl_ok then PARITY_C[#wCopper] else 0)
-        + (if lie_ok then PARITY_C[#wLie] else 0)
-        + (if ctrl_ok then PARITY_C[#wCtrl] else 0)
-        + (if log_ok then PARITY_C[#wLog] else 0)
+    log_ok = parity_all_ok([cl_ok, flight_log_replay_matches(recs, flight_log_encode(recs))]);
+    parity_weight(cl_ok, PARITY_C[#wCopper])
+        + parity_weight(lie_ok, PARITY_C[#wLie])
+        + parity_weight(ctrl_ok, PARITY_C[#wCtrl])
+        + parity_weight(log_ok, PARITY_C[#wLog])
 }

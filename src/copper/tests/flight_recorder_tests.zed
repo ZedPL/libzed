@@ -1,0 +1,498 @@
+//! Comprehensive unit tests for `src.copper.copperlist`, `src.copper.flight_log`, and
+//! `src.copper.flight_recorder`.
+
+import src.copper.copperlist.{
+    CopperCycleRecord,
+    CopperEdge,
+    CopperGraph,
+    CopperList,
+    CopperNode,
+    CopperPlan,
+    copper_cycle_digest,
+    copper_plan_compile,
+    copper_plan_step,
+    copper_run_cycles,
+    copperlist_digest,
+    copperlist_get,
+    copperlist_is_full,
+    copperlist_latest,
+    copperlist_len,
+    copperlist_new,
+    copperlist_push,
+    copperlist_snapshot,
+};
+import src.copper.dag_schedule.{dag_schedule_compile};
+import src.copper.traj_opt.{traj_cost_grad};
+import src.copper.flight_log.{
+    copper_record_equal,
+    flight_log_crc32,
+    flight_log_decode,
+    flight_log_encode,
+    flight_log_replay_matches,
+};
+import src.copper.flight_recorder.{
+    copper_demo_graph,
+    copper_execute_and_verify,
+    copper_runtime_init,
+    copper_runtime_step,
+    flight_recorder_decode,
+    flight_recorder_decode_v1,
+    flight_recorder_encode,
+    flight_recorder_encode_copperlist,
+    flight_recorder_encode_v1,
+    flight_recorder_new,
+    flight_recorder_push_or_keep,
+    flight_recorder_record,
+    flight_recorder_replay_copperlist,
+    flight_recorder_replay_verify,
+    flight_recorder_seal,
+};
+
+/// Safe element write into [bs] at [idx], returning [bs] unchanged if out of bounds.
+local set_byte(bs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < bs.len {
+    bs.set(idx, val)
+} else { bs };
+
+/// Safe element read from [bs] at [idx], returning `0` if out of bounds.
+local get_byte(bs: [int], idx: int) -> int = if idx >= 0 && idx < bs.len { bs[idx] } else { 0 };
+
+/// Clamps [v] to `int[0..]`.
+local clamp_nn(v: int) -> int[0..] = if v >= 0 then v else 0;
+
+/// Recomputes and patches the trailing 4-byte little-endian CRC32 of binary buffer [bs].
+local patch_crc32(bs: [int]) -> [int] {
+    plen = clamp_nn(bs.len - 4);
+    crc = flight_log_crc32(bs, plen);
+    b0 = set_byte(bs, plen, bitAnd(crc, 0xFF));
+    b1 = set_byte(b0, plen + 1, bitAnd(shr(crc, 8), 0xFF));
+    b2 = set_byte(b1, plen + 2, bitAnd(shr(crc, 16), 0xFF));
+    set_byte(b2, plen + 3, bitAnd(shr(crc, 24), 0xFF))
+}
+
+/// Exercises `copperlist` ring buffer, latest/digest/snapshot, cycle batching, and edge cases.
+test_copperlist_full_coverage() -> bool {
+    (g0, _, _) = traj_cost_grad(0.5, 0.2, 0.1);
+    g = copper_demo_graph();
+    fabs(g0) > 0.0
+        && match copper_plan_compile(g) {
+            (#cycleDetected | #invalidEdge) -> false,
+            plan -> {
+                cl0 = copperlist_new(2);
+                empty_latest = match copperlist_latest(cl0) { #empty -> true, _ -> false };
+                empty_oob = match copperlist_get(cl0, 0) { #outOfBounds -> true, _ -> false };
+                empty_dig = copperlist_digest(cl0);
+                empty_snap = copperlist_snapshot(cl0);
+                not_full0 = !copperlist_is_full(cl0);
+
+                // Run 3 cycles into capacity-2 ring to exercise wrap-around and full status.
+                batch_ok = match copper_run_cycles(plan, cl0, 0, 1000, 1000, [10, 20, 30]) {
+                    #nonMonotonicTime -> false,
+                    cl3 -> {
+                        full3 = copperlist_is_full(cl3);
+                        len3 = copperlist_len(cl3) == 2;
+                        snap3 = copperlist_snapshot(cl3);
+                        dig3 = copperlist_digest(cl3);
+                        lat_ok = match copperlist_latest(cl3) {
+                            #empty -> false,
+                            rec -> rec.cycle_id == 2 && copper_cycle_digest(rec) == rec.digest,
+                        };
+                        oob3 = match copperlist_get(cl3, 2) { #outOfBounds -> true, _ -> false };
+                        non_mono = match copper_run_cycles(plan, cl3, 3, 500, 1000, [40]) {
+                            #nonMonotonicTime -> true,
+                            _ -> false,
+                        };
+                        full3 && len3 && snap3.len == 2 && dig3 != empty_dig && lat_ok && oob3 && non_mono
+                    },
+                };
+
+                // Exercise `copper_plan_step` with zero budget and an out-of-bounds order index.
+                empty_plan = CopperPlan(
+                    order: [-1, 0],
+                    nodes: [],
+                    edges: [CopperEdge(src: 99, dst: 0, slot: #imu)],
+                    total_budget_us: 0,
+                );
+                step_def = copper_plan_step(empty_plan, 0, 1000, 1);
+                bad_src_g = CopperGraph(
+                    nodes: [CopperNode(id: 0, kind: #src, slot: #imu, budget_us: 100, gain_u: 1)],
+                    edges: [CopperEdge(src: 5, dst: 0, slot: #imu)],
+                );
+                bad_src_err = match copper_plan_compile(bad_src_g) { #invalidEdge -> true, _ -> false };
+
+                // Exercise corrupt ring with empty slots vector for defensive bounds branches.
+                bad_ring = CopperList(
+                    capacity: 2,
+                    slots: [],
+                    write_pos: 0,
+                    total_written: 1,
+                    last_timestamp_us: 10,
+                );
+                bad_push = match copperlist_push(bad_ring, step_def) {
+                    #nonMonotonicTime -> false,
+                    r2 -> r2.slots.len == 0,
+                };
+                bad_get = match copperlist_get(bad_ring, 0) {
+                    #outOfBounds -> false,
+                    rec -> rec.cycle_id == 0,
+                };
+
+                empty_latest
+                    && empty_oob
+                    && empty_snap.len == 0
+                    && not_full0
+                    && batch_ok
+                    && step_def.step_budget_us == 1000
+                    && bad_src_err
+                    && bad_push
+                    && bad_get
+            },
+        }
+} test { test_copperlist_full_coverage() -> true }
+
+/// Exercises `flight_log` CRC32 zero-padding, decode errors, clamping, equality, and replay mismatch.
+test_flight_log_full_coverage() -> bool {
+    r0 = CopperCycleRecord(
+        cycle_id: 1,
+        timestamp_us: 1000,
+        step_budget_us: 500,
+        sensor_u: -42,
+        estimate_u: 10,
+        control_u: -5,
+        actuator_u: 3,
+        digest: 0,
+    );
+    r0d = r0 with { digest = copper_cycle_digest(r0) };
+    raw = flight_log_encode([r0d]);
+
+    // CRC32 with `len > bs.len` exercises zero-padding tail loop.
+    crc_pad = flight_log_crc32([1, 2, 3], 6);
+
+    // Decode with negative cycle_id/timestamp_us/step_budget_us bytes (re-signed CRC32) exercises clamps.
+    neg_raw0 = set_byte(set_byte(set_byte(raw, 17, 0xFF), 25, 0xFF), 33, 0xFF);
+    neg_raw = patch_crc32(neg_raw0);
+    neg_ok = match flight_log_decode(neg_raw) {
+        (#badMagic | #badVersion | #truncated | #badChecksum) -> false,
+        recs -> recs.len == 1
+            && recs[0].cycle_id == 0
+            && recs[0].timestamp_us == 0
+            && recs[0].step_budget_us == 1,
+    };
+
+    // Short buffer (`< 14`) hits `#truncated`.
+    short_trunc = match flight_log_decode([0x5A, 0x43]) { #truncated -> true, _ -> false };
+
+    // Record equality mismatches on every single field.
+    eq_checks = copper_record_equal(r0d, r0d)
+        && !copper_record_equal(r0d, r0d with { cycle_id = 2 })
+        && !copper_record_equal(r0d, r0d with { timestamp_us = 2000 })
+        && !copper_record_equal(r0d, r0d with { step_budget_us = 600 })
+        && !copper_record_equal(r0d, r0d with { sensor_u = 99 })
+        && !copper_record_equal(r0d, r0d with { estimate_u = 99 })
+        && !copper_record_equal(r0d, r0d with { control_u = 99 })
+        && !copper_record_equal(r0d, r0d with { actuator_u = 99 })
+        && !copper_record_equal(r0d, r0d with { digest = r0d.digest + 1 });
+
+    // Replay matching: exact, decode failure, length mismatch, and content mismatch.
+    rep_ok = flight_log_replay_matches([r0d], raw)
+        && !flight_log_replay_matches([r0d], [0x00, 0x01])
+        && !flight_log_replay_matches([], raw)
+        && !flight_log_replay_matches([r0d with { sensor_u = 777 }], raw);
+
+    crc_pad != 0 && neg_ok && short_trunc && eq_checks && rep_ok
+} test { test_flight_log_full_coverage() -> true }
+
+/// Exercises `flight_recorder` encode/decode, all 6 decode errors, replay, and runtime helpers.
+test_flight_recorder_full_coverage() -> bool {
+    g = copper_demo_graph();
+    match dag_schedule_compile(g) {
+        (#invalidEdge | #invalidRoleEdge | #slotMismatch | #duplicateEdge | #cycleDetected) -> false,
+        sched -> {
+            // Live recording + monotonic failure + seal + copperlist encode + v1 wrappers.
+            fr0 = flight_recorder_new(sched, 4);
+            rec0 = CopperCycleRecord(
+                cycle_id: 0,
+                timestamp_us: 1000,
+                step_budget_us: 840,
+                sensor_u: 10,
+                estimate_u: 1,
+                control_u: -2,
+                actuator_u: 3,
+                digest: 0,
+            );
+            rec0d = rec0 with { digest = copper_cycle_digest(rec0) };
+            rec_bad_ts = rec0d with { timestamp_us = 500 };
+
+            rec_flow = match flight_recorder_record(fr0, rec0d) {
+                #nonMonotonicTime -> false,
+                fr1 -> {
+                    kept_cl = flight_recorder_push_or_keep(fr1.ring, rec_bad_ts);
+                    mono_err = copperlist_len(kept_cl) == 1
+                        && match flight_recorder_record(fr1, rec_bad_ts) {
+                            #nonMonotonicTime -> true,
+                            _ -> false,
+                        };
+                    sealed = flight_recorder_seal(fr1);
+                    cl_bytes = flight_recorder_encode_copperlist(sched.plan_digest, fr1.ring);
+                    v1_raw = flight_recorder_encode_v1([rec0d]);
+                    v1_ok = match flight_recorder_decode_v1(v1_raw) {
+                        (#badMagic | #badVersion | #truncated | #badChecksum) -> false,
+                        rs -> rs.len == 1,
+                    };
+                    mono_err && sealed.sealed_count == 1 && cl_bytes.len == sealed.sealed_bytes.len && v1_ok
+                },
+            };
+
+            // Construct valid ZCU2 stream via end-to-end runtime and exercise all 6 error variants.
+            rt_flow = match copper_runtime_init(g, 4) {
+                (#invalidEdge | #invalidRoleEdge | #slotMismatch | #duplicateEdge | #cycleDetected) -> false,
+                rt0 -> match copper_runtime_step(rt0, 0, 1000, 25) {
+                    #nonMonotonicTime -> false,
+                    rt1 -> {
+                        step_mono_err = match copper_runtime_step(rt1, 1, 500, 25) {
+                            #nonMonotonicTime -> true,
+                            _ -> false,
+                        };
+                        sealed1 = flight_recorder_seal(rt1.recorder);
+                        good_bs = sealed1.sealed_bytes;
+
+                        // All 6 FlightDecodeError variants:
+                        e_trunc_short = [0x5A, 0x43];
+                        e_bad_magic = set_byte(good_bs, 0, 0x00);
+                        e_bad_ver = set_byte(good_bs, 4, 99);
+                        e_bad_dig = set_byte(good_bs, 6, bitXor(get_byte(good_bs, 6), 1));
+                        e_trunc_len = good_bs.push(0);
+                        last_i = good_bs.len - 1;
+                        e_bad_crc = set_byte(good_bs, last_i, bitXor(get_byte(good_bs, last_i), 1));
+
+                        // Non-monotonic replay stream (valid header + CRC, decreasing timestamps).
+                        r_hi = rt1.workspace.last_record;
+                        r_lo = r_hi with { cycle_id = 1, timestamp_us = 100 };
+                        e_non_mono = flight_recorder_encode(sched.plan_digest, [r_hi, r_lo]);
+
+                        // Replay copperlist on valid + all 6 errors.
+                        rc_ok = match flight_recorder_replay_copperlist(sched, good_bs, 4) {
+                            (#badMagic
+                            | #badVersion
+                            | #truncated
+                            | #badChecksum
+                            | #planDigestMismatch
+                            | #nonMonotonicReplay) -> false,
+                            cl -> copperlist_len(cl) == 1,
+                        };
+                        rc_errs = match flight_recorder_replay_copperlist(sched, e_bad_magic, 4) {
+                            #badMagic -> true,
+                            _ -> false,
+                        }
+                            && match flight_recorder_replay_copperlist(sched, e_bad_ver, 4) {
+                                #badVersion -> true,
+                                _ -> false,
+                            }
+                            && match flight_recorder_replay_copperlist(sched, e_trunc_short, 4) {
+                                #truncated -> true,
+                                _ -> false,
+                            }
+                            && match flight_recorder_replay_copperlist(sched, e_trunc_len, 4) {
+                                #truncated -> true,
+                                _ -> false,
+                            }
+                            && match flight_recorder_replay_copperlist(sched, e_bad_crc, 4) {
+                                #badChecksum -> true,
+                                _ -> false,
+                            }
+                            && match flight_recorder_replay_copperlist(sched, e_bad_dig, 4) {
+                                #planDigestMismatch -> true,
+                                _ -> false,
+                            }
+                            && match flight_recorder_replay_copperlist(sched, e_non_mono, 4) {
+                                #nonMonotonicReplay -> true,
+                                _ -> false,
+                            };
+
+                        // Replay verify on valid, mismatched ring length, tampered resim, and all 6 errors.
+                        rv_ok = match flight_recorder_replay_verify(sched, sealed1.ring, good_bs) {
+                            (#badMagic
+                            | #badVersion
+                            | #truncated
+                            | #badChecksum
+                            | #planDigestMismatch
+                            | #nonMonotonicReplay) -> false,
+                            rep -> rep.wire_exact && rep.resim_exact && rep.first_mismatch_idx == -1,
+                        };
+                        rv_len_mis = match flight_recorder_replay_verify(sched, copperlist_new(4), good_bs) {
+                            (#badMagic
+                            | #badVersion
+                            | #truncated
+                            | #badChecksum
+                            | #planDigestMismatch
+                            | #nonMonotonicReplay) -> false,
+                            rep -> !rep.wire_exact && rep.resim_exact,
+                        };
+                        empty_zcu2 = flight_recorder_encode(sched.plan_digest, []);
+                        rc_empty_ok = match flight_recorder_replay_copperlist(sched, empty_zcu2, 4) {
+                            (#badMagic
+                            | #badVersion
+                            | #truncated
+                            | #badChecksum
+                            | #planDigestMismatch
+                            | #nonMonotonicReplay) -> false,
+                            cl -> copperlist_len(cl) == 0,
+                        };
+                        tamp_rec = r_hi with { actuator_u = r_hi.actuator_u + 1 };
+                        tamp_rec2 = r_hi with {
+                            cycle_id = 1,
+                            timestamp_us = 2000,
+                            actuator_u = r_hi.actuator_u + 2,
+                        };
+                        tamp_bs = flight_recorder_encode(sched.plan_digest, [tamp_rec, tamp_rec2]);
+                        rv_resim_mis = match flight_recorder_replay_verify(sched, sealed1.ring, tamp_bs) {
+                            (#badMagic
+                            | #badVersion
+                            | #truncated
+                            | #badChecksum
+                            | #planDigestMismatch
+                            | #nonMonotonicReplay) -> false,
+                            rep -> !rep.wire_exact && !rep.resim_exact && rep.first_mismatch_idx == 0,
+                        };
+                        rv_errs = match flight_recorder_replay_verify(sched, sealed1.ring, e_bad_magic) {
+                            #badMagic -> true,
+                            _ -> false,
+                        }
+                            && match flight_recorder_replay_verify(sched, sealed1.ring, e_bad_ver) {
+                                #badVersion -> true,
+                                _ -> false,
+                            }
+                            && match flight_recorder_replay_verify(sched, sealed1.ring, e_trunc_short) {
+                                #truncated -> true,
+                                _ -> false,
+                            }
+                            && match flight_recorder_replay_verify(sched, sealed1.ring, e_bad_crc) {
+                                #badChecksum -> true,
+                                _ -> false,
+                            }
+                            && match flight_recorder_replay_verify(sched, sealed1.ring, e_bad_dig) {
+                                #planDigestMismatch -> true,
+                                _ -> false,
+                            }
+                            && match flight_recorder_replay_verify(sched, sealed1.ring, e_non_mono) {
+                                #nonMonotonicReplay -> true,
+                                _ -> false,
+                            };
+
+                        // Also decode negative fields in ZCU2 frame with recomputed CRC32.
+                        neg_zcu2 = patch_crc32(
+                            set_byte(set_byte(set_byte(good_bs, 25, 0xFF), 33, 0xFF), 41, 0xFF),
+                        );
+                        neg_zcu2_ok = match flight_recorder_decode(sched.plan_digest, neg_zcu2) {
+                            (#badMagic
+                            | #badVersion
+                            | #truncated
+                            | #badChecksum
+                            | #planDigestMismatch
+                            | #nonMonotonicReplay) -> false,
+                            b -> b.records.len == 1
+                                && b.records[0].cycle_id == 0
+                                && b.records[0].timestamp_us == 0
+                                && b.records[0].step_budget_us == 1,
+                        };
+
+                        step_mono_err
+                            && rc_ok
+                            && rc_empty_ok
+                            && rc_errs
+                            && rv_ok
+                            && rv_len_mis
+                            && rv_resim_mis
+                            && rv_errs
+                            && neg_zcu2_ok
+                    },
+                },
+            };
+
+            // Exercise all 5 DagCompileError paths through `copper_runtime_init` and
+            // `copper_execute_and_verify`.
+            bad_edge = CopperGraph(
+                nodes: [CopperNode(id: 3, kind: #src, slot: #imu, budget_us: 100, gain_u: 1)],
+                edges: [],
+            );
+            bad_role = CopperGraph(
+                nodes: [
+                    CopperNode(id: 0, kind: #sink, slot: #telemetry, budget_us: 100, gain_u: 1),
+                    CopperNode(id: 1, kind: #task, slot: #pose, budget_us: 100, gain_u: 1),
+                ],
+                edges: [CopperEdge(src: 0, dst: 1, slot: #telemetry)],
+            );
+            bad_slot = CopperGraph(
+                nodes: [
+                    CopperNode(id: 0, kind: #src, slot: #imu, budget_us: 100, gain_u: 1),
+                    CopperNode(id: 1, kind: #sink, slot: #telemetry, budget_us: 100, gain_u: 1),
+                ],
+                edges: [CopperEdge(src: 0, dst: 1, slot: #pose)],
+            );
+            dup_edge = CopperGraph(
+                nodes: [
+                    CopperNode(id: 0, kind: #src, slot: #imu, budget_us: 100, gain_u: 1),
+                    CopperNode(id: 1, kind: #sink, slot: #telemetry, budget_us: 100, gain_u: 1),
+                ],
+                edges: [CopperEdge(src: 0, dst: 1, slot: #imu), CopperEdge(src: 0, dst: 1, slot: #imu)],
+            );
+            cyc_g = CopperGraph(
+                nodes: [
+                    CopperNode(id: 0, kind: #task, slot: #pose, budget_us: 100, gain_u: 1),
+                    CopperNode(id: 1, kind: #task, slot: #control, budget_us: 100, gain_u: 1),
+                ],
+                edges: [CopperEdge(src: 0, dst: 1, slot: #pose), CopperEdge(src: 1, dst: 0, slot: #control)],
+            );
+            exec_errs = match copper_execute_and_verify(bad_edge, 4, 1000, 1000, [1]) {
+                #invalidEdge -> true,
+                _ -> false,
+            }
+                && match copper_execute_and_verify(bad_role, 4, 1000, 1000, [1]) {
+                    #invalidRoleEdge -> true,
+                    _ -> false,
+                }
+                && match copper_execute_and_verify(bad_slot, 4, 1000, 1000, [1]) {
+                    #slotMismatch -> true,
+                    _ -> false,
+                }
+                && match copper_execute_and_verify(dup_edge, 4, 1000, 1000, [1]) {
+                    #duplicateEdge -> true,
+                    _ -> false,
+                }
+                && match copper_execute_and_verify(cyc_g, 4, 1000, 1000, [1]) {
+                    #cycleDetected -> true,
+                    _ -> false,
+                };
+            exec_ok = match copper_execute_and_verify(g, 4, 1000, 1000, [10, 20, 30]) {
+                (#invalidEdge
+                | #invalidRoleEdge
+                | #slotMismatch
+                | #duplicateEdge
+                | #cycleDetected
+                | #nonMonotonicTime
+                | #badMagic
+                | #badVersion
+                | #truncated
+                | #badChecksum
+                | #planDigestMismatch
+                | #nonMonotonicReplay) -> false,
+                sum -> sum.ticks_executed == 3 && sum.replay_wire_exact && sum.replay_resim_exact,
+            }
+                && match copper_execute_and_verify(g, 4, 1000, 1000, []) {
+                    (#invalidEdge
+                    | #invalidRoleEdge
+                    | #slotMismatch
+                    | #duplicateEdge
+                    | #cycleDetected
+                    | #nonMonotonicTime
+                    | #badMagic
+                    | #badVersion
+                    | #truncated
+                    | #badChecksum
+                    | #planDigestMismatch
+                    | #nonMonotonicReplay) -> false,
+                    sum -> sum.ticks_executed == 0 && sum.replay_wire_exact && sum.replay_resim_exact,
+                };
+            rec_flow && rt_flow && exec_errs && exec_ok
+        },
+    }
+} test { test_flight_recorder_full_coverage() -> true }

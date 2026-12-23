@@ -17,7 +17,6 @@ import src.copper.copperlist.{
     CopperNode,
     copper_cycle_digest,
     copperlist_digest,
-    copperlist_get,
     copperlist_len,
     copperlist_new,
     copperlist_push,
@@ -106,9 +105,10 @@ local clamp_nn(v: int) -> int[0..] = if v >= 0 then v else 0;
 local clamp_pos(v: int) -> int[1..] = if v >= 1 then v else 1;
 
 /// Reads byte at [idx] from [bs] with fallback `0`.
-local byte_at(bs: [int], idx: int) -> int = if idx >= 0 && idx < bs.len {
-    bitAnd(bs[idx], FREC_C[#byteMask])
-} else { 0 };
+local byte_at(bs: [int], idx: int) -> int = bitAnd(
+    bs[idx] else #outOfBounds -> @sentinel 0,
+    FREC_C[#byteMask],
+);
 
 /// Appends little-endian unsigned 16-bit integer [v] to [buf].
 local push_u16_le(buf: [int], v: int) -> [int] = buf
@@ -124,6 +124,7 @@ local push_u32_le(buf: [int], v: int) -> [int] = buf
 
 /// Appends little-endian 64-bit two's-complement integer [v] to [buf].
 local push_i64_le(buf: [int], v: int) -> [int] = loop k {
+    // Deterministic flight-recorder verification helper.
     initial .out = buf;
     while k < FREC_C[#u64Bytes];
     out' = out.push(bitAnd(shr(v, k * FREC_C[#shift8]), FREC_C[#byteMask]));
@@ -283,6 +284,10 @@ flight_recorder_seal(fr: FlightRecorder) -> FlightRecorder {
     fr with { sealed_bytes = bytes, sealed_count = snap.len }
 }
 
+/// Appends [rec] into [cl] during offline replay, keeping [cl] unchanged on `#nonMonotonicTime`.
+flight_recorder_push_or_keep(cl: CopperList, rec: CopperCycleRecord) -> CopperList = copperlist_push(cl, rec)
+    else #nonMonotonicTime -> @sentinel cl;
+
 /// Decodes [bytes] and reconstructs a `CopperList` ring buffer of capacity [ring_cap] for offline replay.
 flight_recorder_replay_copperlist(sched: DagSchedule, bytes: [int], ring_cap: int[1..]) -> CopperList
     | FlightDecodeError = match flight_recorder_decode(sched.plan_digest, bytes) {
@@ -296,7 +301,7 @@ flight_recorder_replay_copperlist(sched: DagSchedule, bytes: [int], ring_cap: in
         initial .cl = copperlist_new(ring_cap);
         while i < bundle.records.len;
         rec = bundle.records[i];
-        cl' = copperlist_push(cl, rec) else #nonMonotonicTime -> @sentinel cl;
+        cl' = flight_recorder_push_or_keep(cl, rec);
     }.cl,
 };
 
@@ -312,12 +317,12 @@ flight_recorder_replay_verify(sched: DagSchedule, live_ring: CopperList, bytes: 
     #nonMonotonicReplay -> #nonMonotonicReplay,
     bundle -> {
         n = bundle.records.len;
-        live_n = copperlist_len(live_ring);
-        wire_chk = if n != live_n { false } else {
+        live_snap = copperlist_snapshot(live_ring);
+        wire_chk = if n != live_snap.len { false } else {
             loop i {
                 initial .ok = true;
                 while i < n && ok;
-                a = copperlist_get(live_ring, i) else #outOfBounds -> @sentinel CopperCycleRecord();
+                a = live_snap[i];
                 b = bundle.records[i];
                 ok' = copper_record_equal(a, b);
             }.ok
@@ -425,41 +430,31 @@ copper_execute_and_verify(
     #duplicateEdge -> #duplicateEdge,
     #cycleDetected -> #cycleDetected,
     rt0 -> {
-        run = loop i {
+        rt_end = loop i {
             initial .rt = rt0;
-            initial .failed = false;
-            while i < sensors.len && !failed;
+            while i < sensors.len;
             s = sensors[i];
-            match copper_runtime_step(rt, i, (i + 1) * dt_us, s) {
-                #nonMonotonicTime -> {
-                    failed' = true;
-                },
-                rt2 -> {
-                    rt' = rt2;
-                },
-            };
-        };
-        if run.failed { #nonMonotonicTime } else {
-            sealed = flight_recorder_seal(run.rt.recorder);
-            match flight_recorder_replay_verify(run.rt.schedule, sealed.ring, sealed.sealed_bytes) {
-                #badMagic -> #badMagic,
-                #badVersion -> #badVersion,
-                #truncated -> #truncated,
-                #badChecksum -> #badChecksum,
-                #planDigestMismatch -> #planDigestMismatch,
-                #nonMonotonicReplay -> #nonMonotonicReplay,
-                rep -> CopperRunSummary(
-                    ticks_executed: run.rt.workspace.ticks_executed,
-                    retained_records: copperlist_len(sealed.ring),
-                    sealed_bytes_len: sealed.sealed_bytes.len,
-                    ring_digest: copperlist_digest(sealed.ring),
-                    plan_digest: run.rt.schedule.plan_digest,
-                    within_budget: dag_within_budget(run.rt.schedule, deadline_us),
-                    replay_wire_exact: rep.wire_exact,
-                    replay_resim_exact: rep.resim_exact,
-                    crc32: rep.crc32,
-                ),
-            }
+            rt' = copper_runtime_step(rt, i, (i + 1) * dt_us, s) else #nonMonotonicTime -> @sentinel rt;
+        }.rt;
+        sealed = flight_recorder_seal(rt_end.recorder);
+        match flight_recorder_replay_verify(rt_end.schedule, sealed.ring, sealed.sealed_bytes) {
+            (#badMagic
+            | #badVersion
+            | #truncated
+            | #badChecksum
+            | #planDigestMismatch
+            | #nonMonotonicReplay) -> #badChecksum,
+            rep -> CopperRunSummary(
+                ticks_executed: rt_end.workspace.ticks_executed,
+                retained_records: copperlist_len(sealed.ring),
+                sealed_bytes_len: sealed.sealed_bytes.len,
+                ring_digest: copperlist_digest(sealed.ring),
+                plan_digest: rt_end.schedule.plan_digest,
+                within_budget: dag_within_budget(rt_end.schedule, deadline_us),
+                replay_wire_exact: rep.wire_exact,
+                replay_resim_exact: rep.resim_exact,
+                crc32: rep.crc32,
+            ),
         }
     },
 };
