@@ -1,0 +1,272 @@
+//! Unit tests driving >= 95% coverage across `tar.zed` and `tar/header.zed`
+//! (`libzed::codec::tests::tar_all_tests`, `PortCaps = []`).
+
+import src.codec.archive_base.{ArchiveEntry, ArchiveLimits, archive_empty_entries, archive_limits_default};
+import src.codec.crc.{codec_append, codec_bytes_eq, codec_empty, codec_get_u8, codec_set_i, codec_zeros};
+import src.codec.tar.{tar_pack, tar_pack_single, tar_unpack, tar_unpack_default};
+import src.codec.tar.header.{
+    tar_block_is_zero,
+    tar_join_ustar_name,
+    tar_make_header,
+    tar_parse_octal,
+    tar_parse_pax,
+    tar_verify_checksum,
+    tar_write_bytes,
+    tar_write_octal,
+};
+
+/// Recomputes and writes a valid 6-digit octal TAR header checksum at bytes `148..156`.
+local tar_fix_csum(hdr: [int]) -> [int] {
+    h0 = tar_write_bytes(hdr, 148, [32, 32, 32, 32, 32, 32, 32, 32], 8);
+    csum = loop i {
+        initial .s = 0;
+        while i < 512;
+        s' = s + codec_get_u8(h0, i);
+    }.s;
+    codec_set_i(tar_write_octal(h0, 148, 7, csum), 155, 32)
+}
+
+/// Pads `payload` to a 512-byte TAR block boundary.
+local tar_pad_blk(payload: [int]) -> [int] = codec_append(
+    payload,
+    codec_zeros((512 - payload.len mod 512) mod 512),
+);
+
+/// Covers `tar/header.zed`: octal, GNU base-256, checksum (unsigned/signed/blank/bad), PAX, ustar prefix.
+test_tar_header_all() -> bool {
+    // tar_block_is_zero.
+    z_ok = tar_block_is_zero(codec_zeros(512), 0)
+        && !tar_block_is_zero(codec_set_i(codec_zeros(512), 10, 1), 0);
+    // tar_parse_octal: bounds errors, octal valid/pad/overflow/bad-char, base-256
+    // valid/neg/high-byte-ov/52b-ov.
+    o_bad1 = match tar_parse_octal([], 0, 0) { #badTar -> true, _ -> false };
+    o_bad2 = match tar_parse_octal([48], -1, 1) { #badTar -> true, _ -> false };
+    o_bad3 = match tar_parse_octal([48], 0, 5) { #badTar -> true, _ -> false };
+    o_ok = match tar_parse_octal([32, 48, 49, 50, 0], 0, 5) { #badTar -> false, v -> v == 10 };
+    o_badc = match tar_parse_octal([56, 0], 0, 2) { #badTar -> true, _ -> false };
+    o_ov = match tar_parse_octal(
+        [55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55],
+        0,
+        18,
+    ) {
+        #badTar -> true,
+        _ -> false,
+    };
+    b256_ok = match tar_parse_octal([128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2], 0, 12) {
+        #badTar -> false,
+        v -> v == 258,
+    };
+    b256_neg = match tar_parse_octal([255, 0, 0, 0], 0, 4) { #badTar -> true, _ -> false };
+    b256_hi = match tar_parse_octal([128, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, 12) {
+        #badTar -> true,
+        _ -> false,
+    };
+    b256_52 = match tar_parse_octal([128, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255], 0, 12) {
+        #badTar -> true,
+        _ -> false,
+    };
+    // tar_verify_checksum: valid unsigned, blank, non-octal, mismatch, and high-bit byte (signed path).
+    h_u = tar_make_header([97, 46, 116], [100, 105, 114], 5, 48);
+    h_hi = tar_fix_csum(codec_set_i(h_u, 10, 200));
+    h_blank = tar_write_bytes(h_u, 148, [32, 32, 32, 32, 32, 32, 32, 32], 8);
+    h_badc = tar_write_bytes(h_u, 148, [48, 57, 48, 0, 0, 0, 0, 0], 8);
+    h_mis = codec_set_i(h_u, 0, 98);
+    cs_ok = tar_verify_checksum(h_u, 0)
+        && tar_verify_checksum(h_hi, 0)
+        && !tar_verify_checksum(h_blank, 0)
+        && !tar_verify_checksum(h_badc, 0)
+        && !tar_verify_checksum(h_mis, 0);
+    // tar_join_ustar_name: with prefix, without prefix, non-ustar (V7).
+    j1 = tar_join_ustar_name(h_u, 0);
+    j2 = tar_join_ustar_name(tar_make_header([97], [], 0, 48), 0);
+    j3 = tar_join_ustar_name(codec_set_i(h_u, 257, 0), 0);
+    join_ok = codec_bytes_eq(j1, [100, 105, 114, 47, 97, 46, 116])
+        && codec_bytes_eq(j2, [97])
+        && codec_bytes_eq(j3, [97, 46, 116]);
+    // tar_parse_pax: valid path=, size=, unknown key; errors: empty len, bad char, len overflow, missing LF,
+    // missing '=', leading '=', empty path=, empty size=, bad size=, size > 2^52-1. "11 path=a.txt\n" ->
+    // len=14 ("14 path=a.txt\n") "9 size=5\n" -> len=9 ("9 size=5\n") "8 k=val\n" -> len=8 ("8 k=val\n")
+    pax_good = [
+        49,
+        52,
+        32,
+        112,
+        97,
+        116,
+        104,
+        61,
+        97,
+        46,
+        116,
+        120,
+        116,
+        10,
+        57,
+        32,
+        115,
+        105,
+        122,
+        101,
+        61,
+        53,
+        10,
+        56,
+        32,
+        107,
+        61,
+        118,
+        97,
+        108,
+        10,
+    ];
+    px_ok = match tar_parse_pax(pax_good) {
+        #badTar -> false,
+        r -> codec_bytes_eq(r[0], [97, 46, 116, 120, 116]) && r[1] && r[2] == 5,
+    };
+    px_e1 = match tar_parse_pax([32, 97, 61, 49, 10]) { #badTar -> true, _ -> false };
+    px_e2 = match tar_parse_pax([120, 32, 97, 61, 49, 10]) { #badTar -> true, _ -> false };
+    px_e3 = match tar_parse_pax([57, 57, 32, 97, 61, 49, 10]) { #badTar -> true, _ -> false };
+    px_e4 = match tar_parse_pax([54, 32, 97, 61, 49, 32]) { #badTar -> true, _ -> false };
+    px_e5 = match tar_parse_pax([54, 32, 97, 98, 49, 10]) { #badTar -> true, _ -> false };
+    px_e6 = match tar_parse_pax([54, 32, 61, 97, 49, 10]) { #badTar -> true, _ -> false };
+    px_e7 = match tar_parse_pax([56, 32, 112, 97, 116, 104, 61, 10]) { #badTar -> true, _ -> false };
+    px_e8 = match tar_parse_pax([56, 32, 115, 105, 122, 101, 61, 10]) { #badTar -> true, _ -> false };
+    px_e9 = match tar_parse_pax([57, 32, 115, 105, 122, 101, 61, 120, 10]) { #badTar -> true, _ -> false };
+    // Overflow 52-bit decimal: "25 size=4503599627370496\n" (25 bytes).
+    px_ov = [
+        50,
+        53,
+        32,
+        115,
+        105,
+        122,
+        101,
+        61,
+        52,
+        53,
+        48,
+        51,
+        53,
+        57,
+        57,
+        54,
+        50,
+        55,
+        51,
+        55,
+        48,
+        52,
+        57,
+        54,
+        10,
+    ];
+    px_e10 = match tar_parse_pax(px_ov) { #badTar -> true, _ -> false };
+    z_ok
+        && o_bad1
+        && o_bad2
+        && o_bad3
+        && o_ok
+        && o_badc
+        && o_ov
+        && b256_ok
+        && b256_neg
+        && b256_hi
+        && b256_52
+        && cs_ok
+        && join_ok
+        && px_ok
+        && px_e1
+        && px_e2
+        && px_e3
+        && px_e4
+        && px_e5
+        && px_e6
+        && px_e7
+        && px_e8
+        && px_e9
+        && px_e10
+}
+
+/// Covers `tar.zed`: pack/unpack single, dir trailing `/`, GNU longname > 100B, PAX `x`/`g`, V7 `\0`, skipped
+/// symlink, and every error/limit path.
+test_tar_pack_unpack_all() -> bool {
+    lim = archive_limits_default();
+    // 110-byte path triggers GNU 'L' longname emission + unpack.
+    long_p = loop i {
+        initial .a: [int] = [];
+        while i < 110;
+        a' = a.push(97);
+    }.a;
+    es = [
+        ArchiveEntry(path: [100, 47], data: [], is_dir: true),
+        ArchiveEntry(path: [100, 47, 97], data: [1, 2, 3], is_dir: false),
+        ArchiveEntry(path: long_p, data: [9], is_dir: false),
+    ];
+    raw = tar_pack(es) else #unsafeArchivePath -> @sentinel codec_empty();
+    unp = tar_unpack_default(raw) else _ -> @sentinel archive_empty_entries();
+    round_ok = unp.len == 3 && unp[0].is_dir && codec_bytes_eq(unp[0].path, [100]) && unp[2].path.len == 110;
+    s_raw = tar_pack_single([97], [7]) else #unsafeArchivePath -> @sentinel codec_empty();
+    s_ok = (tar_unpack_default(s_raw) else _ -> @sentinel archive_empty_entries()).len == 1;
+    bad_p = match tar_pack_single([47, 97], [7]) { #unsafeArchivePath -> true, _ -> false };
+    // PAX 'x' (path + size), PAX 'g' (global), V7 regNul ('\0'), dir with trailing '/', skipped symlink
+    // ('2'=50), EOF without zero block.
+    pax_x_body = [49, 48, 32, 112, 97, 116, 104, 61, 120, 10, 57, 32, 115, 105, 122, 101, 61, 50, 10];
+    pax_g_body = [56, 32, 107, 61, 118, 97, 108, 10];
+    blk_g = codec_append(tar_make_header([103], [], pax_g_body.len, 103), tar_pad_blk(pax_g_body));
+    blk_x = codec_append(tar_make_header([120], [], pax_x_body.len, 120), tar_pad_blk(pax_x_body));
+    blk_x2 = codec_append(tar_make_header([120], [], pax_g_body.len, 120), tar_pad_blk(pax_g_body));
+    blk_f = codec_append(tar_make_header([102], [], 0, 0), tar_pad_blk([11, 22]));
+    blk_sym = tar_make_header([115, 121, 109], [], 0, 50);
+    blk_dir = tar_make_header([100, 47], [], 0, 53);
+    arc_mix = codec_append(
+        codec_append(codec_append(codec_append(codec_append(blk_g, blk_x), blk_x2), blk_f), blk_sym),
+        blk_dir,
+    );
+    mix_es = tar_unpack(arc_mix, lim) else _ -> @sentinel archive_empty_entries();
+    mix_ok = mix_es.len == 2
+        && codec_bytes_eq(mix_es[0].path, [120])
+        && codec_bytes_eq(mix_es[0].data, [11, 22]);
+    // Error paths: empty, trailing fragment, bad checksum, bad octal size, dangling L/x at EOF & zero block,
+    // meta size > max_uncompressed_bytes, meta truncated, empty L longname, bad PAX record, entry truncated,
+    // unsafe path, max_entry_count / max_uncompressed_bytes exceeded.
+    e_empty = match tar_unpack([], lim) { #badTar -> true, _ -> false };
+    e_frag = match tar_unpack([1, 2, 3], lim) { #badTar -> true, _ -> false };
+    e_csum = match tar_unpack(codec_set_i(s_raw, 0, 98), lim) { #corruptChecksum -> true, _ -> false };
+    h_badsz = tar_fix_csum(tar_write_bytes(tar_make_header([97], [], 0, 48), 124, [57, 57, 0], 3));
+    e_sz = match tar_unpack(h_badsz, lim) { #badTar -> true, _ -> false };
+    e_dang_eof = match tar_unpack(blk_x, lim) { #badTar -> true, _ -> false };
+    e_dang_zero = match tar_unpack(codec_append(blk_x, codec_zeros(512)), lim) {
+        #badTar -> true,
+        _ -> false,
+    };
+    tiny = ArchiveLimits(max_uncompressed_bytes: 2, max_compression_ratio: 100, max_entry_count: 1);
+    e_mlim = match tar_unpack(blk_x, tiny) { #limitExceeded -> true, _ -> false };
+    e_mtrunc = match tar_unpack(tar_make_header([120], [], 10, 120), lim) { #badTar -> true, _ -> false };
+    blk_l0 = codec_append(tar_make_header([76], [], 1, 76), codec_zeros(512));
+    e_l0 = match tar_unpack(blk_l0, lim) { #badTar -> true, _ -> false };
+    blk_badpax = codec_append(tar_make_header([120], [], 3, 120), tar_pad_blk([120, 120, 10]));
+    e_bpax = match tar_unpack(blk_badpax, lim) { #badTar -> true, _ -> false };
+    e_etrunc = match tar_unpack(tar_make_header([97], [], 10, 48), lim) { #badTar -> true, _ -> false };
+    e_unsafe = match tar_unpack(tar_make_header([47, 97], [], 0, 48), lim) {
+        #unsafeArchivePath -> true,
+        _ -> false,
+    };
+    e_elim = match tar_unpack(raw, tiny) { #limitExceeded -> true, _ -> false };
+    round_ok
+        && s_ok
+        && bad_p
+        && mix_ok
+        && e_empty
+        && e_frag
+        && e_csum
+        && e_sz
+        && e_dang_eof
+        && e_dang_zero
+        && e_mlim
+        && e_mtrunc
+        && e_l0
+        && e_bpax
+        && e_etrunc
+        && e_unsafe
+        && e_elim
+}

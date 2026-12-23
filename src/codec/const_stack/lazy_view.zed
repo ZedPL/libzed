@@ -127,27 +127,13 @@ local step_group_member(data: Bytes, cur: int[0..], limit: int[0..], group_field
                     match wire_type_from_id(wt_id) {
                         #invalidWireType -> #invalidWireType,
                         #egroup -> if fnum == group_field { #endGroup(after_tag) } else { #groupMismatch },
-                        #sgroup -> match skip_group(data, after_tag, limit, fnum, depth + 1) {
-                            #bufferFull -> #bufferFull,
-                            #truncated -> #truncated,
-                            #invalidTag -> #invalidTag,
-                            #invalidWireType -> #invalidWireType,
-                            #varintOverflow -> #varintOverflow,
-                            #groupMismatch -> #groupMismatch,
-                            #nestingTooDeep -> #nestingTooDeep,
-                            #invalidSpan -> #invalidSpan,
-                            nxt -> #cont(nxt),
+                        #sgroup -> {
+                            nxt = skip_group(data, after_tag, limit, fnum, depth + 1);
+                            if nxt is ConstStackError { nxt } else { #cont(nxt) }
                         },
-                        wt -> match skip_payload_non_group(data, after_tag, limit, wt) {
-                            #bufferFull -> #bufferFull,
-                            #truncated -> #truncated,
-                            #invalidTag -> #invalidTag,
-                            #invalidWireType -> #invalidWireType,
-                            #varintOverflow -> #varintOverflow,
-                            #groupMismatch -> #groupMismatch,
-                            #nestingTooDeep -> #nestingTooDeep,
-                            #invalidSpan -> #invalidSpan,
-                            nxt -> #cont(nxt),
+                        wt -> {
+                            nxt = skip_payload_non_group(data, after_tag, limit, wt);
+                            if nxt is ConstStackError { nxt } else { #cont(nxt) }
                         },
                     }
                 }
@@ -195,37 +181,25 @@ local scan_one_field(data: Bytes, cur: int[0..], limit: int[0..], known_fields: 
                             #sgroup -> skip_group(data, after_tag, limit, fnum, 1),
                             _ -> skip_payload_non_group(data, after_tag, limit, wt),
                         };
-                        match next_or_err {
-                            #bufferFull -> #bufferFull,
-                            #truncated -> #truncated,
-                            #invalidTag -> #invalidTag,
-                            #invalidWireType -> #invalidWireType,
-                            #varintOverflow -> #varintOverflow,
-                            #groupMismatch -> #groupMismatch,
-                            #nestingTooDeep -> #nestingTooDeep,
-                            #invalidSpan -> #invalidSpan,
-                            nxt -> {
-                                full_r = WireRange(start: cur, end: nxt);
-                                if is_known_field(known_fields, fnum) {
-                                    payload_start = match wt {
-                                        #len -> match scan_varint(data, after_tag, limit) {
-                                            #truncated -> after_tag,
-                                            #varintOverflow -> after_tag,
-                                            lv -> lv[1],
-                                        },
-                                        _ -> after_tag,
-                                    };
-                                    #known(
-                                        FieldSpan(
-                                            field_num: fnum,
-                                            wire_type: wt,
-                                            tag_range: WireRange(start: cur, end: after_tag),
-                                            payload_range: WireRange(start: payload_start, end: nxt),
-                                            full_range: full_r,
-                                        ),
-                                    )
-                                } else { #unknown(full_r) }
-                            },
+                        if next_or_err is ConstStackError { next_or_err } else {
+                            nxt = next_or_err;
+                            full_r = WireRange(start: cur, end: nxt);
+                            if is_known_field(known_fields, fnum) {
+                                payload_start = if wt == #len {
+                                    lv = scan_varint(data, after_tag, limit)
+                                        else _ -> @sentinel ((0, after_tag));
+                                    lv[1]
+                                } else { after_tag };
+                                #known(
+                                    FieldSpan(
+                                        field_num: fnum,
+                                        wire_type: wt,
+                                        tag_range: WireRange(start: cur, end: after_tag),
+                                        payload_range: WireRange(start: payload_start, end: nxt),
+                                        full_range: full_r,
+                                    ),
+                                )
+                            } else { #unknown(full_r) }
                         }
                     },
                 }
@@ -277,20 +251,13 @@ view_decode_varint(v: LazyView, span: FieldSpan) -> int | ConstStackError = if s
 };
 
 /// Lazily decodes a ZigZag-encoded `#varint` `FieldSpan` on demand.
-view_decode_zigzag(v: LazyView, span: FieldSpan) -> int | ConstStackError = match view_decode_varint(
-    v,
-    span,
-) {
-    #bufferFull -> #bufferFull,
-    #truncated -> #truncated,
-    #invalidTag -> #invalidTag,
-    #invalidWireType -> #invalidWireType,
-    #varintOverflow -> #varintOverflow,
-    #groupMismatch -> #groupMismatch,
-    #nestingTooDeep -> #nestingTooDeep,
-    #invalidSpan -> #invalidSpan,
-    val -> zigzag_decode_i64(max(0, val)),
-};
+view_decode_zigzag(v: LazyView, span: FieldSpan) -> int | ConstStackError {
+    raw = view_decode_varint(v, span);
+    if raw is ConstStackError { raw } else {
+        val: int = raw;
+        zigzag_decode_i64(max(0, val))
+    }
+}
 
 /// Lazily decodes a little-endian `#fixed32` `FieldSpan` on demand.
 view_decode_fixed32(v: LazyView, span: FieldSpan) -> int | ConstStackError {
@@ -375,7 +342,7 @@ proven_write_complement_spans(pb: ProvenBuf, data: Bytes, cs: ComplementSpans) -
     initial .cur = pb;
     while step < cs.spans.len;
     idx = cs.spans.len - 1 - step;
-    r = if idx >= 0 && idx < cs.spans.len { cs.spans[idx] } else { WireRange(start: 0, end: 0) };
+    r = cs.spans[idx] else #outOfBounds -> @sentinel WireRange(start: 0, end: 0);
     cur' = proven_write_bytes_range(cur, data, r);
 }.cur;
 
@@ -388,29 +355,20 @@ roundtrip_patch_varint_field(
     patch_field: int[1..=536870911],
     new_val: int[0..=2147483647],
 ) -> Bytes | ConstStackError {
-    match lazy_view_scan(data, WireRange(start: 0, end: data.len), known_fields) {
-        #bufferFull -> #bufferFull,
-        #truncated -> #truncated,
-        #invalidTag -> #invalidTag,
-        #invalidWireType -> #invalidWireType,
-        #varintOverflow -> #varintOverflow,
-        #groupMismatch -> #groupMismatch,
-        #nestingTooDeep -> #nestingTooDeep,
-        #invalidSpan -> #invalidSpan,
-        v -> {
-            bounds: [FieldBound] = [
-                #varintBound(patch_field, 0, LV_CFG[#i32Max]),
-                #rawSpanBound(v.complements.total_bytes),
-            ];
-            max_bytes = schema_max_wire_bytes(bounds);
-            match proven_buf_new(max_bytes, max_bytes) {
-                #bufferFull -> #bufferFull,
-                pb0 -> {
-                    pb1 = proven_write_complement_spans(pb0, v.data, v.complements);
-                    pb2 = proven_write_varint_field(pb1, patch_field, new_val);
-                    proven_buf_finish_bytes(pb2)
-                },
-            }
-        },
+    scanned = lazy_view_scan(data, WireRange(start: 0, end: data.len), known_fields);
+    if scanned is ConstStackError { scanned } else {
+        bounds: [FieldBound] = [
+            #varintBound(patch_field, 0, LV_CFG[#i32Max]),
+            #rawSpanBound(scanned.complements.total_bytes),
+        ];
+        max_bytes = schema_max_wire_bytes(bounds);
+        match proven_buf_new(max_bytes, max_bytes) {
+            #bufferFull -> #bufferFull,
+            pb0 -> {
+                pb1 = proven_write_complement_spans(pb0, scanned.data, scanned.complements);
+                pb2 = proven_write_varint_field(pb1, patch_field, new_val);
+                proven_buf_finish_bytes(pb2)
+            },
+        }
     }
 }

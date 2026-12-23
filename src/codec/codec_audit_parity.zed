@@ -8,9 +8,9 @@
 //! 4. `src.proto.json_rpc` (`rpc_encode_frame` / `rpc_decode_frame`),
 //! 5. `src.text.text` (`utf8_validate_u8`, `line_index_build`, `line_index_line_count`).
 
-import src.codec.archive_base.{archive_limits_default, archive_validate_path};
+import src.codec.archive_base.{archive_empty_entries, archive_limits_default, archive_validate_path};
 import src.codec.base.{hex_decode_u8};
-import src.codec.crc.{codec_bytes_eq, crc32_ieee};
+import src.codec.crc.{codec_bytes_eq, codec_empty, crc32_ieee};
 import src.codec.zip.{zip_pack_single, zip_unpack};
 import src.proto.json_rpc.{rpc_decode_frame, rpc_encode_frame};
 import src.text.text.{line_index_build, line_index_line_count, utf8_validate_u8};
@@ -26,43 +26,56 @@ parity_patch_byte(bs: [int], idx: int, val: int) -> [int] = loop i {
     out' = out.push(if i == idx { val } else { b });
 }.out;
 
+/// Converts a boolean parity check result into `weight` (pass) or `0` (fail).
+parity_score_flag(ok: bool, weight: int) -> int = if ok { weight } else { 0 };
+
+/// Scores hex decode + CRC-32 parity against `expected`, returning `0` on decode error or mismatch.
+parity_score_hex(hex_in: [int], expected: [int]) -> int {
+    dec = hex_decode_u8(hex_in) else #badEncoding(_, _, _) -> @sentinel codec_empty();
+    parity_score_flag(codec_bytes_eq(dec, expected), bitAnd(crc32_ieee(dec), 65535))
+}
+
+/// Scores single-entry ZIP pack + unpack round-trip count, returning `0` on pack/unpack error.
+parity_score_zip_roundtrip(name: [int], sample: [int]) -> int {
+    raw_zip = zip_pack_single(name, sample, false) else _ -> @sentinel codec_empty();
+    clean_es = zip_unpack(raw_zip, archive_limits_default()) else _ -> @sentinel archive_empty_entries();
+    clean_es.len
+}
+
+/// Scores JSON-RPC frame decode (`content_length + token_count`), returning `0` on malformed frame.
+parity_score_rpc(framed: [int]) -> int = match rpc_decode_frame(
+    framed,
+    PARITY_CODEC_CFG[#rpcMaxFrame],
+    PARITY_CODEC_CFG[#rpcMaxDepth],
+) {
+    (#malformedHeader | #frameTooLarge | #truncatedFrame | #invalidJson | #nestingTooDeep) -> 0,
+    fr -> fr.content_length + fr.summary.token_count,
+};
+
+/// Scores UTF-8 validation + line index count, returning `0` on invalid UTF-8.
+parity_score_utf8(src: [int]) -> int = match utf8_validate_u8(src) {
+    #ok -> line_index_line_count(line_index_build(src)),
+    _ -> 0,
+};
+
+/// Scores ZIP LFH-vs-CD spoofing rejection (`1` when `#badZip`, `0` otherwise).
+parity_score_zip_spoof(raw_zip: [int]) -> int = match zip_unpack(raw_zip, archive_limits_default()) {
+    #badZip -> 1,
+    _ -> 0,
+};
+
 /// Runs all audited codec, proto, and text checks and returns a deterministic non-zero checksum.
 run_audit_parity() -> int {
-    p1 = if !archive_validate_path([97, 27, 98]) && archive_validate_path([97, 47, 98]) { 1 } else { 0 };
+    p1 = parity_score_flag(!archive_validate_path([97, 27, 98]), 1)
+        * parity_score_flag(archive_validate_path([97, 47, 98]), 1);
     sample = [10, 20, 30, 40, 255];
-    hex_in = [48, 97, 49, 52, 49, 101, 50, 56, 102, 102];
-    dec = hex_decode_u8(hex_in) else #badEncoding(_, _, _) -> @sentinel [];
-    p2 = if codec_bytes_eq(dec, sample) { bitAnd(crc32_ieee(dec), 65535) } else { 0 };
-    raw_zip = match zip_pack_single([115, 97, 102, 101, 46, 116, 120, 116], sample, false) {
-        #unsafeArchivePath -> @sentinel [],
-        #limitExceeded -> @sentinel [],
-        v -> v,
-    };
-    spoof_zip = parity_patch_byte(raw_zip, PARITY_CODEC_CFG[#zipLfhNameOff], 120);
-    lim = archive_limits_default();
-    p3 = match zip_unpack(spoof_zip, lim) { #badZip -> 1, _ -> 0 };
-    clean_es = match zip_unpack(raw_zip, lim) {
-        #badZip -> @sentinel [],
-        #encryptedArchive -> @sentinel [],
-        #unsupportedMethod -> @sentinel [],
-        #unsafeArchivePath -> @sentinel [],
-        #corruptChecksum -> @sentinel [],
-        #limitExceeded -> @sentinel [],
-        v -> v,
-    };
-    p4 = clean_es.len;
-    body = [123, 34, 105, 100, 34, 58, 55, 125];
-    framed = rpc_encode_frame(body);
-    p5 = match rpc_decode_frame(framed, PARITY_CODEC_CFG[#rpcMaxFrame], PARITY_CODEC_CFG[#rpcMaxDepth]) {
-        #malformedHeader -> 0,
-        #frameTooLarge -> 0,
-        #truncatedFrame -> 0,
-        #invalidJson -> 0,
-        #nestingTooDeep -> 0,
-        fr -> fr.content_length + fr.summary.token_count,
-    };
-    src = [97, 98, 10, 195, 169, 99];
-    p6 = match utf8_validate_u8(src) { #ok -> line_index_line_count(line_index_build(src)), _ -> 0 };
+    p2 = parity_score_hex([48, 97, 49, 52, 49, 101, 50, 56, 102, 102], sample);
+    name = [115, 97, 102, 101, 46, 116, 120, 116];
+    raw_zip = zip_pack_single(name, sample, false) else _ -> @sentinel codec_empty();
+    p3 = parity_score_zip_spoof(parity_patch_byte(raw_zip, PARITY_CODEC_CFG[#zipLfhNameOff], 120));
+    p4 = parity_score_zip_roundtrip(name, sample);
+    p5 = parity_score_rpc(rpc_encode_frame([123, 34, 105, 100, 34, 58, 55, 125]));
+    p6 = parity_score_utf8([97, 98, 10, 195, 169, 99]);
     p1 * 100000 + p2 + p3 * 1000 + p4 * 100 + p5 * 10 + p6
 }
 

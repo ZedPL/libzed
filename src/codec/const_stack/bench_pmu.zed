@@ -22,43 +22,45 @@ import src.codec.const_stack.max_wire_bytes.{
     varint_max_bytes_interval,
     zigzag_max_bytes_interval,
 };
-import src.codec.const_stack.types.{wire_type_from_id, wire_type_to_id};
+import src.codec.const_stack.types.{ConstStackError, wire_type_from_id, wire_type_to_id};
 import src.codec.crc.{codec_u8_to_bytes};
-import src.collections.robin_hood_unique.{rhu_delete, rhu_get, rhu_insert, rhu_len, rhu_with_capacity};
+import src.collections.robin_hood_unique.{rhu_delete, rhu_get_or, rhu_insert, rhu_len, rhu_with_capacity};
 import src.sys.pmu.{ScalingInput, bench_eval_scaling, bench_verdict_passed};
 import src.vfs.policy.{vfs_plan_from_id, vfs_plan_to_id};
 
 /// Benchmark scale floors and fixed `O(1)` repetition count.
 PMU_CS_CFG = { #minN -> 64, #o1Reps -> 128, #bytesPerField -> 5, #knownBudget -> 8 };
 
+/// Builds a synthetic `cnt`-field fixed32 + known-varint message into a `ProvenBuf` of capacity `cap`.
+bench_build_const_stack_msg(cnt: int[0..], max_b: int[0..], cap: int[0..]) -> Bytes = match proven_buf_new(
+    max_b,
+    cap,
+) {
+    #bufferFull -> codec_u8_to_bytes([]),
+    pb0 -> {
+        pb1 = loop i {
+            initial .cur = pb0;
+            while i < cnt;
+            cur' = proven_write_fixed32_field(cur, 9, i * 17 + 3);
+        }.cur;
+        pb2 = proven_write_varint_field(pb1, 1, cnt);
+        proven_buf_finish_bytes(pb2)
+    },
+};
+
+/// Patches field `1` in `msg` to `new_val`, returning output length or `0` on `ConstStackError`.
+bench_patch_msg_len(msg: Bytes, new_val: int[0..=2147483647]) -> int {
+    out = roundtrip_patch_varint_field(msg, [1], 1, new_val);
+    if out is ConstStackError { 0 } else { out.len }
+}
+
 /// `O(n)` `MustAllocate` (`<= 9.0x`): builds a message with `n` unknown fixed32 fields + 1 known varint,
 /// scans `LazyView` + coalesced `ComplementSpans`, proves `maxWireBytes`, and re-encodes via `ProvenBuf`.
 bench_alloc_const_stack_roundtrip(n: int) -> int {
     cnt = max(PMU_CS_CFG[#minN], n);
     cap = cnt * PMU_CS_CFG[#bytesPerField] + PMU_CS_CFG[#knownBudget];
-    msg = match proven_buf_new(cap, cap) {
-        #bufferFull -> codec_u8_to_bytes([]),
-        pb0 -> {
-            pb1 = loop i {
-                initial .cur = pb0;
-                while i < cnt;
-                cur' = proven_write_fixed32_field(cur, 9, i * 17 + 3);
-            }.cur;
-            pb2 = proven_write_varint_field(pb1, 1, cnt);
-            proven_buf_finish_bytes(pb2)
-        },
-    };
-    match roundtrip_patch_varint_field(msg, [1], 1, min(cnt + 7, 2147483647)) {
-        #bufferFull -> 0,
-        #truncated -> 0,
-        #invalidTag -> 0,
-        #invalidWireType -> 0,
-        #varintOverflow -> 0,
-        #groupMismatch -> 0,
-        #nestingTooDeep -> 0,
-        #invalidSpan -> 0,
-        out_b -> out_b.len,
-    }
+    msg = bench_build_const_stack_msg(cnt, cap, cap);
+    bench_patch_msg_len(msg, min(cnt + 7, 2147483647))
 }
 
 /// `O(1)` `ExpectZero` (`<= 1.5x`, `0 -> 0 B`): exact `maxWireBytes` refinement interval bound proofs
@@ -87,7 +89,7 @@ bench_alloc_robin_hood_unique_churn(n: int) -> int {
     hits = loop i {
         initial .acc = 0;
         while i < cnt;
-        v = rhu_get(m1, i * 17 + 5) else #notFound -> @sentinel 0;
+        v = rhu_get_or(m1, i * 17 + 5, 0);
         acc' = acc + v;
     }.acc;
     half = cnt div 2;
@@ -104,6 +106,13 @@ bench_alloc_robin_hood_unique_churn(n: int) -> int {
     rhu_len(m3) + hits mod 97
 }
 
+/// Single bijective wire-type + VFS-plan round-trip lookup step (`0` on invalid IDs).
+bench_bimap_step(wt_id: int, p_id: int) -> int {
+    w_back = match wire_type_from_id(wt_id) { #invalidWireType -> 0, wt -> wire_type_to_id(wt) };
+    p_back = match vfs_plan_from_id(p_id) { #invalidPlan -> 0, pk -> vfs_plan_to_id(pk) };
+    w_back + p_back
+}
+
 /// `O(1)` `ExpectZero` (`<= 1.5x`, `0 -> 0 B`): forward and inverse bijective table lookups independent of
 /// `n`.
 bench_o1_bimap_lookup(n: int) -> int {
@@ -111,11 +120,7 @@ bench_o1_bimap_lookup(n: int) -> int {
     loop rep {
         initial .acc = 0;
         while rep < PMU_CS_CFG[#o1Reps];
-        wt_id = (rep + base) mod 6;
-        w_back = match wire_type_from_id(wt_id) { #invalidWireType -> 0, wt -> wire_type_to_id(wt) };
-        p_id = (rep + base) mod 4;
-        p_back = match vfs_plan_from_id(p_id) { #invalidPlan -> 0, pk -> vfs_plan_to_id(pk) };
-        acc' = acc + w_back + p_back;
+        acc' = acc + bench_bimap_step((rep + base) mod 6, (rep + base) mod 4);
     }.acc
 }
 
@@ -162,5 +167,5 @@ test_pmu_scaling_negative_controls() -> bool {
             #mustAllocate,
         ),
     );
-    quad_fail && o1_slow_fail && o1_alloc_fail && leak_fail
+    (quad_fail, o1_slow_fail, o1_alloc_fail, leak_fail) == (true, true, true, true)
 }

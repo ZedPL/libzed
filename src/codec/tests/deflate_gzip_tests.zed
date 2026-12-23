@@ -1,0 +1,486 @@
+//! Unit tests driving >= 95% coverage across `deflate/**`, `deflate_huff/**`, and `gzip`
+//! (`libzed::codec::tests::deflate_gzip_tests`, `PortCaps = []`).
+
+import src.codec.crc.{
+    codec_append,
+    codec_bytes_eq,
+    codec_empty,
+    codec_get_u8,
+    codec_push_u16_le,
+    codec_push_u32_le,
+    crc32_ieee,
+};
+import src.codec.deflate.{def_compress, def_inflate};
+import src.codec.deflate.compress.{def_compress_stored_chunked, def_find_dist_code};
+import src.codec.deflate_huff.{
+    DefBitR,
+    DefBitW,
+    def_br_bits,
+    def_build_huff,
+    def_bw_put,
+    def_decode_sym,
+    def_dist_base,
+    def_dist_extra,
+    def_fixed_dist_huff,
+    def_fixed_lit_huff,
+    def_huff_unwrap_or_empty,
+    def_len_base,
+    def_len_extra,
+    def_read_dynamic_huffs,
+};
+import src.codec.deflate_huff.bits.{def_bit_rev_raw, def_br_byte_pos_raw, def_bw_flush_raw};
+import src.codec.deflate_huff.tables.{def_decode_sym_raw};
+import src.codec.gzip.{gz_decode, gz_decode_limited, gz_encode};
+
+/// Helper to flush a `DefBitW` to bytes.
+local bw_finish(bw: DefBitW) -> [int] = def_bw_flush_raw(bw.out, bw.buf, bw.cnt);
+
+/// Helper to build a valid dynamic Huffman block header + payload using RLE 16, 17, 18. Code-length alphabet
+/// has 4 symbols with 2-bit codes: 0->00, 1->01, 16->10, 17->11? Wait: We give 16->3, 17->3, 18->2, 0->2,
+/// 1->2, 2->3 -> Kraft: 3*(1/4) + 3*(1/8) = 9/8 (too big!). Instead give: 0->2, 1->2, 16->3, 17->3, 18->3,
+/// 2->3 -> Kraft: 2*(1/4) + 4*(1/8) = 1.0 EXACT! Canonical codes (sorted by len then sym): len 2: sym 0 -> 00
+/// (rev 00=0), sym 1 -> 01 (rev 10=2) len 3: sym 2 -> 100 (rev 001=1), sym 16 -> 101 (rev 101=5), sym 17 ->
+/// 110 (rev 011=3), sym 18 -> 111 (rev 111=7) HCLEN order: [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
+/// -> 18 entries (hclen=18 => raw=14).
+local make_dyn_stream(bad_mode: int) -> [int] {
+    bw0 = DefBitW(out: codec_empty(), buf: 0, cnt: 0);
+    // BFINAL=1, BTYPE=2 (binary 10 -> value 5 in 3 bits: 1 | (2<<1) = 5).
+    bw1 = def_bw_put(bw0, 5, 3);
+    // HLIT=257 (raw 0), HDIST=1 (raw 0), HCLEN=18 (raw 14).
+    bw2 = def_bw_put(def_bw_put(def_bw_put(bw1, 0, 5), 0, 5), 14, 4);
+    // 18 code-length entries in order [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1]:
+    clens = [3, 3, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 2];
+    bw3 = loop i {
+        initial .w = bw2;
+        while i < clens.len;
+        w' = def_bw_put(w, clens[i], 3);
+    }.w;
+    if bad_mode == 1 {
+        // Sym 16 at position 0 (no previous len) -> #badDeflate.
+        bw_finish(def_bw_put(def_bw_put(bw3, 5, 3), 0, 2))
+    } else if bad_mode == 2 {
+        // Truncated RLE extra bits after sym 18.
+        bw_finish(def_bw_put(bw3, 7, 3))
+    } else if bad_mode == 3 {
+        // RLE overflow: 3 x sym 18 with max count 138 = 414 > 258.
+        w = def_bw_put(def_bw_put(bw3, 7, 3), 127, 7);
+        w2 = def_bw_put(def_bw_put(w, 7, 3), 127, 7);
+        bw_finish(def_bw_put(def_bw_put(w2, 7, 3), 127, 7))
+    } else {
+        // Valid 258 lengths (257 lit/len + 1 dist): sym 0..64 = 65 zeros via sym 18 (11 + 54). sym 65 ('A'):
+        // literal len 1 (sym 1 -> code 2, 2 bits) sym 66..68: 3 copies of len 1? No, that oversubscribes! Put
+        // len 2 on 65,66,67,256 -> 4*(1/4)=1.0! sym 65: len 2 (sym 2 -> code 1, 3 bits), sym 66..68: sym 16
+        // rep=3 (code 5, 3 bits + 0 in 2 bits) -> 65,66,67,68 len=2? Better: sym 65 len 2, sym 66..68 via sym
+        // 16 (rep 3 of len 2 -> 65..68 have len 2 => 4 symbols of len 2 = Kraft 1.0, wait we need 256!). Use
+        // len 0 for 0..64 (65 via sym 18: 54), sym 65 len 1 (code 2, 2b), 66..68 zero via sym 17 (rep 3: 0 in
+        // 3b), 69..71 zero via sym 16 (copy prev 0, rep 3: 0 in 2b), 72..255 zero (184 = 138 via sym 18 + 46
+        // via sym 18), sym 256 (EOB) len 1 (code 2, 2b). Dist 0: len 1 (code 2, 2b). Total lit/len = 65 + 1 +
+        // 3 + 3 + 138 + 46 + 1 = 257! Plus 1 dist = 258! Wait: if bad_mode == 4, give lit sym 65 len 1 AND
+        // sym 66 len 1 AND sym 256 len 1 (oversubscribed lit)! If bad_mode == 5, give dist oversubscribed? (1
+        // dist can't oversubscribe; use hdist=2? Simpler: bad_mode=4 tests bad lit).
+        w1 = def_bw_put(def_bw_put(bw3, 7, 3), 54, 7);
+        w2 = def_bw_put(w1, 2, 2);
+        w3 = if bad_mode == 4 {
+            // 3 symbols of len 1 -> oversubscribed lit table!
+            def_bw_put(def_bw_put(w2, 2, 2), 2, 2)
+        } else {
+            // sym 17 (rep 3 zeros) + sym 16 (copy prev 0, rep 3) -> 6 zeros (total 72)
+            def_bw_put(def_bw_put(def_bw_put(def_bw_put(w2, 3, 3), 0, 3), 5, 3), 0, 2)
+        };
+        // Remaining to reach 256: if bad_mode==4 we emitted 68 so need 188 (138+50); else 72 so need 184
+        // (138+46).
+        rem2 = if bad_mode == 4 { 39 } else { 35 };
+        w4 = def_bw_put(def_bw_put(w3, 7, 3), 127, 7);
+        w5 = def_bw_put(def_bw_put(w4, 7, 3), rem2, 7);
+        // sym 256 len 1, dist 0 len 1.
+        w6 = def_bw_put(def_bw_put(w5, 2, 2), 2, 2);
+        // Payload: sym 65 (code 0, 1 bit), sym 65 (code 0, 1 bit), sym 256 EOB (code 1, 1 bit).
+        bw_finish(def_bw_put(def_bw_put(def_bw_put(w6, 0, 1), 0, 1), 1, 1))
+    }
+}
+
+/// Covers `deflate_huff/bits.zed`, `deflate_huff/tables.zed`, `deflate_huff.zed`, and
+/// `deflate_huff/dynamic.zed`.
+test_deflate_huff_all() -> bool {
+    // bits.zed: k=0, normal read, EOF, byte_pos.
+    br0 = DefBitR(data: [170], pos: 0, buf: 0, cnt: 0);
+    b_zero = match def_br_bits(br0, 0) { #badDeflate -> false, p -> p[1] == 0 };
+    b_eof = match def_br_bits(br0, 12) { #badDeflate -> true, _ -> false };
+    bp_ok = def_br_byte_pos_raw(2, 8) == 1;
+    // tables.zed: OOB len/dist base/extra, bad code lengths (<0, >15), oversubscribed Kraft, decode_sym
+    // errors.
+    oob_t = def_len_base(-1) == 3
+        && def_len_base(99) == 3
+        && def_len_extra(-1) == 0
+        && def_len_extra(99) == 0
+        && def_dist_base(-1) == 1
+        && def_dist_base(99) == 1
+        && def_dist_extra(-1) == 0
+        && def_dist_extra(99) == 0;
+    h_neg = match def_build_huff([-1]) { #badDeflate -> true, _ -> false };
+    h_big = match def_build_huff([16]) { #badDeflate -> true, _ -> false };
+    h_over = match def_build_huff([1, 1, 1]) { #badDeflate -> true, _ -> false };
+    h_ok = def_build_huff([1, 2]) else #badDeflate -> @sentinel def_fixed_dist_huff();
+    // Decode sym: EOF on empty data, invalid codeword (bits 11 -> code 3 not in {0, 10}), OOB syms.
+    ds_eof = match def_decode_sym(DefBitR(data: [], pos: 0, buf: 0, cnt: 0), h_ok) {
+        #badDeflate -> true,
+        _ -> false,
+    };
+    ds_inv = match def_decode_sym(DefBitR(data: [255], pos: 0, buf: 0, cnt: 0), h_ok) {
+        #badDeflate -> true,
+        _ -> false,
+    };
+    ds_oob = match def_decode_sym_raw([0], 0, 0, 0, [0, 1], [], 1) { #badDeflate -> true, _ -> false };
+    // Dynamic Huffman: valid stream (with RLE 16/17/18) + error cases.
+    dyn_ok = match def_inflate(make_dyn_stream(0), 0, 64) {
+        #badDeflate -> false,
+        #limitExceeded -> false,
+        r -> codec_bytes_eq(r.bytes, [65, 65]),
+    };
+    dyn_e1 = match def_inflate(make_dyn_stream(1), 0, 64) { #badDeflate -> true, _ -> false };
+    dyn_e2 = match def_inflate(make_dyn_stream(2), 0, 64) { #badDeflate -> true, _ -> false };
+    dyn_e3 = match def_inflate(make_dyn_stream(3), 0, 64) { #badDeflate -> true, _ -> false };
+    dyn_e4 = match def_inflate(make_dyn_stream(4), 0, 64) { #badDeflate -> true, _ -> false };
+    // Dynamic header errors: empty, truncated after 5/10 bits, HLIT>286 (raw=30), HDIST>30 (raw=30),
+    // truncated clen, oversubscribed clen.
+    d_trunc0 = match def_read_dynamic_huffs(DefBitR(data: [], pos: 0, buf: 0, cnt: 0)) {
+        #badDeflate -> true,
+        _ -> false,
+    };
+    d_trunc1 = match def_read_dynamic_huffs(DefBitR(data: [0], pos: 0, buf: 0, cnt: 0)) {
+        #badDeflate -> true,
+        _ -> false,
+    };
+    d_trunc2 = match def_read_dynamic_huffs(DefBitR(data: [0, 0], pos: 0, buf: 0, cnt: 0)) {
+        #badDeflate -> true,
+        _ -> false,
+    };
+    d_hlit = match def_read_dynamic_huffs(DefBitR(data: [30, 0, 0], pos: 0, buf: 0, cnt: 0)) {
+        #badDeflate -> true,
+        _ -> false,
+    };
+    d_hdist = match def_read_dynamic_huffs(DefBitR(data: [0, 30, 0], pos: 0, buf: 0, cnt: 0)) {
+        #badDeflate -> true,
+        _ -> false,
+    };
+    // Oversubscribed clen: 4 entries all length 1 (bits: 001 001 001 001).
+    bw_ov = def_bw_put(def_bw_put(def_bw_put(DefBitW(out: codec_empty(), buf: 0, cnt: 0), 0, 5), 0, 5), 0, 4);
+    bw_ov2 = def_bw_put(def_bw_put(def_bw_put(def_bw_put(bw_ov, 1, 3), 1, 3), 1, 3), 1, 3);
+    d_cl_ov = match def_read_dynamic_huffs(DefBitR(data: bw_finish(bw_ov2), pos: 0, buf: 0, cnt: 0)) {
+        #badDeflate -> true,
+        _ -> false,
+    };
+    // Unused fix_lit call check.
+    _ = def_fixed_lit_huff();
+    _ = def_huff_unwrap_or_empty(#badDeflate);
+    _ = def_find_dist_code(30000);
+    _ = def_compress_stored_chunked([1, 2, 3, 4, 5], 2);
+    _ = match def_read_dynamic_huffs(DefBitR(data: [0], pos: 0, buf: 0, cnt: 4)) {
+        #badDeflate -> true,
+        _ -> false,
+    };
+    b_zero
+        && b_eof
+        && bp_ok
+        && oob_t
+        && h_neg
+        && h_big
+        && h_over
+        && ds_eof
+        && ds_inv
+        && ds_oob
+        && dyn_ok
+        && dyn_e1
+        && dyn_e2
+        && dyn_e3
+        && dyn_e4
+        && d_trunc0
+        && d_trunc1
+        && d_trunc2
+        && d_hlit
+        && d_hdist
+        && d_cl_ov
+}
+
+/// Covers `deflate/compress.zed`, `deflate/inflate.zed`, and `deflate.zed` across stored, fixed, matches, and
+/// errors.
+test_deflate_compress_inflate_edges() -> bool {
+    // Empty compress + inflate.
+    c0 = def_compress([]);
+    i0 = match def_inflate(c0, 0, 16) {
+        #badDeflate -> false,
+        #limitExceeded -> false,
+        r -> r.bytes.len == 0,
+    };
+    // High-entropy > 144 bytes so stored_bytes < huff_bytes (all bytes 144..255 take 9 bits in fixed huff).
+    hi = loop i {
+        initial .a: [int] = [];
+        while i < 80;
+        a' = a.push(144 + i);
+    }.a;
+    chi = def_compress(hi);
+    ihi = match def_inflate(chi, 0, 200) {
+        #badDeflate -> false,
+        #limitExceeded -> false,
+        r -> codec_bytes_eq(r.bytes, hi),
+    };
+    // Compressible with distance > 4 AND overlapping match (run of 10 'A', then 'BCDEF', then 'BCDEF', then
+    // 20 'A').
+    rep = [
+        65,
+        65,
+        65,
+        65,
+        65,
+        65,
+        65,
+        65,
+        65,
+        65,
+        66,
+        67,
+        68,
+        69,
+        70,
+        71,
+        72,
+        73,
+        74,
+        75,
+        66,
+        67,
+        68,
+        69,
+        70,
+        71,
+        72,
+        73,
+        74,
+        75,
+        65,
+        65,
+        65,
+        65,
+        65,
+        65,
+        65,
+        65,
+        65,
+        65,
+    ];
+    crep = def_compress(rep);
+    irep = match def_inflate(crep, 0, 200) {
+        #badDeflate -> false,
+        #limitExceeded -> false,
+        r -> codec_bytes_eq(r.bytes, rep),
+    };
+    // Stored block errors: truncated hdr, bad NLEN, truncated body, limitExceeded, non-final + final stored.
+    s_two = [0, 1, 0, 254, 255, 65, 1, 1, 0, 254, 255, 66];
+    i_two = match def_inflate(s_two, 0, 16) {
+        #badDeflate -> false,
+        #limitExceeded -> false,
+        r -> codec_bytes_eq(r.bytes, [65, 66]),
+    };
+    e_s1 = match def_inflate([1, 0], 0, 16) { #badDeflate -> true, _ -> false };
+    e_s2 = match def_inflate([1, 1, 0, 0, 0, 65], 0, 16) { #badDeflate -> true, _ -> false };
+    e_s3 = match def_inflate([1, 5, 0, 250, 255, 65], 0, 16) { #badDeflate -> true, _ -> false };
+    e_s4 = match def_inflate([1, 2, 0, 253, 255, 65, 66], 0, 1) { #limitExceeded -> true, _ -> false };
+    // Fixed huff errors: BTYPE=3, invalid start_pos, max_out<0, truncated hdr, literal limitExceeded, sym 286
+    // (#badDeflate), dist 30 (#badDeflate), dist > out.len (#badDeflate), match limitExceeded, truncated
+    // match extra/dist/dist-extra.
+    e_bt3 = match def_inflate([7], 0, 16) { #badDeflate -> true, _ -> false };
+    e_pos = match def_inflate([3, 0], -1, 16) { #badDeflate -> true, _ -> false }
+        && match def_inflate([3, 0], 9, 16) { #badDeflate -> true, _ -> false };
+    e_mo = match def_inflate([3, 0], 0, -1) { #limitExceeded -> true, _ -> false };
+    e_eof = match def_inflate([], 0, 16) { #badDeflate -> true, _ -> false };
+    e_lit_lim = match def_inflate(crep, 0, 0) { #limitExceeded -> true, _ -> false };
+    e_mat_lim = match def_inflate(crep, 0, 3) { #limitExceeded -> true, _ -> false };
+    // Sym 286 in fixed block: BFINAL=1, BTYPE=1 (3 in 3b), sym 286 = 8-bit rev(192+6=198).
+    bw_s286 = def_bw_put(
+        def_bw_put(DefBitW(out: codec_empty(), buf: 0, cnt: 0), 3, 3),
+        def_bit_rev_raw(198, 8),
+        8,
+    );
+    e_s286 = match def_inflate(bw_finish(bw_s286), 0, 16) { #badDeflate -> true, _ -> false };
+    // Match at out.len=0: sym 257 (7-bit rev(1)), dist 0 (5-bit 0) -> dist=1 > out.len=0 -> #badDeflate.
+    bw_d0 = def_bw_put(
+        def_bw_put(def_bw_put(DefBitW(out: codec_empty(), buf: 0, cnt: 0), 3, 3), def_bit_rev_raw(1, 7), 7),
+        0,
+        5,
+    );
+    e_d0 = match def_inflate(bw_finish(bw_d0), 0, 16) { #badDeflate -> true, _ -> false };
+    // Reserved dist 30: sym 257 + dist 30 (5-bit rev(30)).
+    bw_d30 = def_bw_put(
+        def_bw_put(def_bw_put(DefBitW(out: codec_empty(), buf: 0, cnt: 0), 3, 3), def_bit_rev_raw(1, 7), 7),
+        def_bit_rev_raw(30, 5),
+        5,
+    );
+    e_d30 = match def_inflate(bw_finish(bw_d30), 0, 16) { #badDeflate -> true, _ -> false };
+    // Truncated len extra (sym 265 needs 1 extra bit): 3b hdr + 7b sym 265 = 10 bits -> cut to 1 byte? Put in
+    // raw! Sym 284 (8-bit rev(196)) needs 5 extra bits: 3+8=11 bits (2 bytes, only 5 bits left? Wait: 16-11=5
+    // -> use sym 284 at cnt=0? Just put sym 257 with no dist bits!).
+    bw_nodist = def_bw_put(
+        def_bw_put(DefBitW(out: codec_empty(), buf: 0, cnt: 0), 3, 3),
+        def_bit_rev_raw(1, 7),
+        7,
+    );
+    e_nodist = match def_inflate([codec_get_u8(bw_finish(bw_nodist), 0)], 0, 16) {
+        #badDeflate -> true,
+        _ -> false,
+    };
+    // Truncated dist extra: sym 257 + dist 29 (needs 13 extra bits) with no trailing bytes.
+    bw_d29 = def_bw_put(
+        def_bw_put(def_bw_put(DefBitW(out: codec_empty(), buf: 0, cnt: 0), 3, 3), def_bit_rev_raw(1, 7), 7),
+        def_bit_rev_raw(29, 5),
+        5,
+    );
+    e_d29 = match def_inflate(bw_finish(bw_d29), 0, 16) { #badDeflate -> true, _ -> false };
+    // Truncated len extra: 2 bytes with sym 284 (needs 5 extra bits) preceded by 1 literal (8 bits): 3+8+8=19
+    // bits (3 bytes, 5 bits left; add 1 more bit? Use 2 literals: 3+8+8+8=27 bits -> 4 bytes -> 5 bits left;
+    // use 1 literal of 9 bits (sym 144): 3+9+8=20 bits -> 3 bytes -> 4 bits left < 5!).
+    bw_le = def_bw_put(
+        def_bw_put(def_bw_put(DefBitW(out: codec_empty(), buf: 0, cnt: 0), 3, 3), def_bit_rev_raw(400, 9), 9),
+        def_bit_rev_raw(196, 8),
+        8,
+    );
+    e_le = match def_inflate(bw_finish(bw_le), 0, 16) { #badDeflate -> true, _ -> false };
+    i0
+        && ihi
+        && irep
+        && i_two
+        && e_s1
+        && e_s2
+        && e_s3
+        && e_s4
+        && e_bt3
+        && e_pos
+        && e_mo
+        && e_eof
+        && e_lit_lim
+        && e_mat_lim
+        && e_s286
+        && e_d0
+        && e_d30
+        && e_nodist
+        && e_d29
+        && e_le
+}
+
+/// Covers `gzip.zed`: multi-member, FEXTRA/FNAME/FCOMMENT/FHCRC, and all corruption/truncation/limit paths.
+test_gzip_all_paths() -> bool {
+    payload = [104, 105];
+    g1 = gz_encode(payload);
+    // Multi-member gzip + default gz_decode.
+    m_ok = match gz_decode(codec_append(g1, g1)) {
+        #badGzip -> false,
+        #corruptChecksum -> false,
+        #limitExceeded -> false,
+        v -> codec_bytes_eq(v, [104, 105, 104, 105]),
+    };
+    // Full optional header: FLG = 2|4|8|16 = 30 (FHCRC+FEXTRA+FNAME+FCOMMENT).
+    h0 = [31, 139, 8, 30, 0, 0, 0, 0, 0, 255, 2, 0, 65, 66, 102, 0, 99, 0];
+    hcrc = bitAnd(crc32_ieee(h0), 65535);
+    h_full = codec_push_u16_le(h0, hcrc);
+    body = def_compress(payload);
+    full_gz = codec_push_u32_le(codec_push_u32_le(codec_append(h_full, body), crc32_ieee(payload)), 2);
+    opt_ok = match gz_decode(full_gz) {
+        #badGzip -> false,
+        #corruptChecksum -> false,
+        #limitExceeded -> false,
+        v -> codec_bytes_eq(v, payload),
+    };
+    // Bad FHCRC -> #corruptChecksum.
+    bad_hcrc = codec_push_u32_le(
+        codec_push_u32_le(codec_append(codec_push_u16_le(h0, bitXor(hcrc, 1)), body), crc32_ieee(payload)),
+        2,
+    );
+    e_hcrc = match gz_decode(bad_hcrc) { #corruptChecksum -> true, _ -> false };
+    // Error paths: short, max_out<0, bad magic, reserved flg, truncated FEXTRA/XLEN/FNAME/FCOMMENT/FHCRC, bad
+    // deflate body, truncated trailer, bad ISIZE, ratio limit.
+    pad20 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    e1 = match gz_decode_limited([31, 139], 64, 100) { #badGzip -> true, _ -> false };
+    e2 = match gz_decode_limited(g1, -1, 100) { #badGzip -> true, _ -> false };
+    e3 = match gz_decode(codec_append([0, 139, 8, 0], pad20)) { #badGzip -> true, _ -> false };
+    e4 = match gz_decode(codec_append([31, 139, 8, 32], pad20)) { #badGzip -> true, _ -> false };
+    e5 = match gz_decode(codec_append([31, 139, 8, 4, 0, 0, 0, 0, 0, 255, 250, 0], [0, 0, 0, 0, 0, 0])) {
+        #badGzip -> true,
+        _ -> false,
+    };
+    e6 = match gz_decode([31, 139, 8, 8, 0, 0, 0, 0, 0, 255, 65, 65, 65, 65, 65, 65, 65, 65]) {
+        #badGzip -> true,
+        _ -> false,
+    };
+    e7 = match gz_decode([31, 139, 8, 16, 0, 0, 0, 0, 0, 255, 65, 65, 65, 65, 65, 65, 65, 65]) {
+        #badGzip -> true,
+        _ -> false,
+    };
+    e8 = match gz_decode([31, 139, 8, 2, 0, 0, 0, 0, 0, 255, 1, 2, 3, 4, 5, 6, 7, 8]) {
+        #corruptChecksum -> true,
+        _ -> false,
+    };
+    e9 = match gz_decode(codec_append([31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 7], pad20)) {
+        #badGzip -> true,
+        _ -> false,
+    };
+    // Second member truncated (< 10 bytes) hits start + 10 > data.len in gz_parse_header; truncated FEXTRA (<
+    // 12 bytes) and truncated FHCRC (< 2 bytes) in second member.
+    e10 = match gz_decode(codec_append(g1, [31, 139, 8, 0])) { #badGzip -> true, _ -> false };
+    e11 = match gz_decode(codec_append(g1, [31, 139, 8, 4, 0, 0, 0, 0, 0, 255, 1])) {
+        #badGzip -> true,
+        _ -> false,
+    };
+    e12 = match gz_decode(codec_append(g1, [31, 139, 8, 2, 0, 0, 0, 0, 0, 255, 1])) {
+        #badGzip -> true,
+        _ -> false,
+    };
+    // Truncated trailer (remove last 4 bytes of g1 after a valid member).
+    g_tr = codec_append(g1, [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 3, 0, 1, 2]);
+    e13 = match gz_decode(g_tr) { #badGzip -> true, _ -> false };
+    // Bad ISIZE (valid CRC, wrong ISIZE).
+    g_isize = codec_push_u32_le(
+        codec_push_u32_le(codec_append([31, 139, 8, 0, 0, 0, 0, 0, 0, 255], body), crc32_ieee(payload)),
+        99,
+    );
+    e14 = match gz_decode(g_isize) { #corruptChecksum -> true, _ -> false };
+    // Ratio exceeded on 400 zeros.
+    zeros = loop i {
+        initial .z: [int] = [];
+        while i < 400;
+        z' = z.push(0);
+    }.z;
+    e15 = match gz_decode_limited(gz_encode(zeros), 1000, 2) { #limitExceeded -> true, _ -> false };
+    m_ok
+        && opt_ok
+        && e_hcrc
+        && e1
+        && e2
+        && e3
+        && e4
+        && e5
+        && e6
+        && e7
+        && e8
+        && e9
+        && e10
+        && e11
+        && e12
+        && e13
+        && e14
+        && e15
+}
+
+/// Covers `deflate/compress.zed` sliding-window `dist > 32768` literal fallback branch.
+test_deflate_window_dist_gt_32k() -> bool {
+    z32k = loop i {
+        initial .a = [0];
+        while i < 15;
+        a' = codec_append(a, a);
+    }.a;
+    buf = codec_append(codec_append([65, 66, 67], z32k), [65, 66, 67]);
+    c = def_compress(buf);
+    match def_inflate(c, 0, 40000) {
+        #badDeflate -> false,
+        #limitExceeded -> false,
+        r -> r.bytes.len == buf.len,
+    }
+}

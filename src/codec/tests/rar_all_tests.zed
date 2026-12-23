@@ -1,0 +1,476 @@
+//! Unit tests driving >= 95% coverage across `rar.zed`, `rar/vint.zed`, `rar/rar4.zed`, `rar/rar5_dec.zed`,
+//! `rar_lzss.zed`, and `rar_lzss/encode.zed` (`libzed::codec::tests::rar_all_tests`, `PortCaps = []`).
+
+import src.codec.archive_base.{ArchiveEntry, ArchiveLimits, archive_empty_entries, archive_limits_default};
+import src.codec.crc.{
+    codec_append,
+    codec_bytes_eq,
+    codec_empty,
+    codec_get_u8,
+    codec_push_u16_le,
+    codec_push_u32_le,
+    codec_set_i,
+    codec_u8_to_bytes,
+    codec_zeros,
+    crc32_ieee,
+    crc32_ieee_slice,
+};
+import src.codec.rar.{
+    rar5_pack_lzss,
+    rar5_pack_single_lzss,
+    rar5_pack_stored,
+    rar_unpack,
+    rar_unpack_default,
+};
+import src.codec.rar.vint.{
+    rar5_frame_block,
+    rar5_frame_block_bytes,
+    rar_is_v4_sig,
+    rar_is_v5_sig,
+    rar_push_vint,
+    rar_read_vint,
+};
+import src.codec.rar_lzss.{rar5_encode_huff_lzss_block, rar5_frame_lzss_block, rar5_unpack_huff_lzss};
+import src.codec.rar_lzss.encode.{rar5_build_lzss_hdr};
+
+/// RAR4 7-byte magic signature (`Rar!\x1a\x07\x00`).
+local RAR4_SIG = [82, 97, 114, 33, 26, 7, 0];
+
+/// RAR5 8-byte magic signature (`Rar!\x1a\x07\x01\x00`).
+local RAR5_SIG = [82, 97, 114, 33, 26, 7, 1, 0];
+
+/// Builds a CRC-valid RAR4 block `[crc16, htype, hflags, hsize, rest...]`.
+local mk_r4_blk(htype: int, hflags: int, rest: [int]) -> [int] {
+    hsize = 7 + rest.len;
+    body = codec_append(codec_push_u16_le(codec_push_u16_le([htype], hflags), hsize), rest);
+    crc16 = bitAnd(crc32_ieee_slice(body, 0, body.len), 65535);
+    codec_append(codec_push_u16_le(codec_empty(), crc16), body)
+}
+
+/// Builds a CRC-valid RAR4 file header block + payload.
+local mk_r4_file(hflags: int, method: int, name: [int], payload: [int], unp_sz: int, fcrc: int) -> [int] {
+    r0 = codec_push_u32_le(codec_push_u32_le(codec_empty(), payload.len), unp_sz);
+    r1 = codec_push_u32_le(r0.push(3), fcrc);
+    // ftime(4), unp_ver(1), method(1), name_size(2), attr(4), then name.
+    r2 = codec_push_u32_le(codec_push_u16_le(codec_push_u32_le(r1, 0).push(29).push(method), name.len), 0);
+    codec_append(mk_r4_blk(116, hflags, codec_append(r2, name)), payload)
+}
+
+/// Covers `rar/vint.zed`, `rar_lzss/encode.zed`, and `rar_lzss.zed` (all paths + error cases).
+test_rar_vint_and_lzss() -> bool {
+    // Signature matchers + vint codec.
+    sig_ok = rar_is_v4_sig(RAR4_SIG)
+        && !rar_is_v4_sig(RAR5_SIG)
+        && !rar_is_v4_sig([1, 2])
+        && rar_is_v5_sig(RAR5_SIG)
+        && !rar_is_v5_sig(RAR4_SIG)
+        && !rar_is_v5_sig([1, 2]);
+    v0 = rar_push_vint([], 0);
+    v1 = rar_push_vint([], 42);
+    v2 = rar_push_vint([], 300);
+    v3 = rar_push_vint([], 200000);
+    vr_ok = match rar_read_vint(v0, 0, 1) { #badRar -> false, r -> r[1] == 0 }
+        && match rar_read_vint(v1, 0, 1) { #badRar -> false, r -> r[1] == 42 }
+        && match rar_read_vint(v2, 0, 2) { #badRar -> false, r -> r[1] == 300 }
+        && match rar_read_vint(v3, 0, 3) { #badRar -> false, r -> r[1] == 200000 }
+        && match rar_read_vint([], -1, 0) { #badRar -> true, _ -> false }
+        && match rar_read_vint([128], 0, 1) { #badRar -> true, _ -> false }
+        && match rar_read_vint([128, 128], 0, 2) { #badRar -> true, _ -> false }
+        && match rar_read_vint([128, 128, 128, 128, 128, 128, 128, 128, 128, 1], 0, 10) {
+            #badRar -> true,
+            _ -> false,
+        };
+    fb_ok = rar5_frame_block([1, 0, 0]).len == 8
+        && rar5_frame_block_bytes(codec_u8_to_bytes([1, 0, 0])).len == 8;
+    // rar_lzss/encode.zed: 2-byte, 3-byte, and >= 16 MiB header; encode with literals 0..253, 254..255, and
+    // dist-4 LZSS repeat.
+    h2 = rar5_build_lzss_hdr(200, 0) else #limitExceeded -> @sentinel codec_empty();
+    h3 = rar5_build_lzss_hdr(70000, 3) else #limitExceeded -> @sentinel codec_empty();
+    h_lim = match rar5_build_lzss_hdr(16777216, 0) { #limitExceeded -> true, _ -> false };
+    sample = [65, 66, 67, 68, 65, 66, 67, 68, 65, 66, 67, 68, 254, 255, 1, 2];
+    blk = rar5_encode_huff_lzss_block(sample) else #limitExceeded -> @sentinel codec_empty();
+    unp = rar5_unpack_huff_lzss(blk, sample.len, 64) else _ -> @sentinel codec_empty();
+    // Sample whose bit length is an exact multiple of 8 (rem_bits == 0): 7 x 9-bit syms (254) + 9-bit EOB =
+    // 72 bits!
+    s_exact = [254, 254, 254, 254, 254, 254, 254];
+    blk_ex = rar5_encode_huff_lzss_block(s_exact) else #limitExceeded -> @sentinel codec_empty();
+    unp_ex = rar5_unpack_huff_lzss(blk_ex, s_exact.len, 64) else _ -> @sentinel codec_empty();
+    // Unpack error paths: neg sizes, unp>max, short<4, byte_cnt_sz>3, bad csum, missing flags, bsz<129,
+    // empty/oversubscribed table, trunc sym, match errors, EOB wrong len.
+    e1 = match rar5_unpack_huff_lzss(blk, -1, 10) { #badRar -> true, _ -> false };
+    e2 = match rar5_unpack_huff_lzss(blk, 20, 10) { #limitExceeded -> true, _ -> false };
+    e3 = match rar5_unpack_huff_lzss([1, 2], 1, 10) { #badRar -> true, _ -> false };
+    e4 = match rar5_unpack_huff_lzss([24, 0, 0, 0], 1, 10) { #badRar -> true, _ -> false };
+    e5 = match rar5_unpack_huff_lzss(codec_set_i(blk, 1, bitXor(codec_get_u8(blk, 1), 1)), sample.len, 64) {
+        #badRar -> true,
+        _ -> false,
+    };
+    // Missing last-block flag (bit 6 = 0): bflags = 128 | 8 = 136, sz=0 -> csum = 90 ^ 136 = 210.
+    e6 = match rar5_unpack_huff_lzss([136, 210, 0, 0], 0, 10) { #unsupportedRarMethod -> true, _ -> false };
+    // bsz < 129: bflags = 128|64|8 = 200, sz=1 -> csum = 90^200^1 = 147.
+    e7 = match rar5_unpack_huff_lzss([200, 147, 1, 0, 0], 0, 10) { #badRar -> true, _ -> false };
+    // All-zero 129-byte table (empty tree -> #badRar) & all-0x11 table (oversubscribed -> #badRar).
+    t_zero = rar5_frame_lzss_block(codec_zeros(129), [0], 0) else #limitExceeded -> @sentinel codec_empty();
+    t_over = rar5_frame_lzss_block(
+        loop i {
+            initial .a: [int] = [];
+            while i < 129;
+            a' = a.push(17);
+        }.a,
+        [0],
+        0,
+    )
+        else #limitExceeded -> @sentinel codec_empty();
+    e8 = match rar5_unpack_huff_lzss(t_zero, 0, 10) { #badRar -> true, _ -> false };
+    e9 = match rar5_unpack_huff_lzss(t_over, 0, 10) { #badRar -> true, _ -> false };
+    // Wrong declared unp_size (too big -> EOB mismatch, too small -> overrun).
+    e10 = match rar5_unpack_huff_lzss(blk, sample.len + 1, 64) { #badRar -> true, _ -> false };
+    e11 = match rar5_unpack_huff_lzss(blk, 2, 64) { #badRar -> true, _ -> false };
+    // Match at out.len=0 (sym 256 = 9b `510` = `111111110`, dist=0, len=0) -> dist > out.len -> #badRar.
+    tbl_can = loop i {
+        initial .a: [int] = [];
+        while i < 129;
+        a' = a.push(bitOr(shl(if i * 2 < 254 { 8 } else { 9 }, 4), if i * 2 + 1 < 254 { 8 } else { 9 }));
+    }.a;
+    b_badm = rar5_frame_lzss_block(tbl_can, [255, 0, 0, 0], 0) else #limitExceeded -> @sentinel codec_empty();
+    b_trm = rar5_frame_lzss_block(tbl_can, [255, 0], 0) else #limitExceeded -> @sentinel codec_empty();
+    b_trm2 = rar5_frame_lzss_block(tbl_can, [255, 0, 0], 0) else #limitExceeded -> @sentinel codec_empty();
+    e12 = match rar5_unpack_huff_lzss(b_badm, 5, 10) { #badRar -> true, _ -> false };
+    e13 = match rar5_unpack_huff_lzss(b_trm, 5, 10) { #badRar -> true, _ -> false };
+    e14 = match rar5_unpack_huff_lzss(b_trm2, 5, 10) { #badRar -> true, _ -> false };
+    // Truncated symbol mid-codeword (empty payload).
+    b_emp = rar5_frame_lzss_block(tbl_can, [], 0) else #limitExceeded -> @sentinel codec_empty();
+    e15 = match rar5_unpack_huff_lzss(b_emp, 1, 10) { #badRar -> true, _ -> false };
+    sig_ok
+        && vr_ok
+        && fb_ok
+        && h2.len == 4
+        && h3.len == 5
+        && h_lim
+        && codec_bytes_eq(unp, sample)
+        && codec_bytes_eq(unp_ex, s_exact)
+        && e1
+        && e2
+        && e3
+        && e4
+        && e5
+        && e6
+        && e7
+        && e8
+        && e9
+        && e10
+        && e11
+        && e12
+        && e13
+        && e14
+        && e15
+}
+
+/// Covers `rar/rar4.zed` across valid archives (main, comment/LONG_BLOCK, dir, stored file, endarc) and all
+/// errors.
+test_rar4_all_paths() -> bool {
+    lim = archive_limits_default();
+    main_ok = mk_r4_blk(115, 0, [0, 0, 0, 0, 0, 0]);
+    cmt_plain = mk_r4_blk(117, 0, []);
+    cmt_long = codec_append(mk_r4_blk(117, 32768, [2, 0, 0, 0]), [9, 9]);
+    dir_blk = mk_r4_file(224, 48, [100, 47], [], 0, 0);
+    f_blk = mk_r4_file(0, 48, [100, 47, 97], [1, 2, 3], 3, crc32_ieee([1, 2, 3]));
+    end_blk = mk_r4_blk(123, 0, []);
+    arc_ok = codec_append(
+        codec_append(
+            codec_append(
+                codec_append(codec_append(codec_append(RAR4_SIG, main_ok), cmt_plain), cmt_long),
+                dir_blk,
+            ),
+            f_blk,
+        ),
+        end_blk,
+    );
+    es = rar_unpack_default(arc_ok) else _ -> @sentinel archive_empty_entries();
+    ok_arc = es.len == 2 && es[0].is_dir && codec_bytes_eq(es[1].data, [1, 2, 3]);
+    // Error paths: short, trunc hdr, hsize<7, bad hdr CRC, enc main, solid main, longblock short/oob, file
+    // hsize<32, enc file, split file, bad method, nlen/pack OOB, unsafe path, limits, bad payload CRC.
+    e1 = match rar_unpack(RAR4_SIG, lim) { #badRar -> true, _ -> false };
+    e2 = match rar_unpack(codec_append(RAR4_SIG, [1, 2]), lim) { #badRar -> true, _ -> false };
+    e3 = match rar_unpack(codec_append(RAR4_SIG, [0, 0, 115, 0, 0, 5, 0]), lim) {
+        #badRar -> true,
+        _ -> false,
+    };
+    e4 = match rar_unpack(codec_set_i(arc_ok, 7, bitXor(codec_get_u8(arc_ok, 7), 1)), lim) {
+        #corruptChecksum -> true,
+        _ -> false,
+    };
+    e5 = match rar_unpack(codec_append(RAR4_SIG, mk_r4_blk(115, 128, [])), lim) {
+        #encryptedArchive -> true,
+        _ -> false,
+    };
+    e6 = match rar_unpack(codec_append(RAR4_SIG, mk_r4_blk(115, 8, [])), lim) {
+        #unsupportedRarMethod -> true,
+        _ -> false,
+    };
+    e7 = match rar_unpack(codec_append(RAR4_SIG, mk_r4_blk(117, 32768, [])), lim) {
+        #badRar -> true,
+        _ -> false,
+    };
+    e8 = match rar_unpack(codec_append(RAR4_SIG, mk_r4_blk(117, 32768, [99, 0, 0, 0])), lim) {
+        #badRar -> true,
+        _ -> false,
+    };
+    e9 = match rar_unpack(codec_append(RAR4_SIG, mk_r4_blk(116, 0, [])), lim) { #badRar -> true, _ -> false };
+    e10 = match rar_unpack(codec_append(RAR4_SIG, mk_r4_file(4, 48, [97], [], 0, 0)), lim) {
+        #encryptedArchive -> true,
+        _ -> false,
+    };
+    e11 = match rar_unpack(codec_append(RAR4_SIG, mk_r4_file(16, 48, [97], [], 0, 0)), lim) {
+        #unsupportedRarMethod -> true,
+        _ -> false,
+    };
+    e12 = match rar_unpack(codec_append(RAR4_SIG, mk_r4_file(0, 51, [97], [], 0, 0)), lim) {
+        #unsupportedRarMethod -> true,
+        _ -> false,
+    };
+    e13 = match rar_unpack(codec_append(RAR4_SIG, mk_r4_file(0, 48, [47, 97], [], 0, 0)), lim) {
+        #unsafeArchivePath -> true,
+        _ -> false,
+    };
+    e14 = match rar_unpack(codec_append(RAR4_SIG, mk_r4_file(0, 48, [97], [1, 2], 2, 0)), lim) {
+        #corruptChecksum -> true,
+        _ -> false,
+    };
+    tiny = ArchiveLimits(max_uncompressed_bytes: 1, max_compression_ratio: 100, max_entry_count: 1);
+    e15 = match rar_unpack(arc_ok, tiny) { #limitExceeded -> true, _ -> false };
+    ok_arc && e1 && e2 && e3 && e4 && e5 && e6 && e7 && e8 && e9 && e10 && e11 && e12 && e13 && e14 && e15
+}
+
+/// Covers `rar.zed` and `rar/rar5_dec.zed` (pack stored/lzss, dirs, extra areas, crypt, methods, limits,
+/// errors).
+test_rar5_pack_unpack_all() -> bool {
+    lim = archive_limits_default();
+    es = [
+        ArchiveEntry(path: [100, 47], data: [], is_dir: true),
+        ArchiveEntry(path: [100, 47, 97], data: [65, 66, 67, 68, 65, 66, 67, 68], is_dir: false),
+    ];
+    r_st = rar5_pack_stored(es) else #unsafeArchivePath -> @sentinel codec_empty();
+    r_lz = rar5_pack_lzss(es) else _ -> @sentinel codec_empty();
+    r_s1 = rar5_pack_single_lzss([97], [1, 2, 3]) else _ -> @sentinel codec_empty();
+    u_st = rar_unpack(r_st, lim) else _ -> @sentinel archive_empty_entries();
+    u_lz = rar_unpack(r_lz, lim) else _ -> @sentinel archive_empty_entries();
+    u_s1 = rar_unpack_default(r_s1) else _ -> @sentinel archive_empty_entries();
+    ok_pack = u_st.len == 2
+        && u_st[0].is_dir
+        && u_lz.len == 2
+        && codec_bytes_eq(u_lz[1].data, [65, 66, 67, 68, 65, 66, 67, 68])
+        && u_s1.len == 1
+        && match rar5_pack_lzss([ArchiveEntry(path: [47, 97], data: [], is_dir: false)]) {
+            #unsafeArchivePath -> true,
+            _ -> false,
+        }
+        && match rar5_pack_stored([ArchiveEntry(path: [47, 97], data: [], is_dir: false)]) {
+            #unsafeArchivePath -> true,
+            _ -> false,
+        }
+        && match rar_unpack([1, 2, 3], lim) { #badRar -> true, _ -> false };
+    // Craft RAR5 blocks covering: type 4 crypt, non-file split/solid/extra/service, file with
+    // mtime+no-crc+extra(ok/crypt/bad), bad comp_info (solid, method 6), stored size mismatch, payload CRC
+    // mismatch, unsafe path, limitExceeded, missing ENDARC.
+    m_ok = rar5_frame_block([1, 0, 0]);
+    end_b = rar5_frame_block([5, 0, 0]);
+    // Service block (htype=3, hflags=3 -> extra_sz=2 [rec_sz=1, rec_type=2], data_sz=2) + 2B data.
+    svc_ok = codec_append(rar5_frame_block([3, 3, 2, 2, 1, 2]), [7, 8]);
+    // File with mtime (fflags=2, no CRC), extra_sz=2 [rec_sz=1, rec_type=2], data_sz=2, unp_sz=2, name="f".
+    f_mt = codec_append(rar5_frame_block([2, 3, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 1, 1, 102, 1, 2]), [11, 22]);
+    arc_mix = codec_append(codec_append(codec_append(codec_append(RAR5_SIG, m_ok), svc_ok), f_mt), end_b);
+    mix_ok = (rar_unpack(arc_mix, lim) else _ -> @sentinel archive_empty_entries()).len == 1;
+    // Error archives.
+    e_noend = match rar_unpack(codec_append(RAR5_SIG, m_ok), lim) { #badRar -> true, _ -> false };
+    e_short = match rar_unpack(codec_append(RAR5_SIG, [1, 2]), lim) { #badRar -> true, _ -> false };
+    e_hcrc = match rar_unpack(codec_set_i(r_st, 8, bitXor(codec_get_u8(r_st, 8), 1)), lim) {
+        #corruptChecksum -> true,
+        _ -> false,
+    };
+    e_crypt4 = match rar_unpack(codec_append(RAR5_SIG, rar5_frame_block([4, 0, 0])), lim) {
+        #encryptedArchive -> true,
+        _ -> false,
+    };
+    e_msolid = match rar_unpack(codec_append(RAR5_SIG, rar5_frame_block([1, 0, 4])), lim) {
+        #unsupportedRarMethod -> true,
+        _ -> false,
+    };
+    e_msplit = match rar_unpack(codec_append(RAR5_SIG, rar5_frame_block([1, 8, 0])), lim) {
+        #unsupportedRarMethod -> true,
+        _ -> false,
+    };
+    // Service block with crypt extra (rec_type=1) and bad extra (rec_sz=0).
+    e_se = match rar_unpack(codec_append(RAR5_SIG, rar5_frame_block([3, 1, 2, 1, 1])), lim) {
+        #encryptedArchive -> true,
+        _ -> false,
+    };
+    e_sb = match rar_unpack(codec_append(RAR5_SIG, rar5_frame_block([3, 1, 1, 0])), lim) {
+        #badRar -> true,
+        _ -> false,
+    };
+    // File block errors: split flag, extra crypt, bad extra, comp_info solid(64), method 6(768), stored
+    // mismatch, unsafe path, payload CRC mismatch, limitExceeded.
+    e_fsp = match rar_unpack(codec_append(RAR5_SIG, rar5_frame_block([2, 8, 0])), lim) {
+        #unsupportedRarMethod -> true,
+        _ -> false,
+    };
+    e_fec = match rar_unpack(
+        codec_append(RAR5_SIG, rar5_frame_block([2, 1, 2, 0, 0, 0, 0, 1, 1, 97, 1, 1])),
+        lim,
+    ) {
+        #encryptedArchive -> true,
+        _ -> false,
+    };
+    e_fsol = match rar_unpack(
+        codec_append(codec_append(RAR5_SIG, rar5_frame_block([2, 2, 1, 0, 1, 0, 64, 1, 1, 97])), [0]),
+        lim,
+    ) {
+        #unsupportedRarMethod -> true,
+        _ -> false,
+    };
+    // comp_info = 6 << 7 = 768 -> vint [128, 6].
+    e_fm6 = match rar_unpack(
+        codec_append(codec_append(RAR5_SIG, rar5_frame_block([2, 2, 1, 0, 1, 0, 128, 6, 1, 1, 97])), [0]),
+        lim,
+    ) {
+        #unsupportedRarMethod -> true,
+        _ -> false,
+    };
+    e_fmis = match rar_unpack(
+        codec_append(codec_append(RAR5_SIG, rar5_frame_block([2, 2, 1, 0, 2, 0, 0, 1, 1, 97])), [0]),
+        lim,
+    ) {
+        #badRar -> true,
+        _ -> false,
+    };
+    e_funs = match rar_unpack(
+        codec_append(RAR5_SIG, rar5_frame_block([2, 0, 0, 0, 0, 0, 1, 2, 47, 97])),
+        lim,
+    ) {
+        #unsafeArchivePath -> true,
+        _ -> false,
+    };
+    e_fcrc = match rar_unpack(
+        codec_append(
+            codec_append(RAR5_SIG, rar5_frame_block([2, 2, 1, 4, 1, 0, 0, 0, 0, 0, 0, 1, 1, 97])),
+            [99],
+        ),
+        lim,
+    ) {
+        #corruptChecksum -> true,
+        _ -> false,
+    };
+    tiny = ArchiveLimits(max_uncompressed_bytes: 1, max_compression_ratio: 100, max_entry_count: 1);
+    e_flim = match rar_unpack(r_st, tiny) { #limitExceeded -> true, _ -> false };
+    ok_pack
+        && mix_ok
+        && e_noend
+        && e_short
+        && e_hcrc
+        && e_crypt4
+        && e_msolid
+        && e_msplit
+        && e_se
+        && e_sb
+        && e_fsp
+        && e_fec
+        && e_fsol
+        && e_fm6
+        && e_fmis
+        && e_funs
+        && e_fcrc
+        && e_flim
+}
+
+/// Covers remaining RAR5/LZSS error branches: bit-7=0 block, match overrun, dir trailing slash, and
+/// prefix-truncation sweeps over framed RAR5 file/service headers.
+test_rar5_closing_branches() -> bool {
+    lim = archive_limits_default();
+    // rar_lzss.zed: bflags bit-7=0 (64|8=72, sz=0, csum=90^72=18 -> #unsupportedRarMethod).
+    lz_b7 = match rar5_unpack_huff_lzss([72, 18, 0, 0], 0, 10) { #unsupportedRarMethod -> true, _ -> false };
+    // rar_lzss.zed: match overrun (valid literal then dist-1 match exceeding unp_size=2).
+    blk_rep = rar5_encode_huff_lzss_block([65, 66, 67, 68, 65, 66, 67, 68])
+        else #limitExceeded -> @sentinel codec_empty();
+    lz_ov = match rar5_unpack_huff_lzss(blk_rep, 5, 64) { #badRar -> true, _ -> false };
+    // rar/rar5_dec.zed: RAR5 directory with trailing `/` (`fflags=1`, `name="d/"`).
+    f_dir = rar5_frame_block([2, 0, 1, 0, 0, 0, 1, 2, 100, 47]);
+    arc_dir = codec_append(codec_append(RAR5_SIG, f_dir), rar5_frame_block([5, 0, 0]));
+    dir_ok = match rar_unpack(arc_dir, lim) {
+        #badRar -> false,
+        #encryptedArchive -> false,
+        #unsupportedRarMethod -> false,
+        #unsafeArchivePath -> false,
+        #corruptChecksum -> false,
+        #limitExceeded -> false,
+        es -> es.len == 1 && es[0].is_dir && codec_bytes_eq(es[0].path, [100]),
+    };
+    // Prefix-truncation sweep over framed RAR5 file block (with extra + data + mtime + crc + tail).
+    full_file = [2, 3, 2, 2, 6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 102, 1, 2];
+    tr_file_ok = loop k {
+        initial .ok = true;
+        while k < full_file.len;
+        pref = full_file.slice(0, k);
+        r = rar_unpack(codec_append(RAR5_SIG, rar5_frame_block(pref)), lim);
+        ok' = ok && match r { #badRar -> true, _ -> false };
+    }.ok;
+    // Prefix-truncation sweep over framed RAR5 main block (extra + data + archive_flags).
+    full_main = [1, 3, 2, 2, 0, 1, 2];
+    tr_main_ok = loop k {
+        initial .ok = true;
+        while k < full_main.len;
+        pref = full_main.slice(0, k);
+        r = rar_unpack(codec_append(RAR5_SIG, rar5_frame_block(pref)), lim);
+        ok' = ok && match r { #badRar -> true, _ -> false };
+    }.ok;
+    // File block with method 1 (comp_info=128 -> vint [128, 1]) + corrupt LZSS payload -> #badRar.
+    e_lz_bad = match rar_unpack(
+        codec_append(codec_append(RAR5_SIG, rar5_frame_block([2, 2, 2, 0, 4, 0, 128, 1, 1, 1, 97])), [0, 0]),
+        lim,
+    ) {
+        #badRar -> true,
+        _ -> false,
+    };
+    // File block with bad extra area (`rec_sz=0` -> #badRar) and truncated extra vint (`[128]` -> #badRar).
+    e_fex1 = match rar_unpack(
+        codec_append(RAR5_SIG, rar5_frame_block([2, 1, 1, 0, 0, 0, 0, 1, 1, 97, 0])),
+        lim,
+    ) {
+        #badRar -> true,
+        _ -> false,
+    };
+    e_fex2 = match rar_unpack(
+        codec_append(RAR5_SIG, rar5_frame_block([2, 1, 1, 0, 0, 0, 0, 1, 1, 97, 128])),
+        lim,
+    ) {
+        #badRar -> true,
+        _ -> false,
+    };
+    e_fex3 = match rar_unpack(
+        codec_append(RAR5_SIG, rar5_frame_block([2, 1, 2, 0, 0, 0, 0, 1, 1, 97, 1, 128])),
+        lim,
+    ) {
+        #badRar -> true,
+        _ -> false,
+    };
+    // Preamble bad header_size vint (`[0,0,0,0, 128,128,128]`) and zero header_size (`[0,0,0,0, 0,0,0]`).
+    e_pre1 = match rar_unpack(codec_append(RAR5_SIG, [0, 0, 0, 0, 128, 128, 128]), lim) {
+        #badRar -> true,
+        _ -> false,
+    };
+    e_pre2 = match rar_unpack(codec_append(RAR5_SIG, [0, 0, 0, 0, 0, 0, 0]), lim) {
+        #badRar -> true,
+        _ -> false,
+    };
+    lz_b7
+        && lz_ov
+        && dir_ok
+        && tr_file_ok
+        && tr_main_ok
+        && e_lz_bad
+        && e_fex1
+        && e_fex2
+        && e_fex3
+        && e_pre1
+        && e_pre2
+}

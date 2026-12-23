@@ -1,0 +1,445 @@
+//! Unit tests driving >= 95% coverage across `zip.zed`, `zip/headers.zed`, and `zip/pack.zed`
+//! (`libzed::codec::tests::zip_all_tests`, `PortCaps = []`).
+
+import src.codec.archive_base.{ArchiveEntry, ArchiveLimits, archive_empty_entries, archive_limits_default};
+import src.codec.crc.{
+    codec_append,
+    codec_bytes_eq,
+    codec_empty,
+    codec_push_u16_le,
+    codec_push_u32_le,
+    codec_set_i,
+    codec_zeros,
+};
+import src.codec.zip.{
+    ZipIndex,
+    zip_extract_at,
+    zip_lookup_index,
+    zip_open,
+    zip_pack,
+    zip_pack_single,
+    zip_unpack,
+    zip_unpack_default,
+};
+import src.codec.zip.headers.{
+    zip_apply_zip64_extra,
+    zip_build_eocd,
+    zip_find_eocd,
+    zip_resolve_cd,
+    zip_spans_disjoint,
+    zip_u64_checked,
+};
+import src.codec.zip.pack.{zip_pack_archive_fits, zip_pack_entry_fits};
+
+/// Helper pushing a 64-bit little-endian integer as `(lo, hi)` 32-bit halves.
+local push_u64(buf: [int], lo: int, hi: int) -> [int] = codec_push_u32_le(codec_push_u32_le(buf, lo), hi);
+
+/// Covers `zip/pack.zed` and `zip/headers.zed` (ZIP64, EOCD, extra TLV, CD resolution, span merge sort).
+test_zip_headers_and_pack() -> bool {
+    // zip/pack.zed bounds helpers + dirs/files/deflate/stored.
+    fits_ok = zip_pack_entry_fits(10, 100, 50, 0)
+        && !zip_pack_entry_fits(70000, 0, 0, 0)
+        && !zip_pack_entry_fits(10, 4294967296, 0, 0)
+        && !zip_pack_entry_fits(10, 0, 4294967296, 0)
+        && !zip_pack_entry_fits(10, 0, 0, 4294967296)
+        && zip_pack_archive_fits(5, 100, 50)
+        && !zip_pack_archive_fits(70000, 0, 0)
+        && !zip_pack_archive_fits(1, 4294967296, 0)
+        && !zip_pack_archive_fits(1, 0, 4294967296);
+    es_dir = [
+        ArchiveEntry(path: [100, 47], data: [], is_dir: true),
+        ArchiveEntry(path: [100, 47, 97], data: [65, 65, 65, 65, 65, 65], is_dir: false),
+    ];
+    zp = zip_pack(es_dir, true) else _ -> @sentinel codec_empty();
+    zu = zip_unpack_default(zp) else _ -> @sentinel archive_empty_entries();
+    pack_ok = zu.len == 2 && zu[0].is_dir && codec_bytes_eq(zu[1].data, [65, 65, 65, 65, 65, 65]);
+    // zip_u64_checked: neg, short, bit63 set, valid.
+    u64_ok = match zip_u64_checked([0, 0, 0, 0, 0, 0, 0, 0], -1) { #badZip -> true, _ -> false }
+        && match zip_u64_checked([0, 0], 0) { #badZip -> true, _ -> false }
+        && match zip_u64_checked([0, 0, 0, 0, 0, 0, 0, 128], 0) { #badZip -> true, _ -> false }
+        && match zip_u64_checked([5, 0, 0, 0, 0, 0, 0, 0], 0) { 5 -> true, _ -> false };
+    // zip_find_eocd: short, not found, valid with 2-byte comment + bogus earlier EOCD sig.
+    eocd0 = zip_build_eocd(0, 0, 0);
+    eocd_c = codec_append(codec_set_i(eocd0, 20, 2), [99, 100]);
+    eocd_mix = codec_append(eocd0, eocd_c);
+    fe_ok = match zip_find_eocd([1, 2]) { #notFound -> true, _ -> false }
+        && match zip_find_eocd(codec_zeros(30)) { #notFound -> true, _ -> false }
+        && match zip_find_eocd(eocd_mix) { 22 -> true, _ -> false };
+    // zip_apply_zip64_extra: OOB, no sentinels, skip unknown TLV + valid 0x0001 (all 3 sentinels), partial
+    // sentinel, trunc TLV, trunc 0x0001, bit63 overflow in u/c/o, missing 0x0001.
+    s32 = 4294967295;
+    ex_unk = [99, 0, 2, 0, 1, 2];
+    ex_z64_3 = push_u64(push_u64(push_u64([1, 0, 24, 0], 100, 0), 50, 0), 12, 0);
+    ex_full = codec_append(ex_unk, ex_z64_3);
+    z64_ok = match zip_apply_zip64_extra([], -1, 0, 1, 1, 1) { #badZip -> true, _ -> false }
+        && match zip_apply_zip64_extra([], 0, 0, 1, 2, 3) { #badZip -> false, r -> r[0] == 1 }
+        && match zip_apply_zip64_extra(ex_full, 0, ex_full.len, s32, s32, s32) {
+            #badZip -> false,
+            r -> r[0] == 100 && r[1] == 50 && r[2] == 12,
+        }
+        && match zip_apply_zip64_extra(push_u64([1, 0, 8, 0], 77, 0), 0, 12, 10, s32, 0) {
+            #badZip -> false,
+            r -> r[0] == 10 && r[1] == 77 && r[2] == 0,
+        }
+        && match zip_apply_zip64_extra([1, 0, 99, 0, 1], 0, 5, s32, 0, 0) { #badZip -> true, _ -> false }
+        && match zip_apply_zip64_extra([1, 0, 4, 0, 1, 2, 3, 4], 0, 8, s32, 0, 0) {
+            #badZip -> true,
+            _ -> false,
+        }
+        && match zip_apply_zip64_extra(push_u64([1, 0, 8, 0], 0, 2147483648), 0, 12, s32, 0, 0) {
+            #badZip -> true,
+            _ -> false,
+        }
+        && match zip_apply_zip64_extra(push_u64([1, 0, 8, 0], 0, 2147483648), 0, 12, 0, s32, 0) {
+            #badZip -> true,
+            _ -> false,
+        }
+        && match zip_apply_zip64_extra(push_u64([1, 0, 8, 0], 0, 2147483648), 0, 12, 0, 0, s32) {
+            #badZip -> true,
+            _ -> false,
+        }
+        && match zip_apply_zip64_extra(ex_unk, 0, ex_unk.len, s32, 0, 0) { #badZip -> true, _ -> false };
+    // zip_resolve_cd: multi-disk, bad off32, valid ZIP64 EOCD + Locator, missing/bad locator, bad EOCD64.
+    e_md = codec_set_i(eocd0, 4, 1);
+    e_bo = codec_set_i(eocd0, 16, 5);
+    // Build 56-byte ZIP64 EOCD at offset 0 (cnt=0, sz=0, off=0) + 20-byte Locator at 56 + 22-byte sentinel
+    // EOCD at 76.
+    z64_eocd = codec_append(codec_push_u32_le(codec_empty(), 101075792), codec_zeros(52));
+    z64_loc = codec_push_u32_le(
+        push_u64(codec_push_u32_le(codec_push_u32_le(codec_empty(), 117853008), 0), 0, 0),
+        1,
+    );
+    z64_eocd32 = codec_push_u16_le(
+        codec_push_u32_le(
+            codec_push_u32_le(
+                codec_push_u16_le(
+                    codec_push_u16_le(
+                        codec_push_u16_le(
+                            codec_push_u16_le(codec_push_u32_le(codec_empty(), 101010256), 0),
+                            0,
+                        ),
+                        65535,
+                    ),
+                    65535,
+                ),
+                s32,
+            ),
+            s32,
+        ),
+        0,
+    );
+    z64_all = codec_append(codec_append(z64_eocd, z64_loc), z64_eocd32);
+    rcd_ok = match zip_resolve_cd(e_md, 0) { #badZip -> true, _ -> false }
+        && match zip_resolve_cd(e_bo, 0) { #badZip -> true, _ -> false }
+        && match zip_resolve_cd(z64_eocd32, 0) { #badZip -> true, _ -> false }
+        && match zip_resolve_cd(z64_all, 76) { #badZip -> false, r -> r[0] == 0 && r[1] == 0 && r[2] == 0 }
+        && match zip_resolve_cd(codec_set_i(z64_all, 0, 0), 76) { #badZip -> true, _ -> false }
+        && match zip_resolve_cd(codec_set_i(z64_all, 71, 128), 76) { #badZip -> true, _ -> false }
+        && match zip_resolve_cd(codec_set_i(z64_all, 39, 128), 76) { #badZip -> true, _ -> false }
+        && match zip_resolve_cd(codec_set_i(z64_all, 47, 128), 76) { #badZip -> true, _ -> false }
+        && match zip_resolve_cd(codec_set_i(z64_all, 55, 128), 76) { #badZip -> true, _ -> false }
+        && match zip_resolve_cd(codec_set_i(z64_all, 48, 99), 76) { #badZip -> true, _ -> false };
+    // zip_spans_disjoint: mismatch len, empty, monotone, out-of-order disjoint (merge sort!), overlap, OOB.
+    sp_ok = !zip_spans_disjoint([0], [], 10)
+        && !zip_spans_disjoint([], [], -1)
+        && zip_spans_disjoint([], [], 10)
+        && zip_spans_disjoint([0, 5], [5, 10], 10)
+        && zip_spans_disjoint([20, 0, 10, 5], [25, 5, 15, 10], 30)
+        && !zip_spans_disjoint([10, 0], [20, 15], 30)
+        && !zip_spans_disjoint([0], [15], 10);
+    fits_ok && pack_ok && u64_ok && fe_ok && z64_ok && rcd_ok && sp_ok
+}
+
+/// Covers `zip.zed`: hash bucket growth (>8 entries), lookup hit/miss/probe-limit, LFH/CD/deflate error
+/// paths.
+test_zip_open_lookup_extract_errors() -> bool {
+    lim = archive_limits_default();
+    // 10 entries forces hash bucket table to double from 16 -> 32 and tests linear probing + lookup hit/miss.
+    es10 = loop i {
+        initial .a: [ArchiveEntry] = [];
+        while i < 10;
+        a' = a.push(ArchiveEntry(path: [97 + i, 46, 116], data: [i, i + 1], is_dir: false));
+    }.a;
+    z10 = zip_pack(es10, false) else _ -> @sentinel codec_empty();
+    zi10_ok = match zip_open(z10, lim) {
+        #badZip -> false,
+        #encryptedArchive -> false,
+        #unsupportedMethod -> false,
+        #unsafeArchivePath -> false,
+        #limitExceeded -> false,
+        zi -> {
+            hit = zip_lookup_index(zi, [100, 46, 116]) == 3;
+            miss = zip_lookup_index(zi, [122]) == -1;
+            // Full bucket table triggers probe step limit (`steps > mask`).
+            full_zi = ZipIndex(data: zi.data, metas: zi.metas, buckets: [1, 1], mask: 1);
+            full_miss = zip_lookup_index(full_zi, [122]) == -1;
+            oob_ex = match zip_extract_at(zi, -1, lim) { #badZip -> true, _ -> false }
+                && match zip_extract_at(zi, 99, lim) { #badZip -> true, _ -> false };
+            // Corrupt LFH flags (encrypted), method, DD flag, size, CRC, stored payload CRC, limitExceeded.
+            if zi.metas.len > 0 {
+                m0 = zi.metas[0];
+                e_lfh_enc = match zip_extract_at(
+                    zi with { data = codec_set_i(zi.data, m0.local_off + 6, 1) },
+                    0,
+                    lim,
+                ) {
+                    #encryptedArchive -> true,
+                    _ -> false,
+                };
+                e_lfh_m = match zip_extract_at(
+                    zi with { data = codec_set_i(zi.data, m0.local_off + 8, 8) },
+                    0,
+                    lim,
+                ) {
+                    #badZip -> true,
+                    _ -> false,
+                };
+                e_lfh_dd = match zip_extract_at(
+                    zi with { data = codec_set_i(zi.data, m0.local_off + 6, 8) },
+                    0,
+                    lim,
+                ) {
+                    #badZip -> true,
+                    _ -> false,
+                };
+                e_lfh_sz = match zip_extract_at(
+                    zi with { data = codec_set_i(zi.data, m0.local_off + 18, 99) },
+                    0,
+                    lim,
+                ) {
+                    #badZip -> true,
+                    _ -> false,
+                };
+                e_lfh_crc = match zip_extract_at(
+                    zi with { data = codec_set_i(zi.data, m0.local_off + 14, 99) },
+                    0,
+                    lim,
+                ) {
+                    #corruptChecksum -> true,
+                    _ -> false,
+                };
+                e_st_crc = match zip_extract_at(
+                    zi with { data = codec_set_i(zi.data, m0.local_off + 33, 99) },
+                    0,
+                    lim,
+                ) {
+                    #corruptChecksum -> true,
+                    _ -> false,
+                };
+                tiny = ArchiveLimits(
+                    max_uncompressed_bytes: 1,
+                    max_compression_ratio: 100,
+                    max_entry_count: 20,
+                );
+                e_st_lim = match zip_extract_at(zi, 0, tiny) { #limitExceeded -> true, _ -> false };
+                hit
+                    && miss
+                    && full_miss
+                    && oob_ex
+                    && e_lfh_enc
+                    && e_lfh_m
+                    && e_lfh_dd
+                    && e_lfh_sz
+                    && e_lfh_crc
+                    && e_st_crc
+                    && e_st_lim
+            } else { false }
+        },
+    };
+    // Deflate extraction error paths: badDeflate, forged size, CRC mismatch, ratio exceeded.
+    zeros = loop i {
+        initial .z: [int] = [];
+        while i < 300;
+        z' = z.push(0);
+    }.z;
+    z_def = zip_pack_single([97], zeros, true) else _ -> @sentinel codec_empty();
+    def_errs = match zip_open(z_def, lim) {
+        #badZip -> false,
+        #encryptedArchive -> false,
+        #unsupportedMethod -> false,
+        #unsafeArchivePath -> false,
+        #limitExceeded -> false,
+        zi -> {
+            if zi.metas.len > 0 {
+                m = zi.metas[0];
+                // Corrupt first deflate byte -> #badZip.
+                d1 = match zip_extract_at(zi with { data = codec_set_i(zi.data, 31, 255) }, 0, lim) {
+                    #badZip -> true,
+                    _ -> false,
+                };
+                // Ratio exceeded on 300 zeros with max_ratio=2.
+                rlim = ArchiveLimits(
+                    max_uncompressed_bytes: 1000,
+                    max_compression_ratio: 2,
+                    max_entry_count: 10,
+                );
+                d2 = match zip_extract_at(zi, 0, rlim) { #limitExceeded -> true, _ -> false };
+                // Forged smaller uncomp_size -> #badZip on inflate overrun.
+                m_small = m with { uncomp_size = 5 };
+                d3 = match zip_extract_at(
+                    zi with { data = codec_set_i(zi.data, 22, 5), metas = [m_small] },
+                    0,
+                    lim,
+                ) {
+                    #badZip -> true,
+                    _ -> false,
+                };
+                // Forged larger uncomp_size -> #corruptChecksum (inf.bytes.len != m.uncomp_size).
+                m_big = m with { uncomp_size = 301 };
+                d4 = match zip_extract_at(
+                    zi with { data = codec_set_i(codec_set_i(zi.data, 22, 45), 23, 1), metas = [m_big] },
+                    0,
+                    lim,
+                ) {
+                    #corruptChecksum -> true,
+                    _ -> false,
+                };
+                d1 && d2 && d3 && d4
+            } else { false }
+        },
+    };
+    // CD-level errors via zip_unpack: encrypted CD, unsupported method, max_entry_count exceeded, CD sig bad.
+    z1 = zip_pack_single([97], [1, 2], false) else _ -> @sentinel codec_empty();
+    // Single entry: LFH=30+1=31, data=2 -> CD starts at 33!
+    cd_e1 = match zip_unpack(codec_set_i(z1, 33 + 8, 1), lim) { #encryptedArchive -> true, _ -> false };
+    cd_e2 = match zip_unpack(codec_set_i(z1, 33 + 10, 99), lim) { #unsupportedMethod -> true, _ -> false };
+    cd_e3 = match zip_unpack(codec_set_i(z1, 33, 0), lim) { #badZip -> true, _ -> false };
+    cd_e4 = match zip_unpack(
+        z1,
+        ArchiveLimits(max_uncompressed_bytes: 100, max_compression_ratio: 100, max_entry_count: 0),
+    ) {
+        #limitExceeded -> true,
+        _ -> false,
+    };
+    cd_e5 = match zip_unpack(
+        z1,
+        ArchiveLimits(max_uncompressed_bytes: 1, max_compression_ratio: 100, max_entry_count: 10),
+    ) {
+        #limitExceeded -> true,
+        _ -> false,
+    };
+    zi10_ok && def_errs && cd_e1 && cd_e2 && cd_e3 && cd_e4 && cd_e5
+}
+
+/// Covers remaining error/edge branches across `zip/pack.zed`, `zip/headers.zed`, and `zip.zed`.
+test_zip_closing_branches() -> bool {
+    lim = archive_limits_default();
+    // zip/pack.zed: unsafe path + 65536-byte filename overflow (built in 16 doublings).
+    long_name = loop i {
+        initial .a = [97];
+        while i < 16;
+        a' = codec_append(a, a);
+    }.a;
+    pk_e1 = match zip_pack_single([47, 97], [], false) { #unsafeArchivePath -> true, _ -> false };
+    pk_e2 = match zip_pack_single(long_name, [], false) { #limitExceeded -> true, _ -> false };
+    // zip/headers.zed: cd_disk != 0, disk_entries != count32, partial ZIP64 sentinels, negative/empty/tie
+    // spans.
+    eocd0 = zip_build_eocd(0, 0, 0);
+    s32 = 4294967295;
+    z64_eocd = codec_append(codec_push_u32_le(codec_empty(), 101075792), codec_zeros(52));
+    z64_loc = codec_push_u32_le(
+        push_u64(codec_push_u32_le(codec_push_u32_le(codec_empty(), 117853008), 0), 0, 0),
+        1,
+    );
+    // Partial ZIP64: only count32 == 65535 (sz32=0, off32=0), and only off32 == s32 (count32=0, sz32=0).
+    e_cnt_only = codec_set_i(codec_set_i(codec_set_i(codec_set_i(eocd0, 8, 255), 9, 255), 10, 255), 11, 255);
+    e_off_only = codec_set_i(
+        codec_set_i(codec_set_i(codec_set_i(eocd0, 16, 255), 17, 255), 18, 255),
+        19,
+        255,
+    );
+    z64_p1 = codec_append(codec_append(z64_eocd, z64_loc), e_cnt_only);
+    z64_p2 = codec_append(codec_append(z64_eocd, z64_loc), e_off_only);
+    hdr_ok = match zip_resolve_cd(codec_set_i(eocd0, 6, 1), 0) { #badZip -> true, _ -> false }
+        && match zip_resolve_cd(codec_set_i(eocd0, 8, 1), 0) { #badZip -> true, _ -> false }
+        && match zip_resolve_cd(z64_p1, 76) { #badZip -> false, r -> r[0] == 0 && r[1] == 0 && r[2] == 0 }
+        && match zip_resolve_cd(z64_p2, 76) { #badZip -> false, r -> r[0] == 0 && r[1] == 0 && r[2] == 0 }
+        && !zip_spans_disjoint([-1], [5], 10)
+        && !zip_spans_disjoint([5], [5], 10)
+        && !zip_spans_disjoint([10, 0, 10], [15, 5, 12], 20);
+    // zip.zed: zip_open bad EOCD, bad CD, trunc CD entry, bad ZIP64 extra, unsafe path, trailing CD byte, bad
+    // LFH.
+    z1 = zip_pack_single([97], [1, 2], false) else _ -> @sentinel codec_empty();
+    // Single entry: LFH=31, data=2 -> CD starts at 33 (len=47), EOCD starts at 80.
+    zo1 = match zip_open([1, 2], lim) { #badZip -> true, _ -> false };
+    zo2 = match zip_open(codec_set_i(z1, 80 + 16, 99), lim) { #badZip -> true, _ -> false };
+    zo3 = match zip_open(codec_set_i(z1, 33 + 28, 99), lim) { #badZip -> true, _ -> false };
+    zo4 = match zip_open(
+        codec_set_i(
+            codec_set_i(codec_set_i(codec_set_i(z1, 33 + 20, 255), 33 + 21, 255), 33 + 22, 255),
+            33 + 23,
+            255,
+        ),
+        lim,
+    ) {
+        #badZip -> true,
+        _ -> false,
+    };
+    zo5 = match zip_open(codec_set_i(z1, 33 + 46, 47), lim) { #unsafeArchivePath -> true, _ -> false };
+    zo6 = match zip_open(codec_set_i(z1, 80 + 12, 48), lim) { #badZip -> true, _ -> false };
+    zo7 = match zip_open(codec_set_i(z1, 0, 0), lim) { #badZip -> true, _ -> false };
+    zo8 = match zip_open(codec_set_i(z1, 26, 99), lim) { #badZip -> true, _ -> false };
+    // zip_unpack error propagation for unsafe path, LFH encrypted, LFH bad method, LFH bad CRC, LFH name
+    // mismatch.
+    zu1 = match zip_unpack(codec_set_i(z1, 33 + 46, 47), lim) { #unsafeArchivePath -> true, _ -> false };
+    zu2 = match zip_unpack(codec_set_i(z1, 6, 1), lim) { #encryptedArchive -> true, _ -> false };
+    zu3 = match zip_unpack(codec_set_i(z1, 8, 8), lim) { #badZip -> true, _ -> false };
+    zu4 = match zip_unpack(codec_set_i(z1, 14, 99), lim) { #corruptChecksum -> true, _ -> false };
+    zu5 = match zip_unpack(codec_set_i(z1, 30, 98), lim) { #badZip -> true, _ -> false };
+    // Data descriptor bit 3 set in both CD & LFH -> skips LFH size/CRC check and extracts cleanly!
+    z1_dd = codec_set_i(codec_set_i(z1, 6, 8), 33 + 8, 8);
+    dd_ok = (zip_unpack(z1_dd, lim) else _ -> @sentinel archive_empty_entries()).len == 1;
+    // Deflate trailing byte (comp_size + 1) -> #badZip; deflate uncomp >= max_uncompressed_bytes ->
+    // #limitExceeded.
+    z_def = zip_pack_single([97], [65, 65, 65, 65, 65, 65, 65, 65], true) else _ -> @sentinel codec_empty();
+    def_extra = match zip_open(z_def, lim) {
+        #badZip -> false,
+        #encryptedArchive -> false,
+        #unsupportedMethod -> false,
+        #unsafeArchivePath -> false,
+        #limitExceeded -> false,
+        zi -> if zi.metas.len > 0 {
+            m = zi.metas[0];
+            // Add 1 trailing byte to data + bump comp_size by 1 -> inf.next_pos != m.comp_size -> #badZip.
+            m_tr = m with { comp_size = m.comp_size + 1 };
+            z_tr = codec_set_i(codec_append(zi.data, [0]), 18, m.comp_size + 1);
+            t1 = match zip_extract_at(zi with { data = z_tr, metas = [m_tr] }, 0, lim) {
+                #badZip -> true,
+                _ -> false,
+            };
+            // LFH bad sig directly in zip_extract_at.
+            t2 = match zip_extract_at(zi with { data = codec_set_i(zi.data, 0, 0) }, 0, lim) {
+                #badZip -> true,
+                _ -> false,
+            };
+            // Deflate CRC mismatch with matching length (flip crc32 in meta + LFH).
+            m_crc = m with { crc32 = bitXor(m.crc32, 1) };
+            z_crc = codec_set_i(zi.data, 14, bitXor(m.crc32, 1));
+            t3 = match zip_extract_at(zi with { data = z_crc, metas = [m_crc] }, 0, lim) {
+                #corruptChecksum -> true,
+                _ -> false,
+            };
+            t1 && t2 && t3
+        } else { false },
+    };
+    // Avoid unused warning on s32.
+    pk_e1
+        && pk_e2
+        && hdr_ok
+        && s32 > 0
+        && zo1
+        && zo2
+        && zo3
+        && zo4
+        && zo5
+        && zo6
+        && zo7
+        && zo8
+        && zu1
+        && zu2
+        && zu3
+        && zu4
+        && zu5
+        && dd_ok
+        && def_extra
+}

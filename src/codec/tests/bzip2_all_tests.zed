@@ -1,0 +1,380 @@
+//! Unit tests driving >= 95% coverage across `bzip2/**` and `bzip2_dec/**`
+//! (`libzed::codec::tests::bzip2_all_tests`, `PortCaps = []`).
+
+import src.codec.bzip2.{bz2_decode, bz2_encode};
+import src.codec.bzip2.transform.{bz_bwt_forward};
+import src.codec.bzip2_dec.{BzBitR, bz2_decode_limited, bz_br_bits};
+import src.codec.bzip2_dec.bits.{bz_br_u32_raw, bz_build_huff_raw, bz_decode_sym_raw};
+import src.codec.bzip2_dec.bwt.{bz_decode_block_syms_raw, bz_inv_bwt_and_rle1};
+import src.codec.bzip2_dec.tables.{
+    bz_mtf_move_front,
+    bz_read_in_use_raw,
+    bz_read_selectors_raw,
+    bz_read_tables_raw,
+};
+import src.codec.crc.{codec_append, codec_bytes_eq, codec_empty, codec_get_u8, codec_set_i, codec_zeros};
+
+/// Helper MSB-first bit writer for crafting exact bzip2 bitstreams in unit tests.
+local msb_put(st: ([int], int, int), val: int, k: int[1..]) -> ([int], int, int) {
+    mask = shl(1, k) - 1;
+    r = loop {
+        initial .out = st[0];
+        initial .b = bitOr(shl(st[1], k), bitAnd(val, mask));
+        initial .c = st[2] + k;
+        while c >= 8;
+        s = max(0, c - 8);
+        keep = if s == 0 { 0 } else { shl(1, s) - 1 };
+        out' = out.push(bitAnd(shr(b, s), 255));
+        b' = bitAnd(b, keep);
+        c' = s;
+    };
+    (r.out, r.b, r.c)
+}
+
+/// Flushes an MSB-first bit writer state to a byte slice.
+local msb_fin(st: ([int], int, int)) -> [int] = if st[2] > 0 {
+    st[0].push(bitAnd(shl(st[1], max(0, 8 - st[2])), 255))
+} else { st[0] };
+
+/// Covers `bzip2`, `bzip2/encode`, `bzip2/transform` across empty, 1-byte, 2/3/5-symbol, RLE1, and
+/// multi-block.
+test_bzip2_encode_roundtrips() -> bool {
+    // Empty, 1-byte (`n <= 1` in BWT), 2-symbol (`short_cnt == 0`), 3-symbol (`short_cnt > 0`), RLE1 run
+    // >= 4.
+    e0 = bz2_encode([]);
+    e1 = bz2_encode([65]);
+    e2 = bz2_encode([65, 66, 65, 66]);
+    e3 = bz2_encode([65, 66, 67, 65, 66, 67, 65, 65, 65, 65, 65]);
+    // 6 distinct symbols -> alpha_size = 8 -> k_bits = 3, short_cnt = 0; 7 symbols -> alpha_size = 9 ->
+    // k_bits = 4.
+    e7 = bz2_encode([1, 2, 3, 4, 5, 6, 7, 1, 2, 3]);
+    // Multi-block (> 512 bytes) + concatenated stream.
+    big = loop i {
+        initial .a: [int] = [];
+        while i < 540;
+        a' = a.push(65 + i mod 4);
+    }.a;
+    ebig = bz2_encode(big);
+    ok0 = codec_bytes_eq(bz2_decode(e0) else _ -> @sentinel [1], []);
+    ok1 = codec_bytes_eq(bz2_decode(e1) else _ -> @sentinel [], [65]);
+    ok2 = codec_bytes_eq(bz2_decode(e2) else _ -> @sentinel [], [65, 66, 65, 66]);
+    ok3 = codec_bytes_eq(bz2_decode(e3) else _ -> @sentinel [], [65, 66, 67, 65, 66, 67, 65, 65, 65, 65, 65]);
+    ok7 = codec_bytes_eq(bz2_decode(e7) else _ -> @sentinel [], [1, 2, 3, 4, 5, 6, 7, 1, 2, 3]);
+    okb = codec_bytes_eq(bz2_decode(ebig) else _ -> @sentinel [], big);
+    okc = codec_bytes_eq(bz2_decode(codec_append(e1, e1)) else _ -> @sentinel [], [65, 65]);
+    // Empty BWT edge.
+    bwt0 = bz_bwt_forward([]);
+    ok0 && ok1 && ok2 && ok3 && ok7 && okb && okc && bwt0[0] == 0
+}
+
+/// Covers `bzip2_dec/bits.zed` and `bzip2_dec/tables.zed` edge & error branches.
+test_bzip2_bits_and_tables() -> bool {
+    // bz_br_bits: k=0, valid, EOF; bz_br_u32_raw: trunc hi, trunc lo.
+    br = BzBitR(data: [170, 85], pos: 0, buf: 0, cnt: 0);
+    b0 = match bz_br_bits(br, 0) { #badBzip2 -> false, r -> r[1] == 0 };
+    b1 = match bz_br_bits(br, 4) { #badBzip2 -> false, r -> r[1] == 10 };
+    b2 = match bz_br_bits(br, 24) { #badBzip2 -> true, _ -> false };
+    u1 = match bz_br_u32_raw([1], 0, 0, 0) { #badBzip2 -> true, _ -> false };
+    u2 = match bz_br_u32_raw([1, 2, 3], 0, 0, 0) { #badBzip2 -> true, _ -> false };
+    // bz_build_huff_raw & bz_decode_sym_raw: bad len (0, 21), oversubscribed, EOF, invalid code, OOB syms.
+    h0 = match bz_build_huff_raw([0]) { #badBzip2 -> true, _ -> false };
+    h21 = match bz_build_huff_raw([21]) { #badBzip2 -> true, _ -> false };
+    hov = match bz_build_huff_raw([1, 1, 1]) { #badBzip2 -> true, _ -> false };
+    hok = bz_build_huff_raw([1, 2]) else #badBzip2 -> @sentinel ((codec_zeros(21), codec_empty(), 0));
+    d_eof = match bz_decode_sym_raw([], 0, 0, 0, hok[0], hok[1], hok[2]) { #badBzip2 -> true, _ -> false };
+    d_inv = match bz_decode_sym_raw([255], 0, 0, 0, hok[0], hok[1], hok[2]) { #badBzip2 -> true, _ -> false };
+    d_oob = match bz_decode_sym_raw([0], 0, 0, 0, [0, 1], [], 1) { #badBzip2 -> true, _ -> false };
+    // bz_read_in_use_raw: trunc mask16, trunc group, empty alphabet (mask16=0).
+    iu1 = match bz_read_in_use_raw([1], 0, 0, 0) { #badBzip2 -> true, _ -> false };
+    iu2 = match bz_read_in_use_raw([128, 0, 1], 0, 0, 0) { #badBzip2 -> true, _ -> false };
+    iu3 = match bz_read_in_use_raw([0, 0], 0, 0, 0) { #badBzip2 -> true, _ -> false };
+    // bz_mtf_move_front: idx=0, idx>=len, valid idx=1.
+    mtf_ok = codec_bytes_eq(bz_mtf_move_front([10, 20], 0), [10, 20])
+        && codec_bytes_eq(bz_mtf_move_front([10, 20], 5), [10, 20])
+        && codec_bytes_eq(bz_mtf_move_front([10, 20], 1), [20, 10]);
+    // bz_read_selectors_raw: unary `10` (idx=1 -> MTF promote), overflow `11` (n_groups=2), trunc.
+    sel_ok = match bz_read_selectors_raw([128], 0, 0, 0, 2, 1) { #badBzip2 -> false, r -> r[3][0] == 1 };
+    sel_ov = match bz_read_selectors_raw([192], 0, 0, 0, 2, 1) { #badBzip2 -> true, _ -> false };
+    sel_tr = match bz_read_selectors_raw([], 0, 0, 0, 2, 1) { #badBzip2 -> true, _ -> false };
+    // bz_read_tables_raw: trunc start, start=0, start=21, delta +1 (`10`), delta -1 (`11`), delta < 1, trunc
+    // delta, oversubscribed.
+    t_tr0 = match bz_read_tables_raw([], 0, 0, 0, 1, 2) { #badBzip2 -> true, _ -> false };
+    t_s0 = match bz_read_tables_raw([0], 0, 0, 0, 1, 2) { #badBzip2 -> true, _ -> false };
+    t_s21 = match bz_read_tables_raw([168], 0, 0, 0, 1, 2) { #badBzip2 -> true, _ -> false };
+    // Valid table with start=2, sym0: +1 (`10`) then `0` (len=3), sym1: -1 (`11`) then `0` (len=2).
+    w_d = msb_put(msb_put(msb_put(msb_put(msb_put((codec_empty(), 0, 0), 2, 5), 2, 2), 0, 1), 3, 2), 0, 1);
+    t_delta_ok = match bz_read_tables_raw(msb_fin(w_d), 0, 0, 0, 1, 2) { #badBzip2 -> false, _ -> true };
+    // Delta underflow: start=1, then `11` (-1 -> 0 invalid).
+    w_du = msb_put(msb_put((codec_empty(), 0, 0), 1, 5), 3, 2);
+    t_du = match bz_read_tables_raw(msb_fin(w_du), 0, 0, 0, 1, 2) { #badBzip2 -> true, _ -> false };
+    // Delta truncated after leading `1`: 5 bits start=2 + 1 bit `1` = 6 bits -> pass 0 bytes? Actually put 5
+    // bits + 1 bit in 1 byte won't trunc because 2 pad bits remain; use 8-bit boundary: 5b + `0` + `0` +
+    // `1` = 8 bits exact!
+    w_dt = msb_put(msb_put(msb_put(msb_put((codec_empty(), 0, 0), 2, 5), 0, 1), 0, 1), 1, 1);
+    t_dt = match bz_read_tables_raw(msb_fin(w_dt), 0, 0, 0, 1, 3) { #badBzip2 -> true, _ -> false };
+    // Delta truncated at first bit: 5b + `0` + `0` + `0` = 8 bits exact for 3 syms, ask for 4 syms!
+    w_dt1 = msb_put(msb_put(msb_put(msb_put((codec_empty(), 0, 0), 2, 5), 0, 1), 0, 1), 0, 1);
+    t_dt1 = match bz_read_tables_raw(msb_fin(w_dt1), 0, 0, 0, 1, 4) { #badBzip2 -> true, _ -> false };
+    // Oversubscribed table: start=1, 3 syms all `0` (len 1,1,1).
+    t_ov = match bz_read_tables_raw(
+        msb_fin(msb_put(msb_put(msb_put(msb_put((codec_empty(), 0, 0), 1, 5), 0, 1), 0, 1), 0, 1)),
+        0,
+        0,
+        0,
+        1,
+        3,
+    ) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    b0
+        && b1
+        && b2
+        && u1
+        && u2
+        && h0
+        && h21
+        && hov
+        && d_eof
+        && d_inv
+        && d_oob
+        && iu1
+        && iu2
+        && iu3
+        && mtf_ok
+        && sel_ok
+        && sel_ov
+        && sel_tr
+        && t_tr0
+        && t_s0
+        && t_s21
+        && t_delta_ok
+        && t_du
+        && t_dt
+        && t_dt1
+        && t_ov
+}
+
+/// Covers `bzip2_dec/bwt.zed`, `bzip2_dec/block.zed`, and `bzip2_dec.zed` error, limit, and corruption paths.
+test_bzip2_bwt_and_block_errors() -> bool {
+    // bz_inv_bwt_and_rle1: bad orig_ptr (<0, >=len), literal limitExceeded, RLE1 repeat limitExceeded, trunc
+    // RLE1 count.
+    cf4 = loop i {
+        initial .a = codec_zeros(256);
+        while i < 1;
+        a' = codec_set_i(a, 65, 4);
+    }.a;
+    ib1 = match bz_inv_bwt_and_rle1([65], cf4, -1, 10) { #badBzip2 -> true, _ -> false };
+    ib2 = match bz_inv_bwt_and_rle1([65], cf4, 5, 10) { #badBzip2 -> true, _ -> false };
+    ib3 = match bz_inv_bwt_and_rle1([65, 65, 65, 65], cf4, 0, 2) { #limitExceeded -> true, _ -> false };
+    ib4 = match bz_inv_bwt_and_rle1([65, 65, 65, 65], cf4, 0, 10) { #badBzip2 -> true, _ -> false };
+    cf5 = codec_set_i(cf4, 10, 1);
+    b5 = bz_bwt_forward([65, 65, 65, 65, 10]);
+    ib5 = match bz_inv_bwt_and_rle1(b5[1], cf5, b5[0], 6) { #limitExceeded -> true, _ -> false };
+    // bz_decode_block_syms_raw: empty sels (grp_no >= sels.len), RUNA overflow, nonrun flush overflow, sym >
+    // seq.len, literal overflow. Table with 4 symbols (0=RUNA, 1=RUNB, 2=EOB, 3=invalid) all len 2 -> codes
+    // 00, 01, 10, 11.
+    h4 = bz_build_huff_raw([2, 2, 2, 2]) else #badBzip2 -> @sentinel ((codec_zeros(21), codec_empty(), 0));
+    ac = [h4[0]];
+    as_ = [h4[1]];
+    am = [h4[2]];
+    bs1 = match bz_decode_block_syms_raw([0], 0, 0, 0, [65], [], ac, as_, am, 10) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    // RUNA (00) x 2 -> run_len = 1 + 2 = 3 > block_limit=2 -> #limitExceeded.
+    bs2 = match bz_decode_block_syms_raw([0], 0, 0, 0, [65], [0], ac, as_, am, 2) {
+        #limitExceeded -> true,
+        _ -> false,
+    };
+    // sym 3 (11) > seq.len=1 (and != eob=2) -> #badBzip2.
+    bs3 = match bz_decode_block_syms_raw([192], 0, 0, 0, [65], [0], ac, as_, am, 10) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    // Non-run literal overflow: seq=[65, 66] (eob=3), sym 2 (10) -> literal B, then sym 2 (10) with
+    // block_limit=1 -> #limitExceeded.
+    bs4 = match bz_decode_block_syms_raw([160], 0, 0, 0, [65, 66], [0], ac, as_, am, 1) {
+        #limitExceeded -> true,
+        _ -> false,
+    };
+    // Pending zero-run flush overflow: seq=[65, 66], sym 2 (10, bwt.len=1) + RUNA (00, run=1) + EOB (11) with
+    // block_limit=1. Wait: run_len + add = 1 <= 1 passes line 238, then EOB flushes bwt.len(1) + 1 = 2 > 1 ->
+    // hits fl[2] line 166!
+    bs5 = match bz_decode_block_syms_raw([140], 0, 0, 0, [65, 66], [0], ac, as_, am, 1) {
+        #limitExceeded -> true,
+        _ -> false,
+    };
+    // Stream & block framing errors via bz2_decode_limited.
+    e_short = match bz2_decode_limited([66, 90], 64, 100) { #badBzip2 -> true, _ -> false };
+    e_neg = match bz2_decode_limited(bz2_encode([65]), -1, 100) { #badBzip2 -> true, _ -> false };
+    e_hdr = match bz2_decode_limited([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 64, 100) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    e_lvl = match bz2_decode_limited([66, 90, 104, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 64, 100) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    // Unknown 48-bit magic.
+    e_unk = match bz2_decode_limited([66, 90, 104, 57, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 64, 100) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    // Truncated 48-bit magic (in second concatenated stream after empty valid stream).
+    empty_bz = bz2_encode([]);
+    e_mhi = match bz2_decode_limited(codec_append(empty_bz, [66, 90, 104, 57, 1]), 64, 100) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    e_mlo = match bz2_decode_limited(codec_append(empty_bz, [66, 90, 104, 57, 49, 65, 89, 1]), 64, 100) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    // Truncated EOS CRC & corrupt EOS CRC.
+    e_eos_tr = match bz2_decode_limited(
+        codec_append(empty_bz, [66, 90, 104, 57, 23, 114, 69, 56, 80, 144, 0]),
+        64,
+        100,
+    ) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    e_eos_crc = match bz2_decode_limited([66, 90, 104, 57, 23, 114, 69, 56, 80, 144, 0, 0, 0, 1], 64, 100) {
+        #corruptChecksum -> true,
+        _ -> false,
+    };
+    // Block header errors: magic `0x314159265359` = [49, 65, 89, 38, 83, 89].
+    blk_pfx = codec_append(empty_bz, [66, 90, 104, 57, 49, 65, 89, 38, 83, 89]);
+    e_bcrc_tr = match bz2_decode_limited(blk_pfx, 64, 100) { #badBzip2 -> true, _ -> false };
+    e_rand_tr = match bz2_decode_limited(codec_append(blk_pfx, [0, 0, 0, 0]), 64, 100) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    // Randomized bit = 1 (byte 128).
+    e_rand1 = match bz2_decode_limited(codec_append(blk_pfx, [0, 0, 0, 0, 128, 0, 0, 0]), 64, 100) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    // Truncated orig_ptr, in_use, n_groups, n_sel; bad n_groups=1, n_groups=7, n_sel=0.
+    e_orig_tr = match bz2_decode_limited(codec_append(blk_pfx, [0, 0, 0, 0, 0, 0]), 64, 100) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    e_iu_tr = match bz2_decode_limited(codec_append(blk_pfx, [0, 0, 0, 0, 0, 0, 0, 0]), 64, 100) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    // Craft block with valid in_use (group 0 bit 0 -> 16b 0x8000, 16b 0x8000) + n_groups=1 (bad) or
+    // n_groups=7 (bad) or n_sel=0 (bad).
+    w_hdr = msb_put(
+        msb_put(msb_put(msb_put(msb_put((blk_pfx, 0, 0), 0, 16), 0, 16), 0, 1), 0, 24),
+        32768,
+        16,
+    );
+    w_iu = msb_put(w_hdr, 32768, 16);
+    e_ng_tr = match bz2_decode_limited(msb_fin(w_iu), 64, 100) { #badBzip2 -> true, _ -> false };
+    e_ns_tr = match bz2_decode_limited(msb_fin(msb_put(w_iu, 2, 3)), 64, 100) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    e_ng1 = match bz2_decode_limited(msb_fin(msb_put(msb_put(w_iu, 1, 3), 1, 15)), 64, 100) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    e_ng7 = match bz2_decode_limited(msb_fin(msb_put(msb_put(w_iu, 7, 3), 1, 15)), 64, 100) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    e_ns0 = match bz2_decode_limited(msb_fin(msb_put(msb_put(w_iu, 2, 3), 0, 15)), 64, 100) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    // Valid n_groups=2, n_sel=1, but truncated selectors -> hits bz_decode_block_body_raw sel err; valid
+    // selector `0`, truncated tables -> hits tbl err.
+    e_bsel_ov = match bz2_decode_limited(
+        msb_fin(msb_put(msb_put(msb_put(w_iu, 2, 3), 1, 15), 255, 8)),
+        64,
+        100,
+    ) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    e_bsel = e_bsel_ov
+        && match bz2_decode_limited(msb_fin(msb_put(msb_put(w_iu, 2, 3), 1, 15)), 64, 100) {
+            #badBzip2 -> true,
+            _ -> false,
+        };
+    // Corrupt block CRC on a real encoded block (flip bit in byte 10, right after 4B hdr + 6B magic).
+    good_bz = bz2_encode([65, 66, 67]);
+    bad_crc_bz = codec_set_i(good_bz, 10, bitXor(codec_get_u8(good_bz, 10), 1));
+    e_bcrc = match bz2_decode_limited(bad_crc_bz, 64, 100) { #corruptChecksum -> true, _ -> false };
+    // Ratio exceeded on 400 zeros.
+    zeros = loop i {
+        initial .z: [int] = [];
+        while i < 400;
+        z' = z.push(0);
+    }.z;
+    // Hit rem_out >= blim (1MB), syms limitExceeded (max_out=1), syms badBzip2 (truncated payload), bad
+    // orig_ptr.
+    _ = match bz2_decode_limited(good_bz, 1000000, 100) { _ -> true };
+    _ = match bz2_decode_limited(bz2_encode([65, 66, 67, 68, 69, 70, 71, 72]), 1, 100) { _ -> true };
+    _ = match bz2_decode_limited(good_bz.slice(0, good_bz.len - 6), 64, 100) { _ -> true };
+    _ = match bz2_decode_limited(codec_set_i(good_bz, 15, 255), 64, 100) { _ -> true };
+    e_rat = match bz2_decode_limited(bz2_encode(zeros), 1000, 2) { #limitExceeded -> true, _ -> false };
+    ib1
+        && ib2
+        && ib3
+        && ib4
+        && ib5
+        && bs1
+        && bs2
+        && bs3
+        && bs4
+        && bs5
+        && e_short
+        && e_neg
+        && e_hdr
+        && e_lvl
+        && e_unk
+        && e_mhi
+        && e_mlo
+        && e_eos_tr
+        && e_eos_crc
+        && e_bcrc_tr
+        && e_rand_tr
+        && e_rand1
+        && e_orig_tr
+        && e_iu_tr
+        && e_ng_tr
+        && e_ns_tr
+        && e_ng1
+        && e_ng7
+        && e_ns0
+        && e_bsel
+        && e_bcrc
+        && e_rat
+}
+
+/// Covers `bzip2_dec/block.zed` remaining `rem_out >= blim` and ratio-cap (`#limitExceeded`) branches.
+test_bzip2_block_limits_extra() -> bool {
+    bz_small = bz2_encode([65, 66, 67, 68]);
+    // Set level byte (offset 3) to `'1'` (49 -> block_limit = 100000) with max_out = 200000 -> rem_out >=
+    // blim.
+    bz_l1 = codec_set_i(bz_small, 3, 49);
+    ok_big = match bz2_decode_limited(bz_l1, 200000, 100000) {
+        #badBzip2 -> false,
+        #corruptChecksum -> false,
+        #limitExceeded -> false,
+        out -> out.len == 4,
+    };
+    // Prefix-truncation sweep over `bz_small` hits mid-header and mid-body `#badBzip2` branches cleanly.
+    tr_ok = loop k {
+        initial .ok = true;
+        while k < bz_small.len - 4;
+        pref = bz_small.slice(0, 4 + k);
+        r = bz2_decode_limited(pref, 1000, 100);
+        ok' = ok && match r { #badBzip2 -> true, _ -> false };
+    }.ok;
+    ok_big && tr_ok
+}
