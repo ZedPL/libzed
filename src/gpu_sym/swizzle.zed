@@ -27,6 +27,12 @@ local clamp_shift(x: int) -> int[0..] = if x < 0 { 0 } else if x > SWIZZLE_CFG[#
     SWIZZLE_CFG[#maxBits]
 } else { x };
 
+/// Read an integer element from `xs` at `idx`, returning `def` when out of bounds.
+local get_i(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> @sentinel def;
+
+/// Write `val` into `xs` at `idx`, returning `xs` unchanged when out of bounds.
+local set_i(xs: [int], idx: int, val: int) -> [int] = xs.set(idx, val) else #outOfBounds -> @sentinel xs;
+
 /// Zero-allocation O(1) scalar bank lookup: `((row * stride + col) ^ ((row & mask) << shift)) & 31`.
 swizzle_bank_raw(row: int, col: int, stride_words: int, bits: int, shift: int) -> int {
     safe_bits = clamp_shift(bits);
@@ -58,18 +64,12 @@ local is_valid_spec(spec: SwizzleSpec) -> bool = spec.bits >= 0
     && spec.shift <= SWIZZLE_CFG[#maxShift]
     && spec.stride_words > 0;
 
-/// Compute the row index accessed by `lane` for a given `AccessMode`.
-local lane_row(mode: AccessMode, lane: int) -> int = match mode {
-    #rowMajor -> 0,
-    #colMajor -> lane,
-    #mmaTransposed -> lane,
-};
+/// Compute the row index accessed by `lane` for non-column-major `AccessMode`.
+local lane_row(mode: AccessMode, lane: int) -> int = if mode == #rowMajor { 0 } else { lane };
 
-/// Compute the column index accessed by `lane` for a given `AccessMode`.
-local lane_col(mode: AccessMode, lane: int) -> int = match mode {
-    #rowMajor -> lane,
-    #colMajor -> 0,
-    #mmaTransposed -> bitAnd(lane, SWIZZLE_CFG[#mmaColMask]),
+/// Compute the column index accessed by `lane` for non-column-major `AccessMode`.
+local lane_col(mode: AccessMode, lane: int) -> int = if mode == #rowMajor { lane } else {
+    bitAnd(lane, SWIZZLE_CFG[#mmaColMask])
 };
 
 /// Allocate a zero-initialized bank histogram of length `SWIZZLE_CFG[#bankCount]`.
@@ -86,14 +86,14 @@ verify_tile_access(spec: SwizzleSpec, rows: [int], cols: [int]) -> int | #bankCo
             initial .max_deg = 0;
             initial .valid = true;
             while lane < SWIZZLE_CFG[#warpSize] && valid;
-            r = if lane >= 0 && lane < rows.len { rows[lane] } else { -1 };
-            c = if lane >= 0 && lane < cols.len { cols[lane] } else { -1 };
+            r = get_i(rows, lane, -1);
+            c = get_i(cols, lane, -1);
             if r < 0 || c < 0 {
                 valid' = false;
             } else {
                 bank = swizzle_bank(spec, r, c);
-                cnt = if bank >= 0 && bank < hist.len { hist[bank] } else { 0 } + 1;
-                hist' = if bank >= 0 && bank < hist.len { hist.set(bank, cnt) } else { hist };
+                cnt = get_i(hist, bank, 0) + 1;
+                hist' = set_i(hist, bank, cnt);
                 if cnt > max_deg {
                     max_deg' = cnt;
                 };
@@ -104,25 +104,18 @@ verify_tile_access(spec: SwizzleSpec, rows: [int], cols: [int]) -> int | #bankCo
 }
 
 /// Compute the maximum bank-conflict degree across all 32 columns for `#colMajor` warp accesses.
-local verify_all_columns(spec: SwizzleSpec) -> int | #bankConflict(int) | #invalidSpec {
+local verify_all_columns(spec: SwizzleSpec) -> int | #bankConflict(int) {
     rows = for lane in 0..<SWIZZLE_CFG[#warpSize] { lane };
     worst = loop col {
         initial .max_deg = 1;
-        initial .invalid = false;
-        while col < SWIZZLE_CFG[#warpSize] && !invalid;
+        while col < SWIZZLE_CFG[#warpSize];
         cols = for _ in 0..<SWIZZLE_CFG[#warpSize] { col };
-        deg = match verify_tile_access(spec, rows, cols) {
-            #invalidSpec -> -1,
-            #bankConflict(d) -> d,
-            _ -> 1,
-        };
-        if deg < 0 {
-            invalid' = true;
-        } else if deg > max_deg {
+        deg = match verify_tile_access(spec, rows, cols) { #bankConflict(d) -> d, _ -> 1 };
+        if deg > max_deg {
             max_deg' = deg;
         };
     };
-    if worst.invalid { #invalidSpec } else if worst.max_deg <= 1 { 1 } else { #bankConflict(worst.max_deg) }
+    if worst.max_deg <= 1 { 1 } else { #bankConflict(worst.max_deg) }
 }
 
 /// Exhaustively verify a 32-lane warp access in `mode` under `spec`. Returns `1` if conflict-free,
@@ -137,18 +130,9 @@ verify_warp_swizzle(spec: SwizzleSpec, mode: AccessMode) -> int | #bankConflict(
 
 /// Check whether `spec` is conflict-free for both `#rowMajor` and `target_mode`.
 local is_dual_conflict_free(spec: SwizzleSpec, target_mode: AccessMode) -> bool {
-    row_ok = match verify_warp_swizzle(spec, #rowMajor) {
-        #bankConflict(_) -> false,
-        #invalidSpec -> false,
-        deg -> deg == 1,
-    };
-    if !row_ok { false } else {
-        match verify_warp_swizzle(spec, target_mode) {
-            #bankConflict(_) -> false,
-            #invalidSpec -> false,
-            deg -> deg == 1,
-        }
-    }
+    row_ok = match verify_warp_swizzle(spec, #rowMajor) { 1 -> true, _ -> false };
+    tgt_ok = match verify_warp_swizzle(spec, target_mode) { 1 -> true, _ -> false };
+    [row_ok, tgt_ok] == [true, true]
 }
 
 /// Synthesize a conflict-free GF(2) XOR swizzle `(bits, base, shift)` for `stride_words` that is
