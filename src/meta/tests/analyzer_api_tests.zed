@@ -1,0 +1,182 @@
+//! Exhaustive branch and function coverage tests for `src.meta.analyzer_api`.
+
+import src.meta.analyzer_api.{
+    AnalyzerDiagnostic,
+    AnalyzerReport,
+    RepairEdit,
+    analyzer_cache_key,
+    analyzer_cache_key_o1,
+    run_analyzer_with_fuel,
+    validate_analyzer_report,
+    validate_repair_edits,
+};
+import src.meta.cert_check.{IntervalCert, cert_interval};
+import src.meta.ir_view.{IR_VIEW_SCHEMA_VERSION, ZirGraphView, ZirNodeView, ZirRegionView, span_new};
+
+/// Covers unsorted `validate_repair_edits` (triggers `sort_spans`, `merge_spans`, `span_leq`, and
+/// `sorted_spans_disjoint` for both disjoint and overlapping edits).
+@test
+test_analyzer_api_sort_and_validate_edits() -> bool {
+    // Unsorted disjoint edits across multiple units and same-start/different-end tie-breaks.
+    disj_edits: [RepairEdit] = [
+        RepairEdit(span: span_new(1, 20, 30), replacement: "a", description: "u1-late"),
+        RepairEdit(span: span_new(0, 10, 15), replacement: "b", description: "u0-mid"),
+        RepairEdit(span: span_new(0, 2, 5), replacement: "c", description: "u0-early"),
+        RepairEdit(span: span_new(1, 0, 8), replacement: "d", description: "u1-early"),
+        RepairEdit(span: span_new(0, 5, 5), replacement: "e", description: "u0-pt"),
+    ];
+    r_disj = validate_repair_edits(disj_edits) == #editsOk;
+    // Unsorted overlapping edits (including same unit & same start_byte with different end_byte).
+    ov_edits: [RepairEdit] = [
+        RepairEdit(span: span_new(0, 10, 25), replacement: "x", description: "later-wider"),
+        RepairEdit(span: span_new(0, 10, 15), replacement: "y", description: "same-start"),
+        RepairEdit(span: span_new(0, 0, 5), replacement: "z", description: "early"),
+    ];
+    r_ov = validate_repair_edits(ov_edits) == #overlappingEdits;
+    // Invalid edit span.
+    r_bad = validate_repair_edits([RepairEdit(span: span_new(0, 9, 3), replacement: "x", description: "bad")])
+        == #invalidSpan;
+    r_disj && r_ov && r_bad
+}
+
+/// Covers every failure arm of `validate_analyzer_report`, `graph_has_node_id`, and `run_analyzer_with_fuel`.
+@test
+test_analyzer_api_report_and_fuel_runner() -> bool {
+    // Non-dense node ID (id=7 at index 0) to cover linear fallback scan in graph_has_node_id.
+    g = ZirGraphView(
+        schema_version: IR_VIEW_SCHEMA_VERSION,
+        fn_name: "f",
+        regions: [ZirRegionView(id: 0, kind: #regEntry, parent_region: -1)],
+        nodes: [
+            ZirNodeView(
+                id: 7,
+                region_id: 0,
+                kind: #zirConst,
+                inputs: [],
+                const_int: 0,
+                label: "n7",
+                span: span_new(0, 0, 4),
+                is_branch_cond: false,
+                is_mem_index: false,
+            ),
+        ],
+        facts: [],
+    );
+    // 1. Report with invalid diagnostic span.
+    bad_diag_rep = AnalyzerReport(
+        analyzer_name: "a",
+        diagnostics: [
+            AnalyzerDiagnostic(
+                severity: #error,
+                code: "E1",
+                message: "bad",
+                span: span_new(0, 10, 2),
+                edits: [],
+            ),
+        ],
+        certs: [],
+        fuel_used: 1,
+    );
+    v_bad_span = validate_analyzer_report(bad_diag_rep) == #invalidSpan;
+    // 2. Report with invalid edit span.
+    bad_edit_rep = AnalyzerReport(
+        analyzer_name: "a",
+        diagnostics: [
+            AnalyzerDiagnostic(
+                severity: #warning,
+                code: "W1",
+                message: "bad edit",
+                span: span_new(0, 0, 4),
+                edits: [RepairEdit(span: span_new(0, 5, 1), replacement: "x", description: "bad")],
+            ),
+        ],
+        certs: [],
+        fuel_used: 1,
+    );
+    v_bad_edit = validate_analyzer_report(bad_edit_rep) == #invalidSpan;
+    // 3. Report with overlapping edits.
+    ov_rep = AnalyzerReport(
+        analyzer_name: "a",
+        diagnostics: [
+            AnalyzerDiagnostic(
+                severity: #warning,
+                code: "W2",
+                message: "ov",
+                span: span_new(0, 0, 10),
+                edits: [
+                    RepairEdit(span: span_new(0, 0, 6), replacement: "a", description: "a"),
+                    RepairEdit(span: span_new(0, 4, 8), replacement: "b", description: "b"),
+                ],
+            ),
+        ],
+        certs: [],
+        fuel_used: 1,
+    );
+    // 4. Report with invalid cert.
+    bad_cert_rep = AnalyzerReport(
+        analyzer_name: "a",
+        diagnostics: [],
+        certs: [
+            cert_interval(
+                IntervalCert(
+                    value_id: 7,
+                    input_lo: 5,
+                    input_hi: 1,
+                    scale: 1,
+                    offset: 0,
+                    proven_lo: 0,
+                    proven_hi: 10,
+                ),
+            ),
+        ],
+        fuel_used: 1,
+    );
+    // 5. Valid report with interval cert bound to non-dense node id 7.
+    ok_rep = AnalyzerReport(
+        analyzer_name: "a",
+        diagnostics: [],
+        certs: [
+            cert_interval(
+                IntervalCert(
+                    value_id: 7,
+                    input_lo: 0,
+                    input_hi: 5,
+                    scale: 1,
+                    offset: 0,
+                    proven_lo: 0,
+                    proven_hi: 5,
+                ),
+            ),
+        ],
+        fuel_used: 1,
+    );
+    // 6. Report with fuel_used > fuel_budget.
+    over_fuel_rep = ok_rep with { fuel_used = 50 };
+    // 7. Valid report with unbound interval cert (value_id=99 not in g).
+    unbound_rep = AnalyzerReport(
+        analyzer_name: "a",
+        diagnostics: [],
+        certs: [
+            cert_interval(
+                IntervalCert(
+                    value_id: 99,
+                    input_lo: 0,
+                    input_hi: 5,
+                    scale: 1,
+                    offset: 0,
+                    proven_lo: 0,
+                    proven_hi: 5,
+                ),
+            ),
+        ],
+        fuel_used: 1,
+    );
+    f_over = run_analyzer_with_fuel(g, 5, (gv, fb) -> over_fuel_rep) is #fuelExhausted;
+    f_ov = run_analyzer_with_fuel(g, 5, (gv, fb) -> ov_rep) is #overlappingEdits;
+    f_span = run_analyzer_with_fuel(g, 5, (gv, fb) -> bad_diag_rep) is #invalidSpan;
+    f_cert = run_analyzer_with_fuel(g, 5, (gv, fb) -> bad_cert_rep) is #invalidCert;
+    f_unbound = run_analyzer_with_fuel(g, 5, (gv, fb) -> unbound_rep) is #invalidCert;
+    f_ok = run_analyzer_with_fuel(g, 5, (gv, fb) -> ok_rep) is AnalyzerReport;
+    k_ok = analyzer_cache_key("a", "b").byte_len == 64 && analyzer_cache_key_o1(1, 2) >= 0;
+    v_bad_span && v_bad_edit && f_over && f_ov && f_span && f_cert && f_unbound && f_ok && k_ok
+}

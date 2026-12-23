@@ -6,10 +6,14 @@
 //! deterministic integer checksum identical across `--interp`, `--opt off`, `--opt release`, and stripped AOT
 //! ELF.
 
-import src.meta.analyzer_api.{analyzer_cache_key};
+import src.meta.analyzer_api.{AnalyzerReport, AnalyzerRunError, analyzer_cache_key};
 import src.meta.cert_check.{LratClause, LratStep, RelSimStep, cert_lrat, cert_relsim, verify_rung8_cert};
 import src.meta.ffi_scope.{
+    ResolveError,
     ScopeDecl,
+    ScopeEdgeLabel,
+    ScopeGraph,
+    ScopePath,
     abi_sig_foreign,
     abi_sig_zed,
     sg_add_decl,
@@ -52,8 +56,41 @@ local META_PFIX = {
     #hexKeyLen -> 64,
 };
 
-/// Runs the full `libzed.meta` end-to-end verification pipeline and returns a deterministic checksum
-/// (`4122`). Builds the 3-node ZIR graph used by `meta_parity_pipeline`.
+/// Adds a scope edge to [g], returning [g] unchanged on `#invalidScope`.
+parity_edge_or(
+    g: ScopeGraph,
+    src: int[0..],
+    label: ScopeEdgeLabel,
+    dst: int[0..],
+) -> ScopeGraph = sg_add_edge(g, src, label, dst) else #invalidScope -> @sentinel g;
+
+/// Adds a declaration to [g], returning [g] unchanged on `#invalidScope`.
+parity_decl_or(g: ScopeGraph, scope_id: int[0..], decl: ScopeDecl) -> ScopeGraph = sg_add_decl(
+    g,
+    scope_id,
+    decl,
+)
+    else #invalidScope -> @sentinel g;
+
+/// Extracts resolved declaration ID or `0` on resolution error.
+parity_resolved_id(res: ScopePath | ResolveError) -> int = if res is ScopePath { res.decl.decl_id } else {
+    0
+};
+
+/// Extracts diagnostic count from an analyzer run result, returning `0` on error.
+parity_diag_count(res: AnalyzerReport | AnalyzerRunError) -> int = if res is AnalyzerReport {
+    res.diagnostics.len
+} else { 0 };
+
+/// Extracts certificate count from an analyzer run result, returning `0` on error.
+parity_cert_count(res: AnalyzerReport | AnalyzerRunError) -> int = if res is AnalyzerReport {
+    res.certs.len
+} else { 0 };
+
+/// Returns [val] when [ok] is `true`, otherwise `0`.
+parity_gate(ok: bool, val: int) -> int = if ok { val } else { 0 };
+
+/// Builds the 3-node ZIR graph used by `meta_parity_pipeline`.
 local build_parity_zir_graph() -> ZirGraphView = ZirGraphView(
     schema_version: IR_VIEW_SCHEMA_VERSION,
     fn_name: "kdf_step",
@@ -103,16 +140,15 @@ meta_parity_pipeline() -> int {
     (g0, mod_s) = sg_add_scope(sg_new(), "mod_core", false);
     (g1, blk_s) = sg_add_scope(g0, "fn_inner", false);
     (g2, c_s) = sg_add_scope(g1, "c_hdr", true);
-    g3 = sg_add_edge(g2, blk_s, #lex, mod_s) else #invalidScope -> @sentinel g2;
-    g4 = sg_add_edge(g3, mod_s, #ffiC, c_s) else #invalidScope -> @sentinel g3;
+    g3 = parity_edge_or(g2, blk_s, #lex, mod_s);
+    g4 = parity_edge_or(g3, mod_s, #ffiC, c_s);
     c_abi = abi_sig_foreign(#ccC, [#abiI64], #abiI64, "b3:c_abs", "stdlib.h");
-    g5 = sg_add_decl(
+    g5 = parity_decl_or(
         g4,
         blk_s,
         ScopeDecl(name: "x", decl_id: 1, scope_id: blk_s, is_foreign: false, abi: abi_sig_zed()),
-    )
-        else #invalidScope -> @sentinel g4;
-    g6 = sg_add_decl(
+    );
+    g6 = parity_decl_or(
         g5,
         c_s,
         ScopeDecl(
@@ -122,32 +158,14 @@ meta_parity_pipeline() -> int {
             is_foreign: true,
             abi: c_abi,
         ),
-    )
-        else #invalidScope -> @sentinel g5;
-    c_id = match sg_resolve(g6, blk_s, "c_abs") {
-        #notFound -> 0,
-        #ambiguousRef -> 0,
-        #invalidScope -> 0,
-        p -> p.decl.decl_id,
-    };
+    );
+    c_id = parity_resolved_id(sg_resolve(g6, blk_s, "c_abs"));
     ren_ok = sg_validate_rename(g6, blk_s, "x", "c_abs") == #captureShadow;
-    scope_score = if ren_ok { c_id } else { 0 };
+    scope_score = parity_gate(ren_ok, c_id);
     // 2. Reference `@cryptosafe` taint + affine bounds analyzers with Rung-8 cert verification.
     graph = build_parity_zir_graph();
-    crypto_cnt = match analyze_cryptosafe_taint(graph, META_PFIX[#fuelBudget]) {
-        #fuelExhausted -> 0,
-        #overlappingEdits -> 0,
-        #invalidSpan -> 0,
-        #invalidCert -> 0,
-        rep -> rep.diagnostics.len,
-    };
-    affine_certs = match analyze_affine_bounds(graph, META_PFIX[#fuelBudget]) {
-        #fuelExhausted -> 0,
-        #overlappingEdits -> 0,
-        #invalidSpan -> 0,
-        #invalidCert -> 0,
-        rep -> rep.certs.len,
-    };
+    crypto_cnt = parity_diag_count(analyze_cryptosafe_taint(graph, META_PFIX[#fuelBudget]));
+    affine_certs = parity_cert_count(analyze_affine_bounds(graph, META_PFIX[#fuelBudget]));
     // 3. LRAT + RelSim Rung-8 verification + BLAKE3 cache key check.
     lrat_c = cert_lrat(
         [LratClause(clause_id: 1, lits: [1]), LratClause(clause_id: 2, lits: [-1])],
@@ -165,9 +183,13 @@ meta_parity_pipeline() -> int {
         ],
     );
     key_hex = analyzer_cache_key("meta_v1", "unit_kdf");
-    cert_score = if verify_rung8_cert(lrat_c) == #certValid
-        && verify_rung8_cert(rs_c) == #certValid
-        && key_hex.byte_len == META_PFIX[#hexKeyLen] { 2 } else { 0 };
+    all_certs = [
+        verify_rung8_cert(lrat_c) == #certValid,
+        verify_rung8_cert(rs_c) == #certValid,
+        key_hex.byte_len == META_PFIX[#hexKeyLen],
+    ]
+        == [true, true, true];
+    cert_score = parity_gate(all_certs, 2);
     scope_score * META_PARITY_WEIGHT[#scope]
         + crypto_cnt * META_PARITY_WEIGHT[#crypto]
         + affine_certs * META_PARITY_WEIGHT[#affine]
