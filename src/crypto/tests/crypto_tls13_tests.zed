@@ -1,0 +1,243 @@
+//! Unit and edge-case coverage tests for `tls13_key_schedule` and `tls13_record_fsm`.
+
+import src.crypto.tls13_key_schedule.{
+    bytes_to_hex,
+    ct_bytes_eq,
+    derive_secret,
+    hkdf_expand,
+    hkdf_expand_label,
+    hkdf_extract,
+    hmac_sha256,
+    sha256_bytes,
+    tls_concat_bytes,
+    tls_derive_traffic_keys,
+    tls_finished_verify_data,
+    tls_ks_advance_handshake,
+    tls_ks_advance_master,
+    tls_ks_init,
+    tls_slice_bytes,
+    tls_zero_bytes,
+};
+import src.crypto.tls13_record_fsm.{
+    strip_inner_padding,
+    tls_check_downgrade_sentinel,
+    tls_fsm_new,
+    tls_fsm_on_client_hello,
+    tls_fsm_on_handshake_msg,
+    tls_fsm_on_server_finished,
+    tls_fsm_on_server_hello,
+    tls_record_nonce,
+    tls_record_open,
+    tls_record_seal,
+    tls_record_state_new,
+    transcript_hash,
+    transcript_new,
+    transcript_update,
+};
+
+/// Generates `n` deterministic byte values.
+local make_seq(n: int, seed: int) -> [int] = loop i {
+    initial .o: [int] = [];
+    while i < n;
+    o' = o.push((i * 13 + seed) mod 256);
+}.o;
+
+/// Covers SHA-256, HMAC-SHA256, HKDF, TLS 1.3 key schedule, traffic keys, and Finished MAC.
+test_tls13_key_schedule_full() -> bool {
+    util_ok = tls_zero_bytes(4).len == 4
+        && tls_concat_bytes([1, 2], [3]).len == 3
+        && tls_slice_bytes([10, 20, 30], 1, 2).len == 2
+        && ct_bytes_eq([1, 2], [1, 2])
+        && !ct_bytes_eq([1, 2], [1, 3])
+        && !ct_bytes_eq([1], [1, 2])
+        && bytes_to_hex([0, 15, 255]) == "000fff";
+    // SHA-256 & HMAC-SHA256 (both short key <= 64 and long key > 64).
+    h_empty = sha256_bytes([]);
+    h_msg = sha256_bytes(make_seq(130, 3));
+    mac_s = hmac_sha256([1, 2, 3], [4, 5]);
+    mac_l = hmac_sha256(make_seq(80, 5), [4, 5]);
+    prk = hkdf_extract([], [1, 2, 3]);
+    prk2 = hkdf_extract([9, 9], [1, 2, 3]);
+    long_buf = make_seq(260, 1);
+    hk_err = hkdf_expand(prk, [], -1) is #invalidLength
+        && hkdf_expand(prk, [], 9000) is #invalidLength
+        && hkdf_expand_label(prk, [97], [], -1) is #invalidLength
+        && hkdf_expand_label(prk, [97], [], 9000) is #invalidLength
+        && hkdf_expand_label(prk, long_buf, [], 16) is #invalidLength
+        && hkdf_expand_label(prk, [97], long_buf, 16) is #invalidLength
+        && tls_derive_traffic_keys(prk, 12) is #invalidLength
+        && tls_finished_verify_data(prk, [1, 2]) is #invalidLength;
+    exp0: [int] = hkdf_expand(prk2, [1, 2], 0) else #invalidLength -> @sentinel [1];
+    exp40: [int] = hkdf_expand(prk2, [1, 2], 40) else #invalidLength -> @sentinel [];
+    exp_lbl: [int] = hkdf_expand_label(prk2, [97, 98], h_empty, 16) else #invalidLength -> @sentinel [];
+    ds: [int] = derive_secret(prk2, [97, 98], h_empty) else #invalidLength -> @sentinel [];
+    exp_ok = exp0.len == 0 && exp40.len == 40 && exp_lbl.len == 16 && ds.len == 32;
+    // Key schedule state transitions & error checks.
+    ks0 = tls_ks_init();
+    sh_secret = make_seq(32, 11);
+    ks_err = tls_ks_advance_handshake(ks0, [], h_empty) is #invalidKeyScheduleState
+        && tls_ks_advance_handshake(ks0, sh_secret, [1, 2]) is #invalidKeyScheduleState
+        && tls_ks_advance_master(ks0, h_empty) is #invalidKeyScheduleState;
+    ks_ok = match tls_ks_advance_handshake(ks0, sh_secret, h_empty) {
+        #invalidKeyScheduleState -> false,
+        #invalidLength -> false,
+        ks1 -> {
+            hs_again = tls_ks_advance_handshake(ks1, sh_secret, h_empty) is #invalidKeyScheduleState;
+            m_bad_len = tls_ks_advance_master(ks1, [1, 2]) is #invalidKeyScheduleState;
+            tk16 = match tls_derive_traffic_keys(ks1.server_hs_traffic, 16) {
+                #invalidLength -> false,
+                tk -> tk.key.len == 16 && tk.iv.len == 12,
+            };
+            tk32 = match tls_derive_traffic_keys(ks1.client_hs_traffic, 32) {
+                #invalidLength -> false,
+                tk -> tk.key.len == 32 && tk.iv.len == 12,
+            };
+            fin: [int] = tls_finished_verify_data(ks1.server_hs_traffic, h_msg)
+                else #invalidLength -> @sentinel [];
+            m_ok = match tls_ks_advance_master(ks1, h_msg) {
+                #invalidKeyScheduleState -> false,
+                #invalidLength -> false,
+                ks2 -> tls_ks_advance_master(ks2, h_msg) is #invalidKeyScheduleState
+                    && ks2.master_secret.len == 32,
+            };
+            hs_again && m_bad_len && tk16 && tk32 && fin.len == 32 && m_ok
+        },
+    };
+    util_ok && h_empty.len == 32 && mac_s.len == 32 && mac_l.len == 32 && hk_err && exp_ok && ks_err && ks_ok
+}
+
+/// Covers TLS 1.3 downgrade sentinels, record seal/open, and handshake FSM transitions + errors.
+test_tls13_record_and_fsm_full() -> bool {
+    // Transcript & downgrade sentinel checks (ok, TLS 1.2 sentinel, TLS 1.1 sentinel, invalid length).
+    t0 = transcript_update(transcript_new(), [1, 2, 3]);
+    r_ok = make_seq(32, 1);
+    r_12 = tls_concat_bytes(make_seq(24, 1), [68, 79, 87, 78, 71, 82, 68, 1]);
+    r_11 = tls_concat_bytes(make_seq(24, 1), [68, 79, 87, 78, 71, 82, 68, 0]);
+    dg_ok = transcript_hash(t0).len == 32
+        && tls_check_downgrade_sentinel([1, 2]) is #invalidRandom
+        && tls_check_downgrade_sentinel(r_ok) is #ok
+        && tls_check_downgrade_sentinel(r_12) is #downgradeDetected
+        && tls_check_downgrade_sentinel(r_11) is #downgradeDetected;
+    // Record layer: seal + open (with padding), nonce, and error paths.
+    tk = tls_derive_traffic_keys(make_seq(32, 5), 16);
+    rec_ok = match tk {
+        #invalidLength -> false,
+        keys -> {
+            st0 = tls_record_state_new(keys);
+            nonce0 = tls_record_nonce(keys.iv, 1);
+            nonce_short = tls_record_nonce([1, 2], 1);
+            seal_err = tls_record_seal(st0, 0, [1], 0) is #invalidContentType
+                && tls_record_seal(st0, 21, [1], -1) is #recordOverflow
+                && tls_record_seal(st0, 22, make_seq(17000, 1), 0) is #recordOverflow;
+            msg40 = make_seq(40, 3);
+            sealed = tls_record_seal(st0, 23, msg40, 4);
+            rt = match sealed {
+                #recordOverflow -> false,
+                #invalidContentType -> false,
+                #seqOverflow -> false,
+                (st1, rec) -> {
+                    open_ok = match tls_record_open(st0, rec) {
+                        #unexpectedRecord -> false,
+                        #recordOverflow -> false,
+                        #badRecordMac -> false,
+                        #seqOverflow -> false,
+                        (_, ct, pt) -> ct == 23 && ct_bytes_eq(pt, msg40),
+                    };
+                    bad_type = tls_record_open(
+                        st0,
+                        rec.set(0, 21) else #outOfBounds -> @sentinel rec,
+                    ) is #unexpectedRecord;
+                    bad_ver = tls_record_open(
+                        st0,
+                        rec.set(1, 2) else #outOfBounds -> @sentinel rec,
+                    ) is #unexpectedRecord;
+                    last_b = rec.get(rec.len - 1) else #outOfBounds -> @sentinel 0;
+                    tampered = rec.set(rec.len - 1, bitXor(last_b, 1)) else #outOfBounds -> @sentinel rec;
+                    bad_mac = tls_record_open(st0, tampered) is #badRecordMac;
+                    short_rec = tls_record_open(st0, [23, 3]) is #unexpectedRecord
+                        && tls_record_open(st0, [23, 3, 3, 0, 1]) is #unexpectedRecord
+                        && tls_record_open(st0, [23, 3, 3, 100, 0]) is #recordOverflow;
+                    // Sequence overflow check via invalid seq state.
+                    st_hi = st1 with { seq = 4611686018427387903 };
+                    seq_err = tls_record_seal(st_hi, 23, [1], 0) is #seqOverflow
+                        && tls_record_open(st_hi, rec) is #seqOverflow;
+                    open_ok && bad_type && bad_ver && bad_mac && short_rec && seq_err
+                },
+            };
+            strip_err = strip_inner_padding([0, 0]) is #unexpectedRecord
+                && strip_inner_padding(make_seq(16386, 1)) is #recordOverflow;
+            nonce0.len == 12 && nonce_short.len == 12 && seal_err && strip_err && rt
+        },
+    };
+    // Full TLS 1.3 client handshake FSM (both with and without optional CertificateRequest) + error states.
+    f0 = tls_fsm_new();
+    sh_sec = make_seq(32, 9);
+    fsm_err0 = tls_fsm_on_server_hello(f0, [2], r_ok, sh_sec) is #unexpectedMessage
+        && tls_fsm_on_handshake_msg(f0, #encryptedExtensions, [8]) is #unexpectedMessage
+        && tls_fsm_on_server_finished(f0, [20], make_seq(32, 0)) is #unexpectedMessage;
+    fsm_ok = match tls_fsm_on_client_hello(f0, [1, 0, 0, 1]) {
+        #unexpectedMessage -> false,
+        f1 -> {
+            bad_ch = tls_fsm_on_client_hello(f1, [1]) is #unexpectedMessage;
+            bad_dg = tls_fsm_on_server_hello(f1, [2], r_12, sh_sec) is #downgradeDetected;
+            bad_rnd = tls_fsm_on_server_hello(f1, [2], [1, 2], sh_sec) is #invalidRandom;
+            bad_ss = tls_fsm_on_server_hello(f1, [2], r_ok, []) is #invalidKeyScheduleState;
+            path1 = match tls_fsm_on_server_hello(f1, [2, 0, 0, 1], r_ok, sh_sec) {
+                #unexpectedMessage -> false,
+                #downgradeDetected -> false,
+                #invalidRandom -> false,
+                #invalidKeyScheduleState -> false,
+                #invalidLength -> false,
+                f2 -> match tls_fsm_on_handshake_msg(f2, #encryptedExtensions, [8, 0]) {
+                    #unexpectedMessage -> false,
+                    f3 -> {
+                        // Path A: skip CertificateRequest -> Certificate -> CertificateVerify -> Finished.
+                        p_a = match tls_fsm_on_handshake_msg(f3, #certificate, [11, 0]) {
+                            #unexpectedMessage -> false,
+                            f4 -> match tls_fsm_on_handshake_msg(f4, #certificateVerify, [15, 0]) {
+                                #unexpectedMessage -> false,
+                                f5 -> {
+                                    vd: [int] = tls_finished_verify_data(
+                                        f5.ks.server_hs_traffic,
+                                        transcript_hash(f5.transcript),
+                                    )
+                                        else #invalidLength -> @sentinel [];
+                                    bad_fin = tls_fsm_on_server_finished(
+                                        f5,
+                                        [20],
+                                        make_seq(32, 0),
+                                    ) is #decryptError;
+                                    ok_fin = match tls_fsm_on_server_finished(f5, [20, 0], vd) {
+                                        #unexpectedMessage -> false,
+                                        #decryptError -> false,
+                                        #invalidKeyScheduleState -> false,
+                                        #invalidLength -> false,
+                                        f6 -> f6.state is #connected,
+                                    };
+                                    bad_fin && ok_fin
+                                },
+                            },
+                        };
+                        // Path B: CertificateRequest -> Certificate -> unexpected msg error.
+                        p_b = match tls_fsm_on_handshake_msg(f3, #certificateRequest, [13, 0]) {
+                            #unexpectedMessage -> false,
+                            f4b -> tls_fsm_on_handshake_msg(
+                                f4b,
+                                #certificateVerify,
+                                [15],
+                            ) is #unexpectedMessage
+                                && !(tls_fsm_on_handshake_msg(
+                                    f4b,
+                                    #certificate,
+                                    [11, 0],
+                                ) is #unexpectedMessage),
+                        };
+                        p_a && p_b
+                    },
+                },
+            };
+            bad_ch && bad_dg && bad_rnd && bad_ss && path1
+        },
+    };
+    dg_ok && rec_ok && fsm_err0 && fsm_ok
+}

@@ -1,0 +1,144 @@
+//! Comprehensive unit and edge-case coverage tests for `mvcc_bptree` and `lsm_wal`.
+
+import src.db.lsm_wal.{
+    lsm_compact,
+    lsm_delete,
+    lsm_flush,
+    lsm_get,
+    lsm_mem_len,
+    lsm_new,
+    lsm_put,
+    lsm_range,
+    lsm_recover_wal,
+    lsm_snap_get,
+    lsm_snapshot,
+    lsm_sst_count,
+    lsm_wal_bytes,
+    wal_compute_crc,
+    wal_decode_and_verify,
+};
+import src.db.mvcc_bptree.{
+    mvcc_all,
+    mvcc_commit_batch,
+    mvcc_delete,
+    mvcc_get,
+    mvcc_height,
+    mvcc_len,
+    mvcc_new,
+    mvcc_put,
+    mvcc_range,
+    mvcc_snap_get,
+    mvcc_snap_len,
+    mvcc_snap_range,
+    mvcc_snap_tx_id,
+    mvcc_snapshot,
+    mvcc_tx_id,
+};
+
+/// Covers MVCC B+-Tree CRUD, snapshots, multi-level splits, range queries, deletes, and batch commits.
+test_mvcc_bptree_full() -> bool {
+    d0 = mvcc_new();
+    d1 = mvcc_put(mvcc_put(d0, 10, 100), 20, 200);
+    snap = mvcc_snapshot(d1);
+    d2 = mvcc_delete(mvcc_delete(mvcc_put(d1, 10, 150), 20), 999);
+    basic_ok = mvcc_height(d0) == 1
+        && mvcc_snap_len(snap) == 2
+        && mvcc_snap_tx_id(snap) == 2
+        && match mvcc_snap_get(snap, 10) { #found(v) -> v == 100, #missing -> false }
+        && mvcc_snap_get(snap, 99) is #missing
+        && mvcc_snap_range(snap, 5, 25).len == 2
+        && mvcc_snap_range(snap, 30, 10).len == 0
+        && mvcc_range(d2, 30, 10).len == 0
+        && mvcc_len(d2) == 1
+        && mvcc_tx_id(d2) == 4
+        && match mvcc_get(d2, 10) { #found(v) -> v == 150, #missing -> false }
+        && mvcc_get(d2, 20) is #missing;
+    // Insert 600 keys in reverse order to trigger leaf splits AND internal branch splits (height >= 3).
+    big = loop i {
+        initial .cur = mvcc_new();
+        while i < 600;
+        k = 600 - i;
+        cur' = mvcc_put(cur, k, k * 10);
+    }.cur;
+    // Update existing key in deep tree, delete present and missing keys through branches, and batch commit.
+    big2 = mvcc_delete(mvcc_delete(mvcc_put(big, 250, 9999), 100), 9999);
+    batched = mvcc_commit_batch(big2, [#put(700, 7000), #del(2)]);
+    all_big = mvcc_all(big);
+    rng_big = mvcc_range(big, 10, 25);
+    deep_ok = mvcc_height(big) >= 3
+        && mvcc_len(big) == 600
+        && all_big.len == 600
+        && rng_big.len == 16
+        && match mvcc_get(big2, 250) { #found(v) -> v == 9999, #missing -> false }
+        && mvcc_get(big2, 100) is #missing
+        && mvcc_tx_id(batched) == mvcc_tx_id(big2) + 1
+        && match mvcc_get(batched, 700) { #found(v) -> v == 7000, #missing -> false }
+        && mvcc_get(batched, 2) is #missing;
+    basic_ok && deep_ok
+}
+
+/// Covers LSM memtable/SSTable reads, flushes, compaction, snapshots, range scans, and WAL error paths.
+test_lsm_wal_full() -> bool {
+    // Default thresholds (< minThreshold) and empty flush/compact no-ops.
+    e_def = lsm_compact(lsm_flush(lsm_new(0, 0)));
+    // Small thresholds to trigger flushes, multi-SST merges, and compaction.
+    e0 = lsm_new(3, 4);
+    e1 = lsm_flush(lsm_put(lsm_put(e0, -5, -50), 10, 100));
+    // Flushed into SST 0; add overlapping key + new key to SST 1.
+    e2 = lsm_flush(lsm_put(lsm_put(e1, 10, 110), 20, 200));
+    // Delete key 20 + add key 30 -> SST 2; add memtable live key 40 and memtable tombstone 10.
+    e3 = lsm_delete(lsm_put(lsm_flush(lsm_delete(lsm_put(e2, 30, 300), 20)), 40, 400), 10);
+    snap = lsm_snapshot(e3);
+    // Range across memtable + multiple SSTs (including empty inverted range and out-of-fence range).
+    r_full = lsm_range(e3, -10, 50);
+    r_inv = lsm_range(e3, 50, -10);
+    r_oob = lsm_range(e3, 100, 200);
+    r_low = lsm_range(e3, -100, -50);
+    // Verify reads across memtable tomb, memtable val, SST found, SST tomb, and missing.
+    reads_ok = lsm_sst_count(e_def) == 0
+        && lsm_mem_len(e3) == 2
+        && lsm_get(e3, 10) is #missing
+        && match lsm_get(e3, 40) { #found(v) -> v == 400, #missing -> false }
+        && match lsm_get(e3, -5) { #found(v) -> v == -50, #missing -> false }
+        && lsm_get(e3, 20) is #missing
+        && lsm_get(e3, 999) is #missing
+        && lsm_get(e3, -100) is #missing
+        && lsm_get(e3, 15) is #missing
+        && lsm_snap_get(snap, 10) is #missing
+        && match lsm_snap_get(snap, 40) { #found(v) -> v == 400, #missing -> false }
+        && match lsm_snap_get(snap, -5) { #found(v) -> v == -50, #missing -> false }
+        && r_full.len == 3
+        && r_inv.len == 0
+        && r_oob.len == 0
+        && r_low.len == 0;
+    // Trigger auto-compaction (4th SST) and 1-SST compaction (both live and all-tombstone).
+    e4 = lsm_put(e3, 50, 500);
+    e4c = lsm_compact(e4);
+    e_tomb_only = lsm_compact(lsm_flush(lsm_delete(lsm_new(4, 4), 1)));
+    // Trigger multi-SST compaction that produces 0 keys (all deleted).
+    e_all_del = lsm_compact(lsm_flush(lsm_delete(lsm_flush(lsm_put(lsm_new(4, 4), 7, 70)), 7)));
+    e_del_auto = lsm_delete(lsm_put(lsm_new(2, 4), 1, 10), 2);
+    e_hi = lsm_compact(lsm_flush(lsm_put(lsm_flush(lsm_put(lsm_new(4, 4), 1, 10)), 100, 1000)));
+    e_lo = lsm_compact(lsm_flush(lsm_put(lsm_flush(lsm_put(lsm_new(4, 4), 100, 1000)), 1, 10)));
+    compact_ok = lsm_sst_count(e4) == 1
+        && lsm_sst_count(e4c) == 1
+        && lsm_sst_count(e_tomb_only) == 0
+        && lsm_sst_count(e_all_del) == 0
+        && lsm_sst_count(e_del_auto) == 1
+        && lsm_sst_count(e_hi) == 1
+        && lsm_sst_count(e_lo) == 1
+        && match lsm_get(e4c, 50) { #found(v) -> v == 500, #missing -> false };
+    // WAL decode & recovery: valid stream + all 5 fail-closed error variants.
+    raw_wal = lsm_wal_bytes(e4);
+    rec_ok = match lsm_recover_wal(raw_wal, 2, 4) {
+        #ok(eng) -> match lsm_get(eng, 50) { #found(v) -> v == 500, #missing -> false },
+        #err(_) -> false,
+    };
+    trunc_err = lsm_recover_wal([1, 2, 3], 2, 4) is #err(#truncatedWal);
+    bad_magic = wal_decode_and_verify([0, 1, 1, 10, 20, 0]) is #err(#badMagic);
+    bad_seq = wal_decode_and_verify([0x5A454457, 9, 1, 10, 20, 0]) is #err(#badSeq);
+    bad_op = wal_decode_and_verify([0x5A454457, 1, 99, 10, 20, 0]) is #err(#badOp);
+    bad_crc = wal_decode_and_verify([0x5A454457, 1, 1, 10, 20, 0]) is #err(#corruptWal);
+    crc_ok = wal_compute_crc(137941391, 1, 1, 10, 20) >= 0;
+    reads_ok && compact_ok && rec_ok && trunc_err && bad_magic && bad_seq && bad_op && bad_crc && crc_ok
+}

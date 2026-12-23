@@ -108,7 +108,7 @@ TLS_LABELS = {
 };
 
 /// Bounds-checked read of [xs] at [i], defaulting to `0`.
-local get_i(xs: [int], i: int) -> int = if i >= 0 && i < xs.len { xs[i] } else { 0 };
+local get_i(xs: [int], i: int) -> int = xs.get(i) else #outOfBounds -> @sentinel 0;
 
 /// Masks [x] to an unsigned 32-bit integer.
 local u32(x: int) -> int = bitAnd(x, 4294967295);
@@ -316,33 +316,44 @@ hkdf_extract(salt: [int], ikm: [int]) -> [int] {
     hmac_sha256(s, ikm)
 }
 
+/// Internal unchecked RFC 5869 `HKDF-Expand` for validated `out_len` (`0..=8160`).
+@cryptosafe
+local hkdf_expand_raw(prk: [int], info: [int], out_len: int) -> [int] = if out_len == 0 { [] } else {
+    blocks = (out_len + 31) div 32;
+    okm = loop {
+        initial c = 1;
+        initial .prev: [int] = [];
+        initial .acc: [int] = [];
+        while c <= blocks;
+        t = hmac_sha256(prk, tls_concat_bytes(tls_concat_bytes(prev, info), [c]));
+        prev' = t;
+        acc' = tls_concat_bytes(acc, t);
+        c' = c + 1;
+    }.acc;
+    tls_slice_bytes(okm, 0, out_len)
+};
+
+/// Internal unchecked RFC 8446 §7.1 `HKDF-Expand-Label` for validated label, context, and `out_len`.
+@cryptosafe
+local hkdf_expand_label_raw(secret: [int], label: [int], context: [int], out_len: int) -> [int] {
+    full_label = tls_concat_bytes(TLS13_PREFIX, label);
+    hdr = [bitAnd(shr(out_len, 8), 255), bitAnd(out_len, 255), full_label.len];
+    info = tls_concat_bytes(tls_concat_bytes(tls_concat_bytes(hdr, full_label), [context.len]), context);
+    hkdf_expand_raw(secret, info, out_len)
+}
+
 /// Computes RFC 5869 `HKDF-Expand(prk, info, out_len)` using SHA-256 (`0 <= out_len <= 8160`).
 @cryptosafe
 hkdf_expand(prk: [int], info: [int], out_len: int) -> [int] | #invalidLength {
-    if out_len < 0 || out_len > 8160 { #invalidLength } else if out_len == 0 { [] } else {
-        blocks = (out_len + 31) div 32;
-        okm = loop {
-            initial c = 1;
-            initial .prev: [int] = [];
-            initial .acc: [int] = [];
-            while c <= blocks;
-            t = hmac_sha256(prk, tls_concat_bytes(tls_concat_bytes(prev, info), [c]));
-            prev' = t;
-            acc' = tls_concat_bytes(acc, t);
-            c' = c + 1;
-        }.acc;
-        tls_slice_bytes(okm, 0, out_len)
-    }
+    if out_len < 0 || out_len > 8160 { #invalidLength } else { hkdf_expand_raw(prk, info, out_len) }
 }
 
 /// Computes RFC 8446 §7.1 `HKDF-Expand-Label(secret, label, context, out_len)`.
 @cryptosafe
 hkdf_expand_label(secret: [int], label: [int], context: [int], out_len: int) -> [int] | #invalidLength {
     full_label = tls_concat_bytes(TLS13_PREFIX, label);
-    if out_len < 0 || out_len > 65535 || full_label.len > 255 || context.len > 255 { #invalidLength } else {
-        hdr = [bitAnd(shr(out_len, 8), 255), bitAnd(out_len, 255), full_label.len];
-        info = tls_concat_bytes(tls_concat_bytes(tls_concat_bytes(hdr, full_label), [context.len]), context);
-        hkdf_expand(secret, info, out_len)
+    if out_len < 0 || out_len > 8160 || full_label.len > 255 || context.len > 255 { #invalidLength } else {
+        hkdf_expand_label_raw(secret, label, context, out_len)
     }
 }
 
@@ -373,23 +384,15 @@ tls_ks_advance_handshake(ks: TlsKeySchedule, shared_secret: [int], ch_sh_hash: [
         #invalidKeyScheduleState
     } else {
         empty_h = sha256_bytes([]);
-        match derive_secret(ks.early_secret, TLS_LABELS[#derived], empty_h) {
-            #invalidLength -> #invalidLength,
-            derived -> {
-                hs = hkdf_extract(derived, shared_secret);
-                match derive_secret(hs, TLS_LABELS[#cHsTraffic], ch_sh_hash) {
-                    #invalidLength -> #invalidLength,
-                    c_hs -> match derive_secret(hs, TLS_LABELS[#sHsTraffic], ch_sh_hash) {
-                        #invalidLength -> #invalidLength,
-                        s_hs -> ks with {
-                            stage = #handshake,
-                            handshake_secret = hs,
-                            client_hs_traffic = c_hs,
-                            server_hs_traffic = s_hs,
-                        },
-                    },
-                }
-            },
+        derived = hkdf_expand_label_raw(ks.early_secret, TLS_LABELS[#derived], empty_h, 32);
+        hs = hkdf_extract(derived, shared_secret);
+        c_hs = hkdf_expand_label_raw(hs, TLS_LABELS[#cHsTraffic], ch_sh_hash, 32);
+        s_hs = hkdf_expand_label_raw(hs, TLS_LABELS[#sHsTraffic], ch_sh_hash, 32);
+        ks with {
+            stage = #handshake,
+            handshake_secret = hs,
+            client_hs_traffic = c_hs,
+            server_hs_traffic = s_hs,
         }
     }
 }
@@ -401,24 +404,11 @@ tls_ks_advance_master(ks: TlsKeySchedule, ch_sf_hash: [int]) -> TlsKeySchedule
     | #invalidLength {
     if ks.stage != #handshake || ch_sf_hash.len != 32 { #invalidKeyScheduleState } else {
         empty_h = sha256_bytes([]);
-        match derive_secret(ks.handshake_secret, TLS_LABELS[#derived], empty_h) {
-            #invalidLength -> #invalidLength,
-            derived -> {
-                ms = hkdf_extract(derived, tls_zero_bytes(32));
-                match derive_secret(ms, TLS_LABELS[#cApTraffic], ch_sf_hash) {
-                    #invalidLength -> #invalidLength,
-                    c_ap -> match derive_secret(ms, TLS_LABELS[#sApTraffic], ch_sf_hash) {
-                        #invalidLength -> #invalidLength,
-                        s_ap -> ks with {
-                            stage = #master,
-                            master_secret = ms,
-                            client_app_traffic = c_ap,
-                            server_app_traffic = s_ap,
-                        },
-                    },
-                }
-            },
-        }
+        derived = hkdf_expand_label_raw(ks.handshake_secret, TLS_LABELS[#derived], empty_h, 32);
+        ms = hkdf_extract(derived, tls_zero_bytes(32));
+        c_ap = hkdf_expand_label_raw(ms, TLS_LABELS[#cApTraffic], ch_sf_hash, 32);
+        s_ap = hkdf_expand_label_raw(ms, TLS_LABELS[#sApTraffic], ch_sf_hash, 32);
+        ks with { stage = #master, master_secret = ms, client_app_traffic = c_ap, server_app_traffic = s_ap }
     }
 }
 
@@ -426,13 +416,9 @@ tls_ks_advance_master(ks: TlsKeySchedule, ch_sf_hash: [int]) -> TlsKeySchedule
 @cryptosafe
 tls_derive_traffic_keys(traffic_secret: [int], key_len: int) -> TlsTrafficKeys | #invalidLength {
     if key_len != 16 && key_len != 32 { #invalidLength } else {
-        match hkdf_expand_label(traffic_secret, TLS_LABELS[#key], [], key_len) {
-            #invalidLength -> #invalidLength,
-            k -> match hkdf_expand_label(traffic_secret, TLS_LABELS[#iv], [], 12) {
-                #invalidLength -> #invalidLength,
-                iv -> TlsTrafficKeys(key: k, iv:),
-            },
-        }
+        k = hkdf_expand_label_raw(traffic_secret, TLS_LABELS[#key], [], key_len);
+        iv = hkdf_expand_label_raw(traffic_secret, TLS_LABELS[#iv], [], 12);
+        TlsTrafficKeys(key: k, iv:)
     }
 }
 
@@ -440,9 +426,7 @@ tls_derive_traffic_keys(traffic_secret: [int], key_len: int) -> TlsTrafficKeys |
 @cryptosafe
 tls_finished_verify_data(base_key: [int], transcript_hash: [int]) -> [int] | #invalidLength {
     if transcript_hash.len != 32 { #invalidLength } else {
-        match hkdf_expand_label(base_key, TLS_LABELS[#finished], [], 32) {
-            #invalidLength -> #invalidLength,
-            fin_key -> hmac_sha256(fin_key, transcript_hash),
-        }
+        fin_key = hkdf_expand_label_raw(base_key, TLS_LABELS[#finished], [], 32);
+        hmac_sha256(fin_key, transcript_hash)
     }
 }
