@@ -6,6 +6,7 @@
 import src.http_arena_server.endpoints.{DEFAULT_MAX_UPLOAD_BYTES, dispatch_arena_endpoint};
 import src.http_arena_server.store_kv.{KvStore};
 import src.net_server.conn.{
+    ConnError,
     CONN_LIMITS,
     ConnFsm,
     HTTP_STATUS,
@@ -147,34 +148,27 @@ default_shard_server_config(
 // --- 2. Array, Response, & Error-Unwrap Helpers ---
 
 /// Unwraps `EventLoop | EventLoopError`, returning `(loop, true)` on success or `(fallback, false)` on error.
-unwrap_el(res: EventLoop | EventLoopError, fb: EventLoop) -> (EventLoop, bool) = match res {
-    (#blockingSourceNeedsMode
-    | #blockingRequiresThreads
-    | #invalidWaitMode
-    | #nonIdempotentKeepAlive
-    | #invalidReopenPolicy
-    | #concurrentStateMutation
-    | #blockOnNonPausable
-    | #invalidQueueBounds
-    | #channelDeadlockCycle
-    | #channelUnownedEndpoint
-    | #spscClone
-    | #maxOpenPortsExceeded
-    | #sourceNotFound
-    | #full
-    | #peerClosed
-    | #neverStarted
-    | #peerStartTimeout) -> (fb, false),
-    lp -> (lp, true),
-};
+unwrap_el(res: EventLoop | EventLoopError, fb: EventLoop) -> (EventLoop, bool) {
+    if res is EventLoop { (res, true) } else { (fb, false) }
+}
+
+/// Bounds-checked worker `EventLoop` lookup with fallback sentinel.
+get_loop_at(xs: [EventLoop], idx: int) -> EventLoop {
+    if idx >= 0 && idx < xs.len { xs[idx] } else { loop_err_sentinel() }
+}
+
+/// Bounds-checked store `BiChannel` lookup with fallback sentinel.
+get_bichan_at(xs: [BiChannel], idx: int) -> BiChannel {
+    if idx >= 0 && idx < xs.len { xs[idx] } else { bichan_err_sentinel() }
+}
 
 /// Bounds-checked in-place `Channel` update preserving Perceus `RC = 1` reuse.
-local set_chan(xs: [Channel], idx: int, val: Channel) -> [Channel] {
+set_chan(xs: [Channel], idx: int, val: Channel) -> [Channel] {
     if idx >= 0 && idx < xs.len { xs.set(idx, val) } else { xs }
 }
 
 /// Bounds-checked in-place `BiChannel` update.
-local set_bichan(xs: [BiChannel], idx: int, val: BiChannel) -> [BiChannel] {
+set_bichan(xs: [BiChannel], idx: int, val: BiChannel) -> [BiChannel] {
     if idx >= 0 && idx < xs.len { xs.set(idx, val) } else { xs }
 }
 
@@ -232,7 +226,7 @@ server_accept_conn(srv: ShardServer, conn_id: int[0..], now_ms: int[0..]) -> (Sh
                 sent_ok = match so { #ok -> true, _ -> false };
                 if !sent_ok { (srv with { shed_503_count = srv.shed_503_count + 1 }, false) } else {
                     (ch2, recv_out) = chan_recv(ch1, 0);
-                    _rx_ok = match recv_out { #item(_, _) -> true, _ -> false };
+                    _ = recv_out is #item(_, _);
                     chs2 = set_chan(srv.accept_channels, sh, ch2);
                     match srv.worker_loops[sh] {
                         #outOfBounds -> (srv, false),
@@ -283,8 +277,8 @@ server_accept_conn(srv: ShardServer, conn_id: int[0..], now_ms: int[0..]) -> (Sh
 }
 
 /// Checks whether a worker shard `EventLoop`'s source slot is currently paused under hysteresis.
-local shard_is_paused(lp: EventLoop, sid: SourceId) -> bool {
-    slot_paused = if sid.raw >= 0 && sid.raw < lp.slots.len { !lp.slots[sid.raw].queue.armed } else { false };
+shard_is_paused(lp: EventLoop, sid: SourceId) -> bool {
+    slot_paused = match lp.slots[sid.raw] { #outOfBounds -> false, sl -> !sl.queue.armed };
     slot_paused || lp.pressure.global_paused
 }
 
@@ -297,9 +291,8 @@ local ingest_pipeline_batch(
     now_ms: int[0..],
 ) -> PipelineRun {
     sh = slot.shard_idx;
-    lp0 = if sh >= 0 && sh < srv.worker_loops.len { srv.worker_loops[sh] } else { loop_err_sentinel() };
-    bc0 = if sh >= 0 && sh < srv.store_bichans.len { srv.store_bichans[sh] } else { bichan_err_sentinel() };
-    lim = min(reqs.len, SHARD_CFG[#maxPipelineDepth]);
+    lp0 = get_loop_at(srv.worker_loops, sh);
+    bc0 = get_bichan_at(srv.store_bichans, sh);
     run = loop i {
         initial .lp = lp0;
         initial .bc = bc0;
@@ -307,8 +300,8 @@ local ingest_pipeline_batch(
         initial .resps: [HttpResponse] = [];
         initial .served = srv.served_requests;
         initial .shed = srv.shed_503_count;
-        while i < lim;
-        req = if i < reqs.len { reqs[i] } else { req_err_sentinel() };
+        while i < reqs.len && i < SHARD_CFG[#maxPipelineDepth];
+        req = reqs[i];
         if shard_is_paused(lp, slot.source_id) {
             shed' = shed + 1;
             resps' = resps.push(make_503_response());
@@ -343,6 +336,21 @@ local ingest_pipeline_batch(
     )
 }
 
+/// Maps a `ConnError` framing or DoS violation to its corresponding HTTP error response.
+conn_err_response(e: ConnError) -> HttpResponse = match e {
+    #bodyTooLarge -> make_err_response(HTTP_STATUS[#payloadTooLarge], "payload too large"),
+    #headerTooLarge -> make_err_response(
+        HTTP_STATUS[#headerFieldsTooLarge],
+        "request header fields too large",
+    ),
+    #tooManyHeaders -> make_err_response(
+        HTTP_STATUS[#headerFieldsTooLarge],
+        "request header fields too large",
+    ),
+    #requestTimeout -> make_err_response(HTTP_STATUS[#requestTimeout], "request timeout"),
+    #malformedRequest -> make_err_response(HTTP_STATUS[#badRequest], "bad request"),
+};
+
 /// Feeds raw HTTP/1.1 wire bytes for `conn_id`, parses pipelined requests (`1..=16`), enforces
 /// `#keyed(conn_id)` in-order admission and two-tier hysteresis backpressure, and returns responses.
 server_ingest_http(srv: ShardServer, conn_id: int[0..], raw_http: Utf8String, now_ms: int[0..]) -> (
@@ -351,50 +359,29 @@ server_ingest_http(srv: ShardServer, conn_id: int[0..], raw_http: Utf8String, no
 ) {
     cidx = find_conn_slot(srv.conns, conn_id);
     err400 = make_err_response(HTTP_STATUS[#badRequest], "bad request");
-    if cidx < 0 { (srv, [err400]) } else {
-        match srv.conns[cidx] {
-            #outOfBounds -> (srv, [err400]),
-            slot -> if !slot.active { (srv, [err400]) } else {
-                fed = conn_feed_bytes(slot.fsm, raw_http);
-                match conn_parse_pipeline(fed) {
-                    #bodyTooLarge -> {
-                        cs2 = set_conn(srv.conns, cidx, slot with { fsm = fed, active = false });
-                        r413 = make_err_response(HTTP_STATUS[#payloadTooLarge], "payload too large");
-                        (srv with { conns = cs2, bad_400_count = srv.bad_400_count + 1 }, [r413])
-                    },
-                    (#headerTooLarge | #tooManyHeaders) -> {
-                        cs2 = set_conn(srv.conns, cidx, slot with { fsm = fed, active = false });
-                        r431 = make_err_response(
-                            HTTP_STATUS[#headerFieldsTooLarge],
-                            "request header fields too large",
-                        );
-                        (srv with { conns = cs2, bad_400_count = srv.bad_400_count + 1 }, [r431])
-                    },
-                    #requestTimeout -> {
-                        cs2 = set_conn(srv.conns, cidx, slot with { fsm = fed, active = false });
-                        r408 = make_err_response(HTTP_STATUS[#requestTimeout], "request timeout");
-                        (srv with { conns = cs2, bad_400_count = srv.bad_400_count + 1 }, [r408])
-                    },
-                    #malformedRequest -> {
-                        cs2 = set_conn(srv.conns, cidx, slot with { fsm = fed, active = false });
-                        (srv with { conns = cs2, bad_400_count = srv.bad_400_count + 1 }, [err400])
-                    },
-                    (fsm2, reqs) -> {
-                        run = ingest_pipeline_batch(srv, slot, reqs, conn_id, now_ms);
-                        slot2 = slot with { fsm = fsm2, active = fsm2.keep_alive };
-                        srv2 = srv with {
-                            worker_loops = set_loop(srv.worker_loops, slot.shard_idx, run.lp),
-                            store_bichans = set_bichan(srv.store_bichans, slot.shard_idx, run.bc),
-                            conns = set_conn(srv.conns, cidx, slot2),
-                            store = run.st,
-                            now_ms = max(srv.now_ms, now_ms),
-                            served_requests = run.served,
-                            shed_503_count = run.shed,
-                        };
-                        (srv2, run.resps)
-                    },
-                }
-            },
+    if cidx < 0 || cidx >= srv.conns.len { (srv, [err400]) } else {
+        slot = srv.conns[cidx];
+        if !slot.active { (srv, [err400]) } else {
+            fed = conn_feed_bytes(slot.fsm, raw_http);
+            parsed = conn_parse_pipeline(fed);
+            if parsed is (ConnFsm, [HttpRequest]) {
+                (fsm2, reqs) = parsed;
+                run = ingest_pipeline_batch(srv, slot, reqs, conn_id, now_ms);
+                slot2 = slot with { fsm = fsm2, active = fsm2.keep_alive };
+                srv2 = srv with {
+                    worker_loops = set_loop(srv.worker_loops, slot.shard_idx, run.lp),
+                    store_bichans = set_bichan(srv.store_bichans, slot.shard_idx, run.bc),
+                    conns = set_conn(srv.conns, cidx, slot2),
+                    store = run.st,
+                    now_ms = max(srv.now_ms, now_ms),
+                    served_requests = run.served,
+                    shed_503_count = run.shed,
+                };
+                (srv2, run.resps)
+            } else {
+                cs2 = set_conn(srv.conns, cidx, slot with { fsm = fed, active = false });
+                (srv with { conns = cs2, bad_400_count = srv.bad_400_count + 1 }, [conn_err_response(parsed)])
+            }
         }
     }
 }
@@ -402,36 +389,19 @@ server_ingest_http(srv: ShardServer, conn_id: int[0..], raw_http: Utf8String, no
 /// Internal unreachable fallback `EventLoop` sentinel.
 loop_err_sentinel() -> EventLoop {
     cfg = LoopConfig(dispatch: #serial, bounds: default_loop_bounds(), on_empty: #wait, allow_threads: true);
-    match el_new(cfg, 0, 1) {
-        (#blockingSourceNeedsMode
-        | #blockingRequiresThreads
-        | #invalidWaitMode
-        | #nonIdempotentKeepAlive
-        | #invalidReopenPolicy
-        | #concurrentStateMutation
-        | #blockOnNonPausable
-        | #invalidQueueBounds
-        | #channelDeadlockCycle
-        | #channelUnownedEndpoint
-        | #spscClone
-        | #maxOpenPortsExceeded
-        | #sourceNotFound
-        | #full
-        | #peerClosed
-        | #neverStarted
-        | #peerStartTimeout) -> @sentinel loop_err_sentinel(),
-        lp -> lp,
-    }
+    res = el_new(cfg, 0, 1);
+    if res is EventLoop { res } else { loop_err_sentinel() }
 }
 
 /// Internal unreachable fallback `BiChannel` sentinel.
-local bichan_err_sentinel() -> BiChannel {
+bichan_err_sentinel() -> BiChannel {
     p = default_channel_policy(#spsc);
-    bichan_new(p, p, 0) else #invalidQueueBounds -> @sentinel bichan_err_sentinel()
+    res = bichan_new(p, p, 0);
+    if res is BiChannel { res } else { bichan_err_sentinel() }
 }
 
 /// Internal unreachable fallback `HttpRequest` sentinel.
-local req_err_sentinel() -> HttpRequest = HttpRequest(
+req_err_sentinel() -> HttpRequest = HttpRequest(
     method: "GET",
     path: "/plaintext",
     version: "HTTP/1.1",

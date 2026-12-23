@@ -4,6 +4,7 @@
 import src.http_arena_server.shard_lifecycle.{server_new, server_active_conns, server_graceful_drain};
 import src.http_arena_server.shard_engine.{
     ShardServer,
+    ShardServerConfig,
     default_shard_server_config,
     server_accept_conn,
     server_ingest_http,
@@ -62,10 +63,20 @@ struct LoadReport {
     active_after_drain: int[0..],
 }
 
+/// Bounds-checked `int` array read returning `0` when out of bounds.
+lh_get_i(xs: [int], idx: int) -> int = if idx >= 0 && idx < xs.len { xs[idx] } else { 0 };
+
 /// Bounds-checked in-place `int` array update preserving Perceus `RC = 1` reuse.
-local lh_set_i(xs: [int], idx: int, val: int) -> [int] {
+lh_set_i(xs: [int], idx: int, val: int) -> [int] {
     if idx >= 0 && idx < xs.len { xs.set(idx, val) } else { xs }
 }
+
+/// Classifies an HTTP status code into `(is_2xx, is_4xx, is_503)` counters.
+load_classify_status(st: int) -> (int, int, int) = if st >= STATUS_BOUNDS[#s2xxMin]
+    && st < STATUS_BOUNDS[#s2xxMax] { (1, 0, 0) } else if st >= STATUS_BOUNDS[#s4xxMin]
+    && st < STATUS_BOUNDS[#s4xxMax] { (0, 1, 0) } else if st == STATUS_BOUNDS[#s503] { (0, 0, 1) } else {
+    (0, 0, 0)
+};
 
 // --- 3. Iterative `O(n log n)` Zero-Slice Heapsort & Exact Percentiles ---
 
@@ -77,11 +88,11 @@ local sift_down_max(arr_in: [int], start: int, heap_sz: int) -> [int] = loop {
     while idx * LATENCY_CFG[#heapArity] + 1 < heap_sz && !done;
     left = idx * LATENCY_CFG[#heapArity] + 1;
     right = left + 1;
-    cur = if idx >= 0 && idx < a.len { a[idx] } else { 0 };
-    lv = if left >= 0 && left < a.len { a[left] } else { 0 };
-    rv = if right >= 0 && right < a.len { a[right] } else { 0 };
+    cur = lh_get_i(a, idx);
+    lv = lh_get_i(a, left);
+    rv = lh_get_i(a, right);
     best = if right < heap_sz && rv > lv { right } else { left };
-    bv = if best >= 0 && best < a.len { a[best] } else { 0 };
+    bv = lh_get_i(a, best);
     if bv > cur {
         a1 = lh_set_i(a, idx, bv);
         a' = lh_set_i(a1, best, cur);
@@ -105,8 +116,8 @@ sort_latencies_heap(xs: [int]) -> [int] {
             initial .a = built;
             while k < n - 1;
             end = n - 1 - k;
-            top = if a.len > 0 { a[0] } else { 0 };
-            last = if end >= 0 && end < a.len { a[end] } else { 0 };
+            top = lh_get_i(a, 0);
+            last = lh_get_i(a, end);
             a1 = lh_set_i(a, 0, last);
             a2 = lh_set_i(a1, end, top);
             a' = sift_down_max(a2, 0, end);
@@ -120,7 +131,7 @@ percentile_sorted(sorted: [int], num: int[0..], den: int[1..]) -> int[0..] {
     if n == 0 { 0 } else {
         raw_idx = (n * num + den - 1) div den - 1;
         idx = min(n - 1, max(0, raw_idx));
-        max(0, if idx >= 0 && idx < sorted.len { sorted[idx] } else { 0 })
+        max(0, lh_get_i(sorted, idx))
     }
 }
 
@@ -167,13 +178,10 @@ local run_batch_round(st0: BatchState, total_conns: int[0..], wire: Utf8String, 
             initial .u = s5032;
             while r < resps.len;
             st = match resps[r] { resp -> resp.status };
-            if st >= STATUS_BOUNDS[#s2xxMin] && st < STATUS_BOUNDS[#s2xxMax] {
-                o' = o + 1;
-            } else if st >= STATUS_BOUNDS[#s4xxMin] && st < STATUS_BOUNDS[#s4xxMax] {
-                f' = f + 1;
-            } else if st == STATUS_BOUNDS[#s503] {
-                u' = u + 1;
-            };
+            (d2, d4, d5) = load_classify_status(st);
+            o' = o + d2;
+            f' = f + d4;
+            u' = u + d5;
             lat_us = LATENCY_CFG[#baseUs]
                 + (c * LATENCY_CFG[#connJitterMul]
                     + b * LATENCY_CFG[#batchJitterMul]
@@ -199,11 +207,44 @@ local run_batch_round(st0: BatchState, total_conns: int[0..], wire: Utf8String, 
 }
 
 /// Runs a deterministic virtual-clock load benchmark across `prof.num_shards` shards, returning exact
-/// `p50`/`p95`/`p99`/`p99.9` latency percentiles, throughput, and post-drain active connection count.
-run_load_benchmark(prof: LoadProfile) -> LoadReport {
-    cfg = default_shard_server_config(prof.num_shards, prof.seed);
-    match server_new(cfg, 0) {
-        (#invalidConfig | #topologyError | #channelError | #loopError) -> LoadReport(
+/// `p50`/`p95`/`p99`/`p99.9` latency percentiles, throughput, and post-drain active connection count. Runs
+/// the deterministic HttpArena benchmark profile with an explicit `ShardServerConfig`.
+run_load_benchmark_with_cfg(prof: LoadProfile, cfg: ShardServerConfig) -> LoadReport {
+    srv_res = server_new(cfg, 0);
+    if srv_res is ShardServer {
+        srv0 = srv_res;
+        total_conns = prof.num_shards * prof.conns_per_shard;
+        srv_acc = loop c {
+            initial .s = srv0;
+            while c < total_conns;
+            (s2, _) = server_accept_conn(s, c, 0);
+            s' = s2;
+        }.s;
+        wire = build_mixed_pipeline_wire(prof.pipeline_depth);
+        run = loop b {
+            initial .st = BatchState(s: srv_acc, lats: [], ok: 0, e4: 0, s503: 0, tick: 0);
+            while b < prof.batches_per_conn;
+            st' = run_batch_round(st, total_conns, wire, b);
+        }.st;
+        srv_drained = server_graceful_drain(run.s);
+        sorted = sort_latencies_heap(run.lats);
+        elapsed = max(1, run.tick);
+        tot = sorted.len;
+        LoadReport(
+            total_requests: tot,
+            ok_2xx: run.ok,
+            err_4xx: run.e4,
+            shed_503: run.s503,
+            elapsed_ms: elapsed,
+            throughput_rps: tot * MS_PER_SEC div elapsed,
+            p50_us: percentile_sorted(sorted, PCT_CFG[#p50], PCT_CFG[#den100]),
+            p95_us: percentile_sorted(sorted, PCT_CFG[#p95], PCT_CFG[#den100]),
+            p99_us: percentile_sorted(sorted, PCT_CFG[#p99], PCT_CFG[#den100]),
+            p999_us: percentile_sorted(sorted, PCT_CFG[#p999], PCT_DEN_1000),
+            active_after_drain: server_active_conns(srv_drained),
+        )
+    } else {
+        LoadReport(
             total_requests: 0,
             ok_2xx: 0,
             err_4xx: 0,
@@ -215,38 +256,12 @@ run_load_benchmark(prof: LoadProfile) -> LoadReport {
             p99_us: 0,
             p999_us: 0,
             active_after_drain: 0,
-        ),
-        srv0 -> {
-            total_conns = prof.num_shards * prof.conns_per_shard;
-            srv_acc = loop c {
-                initial .s = srv0;
-                while c < total_conns;
-                (s2, _) = server_accept_conn(s, c, 0);
-                s' = s2;
-            }.s;
-            wire = build_mixed_pipeline_wire(prof.pipeline_depth);
-            run = loop b {
-                initial .st = BatchState(s: srv_acc, lats: [], ok: 0, e4: 0, s503: 0, tick: 0);
-                while b < prof.batches_per_conn;
-                st' = run_batch_round(st, total_conns, wire, b);
-            }.st;
-            srv_drained = server_graceful_drain(run.s);
-            sorted = sort_latencies_heap(run.lats);
-            elapsed = max(1, run.tick);
-            tot = sorted.len;
-            LoadReport(
-                total_requests: tot,
-                ok_2xx: run.ok,
-                err_4xx: run.e4,
-                shed_503: run.s503,
-                elapsed_ms: elapsed,
-                throughput_rps: tot * MS_PER_SEC div elapsed,
-                p50_us: percentile_sorted(sorted, PCT_CFG[#p50], PCT_CFG[#den100]),
-                p95_us: percentile_sorted(sorted, PCT_CFG[#p95], PCT_CFG[#den100]),
-                p99_us: percentile_sorted(sorted, PCT_CFG[#p99], PCT_CFG[#den100]),
-                p999_us: percentile_sorted(sorted, PCT_CFG[#p999], PCT_DEN_1000),
-                active_after_drain: server_active_conns(srv_drained),
-            )
-        },
+        )
     }
 }
+
+/// Runs the deterministic HttpArena benchmark profile with default shard configuration.
+run_load_benchmark(prof: LoadProfile) -> LoadReport = run_load_benchmark_with_cfg(
+    prof,
+    default_shard_server_config(prof.num_shards, prof.seed),
+);

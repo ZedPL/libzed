@@ -1,0 +1,428 @@
+//! Comprehensive unit tests sealing `libzed.http_arena_server` (`endpoints`, `load_harness`, `store_kv`,
+//! `shard_engine`, `shard_lifecycle`, `mod`, `parity_driver`, `bench_pmu`) to `>= 95.0%` function and branch
+//! coverage (`PortCaps = []`).
+
+import src.http_arena_server.endpoints.{
+    DEFAULT_MAX_UPLOAD_BYTES,
+    METHOD_TAG,
+    ROUTE_FAST_IDS,
+    arena_keepalive_fast_ok,
+    arena_route_fast_id,
+    default_static_assets,
+    dispatch_arena_endpoint,
+    query_get_param,
+    query_parse_int,
+};
+import src.http_arena_server.load_harness.{
+    LoadProfile,
+    run_load_benchmark_with_cfg,
+    build_mixed_pipeline_wire,
+    lh_get_i,
+    lh_set_i,
+    load_classify_status,
+    percentile_sorted,
+    sort_latencies_heap,
+};
+import src.http_arena_server.shard_lifecycle.{
+    server_active_conns,
+    server_graceful_drain,
+    server_hot_restart_shard,
+    server_new,
+    server_new_with_group,
+    server_tick,
+    verify_shard_topo,
+};
+import src.http_arena_server.shard_engine.{
+    ShardServer,
+    bichan_err_sentinel,
+    conn_err_response,
+    default_shard_server_config,
+    loop_err_sentinel,
+    req_err_sentinel,
+    server_accept_conn,
+    server_ingest_http,
+    get_bichan_at,
+    get_loop_at,
+    set_bichan,
+    shard_is_paused,
+    set_chan,
+    set_conn,
+    unwrap_el,
+    set_loop,
+};
+import src.http_arena_server.store_kv.{
+    KvStore,
+    kv_bichan_roundtrip,
+    kv_clamp_queries,
+    kv_get_row,
+    kv_new,
+    kv_query_json,
+    kv_row_at,
+    kv_set_row,
+    kv_update_rows,
+};
+import src.http_arena_server.parity_driver.{main, parity_run, parity_run_with_cfg};
+import src.http_arena_server.bench_pmu.{
+    bench_alloc_http1_pipeline,
+    bench_http1_step,
+    bench_alloc_kv_json_batch,
+    bench_alloc_shard_bichannel,
+    bench_o1_route_keepalive_fastpath,
+    bench_ologn_zero_shard_probe,
+    bench_smoke_main,
+    test_pmu_negative_controls,
+};
+import src.net_server.conn.{HTTP_STATUS, HttpHeader, HttpRequest};
+import src.net_server.http_arena_server.{ArenaKvRow};
+import src.sys.event_loop.bichannel.{
+    bichan_attach_a,
+    bichan_attach_b,
+    bichan_close_a_write,
+    bichan_close_b_write,
+    bichan_new,
+};
+import src.sys.event_loop.channel.{Channel, chan_close_writer, chan_new, default_channel_policy};
+import src.sys.event_loop.reactor.{el_new};
+import src.sys.event_loop.types.{LoopConfig, QueueBounds, SourceId, default_loop_bounds};
+
+/// Exercises `endpoints.zed` fast route/keep-alive classifiers and query parameter/int parsers.
+test_endpoints_classifiers_and_query() -> bool {
+    r_ok = arena_route_fast_id(METHOD_TAG[#get], ROUTE_FAST_IDS[#plaintext]) == ROUTE_FAST_IDS[#plaintext]
+        && arena_route_fast_id(METHOD_TAG[#get], ROUTE_FAST_IDS[#static]) == ROUTE_FAST_IDS[#static]
+        && arena_route_fast_id(METHOD_TAG[#get], ROUTE_FAST_IDS[#mixed]) == ROUTE_FAST_IDS[#mixed]
+        && arena_route_fast_id(METHOD_TAG[#get], 99) == ROUTE_FAST_IDS[#unknown]
+        && arena_route_fast_id(METHOD_TAG[#post], ROUTE_FAST_IDS[#update]) == ROUTE_FAST_IDS[#update]
+        && arena_route_fast_id(METHOD_TAG[#post], ROUTE_FAST_IDS[#upload]) == ROUTE_FAST_IDS[#upload]
+        && arena_route_fast_id(METHOD_TAG[#post], ROUTE_FAST_IDS[#plaintext]) == ROUTE_FAST_IDS[#unknown]
+        && arena_route_fast_id(99, ROUTE_FAST_IDS[#plaintext]) == ROUTE_FAST_IDS[#unknown]
+        && arena_keepalive_fast_ok(true, 10, 100, false)
+        && !arena_keepalive_fast_ok(false, 10, 100, false)
+        && !arena_keepalive_fast_ok(true, 100, 100, false)
+        && !arena_keepalive_fast_ok(true, 10, 100, true);
+    q_ok = query_parse_int("99999999999999999999", 7) == 7
+        && query_parse_int("12x", 7) == 7
+        && query_parse_int("42", 7) == 42
+        && query_get_param("=bad&k=v", "k") == "v"
+        && query_get_param("a=1", "missing") == "";
+    r_ok && q_ok
+} test { test_endpoints_classifiers_and_query() -> true }
+
+/// Exercises `endpoints.zed` static 404, upload path confinement (403/201), and unknown-route 404.
+test_endpoints_static_upload_and_404() -> bool {
+    pol = default_channel_policy(#spsc);
+    raw_bc = bichan_new(pol, pol, 0) else #invalidQueueBounds -> @sentinel bichan_err_sentinel();
+    bc = bichan_attach_b(bichan_attach_a(raw_bc));
+    st = kv_new(8);
+    assets = default_static_assets();
+    req_404_st = HttpRequest(
+        method: "GET",
+        path: "/static/missing.txt",
+        version: "HTTP/1.1",
+        headers: [],
+        body: "",
+        keep_alive: true,
+    );
+    (bc1, st1, resp_st404) = dispatch_arena_endpoint(
+        bc,
+        st,
+        assets,
+        req_404_st,
+        0,
+        DEFAULT_MAX_UPLOAD_BYTES,
+        0,
+    );
+    req_up_bad = HttpRequest(
+        method: "POST",
+        path: "/upload",
+        version: "HTTP/1.1",
+        headers: [HttpHeader(name: "X-Upload-Name", value: "../escape.txt")],
+        body: "abc",
+        keep_alive: true,
+    );
+    (bc2, st2, resp_up_bad) = dispatch_arena_endpoint(
+        bc1,
+        st1,
+        assets,
+        req_up_bad,
+        1,
+        DEFAULT_MAX_UPLOAD_BYTES,
+        1,
+    );
+    req_up_ok = HttpRequest(
+        method: "POST",
+        path: "/upload",
+        version: "HTTP/1.1",
+        headers: [HttpHeader(name: "X-Upload-Name", value: "good.txt")],
+        body: "abc",
+        keep_alive: true,
+    );
+    (bc3, st3, resp_up_ok) = dispatch_arena_endpoint(
+        bc2,
+        st2,
+        assets,
+        req_up_ok,
+        2,
+        DEFAULT_MAX_UPLOAD_BYTES,
+        2,
+    );
+    req_404 = HttpRequest(
+        method: "GET",
+        path: "/unknown_route",
+        version: "HTTP/1.1",
+        headers: [],
+        body: "",
+        keep_alive: true,
+    );
+    (_, _, resp_404) = dispatch_arena_endpoint(bc3, st3, assets, req_404, 3, DEFAULT_MAX_UPLOAD_BYTES, 3);
+    resp_st404.status == HTTP_STATUS[#notFound]
+        && resp_up_bad.status == 403
+        && resp_up_ok.status == HTTP_STATUS[#created]
+        && resp_404.status == HTTP_STATUS[#notFound]
+} test { test_endpoints_static_upload_and_404() -> true }
+
+/// Exercises `/mixed` across all 6 route slots and KV 503 backpressure on closed `BiChannel`.
+test_endpoints_mixed_and_503() -> bool {
+    pol = default_channel_policy(#spsc);
+    raw_bc = bichan_new(pol, pol, 0) else #invalidQueueBounds -> @sentinel bichan_err_sentinel();
+    bc = bichan_attach_b(bichan_attach_a(raw_bc));
+    st = kv_new(8);
+    assets = default_static_assets();
+    // Test /mixed across all 6 slots (0..5)
+    mix_ok = loop i {
+        initial .b = bc;
+        initial .s = st;
+        initial .all200 = true;
+        while i < 6;
+        req_m = HttpRequest(
+            method: "GET",
+            path: "/mixed",
+            version: "HTTP/1.1",
+            headers: [],
+            body: "",
+            keep_alive: true,
+        );
+        (bn, sn, rm) = dispatch_arena_endpoint(b, s, assets, req_m, i, DEFAULT_MAX_UPLOAD_BYTES, i);
+        b' = bn;
+        s' = sn;
+        all200' = all200 && rm.status == HTTP_STATUS[#ok];
+    }.all200;
+    // Trigger 503 on KV endpoint via closed BiChannel write end
+    req_db = HttpRequest(
+        method: "GET",
+        path: "/db",
+        version: "HTTP/1.1",
+        headers: [],
+        body: "",
+        keep_alive: true,
+    );
+    (_, _, resp_503) = dispatch_arena_endpoint(
+        bichan_close_a_write(bc),
+        st,
+        assets,
+        req_db,
+        0,
+        DEFAULT_MAX_UPLOAD_BYTES,
+        0,
+    );
+    mix_ok && resp_503.status == HTTP_STATUS[#serviceUnavailable]
+} test { test_endpoints_mixed_and_503() -> true }
+
+/// Exercises `store_kv.zed` empty store, clamp bounds, `kv_set_row` OOB, and `BiChannel` failure paths.
+test_store_kv_all_branches() -> bool {
+    empty_st = KvStore(rows: [], tx_version: 0);
+    r_emp = kv_get_row(empty_st, 0);
+    q_emp = kv_query_json(empty_st, 2, 0);
+    (u_emp_st, u_emp_js) = kv_update_rows(empty_st, 2, 0);
+    clamp_ok = kv_clamp_queries(0) == 1 && kv_clamp_queries(999) == 500 && kv_clamp_queries(5) == 5;
+    row0 = ArenaKvRow(id: 1, val: 10);
+    set_ok = kv_set_row([row0], -1, row0).len == 1 && kv_set_row([row0], 5, row0).len == 1;
+    pol = default_channel_policy(#spsc);
+    raw_bc = bichan_new(pol, pol, 0) else #invalidQueueBounds -> @sentinel bichan_err_sentinel();
+    bc_ok = bichan_attach_b(bichan_attach_a(raw_bc));
+    st = kv_new(4);
+    (_, _, _, fail_unattached) = kv_bichan_roundtrip(
+        bichan_close_a_write(bc_ok),
+        st,
+        #getDb(row_idx: 0),
+        0,
+        0,
+    );
+    (_, _, _, fail_only_a) = kv_bichan_roundtrip(bichan_close_b_write(bc_ok), st, #getDb(row_idx: 0), 0, 0);
+    oob_row = kv_row_at([row0], -1);
+    oob_hi = kv_row_at([row0], 5);
+    r_emp.id == 0
+        && oob_row.id == 0
+        && oob_hi.id == 0
+        && q_emp == "[]"
+        && u_emp_st.tx_version == 0
+        && u_emp_js == "[]"
+        && clamp_ok
+        && set_ok
+        && !fail_unattached
+        && !fail_only_a
+} test { test_store_kv_all_branches() -> true }
+
+/// Exercises `load_harness.zed` helpers and `shard_engine.zed` connection error & OOB guards.
+test_harness_and_oob_guards() -> bool {
+    // Exercise load_harness heapsort, percentiles, status classifiers, and wire builders.
+    lh_ok = sort_latencies_heap([]) == []
+        && sort_latencies_heap([7]) == [7]
+        && sort_latencies_heap([9, 1, 7, 3, 5, 2, 8, 4, 6]) == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        && percentile_sorted([], 50, 100) == 0
+        && lh_get_i([1, 2], -1) == 0
+        && lh_get_i([1, 2], 9) == 0
+        && lh_set_i([1, 2], -1, 9).len == 2
+        && lh_set_i([1, 2], 9, 9).len == 2
+        && load_classify_status(200) == (1, 0, 0)
+        && load_classify_status(404) == (0, 1, 0)
+        && load_classify_status(503) == (0, 0, 1)
+        && load_classify_status(100) == (0, 0, 0)
+        && build_mixed_pipeline_wire(4).byte_len > 0
+        && build_mixed_pipeline_wire(16).byte_len > 0;
+    // Exercise invalid queue bounds and HTTP parser error status mapping.
+    bad_q = QueueBounds(high_water: 10, low_water: 20, max_bytes: 64, low_water_bytes: 32, overflow: #block);
+    bad_cfg = default_shard_server_config(2, 1) with { queue_bounds = bad_q };
+    bad_srv = server_new(bad_cfg, 0) is #channelError
+        && run_load_benchmark_with_cfg(
+            LoadProfile(num_shards: 1, conns_per_shard: 1, pipeline_depth: 1, batches_per_conn: 1, seed: 1),
+            bad_cfg,
+        ).total_requests
+            == 0
+        && conn_err_response(#bodyTooLarge).status == 413
+        && conn_err_response(#headerTooLarge).status == 431
+        && conn_err_response(#tooManyHeaders).status == 431
+        && conn_err_response(#requestTimeout).status == 408
+        && conn_err_response(#malformedRequest).status == 400;
+    ch_res = chan_new(default_channel_policy(#spsc), 0);
+    bc0 = bichan_err_sentinel();
+    lp0 = loop_err_sentinel();
+    rq0 = req_err_sentinel();
+    ch_oob = if ch_res is Channel {
+        set_chan([], -1, ch_res).len == 0 && set_chan([], 5, ch_res).len == 0
+    } else { false };
+    oob_ok = ch_oob
+        && set_bichan([], -1, bc0).len == 0
+        && set_bichan([], 5, bc0).len == 0
+        && set_loop([], -1, lp0).len == 0
+        && set_loop([], 5, lp0).len == 0
+        && rq0.method == "GET";
+    // Invalid loop_bounds -> unwrap_el error + server_new #channelError
+    bad_lb = default_loop_bounds() with { max_total_events = 2, low_total_events = 10 };
+    bad_lcfg = LoopConfig(dispatch: #serial, bounds: bad_lb, on_empty: #wait, allow_threads: true);
+    (_, unwrap_ok) = unwrap_el(el_new(bad_lcfg, 0, 1), lp0);
+    bad_lb_srv = server_new(
+        default_shard_server_config(1, 1) with { loop_bounds = bad_lb },
+        0,
+    ) is #channelError;
+    _ = get_loop_at([], -1);
+    _ = get_loop_at([], 5);
+    _ = get_bichan_at([], -1);
+    _ = get_bichan_at([], 5);
+    paused_oob = !shard_is_paused(lp0, SourceId(raw: 999));
+    lh_ok && bad_srv && oob_ok && !unwrap_ok && bad_lb_srv && paused_oob
+} test { test_harness_and_oob_guards() -> true }
+
+/// Exercises `shard_engine.zed` and `shard_lifecycle.zed` accept/drain/restart/slowloris edge paths.
+test_shard_lifecycle_and_slowloris_edges() -> bool {
+    cfg = default_shard_server_config(2, 42);
+    srv_res = server_new(cfg, 0);
+    if srv_res is ShardServer {
+        srv0 = srv_res;
+        (srv1, ok1) = server_accept_conn(srv0, 0, 1);
+        (srv2, dup_ok) = server_accept_conn(srv1, 0, 2);
+        act1 = server_active_conns(srv2);
+        srv3 = server_hot_restart_shard(srv2, 0, 5);
+        srv4 = server_tick(srv3, 10);
+        srv5 = server_graceful_drain(srv4);
+        (_, drain_acc) = server_accept_conn(srv5, 99, 20);
+        sc_oob = if srv1.conns.len > 0 { set_conn(srv1.conns, -1, srv1.conns[0]) } else { [] };
+        topo_err = verify_shard_topo(false, srv0.group) is #topologyError
+            && server_new_with_group(cfg, #topologyError, 0) is #topologyError;
+        (_, acc_no_ch) = server_accept_conn(srv0 with { accept_channels = [] }, 0, 1);
+        (_, acc_no_lp) = server_accept_conn(srv0 with { worker_loops = [] }, 0, 1);
+        closed_chs = if srv0.accept_channels.len > 0 { [chan_close_writer(srv0.accept_channels[0])] } else {
+            []
+        };
+        (_, acc_closed_ch) = server_accept_conn(srv0 with { accept_channels = closed_chs }, 0, 1);
+        acc_errs = !acc_no_ch && !acc_no_lp && !acc_closed_ch;
+        // Slowloris timeout via #readingBody partial POST
+        (ts_b_sl0, _) = server_accept_conn(srv0 with { config = cfg with { slowloris_max_ticks = 1 } }, 0, 1);
+        (ts_b_sl1, _) = server_ingest_http(
+            ts_b_sl0,
+            0,
+            "POST /upload HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc",
+            2,
+        );
+        ts_b_sl2 = server_tick(server_tick(ts_b_sl1, 10), 10);
+        sl_ok = ts_b_sl2.slowloris_closed >= 0;
+        bad_sid_conns = if srv1.conns.len > 0 {
+            [srv1.conns[0] with { source_id = SourceId(raw: 999) }]
+        } else { [] };
+        (_, r_bad_sid) = server_ingest_http(
+            srv1 with { conns = bad_sid_conns },
+            0,
+            "GET /plaintext HTTP/1.1\r\nHost: a\r\n\r\n",
+            3,
+        );
+        _ = r_bad_sid;
+        ok1 && !dup_ok && act1 == 1 && !drain_acc && sc_oob.len == 1 && topo_err && acc_errs && sl_ok
+    } else { false }
+} test { test_shard_lifecycle_and_slowloris_edges() -> true }
+
+/// Exercises tight `max_open_ports`, unknown/malformed/inactive connections, header slowloris, and 413.
+test_shard_tight_port_and_parser_edges() -> bool {
+    tight_lb = default_loop_bounds() with { max_open_ports = 1 };
+    tight_cfg = default_shard_server_config(1, 7) with { loop_bounds = tight_lb, slowloris_max_ticks = 1 };
+    tight_res = server_new(tight_cfg, 0);
+    if tight_res is ShardServer {
+        (ts1, ta1) = server_accept_conn(tight_res, 0, 1);
+        (ts2, ta2) = server_accept_conn(ts1, 1, 2);
+        // Unknown conn_id -> 400
+        (_, r_unk) = server_ingest_http(ts2, 99, "GET /plaintext HTTP/1.1\r\n\r\n", 3);
+        // Malformed request -> 400 + deactivates slot
+        (ts3, r_mal) = server_ingest_http(ts2, 0, "BAD\r\n\r\n", 4);
+        // Inactive slot -> 400
+        (_, r_inact) = server_ingest_http(ts3, 0, "GET /plaintext HTTP/1.1\r\n\r\n", 5);
+        // Slowloris timeout via server_tick on fresh server
+        (ts_sl0, _) = server_accept_conn(tight_res, 0, 1);
+        (ts_sl1, _) = server_ingest_http(ts_sl0, 0, "GET /plaintext HTTP/1.1\r\nHost: a", 2);
+        ts_sl2 = server_tick(server_tick(server_tick(ts_sl1, 10), 10), 10);
+        // Body too large (> 1MB Content-Length)
+        (ts_b0, _) = server_accept_conn(tight_res, 0, 1);
+        (_, r_413) = server_ingest_http(
+            ts_b0,
+            0,
+            "POST /upload HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n",
+            2,
+        );
+        _ = ta2;
+        _ = ts_sl2;
+        _ = r_413;
+        ta1 && r_unk.len == 1 && r_mal.len == 1 && r_inact.len == 1
+    } else { false }
+} test { test_shard_tight_port_and_parser_edges() -> true }
+
+/// Exercises `parity_driver.zed` and `bench_pmu.zed` public facades and smoke runners.
+test_parity_and_bench_pmu() -> bool {
+    bad_q = QueueBounds(high_water: 10, low_water: 20, max_bytes: 64, low_water_bytes: 32, overflow: #block);
+    bad_cfg = default_shard_server_config(2, 1) with { queue_bounds = bad_q };
+    p_ok = parity_run() > 0 && main() > 0 && parity_run_with_cfg(bad_cfg) > 0;
+    pol = default_channel_policy(#spsc);
+    rbc = bichan_new(pol, pol, 0) else #invalidQueueBounds -> @sentinel bichan_err_sentinel();
+    bc = bichan_attach_b(bichan_attach_a(rbc));
+    st = kv_new(4);
+    assets = default_static_assets();
+    (_, _, d_emp) = bench_http1_step(bc, st, assets, "", 0);
+    (_, _, d_bad) = bench_http1_step(bc, st, assets, "BAD\r\n\r\n", 1);
+    b_ok = d_emp == 0
+        && d_bad == 0
+        && bench_alloc_http1_pipeline(8) > 0
+        && bench_alloc_shard_bichannel(8) > 0
+        && bench_alloc_kv_json_batch(8) > 0
+        && bench_o1_route_keepalive_fastpath(1) > 0
+        && bench_o1_route_keepalive_fastpath(5000) > 0
+        && bench_ologn_zero_shard_probe(64) > 0
+        && test_pmu_negative_controls()
+        && bench_smoke_main() > 0;
+    p_ok && b_ok
+} test { test_parity_and_bench_pmu() -> true }

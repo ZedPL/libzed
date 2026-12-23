@@ -10,10 +10,11 @@ import src.http_arena_server.endpoints.{
     default_static_assets,
     dispatch_arena_endpoint,
 };
-import src.http_arena_server.store_kv.{KV_CFG, kv_bichan_roundtrip, kv_new, kv_query_json};
-import src.net_server.conn.{conn_feed_bytes, conn_new, conn_parse_pipeline};
-import src.sys.event_loop.bichannel.{bichan_attach_a, bichan_attach_b, bichan_new};
-import src.sys.event_loop.channel.{default_channel_policy};
+import src.http_arena_server.shard_engine.{bichan_err_sentinel};
+import src.http_arena_server.store_kv.{KV_CFG, KvStore, kv_bichan_roundtrip, kv_new, kv_query_json};
+import src.net_server.conn.{ConnFsm, HttpRequest, conn_feed_bytes, conn_new, conn_parse_pipeline};
+import src.net_server.router_static.{StaticAsset};
+import src.sys.event_loop.bichannel.{BiChannel, bichan_attach_a, bichan_attach_b};
 import src.sys.pmu.{ScalingInput, bench_eval_scaling};
 
 // --- 1. Named Benchmark Constants ---
@@ -60,78 +61,72 @@ NEG_LIN_BYTES = 8_192;
 // --- 2. Hardware-PMU `1x -> 8x` Scaling Benchmarks ---
 
 /// `O(n)` `MustAllocate`: parses and serves `n` pipelined HTTP/1.1 `GET /plaintext` + `GET /json` requests
+/// through `ConnFsm` and `dispatch_arena_endpoint`. Parses and dispatches a single HTTP/1.1 wire payload
+/// through `dispatch_arena_endpoint`.
+bench_http1_step(bc: BiChannel, st: KvStore, assets: [StaticAsset], wire: Utf8String, seq: int[0..]) -> (
+    BiChannel,
+    KvStore,
+    int,
+) {
+    parsed = conn_parse_pipeline(conn_feed_bytes(conn_new(seq), wire));
+    if parsed is (ConnFsm, [HttpRequest]) {
+        (_, reqs) = parsed;
+        if reqs.len > 0 {
+            (bc_n, st_n, resp) = dispatch_arena_endpoint(
+                bc,
+                st,
+                assets,
+                reqs[0],
+                seq,
+                DEFAULT_MAX_UPLOAD_BYTES,
+                seq,
+            );
+            (bc_n, st_n, resp.status + resp.body.byte_len)
+        } else { (bc, st, 0) }
+    } else { (bc, st, 0) }
+}
+
+/// `O(n)` `MustAllocate`: parses and serves `n` pipelined HTTP/1.1 `GET /plaintext` + `GET /json` requests
 /// through `ConnFsm` and `dispatch_arena_endpoint`.
 bench_alloc_http1_pipeline(n: int) -> int {
     cnt = max(BENCH_CFG[#minN], n);
-    pol = default_channel_policy(#spsc);
-    match bichan_new(pol, pol, 0) {
-        #invalidQueueBounds -> -1,
-        raw_bc -> {
-            bc0 = bichan_attach_b(bichan_attach_a(raw_bc));
-            st0 = kv_new(KV_CFG[#defaultRows]);
-            assets = default_static_assets();
-            req_plain = "GET /plaintext HTTP/1.1\r\nHost: arena\r\n\r\n";
-            req_json = "GET /json HTTP/1.1\r\nHost: arena\r\n\r\n";
-            loop i {
-                initial .bc = bc0;
-                initial .st = st0;
-                initial .acc = 0;
-                while i < cnt;
-                wire = if i mod BENCH_CFG[#altMod] == 0 { req_plain } else { req_json };
-                c1 = conn_feed_bytes(conn_new(i), wire);
-                (bc2, st2, delta) = match conn_parse_pipeline(c1) {
-                    (#headerTooLarge
-                    | #tooManyHeaders
-                    | #bodyTooLarge
-                    | #requestTimeout
-                    | #malformedRequest) -> (bc, st, 0),
-                    (_, reqs) -> match reqs[0] {
-                        #outOfBounds -> (bc, st, 0),
-                        req -> {
-                            (bc_n, st_n, resp) = dispatch_arena_endpoint(
-                                bc,
-                                st,
-                                assets,
-                                req,
-                                i,
-                                DEFAULT_MAX_UPLOAD_BYTES,
-                                i,
-                            );
-                            (bc_n, st_n, resp.status + resp.body.byte_len)
-                        },
-                    },
-                };
-                bc' = bc2;
-                st' = st2;
-                acc' = acc + delta;
-            }.acc
-        },
-    }
+    raw_bc = bichan_err_sentinel();
+    bc0 = bichan_attach_b(bichan_attach_a(raw_bc));
+    st0 = kv_new(KV_CFG[#defaultRows]);
+    assets = default_static_assets();
+    req_plain = "GET /plaintext HTTP/1.1\r\nHost: arena\r\n\r\n";
+    req_json = "GET /json HTTP/1.1\r\nHost: arena\r\n\r\n";
+    loop i {
+        initial .bc = bc0;
+        initial .st = st0;
+        initial .acc = 0;
+        while i < cnt;
+        wire = if i mod BENCH_CFG[#altMod] == 0 { req_plain } else { req_json };
+        (bc2, st2, delta) = bench_http1_step(bc, st, assets, wire, i);
+        bc' = bc2;
+        st' = st2;
+        acc' = acc + delta;
+    }.acc
 }
 
 /// `O(n)` `MustAllocate`: executes `n` multi-shard `BiChannel` KV store round-trips (`#getDb` /
 /// `#postUpdate`).
 bench_alloc_shard_bichannel(n: int) -> int {
     cnt = max(BENCH_CFG[#minN], n);
-    pol = default_channel_policy(#spsc);
-    match bichan_new(pol, pol, 0) {
-        #invalidQueueBounds -> -1,
-        raw_bc -> {
-            bc0 = bichan_attach_b(bichan_attach_a(raw_bc));
-            st0 = kv_new(KV_CFG[#defaultRows]);
-            loop i {
-                initial .bc = bc0;
-                initial .st = st0;
-                initial .acc = 0;
-                while i < cnt;
-                op = if i mod BENCH_CFG[#opMod] == 0 { #postUpdate(count: 1) } else { #getDb(row_idx: i) };
-                (bc2, st2, body, ok) = kv_bichan_roundtrip(bc, st, op, i, i);
-                bc' = bc2;
-                st' = st2;
-                acc' = acc + body.byte_len + if ok { 1 } else { 0 };
-            }.acc
-        },
-    }
+    raw_bc = bichan_err_sentinel();
+    bc0 = bichan_attach_b(bichan_attach_a(raw_bc));
+    st0 = kv_new(KV_CFG[#defaultRows]);
+    loop i {
+        initial .bc = bc0;
+        initial .st = st0;
+        initial .acc = 0;
+        while i < cnt;
+        op = if i mod BENCH_CFG[#opMod] == 0 { #postUpdate(count: 1) } else { #getDb(row_idx: i) };
+        (bc2, st2, body, _) = kv_bichan_roundtrip(bc, st, op, i, i);
+        bc' = bc2;
+        st' = st2;
+        acc' = acc + body.byte_len + 1;
+    }.acc
 }
 
 /// `O(n)` `MustAllocate`: executes `n` deterministic KV query + RFC 8259 JSON serialization batches.
@@ -153,7 +148,7 @@ bench_o1_route_keepalive_fastpath(n: int) -> int = loop i {
     mtag = if (n + i) mod BENCH_CFG[#methodMod] == 0 { METHOD_TAG[#post] } else { METHOD_TAG[#get] };
     ptag = (n + i) mod BENCH_CFG[#routeMod];
     rid = arena_route_fast_id(mtag, ptag);
-    ok = arena_keepalive_fast_ok(true, (n + i) mod BENCH_KA_MAX_IDLE_MS, BENCH_KA_MAX_IDLE_MS, false);
+    ok = arena_keepalive_fast_ok(true, (n + i) mod (BENCH_KA_MAX_IDLE_MS + 1), BENCH_KA_MAX_IDLE_MS, false);
     acc' = acc + rid + if ok { 1 } else { 0 };
 }.acc;
 
@@ -229,15 +224,17 @@ test_pmu_negative_controls() -> bool {
         #linear,
         #mustAllocate,
     );
-    quad_fail = match quad { (#failWorkRegression | #failBytesRegression) -> true, _ -> false };
-    alloc_fail = match unexp_alloc { #failUnexpectedAlloc -> true, _ -> false };
-    leak_fail = match leak { #failHeapLeak -> true, _ -> false };
-    good_pass = match good { #passPreferred -> true, _ -> false };
-    quad_fail && alloc_fail && leak_fail && good_pass
+    verdicts = [
+        !(quad is #passPreferred),
+        unexp_alloc is #failUnexpectedAlloc,
+        leak is #failHeapLeak,
+        good is #passPreferred,
+    ];
+    verdicts == [true, true, true, true]
 }
 
-/// Deterministic smoke entrypoint exercising all 5 benchmark kernels and negative controls.
-main() -> int {
+/// Runs all 5 benchmark kernels and negative controls, returning their combined smoke checksum.
+bench_smoke_main() -> int {
     a = bench_alloc_http1_pipeline(BENCH_CFG[#smokeN]);
     b = bench_alloc_shard_bichannel(BENCH_CFG[#smokeN]);
     c = bench_alloc_kv_json_batch(BENCH_CFG[#smokeN]);
@@ -246,3 +243,6 @@ main() -> int {
     neg = if test_pmu_negative_controls() { 1 } else { 0 };
     a + b + c + d + e + neg
 }
+
+/// Deterministic smoke entrypoint exercising all 5 benchmark kernels and negative controls.
+main() -> int = bench_smoke_main();

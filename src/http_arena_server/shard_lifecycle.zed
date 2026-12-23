@@ -15,7 +15,7 @@ import src.http_arena_server.shard_engine.{
     unwrap_el,
 };
 import src.http_arena_server.store_kv.{KV_CFG, kv_new};
-import src.net_server.conn.{conn_new, conn_tick};
+import src.net_server.conn.{ConnFsm, conn_new, conn_tick};
 import src.sys.event_loop.bichannel.{BiChannel, bichan_attach_a, bichan_attach_b, bichan_new};
 import src.sys.event_loop.channel.{
     Channel,
@@ -43,6 +43,11 @@ import src.sys.event_loop.types.{DEFAULT_MAX_IN_FLIGHT, LoopConfig, SourceId};
 local struct ShardResources { chs: [Channel], bcs: [BiChannel], lps: [EventLoop], ok: bool }
 
 // --- 1. Construction: `#perCore` `LoopGroup` + Channels + `#keyed` Worker Loops ---
+
+/// Validates shard topology verification outcome, returning `#topologyError` on unsafe cycles.
+verify_shard_topo(is_acyclic: bool, g: LoopGroup) -> LoopGroup | ServerInitError {
+    if is_acyclic { g } else { #topologyError }
+}
 
 /// Builds the `#perCore` `LoopGroup` (loop 0 = listener, loops `1..=num_shards` = workers) and verifies its
 /// static DAG topology via `lg_verify_topology`.
@@ -79,14 +84,14 @@ local build_shard_group(cfg: ShardServerConfig, now_ms: int[0..]) -> LoopGroup |
     };
     g_full = loop i {
         initial .g = added.g;
-        while i < n;
-        w_idx = max(0, if i < added.w_idxs.len { added.w_idxs[i] } else { 0 });
+        while i < added.w_idxs.len;
+        w_idx = max(0, added.w_idxs[i]);
         g' = lg_add_edge(
             g,
             ChannelEdge(from_loop: listener_idx, to_loop: w_idx, channel_id: i, blocking_send: true),
         );
     }.g;
-    match lg_verify_topology(g_full) { #acyclic -> g_full, #cyclicSafe -> g_full, _ -> #topologyError }
+    verify_shard_topo(lg_verify_topology(g_full) is #acyclic, g_full)
 }
 
 /// Allocates per-shard accept `Channel`s, duplex store `BiChannel`s, and `#keyed(conn_id)` worker
@@ -114,57 +119,57 @@ local init_worker_shards(cfg: ShardServerConfig, now_ms: int[0..]) -> ShardResou
             allow_threads: true,
         );
         (lp_val, lp_ok) = unwrap_el(el_new(l_cfg, now_ms, cfg.seed + i), fb_lp);
-        match c_res {
-            #invalidQueueBounds -> {
-                ok' = false;
-            },
-            ch -> match bc_res {
-                #invalidQueueBounds -> {
-                    ok' = false;
-                },
-                bc -> if !lp_ok {
-                    ok' = false;
-                } else {
-                    chs' = chs.push(chan_attach_reader(chan_attach_writer(ch)));
-                    bcs' = bcs.push(bichan_attach_b(bichan_attach_a(bc)));
-                    lps' = lps.push(lp_val);
-                },
-            },
+        if c_res is Channel && bc_res is BiChannel && lp_ok {
+            chs' = chs.push(chan_attach_reader(chan_attach_writer(c_res)));
+            bcs' = bcs.push(bichan_attach_b(bichan_attach_a(bc_res)));
+            lps' = lps.push(lp_val);
+        } else {
+            ok' = false;
         };
     };
     ShardResources(chs: run.chs, bcs: run.bcs, lps: run.lps, ok: run.ok)
 }
 
 /// Initializes a `ShardServer` with `cfg.num_shards` `#keyed(conn_id)` worker `EventLoop`s, bounded accept
-/// `Channel`s, duplex KV store `BiChannel`s, and a topology-verified `LoopGroup`.
-server_new(cfg: ShardServerConfig, now_ms: int[0..]) -> ShardServer | ServerInitError {
-    match build_shard_group(cfg, now_ms) {
-        (#invalidConfig | #topologyError | #channelError | #loopError) -> #topologyError,
-        grp -> {
-            built = init_worker_shards(cfg, now_ms);
-            if !built.ok { #channelError } else {
-                ShardServer(
-                    config: cfg,
-                    group: grp,
-                    accept_channels: built.chs,
-                    store_bichans: built.bcs,
-                    worker_loops: built.lps,
-                    conns: [],
-                    store: kv_new(KV_CFG[#defaultRows]),
-                    assets: default_static_assets(),
-                    now_ms:,
-                    accepted_conns: 0,
-                    served_requests: 0,
-                    shed_503_count: 0,
-                    bad_400_count: 0,
-                    slowloris_closed: 0,
-                    handover_restarts: 0,
-                    drained: false,
-                )
-            }
-        },
-    }
+/// `Channel`s, duplex KV store `BiChannel`s, and a topology-verified `LoopGroup`. Completes `ShardServer`
+/// initialization from a verified `LoopGroup` or propagates `#topologyError`.
+server_new_with_group(
+    cfg: ShardServerConfig,
+    grp_res: LoopGroup | ServerInitError,
+    now_ms: int[0..],
+) -> ShardServer | ServerInitError {
+    if grp_res is LoopGroup {
+        built = init_worker_shards(cfg, now_ms);
+        if !built.ok { #channelError } else {
+            ShardServer(
+                config: cfg,
+                group: grp_res,
+                accept_channels: built.chs,
+                store_bichans: built.bcs,
+                worker_loops: built.lps,
+                conns: [],
+                store: kv_new(KV_CFG[#defaultRows]),
+                assets: default_static_assets(),
+                now_ms:,
+                accepted_conns: 0,
+                served_requests: 0,
+                shed_503_count: 0,
+                bad_400_count: 0,
+                slowloris_closed: 0,
+                handover_restarts: 0,
+                drained: false,
+            )
+        }
+    } else { #topologyError }
 }
+
+/// Initializes a `ShardServer` with `cfg.num_shards` `#keyed(conn_id)` worker `EventLoop`s, bounded accept
+/// `Channel`s, duplex KV store `BiChannel`s, and a topology-verified `LoopGroup`.
+server_new(cfg: ShardServerConfig, now_ms: int[0..]) -> ShardServer | ServerInitError = server_new_with_group(
+    cfg,
+    build_shard_group(cfg, now_ms),
+    now_ms,
+);
 
 // --- 2. Tick Supervision, `#keepChannels` Hot-Restart Handover, & Graceful Drain ---
 
@@ -184,14 +189,12 @@ server_tick(srv: ShardServer, delta_ms: int[0..]) -> ShardServer {
         while i < cs.len;
         sl = cs[i];
         if sl.active {
-            match conn_tick(sl.fsm, srv.config.slowloris_max_ticks) {
-                (#headerTooLarge | #tooManyHeaders | #bodyTooLarge | #requestTimeout | #malformedRequest) -> {
-                    cs' = set_conn(cs, i, sl with { active = false });
-                    closed' = closed + 1;
-                },
-                fsm2 -> {
-                    cs' = set_conn(cs, i, sl with { fsm = fsm2 });
-                },
+            t_res = conn_tick(sl.fsm, srv.config.slowloris_max_ticks);
+            if t_res is ConnFsm {
+                cs' = set_conn(cs, i, sl with { fsm = t_res });
+            } else {
+                cs' = set_conn(cs, i, sl with { active = false });
+                closed' = closed + 1;
             };
         };
     };
