@@ -1,0 +1,368 @@
+//! Comprehensive unit tests for `src/random/` (`prng`, `entropy_monitor`, `csprng`, and `random` facade).
+//!
+//! Verifies:
+//! 1. SplitMix64 + Xoshiro256++ reference-vector determinism, seed divergence, all-zero guard, and `split()`
+//!    tree independence.
+//! 2. Unbiased `next_int_range` (Lemire fast path, slow-path rejection, multi-word `> 2^64`,
+//!    `#invalidRange`), exact `[0.0, 1.0)` 53-bit `next_f64`, `next_bool`, `next_bytes`, and Fisher-Yates
+//!    `shuffle`.
+//! 3. NIST SP 800-90B continuous health monitoring: stuck-zeros trips RCT (`#entropyHealthFailed`), biased
+//!    alternating bytes trips APT (`#entropyHealthFailed`), 512-sample window rollover, `#degraded` budget
+//!    warning, `#insufficientEntropy` on unseeded/under-seeded/exhausted budget, and latched `#failed`.
+//! 4. ChaCha20 RFC 8439 §2.3.2 vector consistency, deterministic DRBG derivation, fast-key-erasure ratchet,
+//!    reseeding, expired-budget `#insufficientEntropy`, and fail-closed `#nonCryptoRng` on `#seededPrng`.
+
+import src.random.random.{
+    crypto_bytes_remaining,
+    crypto_health,
+    crypto_next_bytes,
+    crypto_next_u64,
+    crypto_rng_mode,
+    drbg_chacha20_block,
+    entropy_config_custom,
+    entropy_config_default,
+    entropy_config_nist512,
+    monitor_consume_bytes,
+    monitor_default,
+    monitor_health,
+    monitor_ingest_byte,
+    monitor_ingest_bytes,
+    monitor_is_ready,
+    monitor_mark_failed,
+    monitor_new,
+    monitor_remaining_budget,
+    monitor_reseed,
+    next_bool,
+    next_bytes,
+    next_f64,
+    next_int_range,
+    next_u64,
+    os_entropy_plan,
+    random_crypto_from_entropy,
+    random_crypto_with_config,
+    random_from_seed,
+    random_from_seed4,
+    reseed,
+    shuffle,
+    split,
+};
+import src.sys.arch.{target_x86_64_linux};
+
+/// Generates [n] high-entropy deterministic test bytes from a seeded PRNG (passes RCT & APT cleanly).
+local healthy_entropy_bytes(seed: int, n: int[0..]) -> [int] = next_bytes(random_from_seed(seed), n)[0];
+
+/// Builds a repeated-byte array of length [n] filled with [val].
+local repeat_byte(val: int, n: int[0..]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(val);
+}.out;
+
+/// Verifies SplitMix64 + Xoshiro256++ determinism, official reference outputs, divergence, and `split()`.
+test_prng_determinism_divergence_and_split() -> bool {
+    r_a0 = random_from_seed(42);
+    r_b0 = random_from_seed(42);
+    r_c0 = random_from_seed(43);
+    // Exact official Blackman & Vigna SplitMix64 + Xoshiro256++ outputs for seed 42.
+    (v0, r_a1) = next_u64(r_a0);
+    (v1, r_a2) = next_u64(r_a1);
+    (v2, r_a3) = next_u64(r_a2);
+    (v3, _) = next_u64(r_a3);
+    (b0, r_b1) = next_u64(r_b0);
+    (b1, _) = next_u64(r_b1);
+    (c0, _) = next_u64(r_c0);
+    ref_ok = v0 == 15021278609987233951
+        && v1 == 5881210131331364753
+        && v2 == 18149643915985481100
+        && v3 == 12933668939759105464
+        && v0 == b0
+        && v1 == b1
+        && v0 != c0;
+    // `random_from_seed4`: all-zero falls back to `random_from_seed(0)`; non-zero uses direct state.
+    z4 = random_from_seed4(0, 0, 0, 0);
+    z0 = random_from_seed(0);
+    d4 = random_from_seed4(1, 2, 3, 4);
+    seed4_ok = next_u64(z4)[0] == next_u64(z0)[0] && next_u64(d4)[0] != next_u64(z0)[0];
+    // Tree `split()` determinism and pairwise independence across grandchildren (`ll`, `lr`, `rl`, `rr`).
+    (l1, r1) = split(r_a0);
+    (l1_dup, r1_dup) = split(r_b0);
+    (ll, lr) = split(l1);
+    (rl, rr) = split(r1);
+    w_ll = next_u64(ll)[0];
+    w_lr = next_u64(lr)[0];
+    w_rl = next_u64(rl)[0];
+    w_rr = next_u64(rr)[0];
+    split_ok = next_u64(l1)[0] == next_u64(l1_dup)[0]
+        && next_u64(r1)[0] == next_u64(r1_dup)[0]
+        && next_u64(l1)[0] != next_u64(r1)[0]
+        && w_ll != w_lr
+        && w_ll != w_rl
+        && w_ll != w_rr
+        && w_lr != w_rl
+        && w_lr != w_rr
+        && w_rl != w_rr
+        && crypto_rng_mode(r_a0) is #seededPrng;
+    ref_ok && seed4_ok && split_ok
+} test { test_prng_determinism_divergence_and_split() -> true }
+
+/// Verifies unbiased `next_int_range` (fast/reject/wide/error), `next_f64`, `next_bool`, `next_bytes`, and
+/// `shuffle`.
+test_prng_range_f64_bytes_and_shuffle() -> bool {
+    r0 = random_from_seed(1337);
+    // Reject invalid ranges (`hi <= lo`).
+    err_ok = next_int_range(r0, 5, 5) is #invalidRange && next_int_range(r0, 10, 3) is #invalidRange;
+    // Exercise small range `[-10, 10)`, singleton `[7, 8)`, Lemire rejection (`2^63 + 1`), and wide spans.
+    big_span = shl(1, 63) + 1;
+    wide_span = shl(1, 70) + 17;
+    huge_span = shl(1, 130) + 19;
+    rng_check = loop i {
+        initial .r = r0;
+        initial .ok = true;
+        while i < 32;
+        (v_sm, r1) = next_int_range(r, -10, 10) else #invalidRange -> @sentinel ((0, r));
+        (v_big, r2) = next_int_range(r1, 0, big_span) else #invalidRange -> @sentinel ((0, r1));
+        (v_wide, r3) = next_int_range(r2, 100, 100 + wide_span) else #invalidRange -> @sentinel ((100, r2));
+        (v_huge, r4) = next_int_range(r3, 0, huge_span) else #invalidRange -> @sentinel ((0, r3));
+        ok' = ok
+            && v_sm >= -10
+            && v_sm < 10
+            && v_big >= 0
+            && v_big < big_span
+            && v_wide >= 100
+            && v_wide < 100 + wide_span
+            && v_huge >= 0
+            && v_huge < huge_span;
+        r' = r4;
+    };
+    single_ok = match next_int_range(r0, 7, 8) { #invalidRange -> false, p -> p[0] == 7 };
+    // Verify `next_f64` stays strictly in `[0.0, 1.0)` and `next_bool` sees both `true` and `false`.
+    fb_check = loop i {
+        initial .r = rng_check.r;
+        initial .f_ok = true;
+        initial .saw_t = false;
+        initial .saw_f = false;
+        while i < 40;
+        (fv, r1) = next_f64(r);
+        (bv, r2) = next_bool(r1);
+        f_ok' = f_ok && fv >= 0.0 && fv < 1.0;
+        saw_t' = saw_t || bv;
+        saw_f' = saw_f || !bv;
+        r' = r2;
+    };
+    // Verify `next_bytes` across 0, partial (5), exact-word (8), and multi-word (19) lengths.
+    (b0, _) = next_bytes(r0, 0);
+    (b5, _) = next_bytes(r0, 5);
+    (b19, r_after) = next_bytes(r0, 19);
+    bytes_in_range = loop i {
+        initial .ok = b0.len == 0 && b5.len == 5 && b19.len == 19;
+        while i < b19.len;
+        ok' = ok && b19[i] >= 0 && b19[i] <= 255;
+    }.ok;
+    // Verify `shuffle` on empty, singleton, and 16-element permutation (exact sum + deterministic).
+    xs16 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    (sh_empty, _) = shuffle(r_after, []);
+    (sh_one, _) = shuffle(r_after, [99]);
+    (sh_a, _) = shuffle(r_after, xs16);
+    (sh_b, _) = shuffle(r_after, xs16);
+    sh_sum = loop i {
+        initial .acc = 0;
+        while i < sh_a.len;
+        acc' = acc + sh_a[i];
+    }.acc;
+    shuf_ok = sh_empty == [] && sh_one == [99] && sh_a == sh_b && sh_a != xs16 && sh_sum == 120;
+    err_ok
+        && rng_check.ok
+        && single_ok
+        && fb_check.f_ok
+        && fb_check.saw_t
+        && fb_check.saw_f
+        && bytes_in_range
+        && shuf_ok
+} test { test_prng_range_f64_bytes_and_shuffle() -> true }
+
+/// Verifies NIST SP 800-90B continuous health monitor: RCT, APT (64 & 512 windows), budget, and latching.
+test_entropy_monitor_rct_apt_and_budget() -> bool {
+    // 1. Fresh unseeded monitor starts `#degraded` and rejects draws with `#insufficientEntropy`.
+    m0 = monitor_default();
+    unseeded_ok = monitor_health(m0) is #degraded
+        && !monitor_is_ready(m0)
+        && monitor_consume_bytes(m0, 1) is #insufficientEntropy;
+    // 2. Negative control: stuck-zeros trips RCT (`#entropyHealthFailed`).
+    stuck_zeros = repeat_byte(0, 32);
+    rct_fail = monitor_ingest_bytes(m0, stuck_zeros) is #entropyHealthFailed;
+    // 3. Negative control: alternating `[0xAA, 0xBB, ...]` passes RCT (`run == 1`) but trips APT!
+    alt_biased = loop i {
+        initial .out: [int] = [];
+        while i < 40;
+        out' = out.push(if i mod 2 == 0 then 0xAA else 0xBB);
+    }.out;
+    apt_fail = monitor_ingest_bytes(m0, alt_biased) is #entropyHealthFailed;
+    // 4. Healthy multi-window ingestion (100 bytes wraps the 64-byte APT window cleanly) + NIST 512 config.
+    good100 = healthy_entropy_bytes(777, 100);
+    good520 = healthy_entropy_bytes(888, 520);
+    m_nist = monitor_new(entropy_config_nist512());
+    nist_ok = match monitor_ingest_bytes(m_nist, good520) {
+        #entropyHealthFailed -> false,
+        m -> monitor_health(m) is #healthy && m.total_ingested == 520,
+    };
+    // 5. Custom small reseed budget (`reseed_limit = 64`): healthy -> `#degraded` at >=75% -> exhausted ->
+    //    reseed -> latched `#failed`.
+    cfg_sm = entropy_config_custom(6, 64, 13, 256, 8, 64);
+    m_small = monitor_new(cfg_sm);
+    budget_ok = match monitor_ingest_bytes(m_small, good100) {
+        #entropyHealthFailed -> false,
+        m1 -> {
+            step1 = match monitor_consume_bytes(m1, 32) {
+                (#entropyHealthFailed | #insufficientEntropy) -> false,
+                m2 -> monitor_health(m2) is #healthy
+                    && monitor_remaining_budget(m2) == 32
+                    && monitor_is_ready(m2)
+                    && match monitor_consume_bytes(m2, 20) {
+                        (#entropyHealthFailed | #insufficientEntropy) -> false,
+                        m3 -> monitor_health(m3) is #degraded
+                            && monitor_remaining_budget(m3) == 12
+                            && monitor_consume_bytes(m3, 13) is #insufficientEntropy
+                            // Under-sized reseed fails `#insufficientEntropy`; stuck reseed fails RCT.
+                            && monitor_reseed(m3, healthy_entropy_bytes(9, 16)) is #insufficientEntropy
+                            && monitor_reseed(m3, stuck_zeros) is #entropyHealthFailed
+                            // Full healthy reseed resets budget and restores `#healthy`.
+                            && match monitor_reseed(m3, healthy_entropy_bytes(10, 32)) {
+                                (#entropyHealthFailed | #insufficientEntropy) -> false,
+                                m4 -> monitor_health(m4) is #healthy && monitor_remaining_budget(m4) == 64,
+                            },
+                    },
+            };
+            // Latched `#failed` state rejects all subsequent ingest, reseed, and consume operations.
+            mf = monitor_mark_failed(m1);
+            fail_latch = monitor_health(mf) is #failed
+                && !monitor_is_ready(mf)
+                && monitor_ingest_byte(mf, 42) is #entropyHealthFailed
+                && monitor_reseed(mf, healthy_entropy_bytes(11, 32)) is #entropyHealthFailed
+                && monitor_consume_bytes(mf, 1) is #entropyHealthFailed;
+            step1 && fail_latch
+        },
+    };
+    unseeded_ok && rct_fail && apt_fail && nist_ok && budget_ok
+} test { test_entropy_monitor_rct_apt_and_budget() -> true }
+
+/// Verifies ChaCha20 RFC 8439 §2.3.2 block vector, fail-closed `#nonCryptoRng` guards, and bad-seed
+/// rejections.
+test_csprng_rfc8439_and_non_crypto_guards() -> bool {
+    // 1. Official RFC 8439 Section 2.3.2 ChaCha20 block test vector.
+    rfc_key = loop i {
+        initial .k: [int] = [];
+        while i < 32;
+        k' = k.push(i);
+    }.k;
+    rfc_nonce = [0, 0, 0, 9, 0, 0, 0, 0x4A, 0, 0, 0, 0];
+    blk = drbg_chacha20_block(rfc_key, 1, rfc_nonce);
+    rfc_ok = blk.len == 64
+        && blk[0] == 16
+        && blk[1] == 241
+        && blk[2] == 231
+        && blk[3] == 228
+        && blk[4] == 209
+        && blk[5] == 59
+        && blk[6] == 89
+        && blk[7] == 21
+        && blk[56] == 203
+        && blk[57] == 208
+        && blk[58] == 131
+        && blk[59] == 232
+        && blk[60] == 162
+        && blk[61] == 80
+        && blk[62] == 60
+        && blk[63] == 78;
+    // 2. Negative control: `#seededPrng` fails closed with `#nonCryptoRng` on EVERY crypto API!
+    seeded = random_from_seed(99);
+    non_crypto_ok = crypto_next_bytes(seeded, 16) is #nonCryptoRng
+        && crypto_next_u64(seeded) is #nonCryptoRng
+        && reseed(seeded, healthy_entropy_bytes(1, 32)) is #nonCryptoRng
+        && crypto_health(seeded) is #nonCryptoRng
+        && crypto_bytes_remaining(seeded) is #nonCryptoRng;
+    // 3. Negative controls: stuck-zeros -> RCT fail, biased alternating -> APT fail, short seed -> under.
+    alt40 = loop i {
+        initial .o: [int] = [];
+        while i < 40;
+        o' = o.push(if i mod 2 == 0 then 0x55 else 0xAA);
+    }.o;
+    seed_neg_ok = random_crypto_from_entropy(repeat_byte(0, 32)) is #entropyHealthFailed
+        && random_crypto_from_entropy(alt40) is #entropyHealthFailed
+        && random_crypto_from_entropy(healthy_entropy_bytes(2, 16)) is #insufficientEntropy;
+    plan_ok = os_entropy_plan(target_x86_64_linux(), 32).call == "getrandom";
+    rfc_ok && non_crypto_ok && seed_neg_ok && plan_ok
+} test { test_csprng_rfc8439_and_non_crypto_guards() -> true }
+
+/// Verifies deterministic ChaCha20 DRBG output, budget exhaustion (`#insufficientEntropy`), reseed, and
+/// latched `#failed` fail-closed behavior.
+test_csprng_drbg_budget_and_reseed() -> bool {
+    seed32 = healthy_entropy_bytes(2026, 32);
+    seed48 = healthy_entropy_bytes(2027, 48);
+    cfg_tight = entropy_config_custom(6, 64, 13, 256, 8, 80);
+    // Deterministic DRBG derivation across identical healthy entropy seeds plus 0-byte and multi-block draws.
+    drbg_ok = match random_crypto_from_entropy(seed32) {
+        (#entropyHealthFailed | #insufficientEntropy) -> false,
+        c0 -> match random_crypto_from_entropy(seed32) {
+            (#entropyHealthFailed | #insufficientEntropy) -> false,
+            c0_dup -> match (crypto_next_u64(c0), crypto_next_u64(c0_dup)) {
+                (p1, p2) -> match p1 {
+                    (#nonCryptoRng | #entropyHealthFailed | #insufficientEntropy) -> false,
+                    (u1, c1) -> match p2 {
+                        (#nonCryptoRng | #entropyHealthFailed | #insufficientEntropy) -> false,
+                        (u2, _) -> u1 == u2
+                            && crypto_rng_mode(c1) is #cryptoCsprng
+                            && crypto_health(c1) is #healthy
+                            && match crypto_next_bytes(c1, 0) {
+                                (#nonCryptoRng | #entropyHealthFailed | #insufficientEntropy) -> false,
+                                (empty_b, c1b) -> empty_b.len == 0
+                                    && match crypto_next_bytes(c1b, 70) {
+                                        (#nonCryptoRng
+                                        | #entropyHealthFailed
+                                        | #insufficientEntropy) -> false,
+                                        (b70, _) -> b70.len == 70,
+                                    },
+                            },
+                    },
+                },
+            },
+        },
+    };
+    // Tight budget (80 bytes): degrade at >=75%, exhaust -> `#insufficientEntropy`, then reseed & continue.
+    budget_ok = match random_crypto_with_config(seed48, cfg_tight) {
+        (#entropyHealthFailed | #insufficientEntropy) -> false,
+        c0 -> match crypto_next_bytes(c0, 72) {
+            (#nonCryptoRng | #entropyHealthFailed | #insufficientEntropy) -> false,
+            (b72, c1) -> b72.len == 72
+                && crypto_bytes_remaining(c1) == 8
+                && crypto_health(c1) is #degraded
+                && crypto_next_bytes(c1, 16) is #insufficientEntropy
+                && match crypto_next_u64(c1) {
+                    (#nonCryptoRng | #entropyHealthFailed | #insufficientEntropy) -> false,
+                    (_, c_empty) -> crypto_bytes_remaining(c_empty) == 0
+                        && crypto_next_u64(c_empty) is #insufficientEntropy
+                        && reseed(c_empty, repeat_byte(7, 32)) is #entropyHealthFailed
+                        && reseed(c_empty, healthy_entropy_bytes(3, 8)) is #insufficientEntropy
+                        && match reseed(c_empty, healthy_entropy_bytes(4, 32)) {
+                            (#nonCryptoRng | #entropyHealthFailed | #insufficientEntropy) -> false,
+                            c2 -> crypto_health(c2) is #healthy
+                                && crypto_bytes_remaining(c2) == 80
+                                && match crypto_next_u64(c2) {
+                                    (#nonCryptoRng | #entropyHealthFailed | #insufficientEntropy) -> false,
+                                    (u, c3) -> u >= 0 && crypto_bytes_remaining(c3) == 72,
+                                },
+                        },
+                },
+        },
+    };
+    // Latched `#failed` CSPRNG monitor fails closed on `crypto_next_bytes`, `crypto_next_u64`, and `reseed`.
+    fail_csprng_ok = match random_crypto_from_entropy(seed32) {
+        (#entropyHealthFailed | #insufficientEntropy) -> false,
+        c0 -> {
+            cf = c0 with { monitor = monitor_mark_failed(c0.monitor) };
+            crypto_next_bytes(cf, 8) is #entropyHealthFailed
+                && crypto_next_u64(cf) is #entropyHealthFailed
+                && reseed(cf, seed32) is #entropyHealthFailed
+        },
+    };
+    drbg_ok && budget_ok && fail_csprng_ok
+} test { test_csprng_drbg_budget_and_reseed() -> true }

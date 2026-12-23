@@ -1,0 +1,175 @@
+//! Low-overhead nanosecond monotonic timer (`libzed::sys::timer`, `PortCaps = []`).
+//!
+//! Models a dedicated `#monoTimerFast` monotonic timing source distinct from wall-clock `CLOCK_REALTIME` so
+//! elapsed-time reads never pay wall-clock overhead or jump backwards on NTP adjustments:
+//! - Linux: vDSO `CLOCK_MONOTONIC` / `CLOCK_MONOTONIC_RAW`.
+//! - macOS: `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` / `mach_continuous_time`.
+//! - Windows: 128-bit overflow-safe scaled `QueryPerformanceCounter`.
+//! - WASI: `clock_time_get(MONOTONIC, 1)`.
+//!
+//! All state transitions (`Timer`, `InstantNs`, `DurationNs`) are pure and value-threaded (`(delta, next)`)
+//! so Perceus `RC == 1` updates `Timer` in-place with zero heap allocations.
+
+import src.sys.arch.os.{time_timer_plan};
+import src.sys.arch.os.contract.{TimerPlan};
+import src.sys.arch.os.macos.time_sync.{mach_ticks_to_ns};
+import src.sys.arch.os.windows.time_sync.{qpc_ticks_to_ns};
+import src.sys.arch.spec.{TargetSpec};
+
+/// Integer nanosecond scale factors per physical time unit.
+local TIMER_CFG = { #nsPerUs -> 1_000, #nsPerMs -> 1_000_000, #nsPerSec -> 1_000_000_000 };
+
+/// Floating-point nanosecond scale factor for exact seconds conversion.
+local TIMER_F64 = { #nsPerSec -> 1_000_000_000.0 };
+
+/// Closed failure union for checked timer arithmetic and hardware tick scaling.
+type TimerError = #nonMonotonic | #invalidFrequency | #negativeTicks;
+
+/// Non-negative monotonic nanosecond timestamp snapshot (`ns >= 0`).
+struct InstantNs { local _tag: #instantNs = #instantNs, ns: int[0..] }
+
+/// Non-negative elapsed nanosecond duration (`ns >= 0`).
+struct DurationNs { local _tag: #durationNs = #durationNs, ns: int[0..] }
+
+/// Value-threaded low-overhead monotonic timer anchored at `start_ns` with a monotonic high-water mark
+/// `last_ns` and its compile-time `S0`-selected `TimerPlan`.
+struct Timer {
+    local _tag: #timer = #timer,
+    plan: TimerPlan,
+    start_ns: int[0..],
+    last_ns: int[0..],
+    samples: int[0..],
+}
+
+// --- Stratum-S0 OS Dispatch ---
+
+/// Selects the low-overhead nanosecond monotonic `TimerPlan` for [spec] via compile-time `S0` OS dispatch.
+timer_plan(spec: TargetSpec) -> TimerPlan = time_timer_plan(spec);
+
+// --- Instant & Duration Constructors ---
+
+/// Constructs a monotonic `InstantNs` from a non-negative nanosecond reading [ns].
+instant_ns(ns: int[0..]) -> InstantNs = InstantNs(ns:);
+
+/// Constructs a monotonic `InstantNs` from an arbitrary integer [raw_ns], clamping negative values to `0`.
+instant_from_raw(raw_ns: int) -> InstantNs = InstantNs(ns: max(0, raw_ns));
+
+/// Constructs a `DurationNs` from a non-negative nanosecond count [ns].
+duration_ns(ns: int[0..]) -> DurationNs = DurationNs(ns:);
+
+/// Constructs a `DurationNs` from non-negative microseconds [us].
+duration_from_us(us: int[0..]) -> DurationNs = DurationNs(ns: us * TIMER_CFG[#nsPerUs]);
+
+/// Constructs a `DurationNs` from non-negative milliseconds [ms].
+duration_from_ms(ms: int[0..]) -> DurationNs = DurationNs(ns: ms * TIMER_CFG[#nsPerMs]);
+
+/// Constructs a `DurationNs` from non-negative whole seconds [secs].
+duration_from_secs(secs: int[0..]) -> DurationNs = DurationNs(ns: secs * TIMER_CFG[#nsPerSec]);
+
+/// Returns the exact sum of two non-negative durations [a] and [b].
+duration_add(a: DurationNs, b: DurationNs) -> DurationNs = DurationNs(ns: a.ns + b.ns);
+
+// --- Zero-Overhead Monotonic Delta & Unit Conversions ---
+
+/// Computes the exact elapsed duration `later - earlier`, failing closed with `#nonMonotonic` if
+/// `later.ns < earlier.ns`.
+checked_sub(later: InstantNs, earlier: InstantNs) -> DurationNs | #nonMonotonic = if later.ns < earlier.ns {
+    #nonMonotonic
+} else { DurationNs(ns: max(0, later.ns - earlier.ns)) };
+
+/// Computes the saturating elapsed duration `max(0, later - earlier)` without failing on backward jitter.
+saturating_sub(later: InstantNs, earlier: InstantNs) -> DurationNs = DurationNs(
+    ns: max(0, later.ns - earlier.ns),
+);
+
+/// Converts [d] to whole microseconds (`floor(d.ns / 1_000)`).
+to_us(d: DurationNs) -> int[0..] = d.ns div TIMER_CFG[#nsPerUs];
+
+/// Converts [d] to whole milliseconds (`floor(d.ns / 1_000_000)`).
+to_ms(d: DurationNs) -> int[0..] = d.ns div TIMER_CFG[#nsPerMs];
+
+/// Converts [d] to floating-point seconds (`d.ns / 1_000_000_000.0`).
+to_secs_f64(d: DurationNs) -> f64 = f64(d.ns) / TIMER_F64[#nsPerSec];
+
+/// Strict non-decreasing monotonicity guard returning `max(prev, observed)` so observed timestamps never
+/// regress across virtualized or cross-core reads.
+clamp_monotonic(prev: InstantNs, observed: InstantNs) -> InstantNs = if observed.ns < prev.ns { prev } else {
+    observed
+};
+
+// --- Overflow-Safe Hardware Counter Scaling ---
+
+/// Scales Windows `QueryPerformanceCounter` [ticks] at frequency [freq] Hz to nanoseconds using overflow-safe
+/// 128-bit split arithmetic `(ticks div freq) * 1e9 + ((ticks mod freq) * 1e9) div freq`, mathematically
+/// identical to `(ticks * 1_000_000_000) / freq` without 64-bit intermediate overflow.
+qpc_scale_ns(ticks: int[0..], freq: int[1..]) -> int[0..] = qpc_ticks_to_ns(ticks, freq);
+
+/// Checked variant of [qpc_scale_ns] failing closed with `#negativeTicks` or `#invalidFrequency`.
+qpc_scale_checked(ticks: int, freq: int) -> int[0..] | #invalidFrequency | #negativeTicks = if ticks < 0 {
+    #negativeTicks
+} else if freq <= 0 { #invalidFrequency } else { qpc_scale_ns(ticks, freq) };
+
+/// Scales macOS `mach_continuous_time` / `mach_absolute_time` [ticks] with timebase ratio `numer / denom`
+/// without overflowing intermediate products.
+mach_scale_ns(ticks: int[0..], numer: int[1..], denom: int[1..]) -> int[0..] = mach_ticks_to_ns(
+    ticks,
+    numer,
+    denom,
+);
+
+// --- Value-Threaded Monotonic Timer Operations ---
+
+/// Starts a new low-overhead monotonic `Timer` for [spec] anchored at [start].
+timer_start(spec: TargetSpec, start: InstantNs) -> Timer = Timer(
+    plan: timer_plan(spec),
+    start_ns: start.ns,
+    last_ns: start.ns,
+    samples: 0,
+);
+
+/// Computes zero-overhead monotonic elapsed nanoseconds from `t.start_ns` to [raw_now] after enforcing
+/// [clamp_monotonic] against `t.last_ns`.
+elapsed_ns(t: Timer, raw_now: InstantNs) -> int[0..] {
+    clamped = clamp_monotonic(InstantNs(ns: t.last_ns), raw_now);
+    max(0, clamped.ns - t.start_ns)
+}
+
+/// Samples [t] at [raw_now], returning `(total_elapsed, updated_timer)` with strict non-decreasing `last_ns`.
+timer_sample(t: Timer, raw_now: InstantNs) -> (DurationNs, Timer) {
+    clamped = clamp_monotonic(InstantNs(ns: t.last_ns), raw_now);
+    elapsed = DurationNs(ns: max(0, clamped.ns - t.start_ns));
+    next_t = t with { last_ns = clamped.ns, samples = t.samples + 1 };
+    (elapsed, next_t)
+}
+
+/// Records one monotonic lap on [t] at [raw_now], returning `(lap_delta, updated_timer)` since `t.last_ns`.
+timer_lap(t: Timer, raw_now: InstantNs) -> (DurationNs, Timer) {
+    clamped = clamp_monotonic(InstantNs(ns: t.last_ns), raw_now);
+    delta = DurationNs(ns: max(0, clamped.ns - t.last_ns));
+    next_t = t with { last_ns = clamped.ns, samples = t.samples + 1 };
+    (delta, next_t)
+}
+
+/// Samples [t] from raw Windows QPC [ticks] and frequency [freq] Hz via 128-bit overflow-safe scaling.
+timer_sample_qpc(t: Timer, ticks: int[0..], freq: int[1..]) -> (DurationNs, Timer) = timer_sample(
+    t,
+    instant_ns(qpc_scale_ns(ticks, freq)),
+);
+
+/// Samples [t] from raw macOS Mach [ticks] and timebase ratio `numer / denom`.
+timer_sample_mach(t: Timer, ticks: int[0..], numer: int[1..], denom: int[1..]) -> (
+    DurationNs,
+    Timer,
+) = timer_sample(t, instant_ns(mach_scale_ns(ticks, numer, denom)));
+
+/// Resets [t] to a new anchor at `max(t.last_ns, new_start.ns)` while preserving global monotonicity.
+timer_reset(t: Timer, new_start: InstantNs) -> Timer {
+    clamped = clamp_monotonic(InstantNs(ns: t.last_ns), new_start);
+    t with { start_ns = clamped.ns, last_ns = clamped.ns, samples = 0 }
+}
+
+/// Returns the elapsed `DurationNs` recorded by the most recent sample on [t].
+timer_elapsed_duration(t: Timer) -> DurationNs = DurationNs(ns: max(0, t.last_ns - t.start_ns));
+
+/// Returns `true` iff [t]'s selected `TimerPlan` strictly avoids wall-clock `CLOCK_REALTIME`.
+timer_avoids_wall_clock(t: Timer) -> bool = t.plan.avoids_wall_clock;

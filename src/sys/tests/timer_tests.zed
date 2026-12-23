@@ -1,0 +1,194 @@
+//! Unit tests for `src/sys/timer.zed` and cross-OS `#monoTimerFast` `TimerPlan` dispatch (`PortCaps = []`).
+//!
+//! Covers `Timer` / `InstantNs` / `DurationNs` arithmetic, checked vs saturating subtraction, unit
+//! conversions (`to_us`, `to_ms`, `to_secs_f64`), 128-bit overflow-safe QPC and Mach tick scaling, strict
+//! non-decreasing `clamp_monotonic`, and compile-time `S0` OS dispatch across Linux, macOS, Windows, and
+//! WASI.
+
+import src.sys.arch.{
+    target_aarch64_linux,
+    target_aarch64_macos,
+    target_aarch64_windows,
+    target_wasm32_wasi,
+    target_x86_64_linux,
+    target_x86_64_macos,
+    target_x86_64_windows,
+    time_clock_plan,
+    time_timer_plan,
+};
+import src.sys.timer.{
+    checked_sub,
+    clamp_monotonic,
+    duration_add,
+    duration_from_ms,
+    duration_from_secs,
+    duration_from_us,
+    duration_ns,
+    elapsed_ns,
+    instant_from_raw,
+    instant_ns,
+    mach_scale_ns,
+    qpc_scale_checked,
+    qpc_scale_ns,
+    saturating_sub,
+    timer_avoids_wall_clock,
+    timer_elapsed_duration,
+    timer_lap,
+    timer_plan,
+    timer_reset,
+    timer_sample,
+    timer_sample_mach,
+    timer_sample_qpc,
+    timer_start,
+    to_ms,
+    to_secs_f64,
+    to_us,
+};
+
+/// Verifies `InstantNs`, `DurationNs`, checked/saturating subtraction, unit conversions, and monotonicity
+/// clamping.
+test_instant_duration_and_clamp() -> bool {
+    t0 = instant_ns(1_000_000_000);
+    t1 = instant_ns(1_250_500_000);
+    t_neg = instant_from_raw(-50);
+    t_pos = instant_from_raw(42);
+    // Checked subtraction succeeds on non-decreasing instants and fails closed on regressions.
+    sub_ok = match checked_sub(t1, t0) { #nonMonotonic -> false, d -> d.ns == 250_500_000 }
+        && match checked_sub(t0, t0) { #nonMonotonic -> false, d -> d.ns == 0 }
+        && checked_sub(t0, t1) is #nonMonotonic;
+    // Saturating subtraction clamps backward deltas to zero.
+    sat_ok = saturating_sub(t1, t0).ns == 250_500_000 && saturating_sub(t0, t1).ns == 0;
+    // Duration constructors, addition, and unit conversions (`to_us`, `to_ms`, `to_secs_f64`).
+    d_sum = duration_add(duration_from_secs(1), duration_add(duration_from_ms(250), duration_from_us(500)));
+    d_raw = duration_ns(1_250_500_000);
+    secs = to_secs_f64(d_sum);
+    units_ok = d_sum.ns == d_raw.ns
+        && to_us(d_sum) == 1_250_500
+        && to_ms(d_sum) == 1_250
+        && secs > 1.250499
+        && secs < 1.250501;
+    // Strict non-decreasing monotonicity guard rejects backward jumps and accepts forward progress.
+    c_back = clamp_monotonic(t1, t0);
+    c_fwd = clamp_monotonic(t0, t1);
+    clamp_ok = c_back.ns == t1.ns && c_fwd.ns == t1.ns && t_neg.ns == 0 && t_pos.ns == 42;
+    sub_ok && sat_ok && units_ok && clamp_ok
+} test { test_instant_duration_and_clamp() -> true }
+
+/// Verifies 128-bit overflow-safe QPC scaling (including huge 64-bit tick counts) and Mach timebase scaling.
+test_qpc_128bit_and_mach_scaling() -> bool {
+    // 2^62 ticks at 10 MHz would overflow naive 64-bit `ticks * 1e9`, but stays exact via split scaling.
+    huge_ticks = shl(1, 62);
+    freq_10m = 10_000_000;
+    expected_huge = huge_ticks * 1_000_000_000 div freq_10m;
+    // Also check a non-power-of-10 high frequency (`3_579_545` Hz ACPI PM / QPC style) and `1/3` rounding.
+    freq_pm = 3_579_545;
+    ticks_pm = shl(1, 60) + 123_456_789;
+    expected_pm = ticks_pm * 1_000_000_000 div freq_pm;
+    qpc_ok = qpc_scale_ns(huge_ticks, freq_10m) == expected_huge
+        && qpc_scale_ns(ticks_pm, freq_pm) == expected_pm
+        && qpc_scale_ns(0, freq_10m) == 0
+        && qpc_scale_ns(1, 3) == 333_333_333;
+    // Checked QPC scaling fails closed on negative ticks or non-positive frequencies.
+    chk_ok = qpc_scale_checked(-1, 10_000_000) is #negativeTicks
+        && qpc_scale_checked(100, 0) is #invalidFrequency
+        && qpc_scale_checked(100, -5) is #invalidFrequency
+        && qpc_scale_checked(25, 10) == 2_500_000_000;
+    // macOS Apple Silicon (125/3) and Intel (1/1) timebase scaling stay exact at large tick counts.
+    mach_ok = mach_scale_ns(1000, 125, 3) == 41_666
+        && mach_scale_ns(huge_ticks, 125, 3) == huge_ticks * 125 div 3
+        && mach_scale_ns(999, 1, 1) == 999;
+    qpc_ok && chk_ok && mach_ok
+} test { test_qpc_128bit_and_mach_scaling() -> true }
+
+/// Verifies value-threaded `Timer` sampling, laps, backward-jitter clamping, QPC/Mach sampling, and reset.
+test_timer_lifecycle_and_monotonic_guard() -> bool {
+    t0 = timer_start(target_x86_64_linux(), instant_ns(1_000));
+    // Elapsed delta without mutating timer, plus sampling forward progress.
+    e0 = elapsed_ns(t0, instant_ns(1_500));
+    (d1, t1) = timer_sample(t0, instant_ns(2_000));
+    // Backward jitter reading (1_800 < last_ns 2_000) clamps to 2_000 so delta never decreases.
+    (d2, t2) = timer_sample(t1, instant_ns(1_800));
+    // Lap records incremental delta since previous sample (3_500 - 2_000 == 1_500).
+    (lap1, t3) = timer_lap(t2, instant_ns(3_500));
+    (lap_back, t4) = timer_lap(t3, instant_ns(3_000));
+    // Reset honors monotonic floor (`max(last_ns, new_start)`).
+    t_rst_back = timer_reset(t4, instant_ns(1_000));
+    t_rst_fwd = timer_reset(t4, instant_ns(5_000));
+    // Windows QPC and macOS Mach sampling helpers.
+    tw0 = timer_start(target_x86_64_windows(), instant_ns(1_000_000_000));
+    (dw, tw1) = timer_sample_qpc(tw0, 15_000_000, 10_000_000);
+    tm0 = timer_start(target_aarch64_macos(), instant_ns(10_000));
+    (dm, tm1) = timer_sample_mach(tm0, 1_000, 125, 3);
+    e0 == 500
+        && d1.ns == 1_000
+        && d2.ns == 1_000
+        && lap1.ns == 1_500
+        && lap_back.ns == 0
+        && t4.samples == 4
+        && timer_elapsed_duration(t4).ns == 2_500
+        && t_rst_back.start_ns == 3_500
+        && t_rst_back.samples == 0
+        && t_rst_fwd.start_ns == 5_000
+        && dw.ns == 500_000_000
+        && tw1.samples == 1
+        && dm.ns == 31_666
+        && tm1.samples == 1
+        && timer_avoids_wall_clock(t0)
+        && timer_avoids_wall_clock(tw0)
+        && timer_avoids_wall_clock(tm0)
+} test { test_timer_lifecycle_and_monotonic_guard() -> true }
+
+/// Verifies compile-time `S0` OS dispatch for `timer_plan` and `#monoTimerFast` across all 7 targets.
+test_timer_s0_os_dispatch() -> bool {
+    p_lx64 = timer_plan(target_x86_64_linux());
+    p_la64 = timer_plan(target_aarch64_linux());
+    p_mx64 = timer_plan(target_x86_64_macos());
+    p_ma64 = timer_plan(target_aarch64_macos());
+    p_wx64 = timer_plan(target_x86_64_windows());
+    p_wa64 = timer_plan(target_aarch64_windows());
+    p_wasi = timer_plan(target_wasm32_wasi());
+    // Every OS selects its distinct zero-wall-clock fast monotonic timer plan.
+    lin_ok = p_lx64.os is #linux
+        && p_lx64.kind is #monoTimerFast
+        && p_lx64.call == "vdso:clock_gettime(CLOCK_MONOTONIC)"
+        && p_lx64.fallback_call == "vdso:clock_gettime(CLOCK_MONOTONIC_RAW)"
+        && p_lx64.clock_id == 1
+        && p_lx64.uses_vdso
+        && !p_lx64.needs_freq_scale
+        && p_lx64.avoids_wall_clock
+        && p_lx64.native_nrs == [228]
+        && p_la64.native_nrs == [113];
+    mac_ok = p_ma64.os is #macos
+        && p_ma64.kind is #monoTimerFast
+        && p_ma64.call == "clock_gettime_nsec_np(CLOCK_UPTIME_RAW)"
+        && p_ma64.fallback_call == "mach_continuous_time"
+        && p_ma64.clock_id == 8
+        && p_ma64.uses_vdso
+        && p_ma64.needs_freq_scale
+        && p_ma64.avoids_wall_clock
+        && p_mx64.call == p_ma64.call;
+    win_ok = p_wx64.os is #windows
+        && p_wx64.kind is #monoTimerFast
+        && p_wx64.call == "QueryPerformanceCounter"
+        && p_wx64.fallback_call == "QueryPerformanceFrequency"
+        && p_wx64.clock_id == 0
+        && p_wx64.uses_vdso
+        && p_wx64.needs_freq_scale
+        && p_wx64.avoids_wall_clock
+        && p_wa64.call == p_wx64.call;
+    wasi_ok = p_wasi.os is #wasi
+        && p_wasi.kind is #monoTimerFast
+        && p_wasi.call == "clock_time_get(MONOTONIC, 1)"
+        && p_wasi.clock_id == 1
+        && !p_wasi.uses_vdso
+        && !p_wasi.needs_freq_scale
+        && p_wasi.avoids_wall_clock
+        && time_timer_plan(target_wasm32_wasi()).call == p_wasi.call;
+    // `#monoTimerFast` on `time_clock_plan` stays distinct from `#realtime` on every OS.
+    fast_clk_ok = time_clock_plan(target_x86_64_linux(), #monoTimerFast).clock_id == 4
+        && time_clock_plan(target_aarch64_linux(), #monoTimerFast).native_nrs == [113]
+        && time_clock_plan(target_aarch64_macos(), #monoTimerFast).clock_id == 8
+        && time_clock_plan(target_x86_64_windows(), #monoTimerFast).call == "QueryPerformanceCounter"
+        && time_clock_plan(target_wasm32_wasi(), #monoTimerFast).call == "clock_time_get(MONOTONIC, 1)";
+    lin_ok && mac_ok && win_ok && wasi_ok && fast_clk_ok
+} test { test_timer_s0_os_dispatch() -> true }

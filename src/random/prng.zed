@@ -1,0 +1,277 @@
+//! Immutable value-threaded deterministic PRNG (`libzed::random::prng`, `PortCaps = []`).
+//!
+//! Combines **SplitMix64** seeding with **Xoshiro256++** (`Blackman & Vigna 2019`) in an immutable
+//! value-threaded `Random` object returning `(value, next_rng)` so Perceus `RC == 1` updates state in-place
+//! with zero mutable places and zero heap allocations per draw.
+//!
+//! Every `Random` created here is statically tagged `mode: #seededPrng`: passing it to cryptographic CSPRNG
+//! APIs in `src.random.csprng` fails closed with `#nonCryptoRng`.
+
+import src.core.hash.{prng_new, prng_next};
+
+/// Low 64-bit unsigned mask (`2^64 - 1`).
+local U64_MASK = 18446744073709551615;
+
+/// Unsigned 64-bit modulus (`2^64`).
+local U64_MOD = 18446744073709551616;
+
+/// Exact IEEE 754 `2.0^53` scale factor mapping 53-bit mantissas into `[0.0, 1.0)`.
+local F64_UNIT_SCALE = 9007199254740992.0;
+
+/// Bit shifts and byte masks used by Xoshiro256++ and output extractors.
+local PRNG_CFG = {
+    #rotResult -> 23,
+    #shiftT -> 17,
+    #rotS3 -> 45,
+    #f64Shift -> 11,
+    #boolShift -> 63,
+    #wordBits -> 64,
+    #bytesPerWord -> 8,
+    #byteMask -> 255,
+};
+
+/// Official Blackman & Vigna Xoshiro256++ `2^128`-step jump polynomial words.
+local XOSHIRO_JUMP = [1733541517147835066, 15395012609548302636, 12202545078643706282, 4155657270789760540];
+
+/// Domain-separation salts mixed into split child streams via SplitMix64 avalanche.
+local SPLIT_SALT = { #s0 -> 11400714819323198485, #s1 -> 13787848793156543929 };
+
+/// Immutable value-threaded seeded PRNG state (Xoshiro256++, tagged `mode: #seededPrng`).
+struct Random {
+    local _tag: #random = #random,
+    mode: #seededPrng = #seededPrng,
+    s0: int,
+    s1: int,
+    s2: int,
+    s3: int,
+}
+
+// --- 64-Bit Modular Bitwise Primitives ---
+
+/// Wrapping 64-bit unsigned addition `(a + b) mod 2^64`.
+local add64(a: int, b: int) -> int = bitAnd(a + b, U64_MASK);
+
+/// Wrapping 64-bit unsigned left rotation `rotl64(x, k)` for `1 <= k <= 63`.
+local rotl64(x: int, k: int[1..=63]) -> int {
+    v = bitAnd(x, U64_MASK);
+    bitAnd(bitOr(shl(v, k), shr(v, 64 - k)), U64_MASK)
+}
+
+/// Applies one SplitMix64 Stafford Mix13 step to [x] for independent seed mixing.
+local splitmix_mix(x: int) -> int = prng_next(prng_new(x))[1];
+
+// --- Deterministic Seed Constructors ---
+
+/// Initializes a `Random` Xoshiro256++ stream from a single integer [seed] expanded through SplitMix64.
+random_from_seed(seed: int) -> Random {
+    (sm1, w0) = prng_next(prng_new(seed));
+    (sm2, w1) = prng_next(sm1);
+    (sm3, w2) = prng_next(sm2);
+    (_, w3) = prng_next(sm3);
+    Random(s0: w0, s1: w1, s2: w2, s3: w3)
+}
+
+/// Initializes a `Random` Xoshiro256++ stream directly from four 64-bit seed words (`s0`..`s3`).
+///
+/// Falls back to [random_from_seed] on `(0, 0, 0, 0)` so Xoshiro256++ never enters its absorbing zero state.
+random_from_seed4(s0: int, s1: int, s2: int, s3: int) -> Random {
+    w0 = bitAnd(s0, U64_MASK);
+    w1 = bitAnd(s1, U64_MASK);
+    w2 = bitAnd(s2, U64_MASK);
+    w3 = bitAnd(s3, U64_MASK);
+    if w0 == 0 && w1 == 0 && w2 == 0 && w3 == 0 { random_from_seed(0) } else {
+        Random(s0: w0, s1: w1, s2: w2, s3: w3)
+    }
+}
+
+// --- Core Xoshiro256++ Step & Jump ---
+
+/// Advances [rng] by one Xoshiro256++ step, returning `(u64_value, next_rng)` with `0 <= u64_value < 2^64`.
+next_u64(rng: Random) -> (int, Random) {
+    // Official Blackman & Vigna Xoshiro256++ scrambler and linear state transition.
+    res = add64(rotl64(add64(rng.s0, rng.s3), PRNG_CFG[#rotResult]), rng.s0);
+    t = bitAnd(shl(rng.s1, PRNG_CFG[#shiftT]), U64_MASK);
+    n2 = bitXor(rng.s2, rng.s0);
+    n3 = bitXor(rng.s3, rng.s1);
+    n1 = bitXor(rng.s1, n2);
+    n0 = bitXor(rng.s0, n3);
+    f2 = bitXor(n2, t);
+    f3 = rotl64(n3, PRNG_CFG[#rotS3]);
+    (res, Random(s0: n0, s1: n1, s2: f2, s3: f3))
+}
+
+/// Advances [rng] by exactly `2^128` Xoshiro256++ steps via the official jump polynomial.
+local xoshiro_jump(rng: Random) -> Random {
+    st = loop i {
+        initial .a0 = 0;
+        initial .a1 = 0;
+        initial .a2 = 0;
+        initial .a3 = 0;
+        initial .cur = rng;
+        while i < XOSHIRO_JUMP.len;
+        jw = XOSHIRO_JUMP[i];
+        inner = loop b {
+            initial .b0 = a0;
+            initial .b1 = a1;
+            initial .b2 = a2;
+            initial .b3 = a3;
+            initial .r = cur;
+            while b < PRNG_CFG[#wordBits];
+            if bitAnd(shr(jw, b), 1) != 0 {
+                b0' = bitXor(b0, r.s0);
+                b1' = bitXor(b1, r.s1);
+                b2' = bitXor(b2, r.s2);
+                b3' = bitXor(b3, r.s3);
+            };
+            (_, r1) = next_u64(r);
+            r' = r1;
+        };
+        a0' = inner.b0;
+        a1' = inner.b1;
+        a2' = inner.b2;
+        a3' = inner.b3;
+        cur' = inner.r;
+    };
+    Random(s0: st.a0, s1: st.a1, s2: st.a2, s3: st.a3)
+}
+
+// --- Unbiased Range, Float, Bool, Bytes, Shuffle & Parallel Split ---
+
+/// Draws an unbiased multi-word integer in `0..<span` for arbitrary `span > 2^64` via rejection sampling.
+local range_wide(rng: Random, span: int[1..]) -> (int[0..], Random) {
+    // Choose the smallest multiple of 64 bits with `2^(64 * words) >= span`.
+    dims = loop {
+        initial .words = 2;
+        initial .lim = U64_MOD * U64_MOD;
+        while lim < span;
+        words' = words + 1;
+        lim' = lim * U64_MOD;
+    };
+    max_accept = dims.lim - dims.lim mod span;
+    st = loop {
+        initial .r = rng;
+        initial .val = max_accept;
+        while val >= max_accept;
+        draw = loop w {
+            initial .acc = 0;
+            initial .rr = r;
+            while w < dims.words;
+            (u, rn) = next_u64(rr);
+            acc' = bitOr(shl(acc, PRNG_CFG[#wordBits]), u);
+            rr' = rn;
+        };
+        val' = draw.acc;
+        r' = draw.rr;
+    };
+    (max(0, st.val mod span), st.r)
+}
+
+/// Draws an unbiased integer in `0..<span` using Lemire's exact 128-bit method for `span <= 2^64` and
+/// multi-word rejection sampling above `2^64`.
+local range_unbiased(rng: Random, span: int[1..]) -> (int[0..], Random) = if span > U64_MOD {
+    range_wide(rng, span)
+} else {
+    (x0, r0) = next_u64(rng);
+    m0 = x0 * span;
+    l0 = bitAnd(m0, U64_MASK);
+    if l0 >= span { (max(0, shr(m0, PRNG_CFG[#wordBits])), r0) } else {
+        // Only when `l0 < span` compute exact Lemire rejection threshold `t = (2^64 - span) mod span`.
+        thresh = (U64_MOD - span) mod span;
+        st = loop {
+            initial .m = m0;
+            initial .l = l0;
+            initial .r = r0;
+            while l < thresh;
+            (xn, rn) = next_u64(r);
+            mn = xn * span;
+            m' = mn;
+            l' = bitAnd(mn, U64_MASK);
+            r' = rn;
+        };
+        (max(0, shr(st.m, PRNG_CFG[#wordBits])), st.r)
+    }
+};
+
+/// Draws an unbiased integer in the half-open interval `[lo, hi)`, failing closed with `#invalidRange` when
+/// `hi <= lo`.
+next_int_range(rng: Random, lo: int, hi: int) -> (int, Random) | #invalidRange = if hi <= lo {
+    #invalidRange
+} else {
+    (off, next_rng) = range_unbiased(rng, max(1, hi - lo));
+    (lo + off, next_rng)
+};
+
+/// Draws a uniform IEEE 754 `f64` in `[0.0, 1.0)` with an exact 53-bit mantissa `(u64 >> 11) / 2.0^53`.
+next_f64(rng: Random) -> (f64, Random) {
+    (u, next_rng) = next_u64(rng);
+    mant = shr(u, PRNG_CFG[#f64Shift]);
+    (f64(mant) / F64_UNIT_SCALE, next_rng)
+}
+
+/// Draws an unbiased boolean from the highest bit of Xoshiro256++.
+next_bool(rng: Random) -> (bool, Random) {
+    (u, next_rng) = next_u64(rng);
+    (shr(u, PRNG_CFG[#boolShift]) != 0, next_rng)
+}
+
+/// Draws [n] unsigned bytes (`0..=255`) packed in little-endian chunks of up to 8 bytes per `next_u64`.
+next_bytes(rng: Random, n: int[0..]) -> ([int], Random) {
+    st = loop {
+        initial rem = n;
+        initial .r = rng;
+        initial .out: [int] = [];
+        while rem > 0;
+        (u, r1) = next_u64(r);
+        take = min(rem, PRNG_CFG[#bytesPerWord]);
+        out' = loop j {
+            initial .acc = out;
+            while j < take;
+            acc' = acc.push(bitAnd(shr(u, j * 8), PRNG_CFG[#byteMask]));
+        }.acc;
+        r' = r1;
+        rem' = rem - take;
+    };
+    (st.out, st.r)
+}
+
+/// Reads `arr[idx]` defaulting to `0` if out of bounds.
+local get_int(arr: [int], idx: int) -> int = arr.get(idx) else #outOfBounds -> @sentinel 0;
+
+/// Updates `arr[idx] = v` in-place (`RC == 1`) without aliasing [arr] in the unreachable fallback arm.
+local set_int(arr: [int], idx: int, v: int) -> [int] = arr.set(idx, v) else #outOfBounds -> @sentinel [];
+
+/// Returns an unbiased Fisher-Yates permutation of [xs] alongside the updated `Random` state.
+shuffle(rng: Random, xs: [int]) -> ([int], Random) = if xs.len <= 1 { (xs, rng) } else {
+    st = loop {
+        initial i = 0;
+        initial .arr = xs;
+        initial .r = rng;
+        while i < arr.len;
+        (off, r1) = range_unbiased(r, max(1, arr.len - i));
+        j = i + off;
+        if j != i {
+            vi = arr[i];
+            vj = get_int(arr, j);
+            arr' = set_int(arr.set(i, vj), j, vi);
+        };
+        r' = r1;
+        i' = i + 1;
+    };
+    (st.arr, st.r)
+};
+
+/// Deterministically splits [rng] into two independent parallel streams `(left, right)`.
+///
+/// `left` jumps `2^128` steps ahead on the main Xoshiro256++ trajectory while `right` derives a nonlinear
+/// 256-bit state through SplitMix64 avalanche, preventing binary-tree jump commutativity collisions.
+split(rng: Random) -> (Random, Random) {
+    (w0, r1) = next_u64(rng);
+    (w1, r2) = next_u64(r1);
+    left = xoshiro_jump(r2);
+    c0 = splitmix_mix(bitXor(w0, SPLIT_SALT[#s0]));
+    c1 = splitmix_mix(bitXor(w1, SPLIT_SALT[#s1]));
+    c2 = splitmix_mix(bitXor(r2.s0, w1));
+    c3 = splitmix_mix(bitXor(r2.s2, w0));
+    right = random_from_seed4(c0, c1, c2, c3);
+    (left, right)
+}
