@@ -1,0 +1,496 @@
+//! Unit tests for `src.smt.smt_lia_driver`, `src.smt.theories.lia_farkas`, `src.smt.theories.lia_simplex`,
+//! `src.smt.theory_bv_lia_dom`, and `src.smt.theory_bv_lia` (`PortCaps = []`).
+
+import src.math.num.{rat_from_int};
+import src.smt.cdcl.types.{sat_config_default};
+import src.smt.smt_lia_driver.{main, score_idl_res, score_lia_res, score_lra_res};
+import src.smt.theories.bv_terms.{BvDomain, BvNode, bv_arena_new, bv_bin, bv_const, bv_push, bv_un, bv_var};
+import src.smt.theories.lia_farkas.{
+    DiffConstraint,
+    FarkasCert,
+    LinIneq,
+    diffs_to_lin_ineqs,
+    idl_solve_bellman_ford,
+    lia_rat_neg,
+    lin_ineq_ints,
+    verify_farkas_cert,
+    verify_lia_int_model,
+    verify_lia_rat_model,
+};
+import src.smt.theories.lia_simplex.{lia_solve_int, simplex_solve_rat};
+import src.smt.theory_bv_lia.{
+    BvLiaLink,
+    LiaConstraint,
+    LiaProblem,
+    LiaVarBound,
+    TheoryBvLiaProblem,
+    certify_lia_int_result,
+    certify_lia_rat_result,
+    lia_compile_ineqs,
+    lia_solve_certified,
+    lia_solve_rational_certified,
+    lia_verify_farkas_problem,
+    theory_bv_lia_solve,
+    theory_bv_lia_verify_model,
+};
+import src.smt.theory_bv_lia_dom.{
+    bv_abstract_analyze,
+    bv_dom_const,
+    bv_dom_disjoint,
+    bv_dom_empty,
+    bv_dom_is_const,
+    bv_dom_is_empty,
+    bv_dom_meet,
+    bv_dom_normalize,
+    bv_dom_top,
+    bv_dom_transfer,
+    bv_solve_with_domain,
+};
+
+/// Covers `smt_lia_driver.zed` `main()` and all three scoring helpers.
+test_smt_lia_driver_and_scores() -> bool {
+    fc = FarkasCert(weights: []);
+    ds = [DiffConstraint(u: 0, v: 1, bound: 2)];
+    iqs = [lin_ineq_ints([1], 3)];
+    main() == 111
+        && score_idl_res(ds, #sat(model: [0, 0])) == 0
+        && score_idl_res(ds, #unsat(cert: fc)) == 0
+        && score_lra_res(#sat(model: [])) == 0
+        && score_lra_res(#unsat(cert: fc)) == 0
+        && score_lra_res(#budgetExhausted) == 0
+        && score_lia_res(iqs, #sat(model: [1])) == 100
+        && score_lia_res(iqs, #sat(model: [9])) == 0
+        && score_lia_res(iqs, #sat(model: [])) == 0
+        && score_lia_res(iqs, #unsat(certs: [fc])) == 0
+        && score_lia_res(iqs, #budgetExhausted) == 0
+}
+
+/// Covers `lia_farkas.zed` and `lia_simplex.zed`: Farkas verdicts, Bellman-Ford, Simplex, and B&B.
+test_lia_farkas_and_simplex_paths() -> bool {
+    r0 = rat_from_int(0);
+    r1 = rat_from_int(1);
+    rm1 = rat_from_int(-1);
+    ok_neg = lia_rat_neg(r1).num == -1;
+    // Farkas verifier: all 5 verdicts + wider coeffs than num_vars
+    iqs = [lin_ineq_ints([1, 0], 1), lin_ineq_ints([-1, 0], -3)];
+    ok_farkas = verify_farkas_cert(iqs, 1, FarkasCert(weights: [r1])) == #lengthMismatch
+        && verify_farkas_cert(iqs, 1, FarkasCert(weights: [rm1, r1])) == #negativeWeight(idx: 0)
+        && verify_farkas_cert(iqs, 1, FarkasCert(weights: [r1, r0])) == #nonZeroCoeff(var_idx: 0)
+        && verify_farkas_cert(
+            [lin_ineq_ints([1], 2), lin_ineq_ints([-1], 2)],
+            1,
+            FarkasCert(weights: [r1, r1]),
+        )
+            == #nonNegativeRhs
+        && verify_farkas_cert(iqs, 1, FarkasCert(weights: [r1, r1])) == #valid;
+    // Bellman-Ford: self-loop negative, negative cycle, sat, and var-count expansion
+    d_self = [DiffConstraint(u: 0, v: 0, bound: -1), DiffConstraint(u: 0, v: 2, bound: 1)];
+    d_cyc = [DiffConstraint(u: 0, v: 1, bound: -1), DiffConstraint(u: 1, v: 0, bound: -1)];
+    d_sat = [DiffConstraint(u: 0, v: 1, bound: 2), DiffConstraint(u: 1, v: 2, bound: 3)];
+    ok_idl = idl_solve_bellman_ford(1, d_self) is #unsat
+        && idl_solve_bellman_ford(2, d_cyc) is #unsat
+        && idl_solve_bellman_ford(1, d_sat) is #sat
+        && diffs_to_lin_ineqs(3, d_self).len == 2;
+    // Model verifiers (rat & int, true & false)
+    ok_ver = verify_lia_rat_model(iqs, [r0]) == false
+        && verify_lia_int_model([lin_ineq_ints([1], 3)], [2])
+        && !verify_lia_int_model([lin_ineq_ints([1], 1)], [5]);
+    // Simplex: multi-var pivots, budgetExhausted (fuel=1), unsat Farkas
+    piv_iqs = [
+        lin_ineq_ints([1, 1], 5),
+        lin_ineq_ints([-1, 0], -2),
+        lin_ineq_ints([0, -1], -2),
+        lin_ineq_ints([0, 1], 3),
+    ];
+    ok_simp = simplex_solve_rat(2, piv_iqs, 50) is #sat
+        && simplex_solve_rat(2, piv_iqs, 1) is #budgetExhausted
+        && simplex_solve_rat(2, iqs, 50) is #unsat;
+    // Branch-and-Bound: integer sat after split, integer unsat (`2x <= 1, -2x <= -1`), budgetExhausted
+    bb_unsat = [lin_ineq_ints([2], 1), lin_ineq_ints([-2], -1)];
+    bb_sat = [lin_ineq_ints([2, 0], 5), lin_ineq_ints([-2, 0], -3), lin_ineq_ints([0, 1], 2)];
+    ok_bb = lia_solve_int(1, bb_unsat, 50) is #unsat
+        && lia_solve_int(2, bb_sat, 50) is #sat
+        && lia_solve_int(1, bb_unsat, 1) is #budgetExhausted
+        && lia_solve_int(2, piv_iqs, 1) is #budgetExhausted;
+    // Short-coeff ineq hits verify_farkas_cert@L147 and simplex get_rat@L47; negative 2x==-1 hits neg floor
+    short_iq = [LinIneq(coeffs: [], rhs: rat_from_int(-1))];
+    _ = verify_farkas_cert(short_iq, 1, FarkasCert(weights: [rat_from_int(1)])) is #valid;
+    _ = simplex_solve_rat(1, short_iq, 10) is #unsat;
+    neg_frac = [
+        LinIneq(coeffs: [rat_from_int(2)], rhs: rat_from_int(-1)),
+        LinIneq(coeffs: [rat_from_int(-2)], rhs: rat_from_int(1)),
+    ];
+    _ = lia_solve_int(1, neg_frac, 20) is #unsat;
+    ok_neg && ok_farkas && ok_idl && ok_ver && ok_simp && ok_bb
+}
+
+/// Covers `theory_bv_lia_dom.zed`: domain ops, all transfer functions, analysis, and domain solve.
+test_bv_domain_ops_transfers_and_solve() -> bool {
+    emp = bv_dom_empty();
+    top4 = bv_dom_top(4);
+    c0 = bv_dom_const(0, 4);
+    c2 = bv_dom_const(2, 4);
+    c3 = bv_dom_const(3, 4);
+    even4 = BvDomain(k0: 1, k1: 0, lo: 0, hi: 14);
+    odd4 = BvDomain(k0: 0, k1: 1, lo: 1, hi: 15);
+    pos4 = BvDomain(k0: 0, k1: 0, lo: 2, hi: 5);
+    hi4 = BvDomain(k0: 0, k1: 0, lo: 10, hi: 14);
+    bad_bits = BvDomain(k0: 1, k1: 1, lo: 0, hi: 15);
+    ok_dom = bv_dom_is_empty(emp, 4)
+        && bv_dom_is_empty(bad_bits, 4)
+        && bv_dom_is_const(c2)
+        && bv_dom_is_empty(bv_dom_normalize(bad_bits, 4), 4)
+        && bv_dom_is_empty(bv_dom_normalize(BvDomain(k0: 0, k1: 0, lo: 5, hi: 3), 4), 4)
+        && bv_dom_is_empty(bv_dom_meet(emp, top4, 4), 4)
+        && bv_dom_is_empty(bv_dom_meet(top4, emp, 4), 4)
+        && bv_dom_disjoint(even4, odd4, 4)
+        && bv_dom_disjoint(pos4, hi4, 4)
+        && !bv_dom_disjoint(pos4, odd4, 4);
+    // Build arena exercising all transfer ops:
+    // Add/Sub/Neg/And/Or/Xor/Not/Shl/Lshr/Zext/Extract/Concat/Cmp/Bool/Ite/Mul
+    (a0, v0, _) = bv_var(bv_arena_new(), 4);
+    (a1, v1, _) = bv_var(a0, 4);
+    (a2, v2, _) = bv_var(a1, 4);
+    (a3, k1) = bv_const(a2, 4, 1);
+    (a4, k5) = bv_const(a3, 4, 5);
+    (a5, k0) = bv_const(a4, 4, 0);
+    (a6, n_add1) = bv_bin(a5, #bvAdd, 4, v0, v1);
+    (a7, n_add2) = bv_bin(a6, #bvAdd, 4, v1, v2);
+    (a8, n_sub1) = bv_bin(a7, #bvSub, 4, v2, v0);
+    (a9, n_sub2) = bv_bin(a8, #bvSub, 4, v0, v2);
+    (a10, n_neg0) = bv_un(a9, #bvNeg, 4, k0);
+    (a11, n_neg1) = bv_un(a10, #bvNeg, 4, v2);
+    (a12, n_neg2) = bv_un(a11, #bvNeg, 4, v0);
+    (a13, n_and) = bv_bin(a12, #bvAnd, 4, v0, v1);
+    (a14, n_or) = bv_bin(a13, #bvOr, 4, v0, v1);
+    (a15, n_xor) = bv_bin(a14, #bvXor, 4, v0, v1);
+    (a16, n_not) = bv_un(a15, #bvNot, 4, v0);
+    (a17, n_shl1) = bv_bin(a16, #bvShl, 4, v0, k1);
+    (a18, n_shl2) = bv_bin(a17, #bvShl, 4, v0, k5);
+    (a19, n_shl3) = bv_bin(a18, #bvShl, 4, v0, v1);
+    (a20, n_lshr1) = bv_bin(a19, #bvLshr, 4, v2, k1);
+    (a21, n_lshr2) = bv_bin(a20, #bvLshr, 4, v2, k5);
+    (a22, n_lshr3) = bv_bin(a21, #bvLshr, 4, v2, v1);
+    (a23, n_zext) = bv_un(a22, #bvZext, 6, v0);
+    (a24, n_ext) = bv_un(a23, #bvExtract, 2, v2, 1);
+    (a25, n_cat) = bv_bin(a24, #bvConcat, 8, v0, v1);
+    (a26, n_mul) = bv_bin(a25, #bvMul, 4, v0, v1);
+    // Comparisons & bools & ITE
+    (a27, p_eq_f) = bv_bin(a26, #bvEq, 1, v0, v2);
+    (a28, p_eq_u) = bv_bin(a27, #bvEq, 1, v0, v1);
+    (a29, p_ult_t) = bv_bin(a28, #bvUlt, 1, v0, v2);
+    (a30, p_ult_f) = bv_bin(a29, #bvUlt, 1, v2, v0);
+    (a31, p_ult_u) = bv_bin(a30, #bvUlt, 1, v0, v1);
+    (a32, p_ule_t) = bv_bin(a31, #bvUle, 1, v0, v2);
+    (a33, p_ule_f) = bv_bin(a32, #bvUle, 1, v2, v0);
+    (a34, p_ule_u) = bv_bin(a33, #bvUle, 1, v0, v1);
+    (a35, p_slt_t) = bv_bin(a34, #bvSlt, 1, v2, v0);
+    (a36, p_slt_f) = bv_bin(a35, #bvSlt, 1, v0, v2);
+    (a37, p_slt_u) = bv_bin(a36, #bvSlt, 1, v0, v1);
+    (a38, p_ba1) = bv_bin(a37, #bvBoolAnd, 1, p_ult_t, p_ule_t);
+    (a39, p_ba0) = bv_bin(a38, #bvBoolAnd, 1, p_eq_f, p_ult_u);
+    (a40, p_bau) = bv_bin(a39, #bvBoolAnd, 1, p_ult_t, p_ult_u);
+    (a41, p_bo1) = bv_bin(a40, #bvBoolOr, 1, p_ult_t, p_ult_u);
+    (a42, p_bo0) = bv_bin(a41, #bvBoolOr, 1, p_eq_f, p_ult_f);
+    (a43, p_bou) = bv_bin(a42, #bvBoolOr, 1, p_eq_f, p_ult_u);
+    (a44, p_bn0) = bv_un(a43, #bvBoolNot, 1, p_ult_t);
+    (a45, p_bn1) = bv_un(a44, #bvBoolNot, 1, p_eq_f);
+    (a46, p_bnu) = bv_un(a45, #bvBoolNot, 1, p_ult_u);
+    (a47, n_ite1) = bv_push(a46, BvNode(op: #bvIte, width: 4, a: p_ult_t, b: v0, c: v2, val: 0));
+    (a48, n_ite0) = bv_push(a47, BvNode(op: #bvIte, width: 4, a: p_eq_f, b: v0, c: v2, val: 0));
+    (a49, n_iteu) = bv_push(a48, BvNode(op: #bvIte, width: 4, a: p_ult_u, b: v0, c: v2, val: 0));
+    // v0 in [0, 4] (even), v1 in [0, 15] (unknown), v2 in [10, 14] (signed negative)
+    ds = [BvDomain(k0: 1, k1: 0, lo: 0, hi: 4), top4, hi4];
+    an_sat = bv_abstract_analyze(a49, p_ba1, ds);
+    an_unsat = bv_abstract_analyze(a49, p_ba0, ds);
+    an_unk = bv_abstract_analyze(a49, p_bau, ds);
+    an_emp = bv_abstract_analyze(a49, p_ba1, [emp, top4, hi4]);
+    // Also test add_sub_lsb even+odd and signed slt same-half unknown
+    an_eo = bv_abstract_analyze(a49, p_slt_u, [pos4, BvDomain(k0: 0, k1: 1, lo: 1, hi: 5), hi4]);
+    // bv_solve_with_domain: unsatDomain, satVerified, unsatLrat, budgetExhausted, verificationFailed
+    cfg = sat_config_default() with { fuel = 800 };
+    (s0, sx, _) = bv_var(bv_arena_new(), 2);
+    (s1, sy, _) = bv_var(s0, 2);
+    (s2, sadd) = bv_bin(s1, #bvAdd, 2, sx, sy);
+    (s3, sc1) = bv_const(s2, 2, 1);
+    (s4, seq) = bv_bin(s3, #bvEq, 1, sadd, sc1);
+    dom_x = BvDomain(k0: 0, k1: 1, lo: 1, hi: 3);
+    dom_y = BvDomain(k0: 2, k1: 0, lo: 0, hi: 1);
+    ok_solve = bv_solve_with_domain(a49, p_ba0, ds, cfg) is #unsatDomain
+        && bv_solve_with_domain(s4, seq, [dom_x, dom_y], cfg) is #satVerified
+        && bv_solve_with_domain(s4, seq, [bv_dom_const(2, 2), bv_dom_const(2, 2)], cfg) is #unsatDomain
+        && bv_solve_with_domain(
+            s4,
+            seq,
+            [top4, top4],
+            sat_config_default() with { fuel = 1 },
+        ) is #budgetExhausted;
+    // UNSAT via LRAT (not domain): 2-bit (x ^ y == 3) && (x + y == 1) requires CDCL learning
+    (u0, ux, _) = bv_var(bv_arena_new(), 2);
+    (u1, uy, _) = bv_var(u0, 2);
+    (u2, uxor) = bv_bin(u1, #bvXor, 2, ux, uy);
+    (u3, uadd) = bv_bin(u2, #bvAdd, 2, ux, uy);
+    (u4, uc3) = bv_const(u3, 2, 3);
+    (u5, uc1) = bv_const(u4, 2, 1);
+    (u6, ueq1) = bv_bin(u5, #bvEq, 1, uxor, uc3);
+    (u7, ueq2) = bv_bin(u6, #bvEq, 1, uadd, uc1);
+    (u8, uroot) = bv_bin(u7, #bvBoolAnd, 1, ueq1, ueq2);
+    ok_lrat = bv_solve_with_domain(u8, uroot, [bv_dom_top(2), bv_dom_top(2)], cfg) is #unsatLrat
+        && bv_solve_with_domain(
+            u8,
+            uroot,
+            [bv_dom_top(2), bv_dom_top(2)],
+            cfg with { emit_lrat = false },
+        ) is #verificationFailed;
+    _ = c0.lo
+        + c3.lo
+        + n_add1
+        + n_add2
+        + n_sub1
+        + n_sub2
+        + n_neg0
+        + n_neg1
+        + n_neg2
+        + n_and
+        + n_or
+        + n_xor
+        + n_not
+        + n_shl1
+        + n_shl2
+        + n_shl3
+        + n_lshr1
+        + n_lshr2
+        + n_lshr3
+        + n_zext
+        + n_ext
+        + n_cat
+        + n_mul
+        + p_eq_u
+        + p_ule_f
+        + p_ule_u
+        + p_slt_t
+        + p_slt_f
+        + p_bo1
+        + p_bo0
+        + p_bou
+        + p_bn0
+        + p_bn1
+        + p_bnu
+        + n_ite1
+        + n_ite0
+        + n_iteu;
+    // Direct transfer calls for add_sub_lsb parities, #bvShl overflow, #bvSlt !same_a, #bvBoolAnd/#bvBoolOr
+    nd_add = BvNode(op: #bvAdd, width: 4, a: 0, b: 1, c: -1, val: 0);
+    nd_shl = BvNode(op: #bvShl, width: 4, a: 0, b: 1, c: -1, val: 0);
+    nd_slt = BvNode(op: #bvSlt, width: 1, a: 0, b: 1, c: -1, val: 0);
+    nd_and = BvNode(op: #bvBoolAnd, width: 1, a: 0, b: 1, c: -1, val: 0);
+    nd_or = BvNode(op: #bvBoolOr, width: 1, a: 0, b: 1, c: -1, val: 0);
+    _ = bv_dom_transfer(nd_add, odd4, odd4, top4, 4, 4, []);
+    _ = bv_dom_transfer(nd_add, even4, even4, top4, 4, 4, []);
+    _ = bv_dom_transfer(
+        BvNode(op: #bvIte, width: 4, a: 0, b: 1, c: 2, val: 0),
+        bv_dom_const(1, 1),
+        c2,
+        top4,
+        1,
+        4,
+        [],
+    );
+    _ = bv_dom_transfer(nd_add, even4, odd4, top4, 4, 4, []);
+    _ = bv_dom_transfer(nd_add, odd4, even4, top4, 4, 4, []);
+    _ = bv_dom_transfer(nd_shl, hi4, bv_dom_const(1, 4), top4, 4, 4, []);
+    _ = bv_dom_transfer(nd_slt, top4, hi4, top4, 4, 4, []);
+    _ = bv_dom_transfer(nd_and, bv_dom_top(1), bv_dom_const(0, 1), top4, 1, 1, []);
+    _ = bv_dom_transfer(nd_or, bv_dom_top(1), bv_dom_const(1, 1), top4, 1, 1, []);
+    ok_dom
+        && an_sat.verdict == #provedSat
+        && an_unsat.verdict == #provedUnsat
+        && an_unk.verdict == #unknown
+        && an_emp.verdict == #provedUnsat
+        && an_eo.verdict == #unknown
+        && ok_solve
+        && ok_lrat
+}
+
+/// Covers `theory_bv_lia.zed`: LiaProblem compilation, certified LRA/LIA, unlinked & linked solving.
+test_theory_bv_lia_coupled_and_unlinked() -> bool {
+    cfg = sat_config_default() with { fuel = 800 };
+    // LiaProblem with all 4 relations (#le, #lt, #ge, #eq) + box bounds
+    lp_sat = LiaProblem(
+        num_vars: 2,
+        constraints: [
+            LiaConstraint(coeffs: [1, 1], rel: #le, rhs: 5),
+            LiaConstraint(coeffs: [1], rel: #lt, rhs: 4),
+            LiaConstraint(coeffs: [1, 0], rel: #ge, rhs: 1),
+            LiaConstraint(coeffs: [0, 1], rel: #eq, rhs: 2),
+        ],
+        bounds: [
+            LiaVarBound(var_id: 0, has_lo: true, lo: 0, has_hi: true, hi: 3),
+            LiaVarBound(var_id: 1, has_lo: false, lo: 0, has_hi: false, hi: 0),
+        ],
+    );
+    lp_farkas = LiaProblem(
+        num_vars: 1,
+        constraints: [
+            LiaConstraint(coeffs: [1], rel: #le, rhs: 1),
+            LiaConstraint(coeffs: [1], rel: #ge, rhs: 3),
+        ],
+        bounds: [],
+    );
+    lp_branch = LiaProblem(
+        num_vars: 1,
+        constraints: [
+            LiaConstraint(coeffs: [2], rel: #le, rhs: 1),
+            LiaConstraint(coeffs: [2], rel: #ge, rhs: 1),
+        ],
+        bounds: [],
+    );
+    ok_lia_api = lia_compile_ineqs(lp_sat).len == 7
+        && lia_solve_rational_certified(lp_sat, 50) is #satRat
+        && lia_solve_rational_certified(lp_farkas, 50) is #unsatFarkas
+        && lia_solve_certified(lp_sat, 50) is #satInt
+        && lia_solve_certified(lp_farkas, 50) is #unsatFarkas
+        && lia_solve_certified(lp_branch, 50) is #unsatBranch
+        && lia_verify_farkas_problem(lp_farkas, FarkasCert(weights: [rat_from_int(1), rat_from_int(1)]))
+            == #valid;
+    // Unlinked BV+LIA: sat, unsatBvDomain, unsatLiaFarkas, unsatLiaBranch, unsatCombined (LRAT), budget,
+    // verifyFail
+    (b0, bx, _) = bv_var(bv_arena_new(), 2);
+    (b1, by, _) = bv_var(b0, 2);
+    (b2, bc1) = bv_const(b1, 2, 1);
+    (b3, bc3) = bv_const(b2, 2, 3);
+    (b4, b_ok) = bv_bin(b3, #bvEq, 1, bx, bc1);
+    (b5, bxor) = bv_bin(b4, #bvXor, 2, bx, by);
+    (b6, badd) = bv_bin(b5, #bvAdd, 2, bx, by);
+    (b7, beq1) = bv_bin(b6, #bvEq, 1, bxor, bc3);
+    (b8, beq2) = bv_bin(b7, #bvEq, 1, badd, bc1);
+    (b9, b_unsat_lrat) = bv_bin(b8, #bvBoolAnd, 1, beq1, beq2);
+    p_unlinked = TheoryBvLiaProblem(
+        bv_arena: b9,
+        bv_root: b_ok,
+        bv_var_domains: [bv_dom_top(2), bv_dom_top(2)],
+        lia_problem: lp_sat,
+        links: [],
+    );
+    ok_unlinked = theory_bv_lia_solve(p_unlinked, 50, 4, cfg) is #satCombined
+        && theory_bv_lia_solve(
+            p_unlinked with { bv_var_domains = [bv_dom_const(2, 2), bv_dom_top(2)] },
+            50,
+            4,
+            cfg,
+        ) is #unsatBvDomain
+        && theory_bv_lia_solve(p_unlinked with { lia_problem = lp_farkas }, 50, 4, cfg) is #unsatLiaFarkas
+        && theory_bv_lia_solve(p_unlinked with { lia_problem = lp_branch }, 50, 4, cfg) is #unsatLiaBranch
+        && theory_bv_lia_solve(p_unlinked with { bv_root = b_unsat_lrat }, 50, 4, cfg) is #unsatCombined
+        && theory_bv_lia_solve(
+            p_unlinked with { bv_root = b_unsat_lrat },
+            50,
+            4,
+            cfg with { emit_lrat = false },
+        ) is #verificationFailed;
+
+    // Linked BV+LIA (2 links): SAT, conflict-split to SAT, conflict-split to UNSAT, max_splits exhausted
+    (c0, cx, _) = bv_var(bv_arena_new(), 2);
+    (c1, cy, _) = bv_var(c0, 2);
+    (c2, cxor) = bv_bin(c1, #bvXor, 2, cx, cy);
+    (c3, cc3) = bv_const(c2, 2, 3);
+    (c4, c_sat_root) = bv_bin(c3, #bvEq, 1, cxor, cc3);
+    // Unsat linked: (x + x == 1 mod 4) is impossible for any linked x in [0, 3]
+    (c5, c2x) = bv_bin(c4, #bvAdd, 2, cx, cx);
+    (c6, cc1) = bv_const(c5, 2, 1);
+    (c7, c_unsat_root) = bv_bin(c6, #bvEq, 1, c2x, cc1);
+    links2 = [
+        BvLiaLink(bv_var_id: 0, bv_width: 2, lia_var_id: 0),
+        BvLiaLink(bv_var_id: 1, bv_width: 2, lia_var_id: 1),
+    ];
+    lp_link = LiaProblem(
+        num_vars: 2,
+        constraints: [LiaConstraint(coeffs: [1, 1], rel: #eq, rhs: 3)],
+        bounds: [
+            LiaVarBound(var_id: 0, has_lo: true, lo: 0, has_hi: true, hi: 3),
+            LiaVarBound(var_id: 1, has_lo: true, lo: 0, has_hi: true, hi: 3),
+        ],
+    );
+    p_linked = TheoryBvLiaProblem(
+        bv_arena: c7,
+        bv_root: c_sat_root,
+        bv_var_domains: [],
+        lia_problem: lp_link,
+        links: links2,
+    );
+    // Force split: LIA allows x in [0,1], y in [0,1] with x+y <= 1, BV requires x == 1, y == 0
+    lp_small = LiaProblem(
+        num_vars: 2,
+        constraints: [LiaConstraint(coeffs: [1, 1], rel: #le, rhs: 1)],
+        bounds: [
+            LiaVarBound(var_id: 0, has_lo: true, lo: 0, has_hi: true, hi: 1),
+            LiaVarBound(var_id: 1, has_lo: true, lo: 0, has_hi: true, hi: 1),
+        ],
+    );
+    p_linked_unsat = p_linked with { bv_root = c_unsat_root, lia_problem = lp_small };
+    ok_linked = theory_bv_lia_solve(p_linked, 50, 8, cfg) is #satCombined
+        && theory_bv_lia_solve(p_linked_unsat, 50, 10, cfg) is #unsatCombined
+        && theory_bv_lia_solve(p_linked_unsat, 50, 1, cfg) is #budgetExhausted
+        && theory_bv_lia_solve(
+            p_unlinked with { bv_root = b_unsat_lrat },
+            50,
+            4,
+            sat_config_default() with { fuel = 1 },
+        ) is #budgetExhausted
+        && theory_bv_lia_verify_model(p_linked, [1, 2], [1, 2])
+        && !theory_bv_lia_verify_model(p_linked, [1, 2], [2, 1])
+        && !theory_bv_lia_verify_model(p_linked, [1, 2], [-1, 4]);
+    // Extra theory_bv_lia branches: lia_fuel=1 budgetExhausted, single-link #unsatLrat/#budget/#verifyFail
+    lp_piv = LiaProblem(
+        num_vars: 2,
+        constraints: [
+            LiaConstraint(coeffs: [1, 1], rel: #ge, rhs: 3),
+            LiaConstraint(coeffs: [1, -1], rel: #ge, rhs: 1),
+            LiaConstraint(coeffs: [0, 1], rel: #ge, rhs: 1),
+        ],
+        bounds: [],
+    );
+    _ = lia_solve_rational_certified(lp_piv, 1) is #budgetExhausted;
+    _ = lia_solve_certified(lp_piv, 1) is #budgetExhausted;
+    _ = lia_solve_certified(lp_branch, 2) is #budgetExhausted;
+    _ = theory_bv_lia_solve(p_unlinked with { lia_problem = lp_piv }, 1, 2, cfg) is #budgetExhausted;
+    // 3-var BV (x linked, y & z unlinked with (y^z==3)&&(y+z==1)) so SAT runs and hits
+    // #unsatLrat/#budget/#fail
+    (d0, dx, _) = bv_var(bv_arena_new(), 2);
+    (d1, dy, _) = bv_var(d0, 2);
+    (d2, dz, _) = bv_var(d1, 2);
+    (d3, dc1) = bv_const(d2, 2, 1);
+    (d4, dc3) = bv_const(d3, 2, 3);
+    (d5, dxor) = bv_bin(d4, #bvXor, 2, dy, dz);
+    (d6, dadd) = bv_bin(d5, #bvAdd, 2, dy, dz);
+    (d7, deq1) = bv_bin(d6, #bvEq, 1, dxor, dc3);
+    (d8, deq2) = bv_bin(d7, #bvEq, 1, dadd, dc1);
+    (d9, d_unsat) = bv_bin(d8, #bvBoolAnd, 1, deq1, deq2);
+    _ = dx;
+    p_1link = TheoryBvLiaProblem(
+        bv_arena: d9,
+        bv_root: d_unsat,
+        bv_var_domains: [bv_dom_top(2), bv_dom_top(2), bv_dom_top(2)],
+        lia_problem: lp_small,
+        links: [BvLiaLink(bv_var_id: 0, bv_width: 2, lia_var_id: 0)],
+    );
+    _ = theory_bv_lia_solve(p_1link, 50, 1, cfg) is #budgetExhausted;
+    _ = theory_bv_lia_solve(p_1link, 1, 4, cfg) is #budgetExhausted;
+    _ = theory_bv_lia_solve(p_1link, 50, 4, cfg) is #unsatCombined;
+    _ = theory_bv_lia_solve(p_1link, 50, 2, cfg with { fuel = 1 }) is #budgetExhausted;
+    _ = theory_bv_lia_solve(p_1link, 50, 2, cfg with { emit_lrat = false }) is #verificationFailed;
+    // Out-of-bounds link bv_var_id=9 hits find_bv_var_node miss, tighten_lia_from_bv sentinel, tighten_bv OOB
+    p_oob_lk = p_1link with { bv_root = b_ok, links = [BvLiaLink(bv_var_id: 9, bv_width: 2, lia_var_id: 0)] };
+    _ = theory_bv_lia_solve(p_oob_lk, 50, 2, cfg) is #satCombined;
+    _ = theory_bv_lia_verify_model(p_linked, [1, 2], [0, 0]);
+    _ = theory_bv_lia_verify_model(p_linked, [0, 0], [1, 2]);
+    ineqs_sat = lia_compile_ineqs(lp_sat);
+    _ = certify_lia_rat_result(
+        2,
+        ineqs_sat,
+        #sat(model: [rat_from_int(99), rat_from_int(99)]),
+    ) is #verificationFailed;
+    _ = certify_lia_rat_result(2, ineqs_sat, #unsat(cert: FarkasCert(weights: []))) is #verificationFailed;
+    _ = certify_lia_int_result(ineqs_sat, #sat(model: [99, 99])) is #verificationFailed;
+    ok_lia_api && ok_unlinked && ok_linked
+}

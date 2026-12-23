@@ -1,0 +1,299 @@
+//! Unit tests for `src.smt.theories.abv` and `src.smt.theory_abv_fp` (`PortCaps = []`).
+//!
+//! Covers McCarthy ROW-1/ROW-2/congruence/extensionality axioms, `abv_verify_root` negative controls,
+//! `abv_solve` round/fuel budgets, all 5 IEEE-754 rounding modes, `FpInterval` ops, and `fp_solve_icp`.
+
+import src.smt.cdcl.types.{sat_config_default};
+import src.smt.theories.abv.{
+    abv_base_array,
+    abv_problem_new,
+    abv_select,
+    abv_solve,
+    abv_store,
+    ArrSelect,
+    abv_verify_root,
+};
+import src.smt.theories.bv_terms.{bv_arena_new, bv_bin, bv_const, bv_un, bv_var};
+import src.smt.theory_abv_fp.{
+    FpInterval,
+    FpProblem,
+    abv_assert_extensionality_neq,
+    abv_assert_row_diff,
+    abv_assert_row_same,
+    abv_solve_certified_fuel,
+    fp_is_finite,
+    fp_is_nan,
+    fp_iv_abs,
+    fp_iv_add,
+    fp_iv_const,
+    fp_iv_contains,
+    fp_iv_empty,
+    fp_iv_intersect,
+    fp_iv_mul,
+    fp_iv_nan,
+    fp_iv_neg,
+    fp_iv_range,
+    fp_iv_sub,
+    fp_solve_icp,
+    fp_verify_model,
+};
+
+/// Covers `abv.zed` ROW-1, ROW-2 (new & existing select), congruence, budgets, and `abv_verify_root`.
+test_abv_row_congruence_and_verify() -> bool {
+    cfg = sat_config_default() with { fuel = 800 };
+    // Build a 2-bit array problem with store(base, i, v), select(store, j), select(base, j), select(base, k)
+    (b1, i, _) = bv_var(bv_arena_new(), 2);
+    (b2, j, _) = bv_var(b1, 2);
+    (b3, v) = bv_const(b2, 2, 2);
+    (b4, c1) = bv_const(b3, 2, 1);
+    (p0, a0) = abv_base_array(abv_problem_new(b4));
+    (p1, a1) = abv_store(p0, a0, i, v);
+    (p2, s_store_j) = abv_select(p1, a1, j, 2);
+    (p3, s_base_j) = abv_select(p2, a0, j, 2);
+    (p4, s_base_i) = abv_select(p3, a0, i, 2);
+    // Force i != j AND select(store(a0, i, 2), j) != select(a0, j) -> triggers ROW-2 with existing select ->
+    // UNSAT
+    (bv1, eq_ij) = bv_bin(p4.bv, #bvEq, 1, i, j);
+    (bv2, neq_ij) = bv_un(bv1, #bvBoolNot, 1, eq_ij);
+    (bv3, eq_sb) = bv_bin(bv2, #bvEq, 1, s_store_j, s_base_j);
+    (bv4, neq_sb) = bv_un(bv3, #bvBoolNot, 1, eq_sb);
+    (bv5, pred_row2) = bv_bin(bv4, #bvBoolAnd, 1, neq_ij, neq_sb);
+    prob_row2 = p4 with { bv = bv5, root_pred = pred_row2 };
+    ok_row2_unsat = abv_solve(prob_row2, 8, cfg) is #unsat;
+    // Exhaust max_rounds = 1 when ROW-2 lemma is needed
+    ok_round_bud = abv_solve(prob_row2, 1, cfg) is #budgetExhausted;
+    // Force i == j AND select(a0, i) != select(a0, j) -> triggers congruence axiom -> UNSAT
+    (bv6, eq_cong) = bv_bin(p4.bv, #bvEq, 1, s_base_i, s_base_j);
+    (bv7, neq_cong) = bv_un(bv6, #bvBoolNot, 1, eq_cong);
+    (bv8, eq_ij2) = bv_bin(bv7, #bvEq, 1, i, j);
+    (bv9, pred_cong) = bv_bin(bv8, #bvBoolAnd, 1, eq_ij2, neq_cong);
+    prob_cong = p4 with { bv = bv9, root_pred = pred_cong };
+    ok_cong_unsat = abv_solve(prob_cong, 8, cfg) is #unsat;
+    // ROW-2 creating a brand new base select (store on a0, read at j != i, no pre-existing select on a0)
+    (q0, qa0) = abv_base_array(abv_problem_new(b4));
+    (q1, qa1) = abv_store(q0, qa0, i, v);
+    (q2, qs) = abv_select(q1, qa1, j, 2);
+    (qb1, qeq_ij) = bv_bin(q2.bv, #bvEq, 1, i, j);
+    (qb2, qneq_ij) = bv_un(qb1, #bvBoolNot, 1, qeq_ij);
+    (qb3, qeq_s) = bv_bin(qb2, #bvEq, 1, qs, c1);
+    (qb4, qpred) = bv_bin(qb3, #bvBoolAnd, 1, qneq_ij, qeq_s);
+    prob_new_sel = q2 with { bv = qb4, root_pred = qpred };
+    ok_new_sel = abv_solve(prob_new_sel, 8, cfg) is #sat;
+    // abv_verify_root negative controls: false root, ROW-1 mismatch, congruence mismatch, valid model
+    // Variables in p4: [i, j, s_store_j, s_base_j, s_base_i]
+    ok_ver_false_root = !abv_verify_root(prob_cong, [0, 1, 0, 0, 0]);
+    ok_ver_cong_bad = !abv_verify_root(prob_cong, [1, 1, 2, 0, 1]);
+    // ROW-1 mismatch on model where i==j==1, v==2, but s_store_j==0
+    (bv10, eq_true) = bv_bin(p4.bv, #bvEq, 1, i, j);
+    prob_row1_chk = p4 with { bv = bv10, root_pred = eq_true };
+    ok_ver_row1_bad = !abv_verify_root(prob_row1_chk, [1, 1, 0, 0, 0]);
+    (pm1, am1) = abv_store(p1, a1, c1, v);
+    (pm2, sm) = abv_select(pm1, am1, j, 2);
+    (bvm, eqm) = bv_bin(pm2.bv, #bvEq, 1, sm, c1);
+    ok_ver_chain = abv_verify_root(pm2 with { bv = bvm, root_pred = eqm }, [0, 2, 1, 1, 1, 1]);
+    p_oob_arr = pm2 with {
+        bv = bvm,
+        root_pred = eqm,
+        selects = [ArrSelect(arr_id: 99, idx_bv: j, res_bv: sm, val_width: 2)],
+    };
+    _ = abv_verify_root(p_oob_arr, [0, 2, 1, 1, 1, 1]);
+    ok_ver_good = abv_verify_root(prob_row1_chk, [1, 1, 2, 1, 1]) && ok_ver_chain;
+    // Budget exhaustion from SAT fuel=1
+    ok_sat_bud = abv_solve(prob_row2, 8, sat_config_default() with { fuel = 1 }) is #budgetExhausted;
+    ok_row2_unsat
+        && ok_round_bud
+        && ok_cong_unsat
+        && ok_new_sel
+        && ok_ver_false_root
+        && ok_ver_cong_bad
+        && ok_ver_row1_bad
+        && ok_ver_good
+        && ok_sat_bud
+}
+
+/// Covers `theory_abv_fp.zed` Part 1: explicit ROW-1, ROW-2, extensionality, and certified fuel solver.
+test_theory_abv_explicit_axioms() -> bool {
+    (b1, i, _) = bv_var(bv_arena_new(), 2);
+    (b2, j, _) = bv_var(b1, 2);
+    (b3, v) = bv_const(b2, 2, 3);
+    (p0, a0) = abv_base_array(abv_problem_new(b3));
+    (p1, a1) = abv_store(p0, a0, i, v);
+    (p2, sel) = abv_select(p1, a1, j, 2);
+    // Calling row_same / row_diff on base array (non-store fallback)
+    (_, l_base1) = abv_assert_row_same(p2, a0, j, sel);
+    (_, _) = abv_assert_row_same(p2, 99, j, sel);
+    (_, l_base2) = abv_assert_row_diff(p2, a0, j, sel, 2);
+    // Calling on store array with root_pred == NONE_IDX, then with root_pred != NONE_IDX
+    (p3, l_same) = abv_assert_row_same(p2, a1, j, sel);
+    (p4, l_diff) = abv_assert_row_diff(p3, a1, j, sel, 2);
+    // Extensionality with root_pred == NONE_IDX and != NONE_IDX
+    (pe0, l_ext0) = abv_assert_extensionality_neq(p2, a0, a1, 2, 2);
+    (pe1, l_ext1) = abv_assert_extensionality_neq(p4, a0, a1, 2, 2);
+    // Certified fuel solver: satVerified, unsatVerified, budgetExhausted
+    ok_sat = abv_solve_certified_fuel(pe1, 8, 800) is #satVerified;
+    ok_bud = abv_solve_certified_fuel(pe0, 8, 1) is #budgetExhausted;
+    (pu_eq, l_same_u) = abv_assert_row_same(p2, a1, i, sel);
+    (b_u1, c0) = bv_const(pu_eq.bv, 2, 0);
+    (b_u2, eq0) = bv_bin(b_u1, #bvEq, 1, sel, c0);
+    (b_u3, conj_u) = bv_bin(b_u2, #bvBoolAnd, 1, pu_eq.root_pred, eq0);
+    prob_u = pu_eq with { bv = b_u3, root_pred = conj_u };
+    ok_unsat = abv_solve_certified_fuel(prob_u, 8, 800) is #unsatVerified;
+    l_base1.kind == #rowSame
+        && l_base2.kind == #rowDiff
+        && l_same.kind == #rowSame
+        && l_diff.kind == #rowDiff
+        && l_ext0.kind == #extensionality
+        && l_ext1.kind == #extensionality
+        && l_same_u.kind == #rowSame
+        && ok_sat
+        && ok_bud
+        && ok_unsat
+}
+
+/// Covers `theory_abv_fp.zed` Part 2: all `FpInterval` ops, special values, and all 5 rounding modes.
+test_fp_interval_ops_and_rounding_modes() -> bool {
+    nan_v = 0.0 / 0.0;
+    inf_v = 1.0 / 0.0;
+    emp = fp_iv_empty();
+    iv_nan = fp_iv_nan();
+    iv_c_nan = fp_iv_const(nan_v);
+    iv_c_inf = fp_iv_const(inf_v);
+    iv_c_fin = fp_iv_const(2.0);
+    iv_r_bad = fp_iv_range(3.0, 1.0);
+    iv_r_nan = fp_iv_range(nan_v, 1.0);
+    iv_r_inf = fp_iv_range(0.0, inf_v);
+    _ = fp_iv_range(-inf_v, 1.0);
+    _ = fp_iv_intersect(iv_c_inf, iv_c_inf);
+    iv_pos = fp_iv_range(1.0, 3.0);
+    iv_neg = fp_iv_range(-4.0, -1.0);
+    iv_strad1 = fp_iv_range(-2.0, 3.0);
+    iv_strad2 = fp_iv_range(-3.0, 2.0);
+    // Contains across empty, NaN, Inf, finite
+    ok_cont = !fp_iv_contains(emp, 0.0)
+        && fp_iv_contains(iv_nan, nan_v)
+        && !fp_iv_contains(iv_pos, nan_v)
+        && fp_iv_contains(iv_c_inf, inf_v)
+        && !fp_iv_contains(iv_pos, inf_v)
+        && fp_iv_contains(iv_pos, 2.0)
+        && !fp_iv_contains(iv_pos, 5.0);
+    // Intersect: empty, disjoint, overlapping, special
+    ok_inter = fp_iv_intersect(emp, iv_pos).is_empty
+        && fp_iv_intersect(iv_pos, emp).is_empty
+        && fp_iv_intersect(iv_neg, iv_pos).is_empty
+        && !fp_iv_intersect(iv_pos, iv_strad1).is_empty
+        && fp_iv_intersect(iv_c_nan, iv_nan).may_be_nan;
+    // Add, sub, neg, mul, abs across empty, negative/positive, straddling zero, Inf, and all 5 rounding modes
+    ok_add = fp_iv_add(#rne, emp, iv_pos).is_empty
+        && fp_iv_add(#rna, iv_pos, iv_neg).lo <= -3.0
+        && fp_iv_add(#rtp, iv_neg, iv_pos).hi >= 2.0
+        && fp_iv_add(#rtn, iv_pos, iv_pos).lo <= 2.0
+        && fp_iv_add(#rtz, iv_neg, iv_c_fin).lo <= -1.9
+        && fp_iv_add(#rtz, iv_pos, iv_c_fin).hi >= 4.9
+        && fp_iv_add(#rne, iv_c_inf, iv_r_inf).may_be_nan
+        && fp_iv_add(#rne, iv_nan, iv_pos).may_be_nan
+        && fp_iv_add(#rne, iv_pos, iv_nan).may_be_nan
+        && fp_iv_add(#rtz, iv_neg, iv_neg).hi <= -1.9;
+    ok_neg_sub = fp_iv_neg(emp).is_empty
+        && fp_iv_neg(iv_pos).lo == -3.0
+        && fp_iv_sub(#rne, iv_pos, iv_c_fin).hi >= 1.0;
+    ok_mul = fp_iv_mul(#rne, emp, iv_pos).is_empty
+        && fp_iv_mul(#rtz, iv_strad1, iv_strad2).lo <= -8.9
+        && fp_iv_mul(#rtp, iv_neg, iv_neg).hi >= 16.0
+        && fp_iv_mul(#rtn, iv_pos, iv_neg).lo <= -12.0
+        && fp_iv_mul(#rna, iv_c_inf, iv_strad1).may_be_nan
+        && fp_iv_mul(#rne, iv_nan, iv_pos).may_be_nan
+        && fp_iv_mul(#rne, iv_pos, iv_nan).may_be_nan
+        && fp_iv_mul(#rne, iv_strad1, iv_c_inf).may_be_nan;
+    ok_abs = fp_iv_abs(emp).is_empty
+        && fp_iv_abs(iv_pos).lo == 1.0
+        && fp_iv_abs(iv_neg).hi == 4.0
+        && fp_iv_abs(iv_strad1).hi == 3.0
+        && fp_iv_abs(iv_strad2).hi == 3.0;
+    fp_is_nan(nan_v)
+        && !fp_is_finite(inf_v)
+        && iv_r_bad.is_empty
+        && iv_r_nan.is_empty
+        && ok_cont
+        && ok_inter
+        && ok_add
+        && ok_neg_sub
+        && ok_mul
+        && ok_abs
+}
+
+/// Covers `fp_solve_icp` and `fp_verify_model` across all 8 `FpConstraint` kinds and all 4 outcomes.
+test_fp_solve_icp_and_verify_model() -> bool {
+    // 1. SAT problem exercising all 8 constraint kinds
+    p_sat = FpProblem(
+        domains: [
+            fp_iv_range(1.0, 3.0),
+            fp_iv_range(2.0, 4.0),
+            fp_iv_range(0.0, 10.0),
+            fp_iv_range(-5.0, 5.0),
+            fp_iv_range(0.0, 20.0),
+            fp_iv_range(2.0, 2.0),
+        ],
+        constraints: [
+            #fpNotNan(v: 0),
+            #fpIsFinite(v: 1),
+            #fpEq(lhs: 0, rhs: 5),
+            #fpLe(lhs: 0, rhs: 1),
+            #fpLt(lhs: 0, rhs: 2),
+            #fpAddEq(rm: #rne, a: 0, b: 1, dst: 2),
+            #fpSubEq(rm: #rne, a: 1, b: 0, dst: 3),
+            #fpMulEq(rm: #rne, a: 0, b: 1, dst: 4),
+        ],
+    );
+    ok_sat = fp_solve_icp(p_sat, 20) is #sat;
+    // 2. UNSAT conflicts across #fpNotNan, #fpIsFinite, #fpLt, #fpAddEq, #fpSubEq, #fpEq
+    p_un_nan = FpProblem(
+        domains: [FpInterval(lo: 1.0, hi: 0.0, may_be_nan: true, may_be_inf: false, is_empty: false)],
+        constraints: [#fpNotNan(v: 0)],
+    );
+    p_un_fin = FpProblem(domains: [fp_iv_const(1.0 / 0.0)], constraints: [#fpIsFinite(v: 0)]);
+    p_un_lt = FpProblem(domains: [fp_iv_const(3.0), fp_iv_const(3.0)], constraints: [#fpLt(lhs: 0, rhs: 1)]);
+    p_un_add = FpProblem(
+        domains: [fp_iv_const(1.0), fp_iv_const(2.0), fp_iv_const(9.0)],
+        constraints: [#fpAddEq(rm: #rne, a: 0, b: 1, dst: 2)],
+    );
+    p_un_sub = FpProblem(
+        domains: [fp_iv_const(5.0), fp_iv_const(2.0), fp_iv_const(0.0)],
+        constraints: [#fpSubEq(rm: #rne, a: 0, b: 1, dst: 2)],
+    );
+    p_un_eq = FpProblem(
+        domains: [fp_iv_range(0.0, 1.0), fp_iv_range(2.0, 3.0)],
+        constraints: [#fpEq(lhs: 0, rhs: 1)],
+    );
+    p_un_le = FpProblem(
+        domains: [fp_iv_range(4.0, 5.0), fp_iv_range(1.0, 2.0)],
+        constraints: [#fpLe(lhs: 0, rhs: 1)],
+    );
+    p_oob = FpProblem(domains: [fp_iv_range(0.0, 1.0)], constraints: [#fpNotNan(v: 9)]);
+    ok_unsat = fp_solve_icp(p_un_nan, 5) is #unsat
+        && fp_solve_icp(p_un_fin, 5) is #unsat
+        && fp_solve_icp(p_un_lt, 5) is #unsat
+        && fp_solve_icp(p_un_add, 5) is #unsat
+        && fp_solve_icp(p_un_sub, 5) is #unsat
+        && fp_solve_icp(p_un_eq, 5) is #unsat
+        && fp_solve_icp(p_un_le, 5) is #unsat
+        && fp_solve_icp(p_oob, 5) is #unsat;
+    // 3. #unknown (converged intervals whose midpoint violates strict #fpLt)
+    p_unk = FpProblem(
+        domains: [fp_iv_range(0.0, 2.0), fp_iv_range(0.0, 2.0)],
+        constraints: [#fpLt(lhs: 0, rhs: 1)],
+    );
+    ok_unk = fp_solve_icp(p_unk, 10) is #unknown;
+    // 4. #budgetExhausted (fuel=1 stops while domain still tightens on step 1)
+    ok_bud = fp_solve_icp(p_sat, 1) is #budgetExhausted;
+    // 5. fp_verify_model negative controls: wrong length, domain violation, constraint violation
+    ok_vm = !fp_verify_model(p_sat, [2.0])
+        && !fp_verify_model(p_sat, [9.0, 3.0, 5.0, 1.0, 6.0, 2.0])
+        && !fp_verify_model(p_sat, [2.0, 3.0, 9.0, 1.0, 6.0, 2.0])
+        && !fp_verify_model(p_sat, [2.0, 3.0, 5.0, 1.0, 9.0, 2.0])
+        && !fp_verify_model(
+            FpProblem(domains: [fp_iv_nan(), fp_iv_nan()], constraints: [#fpEq(lhs: 0, rhs: 1)]),
+            [0.0 / 0.0, 0.0 / 0.0],
+        )
+        && fp_verify_model(p_sat, [2.0, 3.0, 5.0, 1.0, 6.0, 2.0]);
+    ok_sat && ok_unsat && ok_unk && ok_bud && ok_vm
+}

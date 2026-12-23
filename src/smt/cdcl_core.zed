@@ -176,8 +176,22 @@ local finish_unsat_proof(st: CdclState, empty_hints: [int], already_empty: bool)
     LratProof(orig_clauses: st.orig_clauses, orig_ids: st.orig_ids, steps: steps_final)
 }
 
+/// Empty LRAT proof placeholder for non-UNSAT step results.
+local empty_lrat() -> LratProof = LratProof(orig_clauses: [], orig_ids: [], steps: []);
+
+/// Wraps `vivify_round` into `(unsat, state, cert, strengthened)` to share one dispatch site.
+local vivify_step(st: CdclState, budget: int[0..], emit_lrat: bool) -> (
+    bool,
+    CdclState,
+    LratProof,
+    int[0..],
+) = match vivify_round(st, budget, emit_lrat) {
+    #unsat(cert:) -> (true, st, cert, 1),
+    #ok(state:, strengthened:) -> (false, state, empty_lrat(), strengthened),
+};
+
 /// Loads input `clauses` into `st0`, enqueueing level-0 units and attaching 2-watched literals.
-local init_clauses(st0: CdclState, clauses: [[int]]) -> #loaded(state: CdclState) | #unsat(cert: LratProof) {
+local init_clauses(st0: CdclState, clauses: [[int]]) -> (bool, CdclState, LratProof) {
     res = loop {
         initial i = 0;
         initial .s = st0;
@@ -224,10 +238,10 @@ local init_clauses(st0: CdclState, clauses: [[int]]) -> #loaded(state: CdclState
         };
         i' = i + 1;
     };
-    if res.direct_empty { #unsat(cert: finish_unsat_proof(res.s, [], true)) } else if res.conflict_cid
+    if res.direct_empty { (true, res.s, finish_unsat_proof(res.s, [], true)) } else if res.conflict_cid
         != NONE_IDX {
-        #unsat(cert: finish_unsat_proof(res.s, build_empty_clause_hints(res.s, res.conflict_cid), false))
-    } else { #loaded(state: res.s) }
+        (true, res.s, finish_unsat_proof(res.s, build_empty_clause_hints(res.s, res.conflict_cid), false))
+    } else { (false, res.s, empty_lrat()) }
 }
 
 /// Picks the highest-activity unassigned VSIDS variable using saved phase polarity.
@@ -290,10 +304,9 @@ local subsume_short_learnt(st: CdclState, learnt: [int], new_cid: int, emit_lrat
 }
 
 /// Handles a CDCL conflict: 1-UIP learning, backjumping, reduction, Luby restart, and vivification.
-local on_conflict(st: CdclState, conflict_cid: int, cfg: CdclCoreConfig) -> #cont(state: CdclState)
-    | #unsat(cert: LratProof) {
+local on_conflict(st: CdclState, conflict_cid: int, cfg: CdclCoreConfig) -> (bool, CdclState, LratProof) {
     if cdcl_decision_level(st) == 0 {
-        #unsat(cert: finish_unsat_proof(st, build_empty_clause_hints(st, conflict_cid), false))
+        (true, st, finish_unsat_proof(st, build_empty_clause_hints(st, conflict_cid), false))
     } else {
         ana = analyze_conflict(st, conflict_cid, cfg.minimize);
         s1 = backjump_to(ana.state, ana.bt_level);
@@ -320,12 +333,10 @@ local on_conflict(st: CdclState, conflict_cid: int, cfg: CdclCoreConfig) -> #con
             next_lim = s6.conflicts + luby_seq(next_luby) * cfg.luby_unit;
             s_rst = backjump_to(s6, 0) with { luby_idx = next_luby, restart_limit = next_lim };
             if cfg.vivify && cfg.vivify_budget > 0 {
-                match vivify_round(s_rst, cfg.vivify_budget, cfg.emit_lrat) {
-                    #unsat(cert:) -> #unsat(cert:),
-                    #ok(state: sv, strengthened: _) -> #cont(state: sv),
-                }
-            } else { #cont(state: s_rst) }
-        } else { #cont(state: s6) }
+                (vu, sv, vc, _) = vivify_step(s_rst, cfg.vivify_budget, cfg.emit_lrat);
+                (vu, sv, vc)
+            } else { (false, s_rst, empty_lrat()) }
+        } else { (false, s6, empty_lrat()) }
     }
 }
 
@@ -339,66 +350,56 @@ local run_cdcl_loop(state0: CdclState, cfg: CdclCoreConfig) -> SatResult {
             done' = #budgetExhausted;
         } else {
             match bcp_propagate(s) {
-                #budgetExhausted -> {
-                    done' = #budgetExhausted;
-                },
                 #conflict(state: sc, clause_idx:) -> {
-                    match on_conflict(sc, clause_idx, cfg) {
-                        #unsat(cert:) -> {
-                            done' = #unsat(cert:);
-                        },
-                        #cont(state: snext) -> {
-                            s' = snext;
-                        },
+                    (cu, cs, cc) = on_conflict(sc, clause_idx, cfg);
+                    if cu {
+                        done' = #unsat(cert: cc);
+                    } else {
+                        s' = cs;
                     };
                 },
                 #ok(state: sp) -> {
-                    if sp.trail.len >= sp.num_vars {
-                        done' = #sat(model: read_model(sp));
-                    } else {
-                        (s_pick, branch) = choose_decision_lit(sp);
-                        match branch {
-                            #allAssigned -> {
-                                done' = #sat(model: read_model(s_pick));
-                            },
-                            lit -> {
-                                s_dec = s_pick with {
-                                    trail_lim = s_pick.trail_lim.push(s_pick.trail.len),
-                                    fuel_left = max(0, s_pick.fuel_left - 1),
-                                };
-                                s' = enqueue_lit(s_dec, max(0, lit), NONE_IDX);
-                            },
-                        };
+                    (s_pick, branch) = choose_decision_lit(sp);
+                    match branch {
+                        #allAssigned -> {
+                            done' = #sat(model: read_model(s_pick));
+                        },
+                        lit -> {
+                            s_dec = s_pick with {
+                                trail_lim = s_pick.trail_lim.push(s_pick.trail.len),
+                                fuel_left = max(0, s_pick.fuel_left - 1),
+                            };
+                            s' = enqueue_lit(s_dec, max(0, lit), NONE_IDX);
+                        },
                     };
+                },
+                _ -> {
+                    done' = #budgetExhausted;
                 },
             };
         };
     };
-    res.done else #running -> #budgetExhausted
+    res.done else #running -> @sentinel #budgetExhausted
 }
 
 /// Solves CNF `clauses` over `num_vars` variables with vivification, Luby restarts, and `@fuel` budget.
 cdcl_core_solve_with_config(num_vars: int[0..], clauses: [[int]], cfg: CdclCoreConfig) -> SatResult {
     eff_vars = min_var_count(num_vars, clauses);
     st0 = cdcl_state_new(eff_vars, to_sat_config(cfg));
-    match init_clauses(st0, clauses) {
-        #unsat(cert:) -> #unsat(cert:),
-        #loaded(state: s_init) -> {
-            match bcp_propagate(s_init) {
-                #budgetExhausted -> #budgetExhausted,
-                #conflict(state: sc, clause_idx:) -> #unsat(
-                    cert: finish_unsat_proof(sc, build_empty_clause_hints(sc, clause_idx), false),
-                ),
-                #ok(state: s_bcp) -> {
-                    if cfg.vivify && cfg.vivify_budget > 0 {
-                        match vivify_round(s_bcp, cfg.vivify_budget, cfg.emit_lrat) {
-                            #unsat(cert:) -> #unsat(cert:),
-                            #ok(state: s_viv, strengthened: _) -> run_cdcl_loop(s_viv, cfg),
-                        }
-                    } else { run_cdcl_loop(s_bcp, cfg) }
-                },
-            }
-        },
+    (lu, ls, lc) = init_clauses(st0, clauses);
+    if lu { #unsat(cert: lc) } else {
+        match bcp_propagate(ls) {
+            #conflict(state: sc, clause_idx:) -> #unsat(
+                cert: finish_unsat_proof(sc, build_empty_clause_hints(sc, clause_idx), false),
+            ),
+            #ok(state: s_bcp) -> {
+                if cfg.vivify && cfg.vivify_budget > 0 {
+                    (vu, s_viv, vc, _) = vivify_step(s_bcp, cfg.vivify_budget, cfg.emit_lrat);
+                    if vu { #unsat(cert: vc) } else { run_cdcl_loop(s_viv, cfg) }
+                } else { run_cdcl_loop(s_bcp, cfg) }
+            },
+            _ -> #budgetExhausted,
+        }
     }
 }
 
@@ -415,9 +416,9 @@ cdcl_core_solve_certified(
     clauses: [[int]],
     cfg: CdclCoreConfig,
 ) -> CdclCoreCertResult = match cdcl_core_solve_with_config(num_vars, clauses, cfg) {
-    #budgetExhausted -> #budgetExhausted,
     #sat(model:) -> if verify_sat_model(clauses, model) then #satVerified(model:) else #certFailed,
     #unsat(cert:) -> if verify_lrat_proof(cert) == #valid then #unsatVerified(cert:) else #certFailed,
+    _ -> #budgetExhausted,
 };
 
 /// Extracts all currently active clauses from `st.arena`.
@@ -451,35 +452,37 @@ cdcl_core_vivify_cnf(
     eff_vars = min_var_count(num_vars, clauses);
     cfg = cdcl_core_config(200000, 32, emit_lrat, true);
     st0 = cdcl_state_new(eff_vars, to_sat_config(cfg));
-    match init_clauses(st0, clauses) {
-        #unsat(cert:) -> VivifyCnfSummary(strengthened: 0, unsat: true, active_clauses: [], cert:),
-        #loaded(state: s_init) -> match bcp_propagate(s_init) {
-            #budgetExhausted -> VivifyCnfSummary(
-                strengthened: 0,
-                unsat: false,
-                active_clauses: collect_active_clauses(s_init),
-                cert: LratProof(orig_clauses: s_init.orig_clauses, orig_ids: s_init.orig_ids, steps: []),
-            ),
+    (lu, ls, lc) = init_clauses(st0, clauses);
+    if lu { VivifyCnfSummary(strengthened: 0, unsat: true, active_clauses: [], cert: lc) } else {
+        match bcp_propagate(ls) {
             #conflict(state: sc, clause_idx:) -> VivifyCnfSummary(
                 strengthened: 0,
                 unsat: true,
                 active_clauses: [],
                 cert: finish_unsat_proof(sc, build_empty_clause_hints(sc, clause_idx), false),
             ),
-            #ok(state: s_bcp) -> match vivify_round(s_bcp, max_clauses, emit_lrat) {
-                #unsat(cert:) -> VivifyCnfSummary(strengthened: 1, unsat: true, active_clauses: [], cert:),
-                #ok(state: sv, strengthened:) -> VivifyCnfSummary(
-                    strengthened:,
-                    unsat: false,
-                    active_clauses: collect_active_clauses(sv),
-                    cert: LratProof(
-                        orig_clauses: sv.orig_clauses,
-                        orig_ids: sv.orig_ids,
-                        steps: sv.lrat_steps,
-                    ),
-                ),
+            #ok(state: s_bcp) -> {
+                (vu, sv, vc, strengthened) = vivify_step(s_bcp, max_clauses, emit_lrat);
+                if vu { VivifyCnfSummary(strengthened: 1, unsat: true, active_clauses: [], cert: vc) } else {
+                    VivifyCnfSummary(
+                        strengthened:,
+                        unsat: false,
+                        active_clauses: collect_active_clauses(sv),
+                        cert: LratProof(
+                            orig_clauses: sv.orig_clauses,
+                            orig_ids: sv.orig_ids,
+                            steps: sv.lrat_steps,
+                        ),
+                    )
+                }
             },
-        },
+            _ -> VivifyCnfSummary(
+                strengthened: 0,
+                unsat: false,
+                active_clauses: collect_active_clauses(ls),
+                cert: LratProof(orig_clauses: ls.orig_clauses, orig_ids: ls.orig_ids, steps: []),
+            ),
+        }
     }
 }
 

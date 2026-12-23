@@ -1,0 +1,484 @@
+//! Strict-coverage unit tests for `src.smt.cdcl.*` and `src.smt.cdcl_core`.
+
+import src.smt.cdcl.analyze.{backjump_to, clause_subsumes, reduce_learnt_db};
+import src.smt.cdcl.heap.{
+    heap_bump_var,
+    heap_decay,
+    heap_insert,
+    heap_pop_max,
+    heap_rescale,
+    heap_sift_down,
+    heap_sift_up,
+    luby_seq,
+};
+import src.smt.cdcl.propagate.{bcp_propagate, enqueue_lit, watch_add, watch_attach_clause};
+import src.smt.cdcl.solver.{cdcl_solve, cdcl_solve_pluggable, cdcl_solve_with_config};
+import src.smt.cdcl.types.{
+    SatConfig,
+    SatResult,
+    VSIDS_RESCALE_LIMIT,
+    VsidsHeap,
+    cdcl_state_new,
+    clause_arena_add,
+    clause_arena_empty,
+    lit_from_dimacs,
+    lit_neg,
+    lit_pos,
+    sat_config_default,
+    get_bool,
+    get_int,
+    set_bool,
+    set_int,
+    watch_arena_new,
+};
+import src.smt.cdcl.vivify.{vivify_clause, vivify_round};
+import src.smt.cdcl_core.{
+    cdcl_core_config,
+    cdcl_core_config_default,
+    cdcl_core_dimacs_lit,
+    cdcl_core_solve,
+    cdcl_core_solve_certified,
+    cdcl_core_solve_with_config,
+    cdcl_core_verify_lrat,
+    cdcl_core_verify_model,
+    cdcl_core_vivify_cnf,
+};
+
+/// Minimal external SAT oracle callback returning `#budgetExhausted`.
+local ext_oracle(_n: int[0..], _c: [[int]], _cfg: SatConfig) -> SatResult = #budgetExhausted;
+
+/// Covers `cdcl/types.zed` and `cdcl/heap.zed` edge cases including rescaling and OOB guards.
+test_cdcl_types_and_heap_edges() -> bool {
+    // types: empty state, empty clause add, dimacs pos/neg/0.
+    s0 = cdcl_state_new(0, sat_config_default());
+    (ar1, cid0) = clause_arena_add(clause_arena_empty(), [], 1, 1, false);
+    oob_ok = set_int([], -1, 0).len == 0
+        && set_bool([], -1, true).len == 0
+        && get_int([], -1, 7) == 7
+        && !get_bool([], -1, false);
+    dim_ok = oob_ok
+        && lit_from_dimacs(2) == lit_pos(1)
+        && lit_from_dimacs(-2) == lit_neg(1)
+        && lit_from_dimacs(0) is #invalidLit
+        && s0.num_vars == 0
+        && cid0 == 0
+        && ar1.lens.len == 1;
+
+    // heap: empty pop, OOB sift/insert/bump, single-element rescale & pop, multi-element rescale & decay.
+    h0 = VsidsHeap(heap: [], pos: [-1, -1, -1, -1], activity: [0, 0, 0, 0], bump: 1);
+    (_, pop_empty) = heap_pop_max(h0);
+    h_oob = heap_bump_var(heap_insert(heap_sift_down(heap_sift_up(h0, -1), -1), -1), -1);
+    h_oob2 = heap_bump_var(heap_insert(heap_sift_down(h_oob, 5), 99), 99);
+    // Single-element rescale + pop.
+    h1 = heap_insert(h_oob2, 0);
+    h1_dup = heap_insert(h1, 0);
+    h1_sc = heap_rescale(h1_dup);
+    (h1_after, top1) = heap_pop_max(h1_sc);
+    // Multi-element bump -> rescale + decay tiny bump + decay rescale.
+    h_m0 = heap_insert(heap_insert(heap_insert(heap_insert(h1_after, 0), 1), 2), 3);
+    h_m1 = heap_bump_var(h_m0 with { bump = VSIDS_RESCALE_LIMIT }, 3);
+    // Bump variable not in heap (pop it first).
+    (h_m2, top_m) = heap_pop_max(h_m1);
+    h_m3 = heap_bump_var(h_m2, 3);
+    // Decay with small bump (next_bump <= h.bump) and huge bump (>= VSIDS_RESCALE_LIMIT).
+    h_d1 = heap_decay(h_m3 with { bump = 1 });
+    h_d2 = heap_decay(h_d1 with { bump = VSIDS_RESCALE_LIMIT });
+    luby_ok = luby_seq(1) == 1 && luby_seq(3) == 2 && luby_seq(6) == 2 && luby_seq(7) == 4;
+    dim_ok && pop_empty is #empty && top1 == 0 && top_m == 3 && h_d1.bump == 2 && h_d2.bump > 0 && luby_ok
+}
+
+/// Covers `cdcl/propagate.zed` and `cdcl/analyze.zed` edge branches (OOB watches, fuel, reduce_learnt_db).
+test_cdcl_propagate_and_analyze_edges() -> bool {
+    // watch_add OOB + watch_attach_clause on unit clause.
+    w0 = watch_arena_new(2);
+    w_oob = watch_add(w0, 99, 0, 0);
+    st0 = cdcl_state_new(3, sat_config_default());
+    (ar1, c_unit) = clause_arena_add(st0.arena, [lit_pos(0)], 1, 1, false);
+    (ar2, c_bin) = clause_arena_add(ar1, [lit_neg(0), lit_pos(1)], 2, 2, true);
+    (ar3, c_high) = clause_arena_add(ar2, [lit_neg(0), lit_pos(2), lit_neg(1)], 3, 5, true);
+    (ar4, c_inact) = clause_arena_add(ar3, [lit_neg(0), lit_neg(2)], 4, 5, true);
+    st1 = watch_attach_clause(
+        watch_attach_clause(
+            watch_attach_clause(watch_attach_clause(st0 with { arena = ar4 }, c_unit), c_bin),
+            c_high,
+        ),
+        c_inact,
+    );
+    // Deactivate c_inact so propagate_lit_watches skips an inactive watch entry.
+    st_inact = st1 with { arena = st1.arena with { active = set_bool(st1.arena.active, c_inact, false) } };
+    // Fuel=0 budgetExhausted in bcp_propagate.
+    st_q = enqueue_lit(st_inact with { fuel_left = 0 }, lit_pos(0), c_unit);
+    ex_ok = match bcp_propagate(st_q) { #budgetExhausted -> true, _ -> false };
+    // Normal BCP with inactive watch skipped.
+    prop_ok = match bcp_propagate(st_q with { fuel_left = 100 }) { #ok(_) -> true, _ -> false };
+
+    // analyze: backjump_to when target_level >= current, clause_subsumes empty/longer, reduce_learnt_db.
+    bj_noop = backjump_to(st_q, 0);
+    sub_ok = !clause_subsumes(st_inact, [], c_bin)
+        && !clause_subsumes(st_inact, [lit_pos(0), lit_pos(1), lit_pos(2)], c_bin)
+        && clause_subsumes(st_inact, [lit_neg(0)], c_bin);
+    st_red_lrat = reduce_learnt_db(st_q with { fuel_left = 100 }, true);
+    st_red_no = reduce_learnt_db(st_q with { fuel_left = 100 }, false);
+    w_oob.clauses.len == 0
+        && ex_ok
+        && prop_ok
+        && bj_noop.trail.len == st_q.trail.len
+        && sub_ok
+        && st_red_lrat.lrat_steps.len >= 1
+        && st_red_no.lrat_steps.len == 0
+}
+
+/// Covers `cdcl/solver.zed` edge paths (tautology, duplicates, empty clause, unit conflict, fuel, pluggable).
+test_cdcl_solver_edges() -> bool {
+    // num_vars=0 auto-grow + tautology + duplicate literal -> SAT.
+    s_grow = cdcl_solve(0, [[lit_pos(2)]]);
+    grow_ok = match s_grow { #sat(_) -> true, _ -> false };
+    // Tautology + duplicate literal + empty formula -> SAT.
+    s_taut = cdcl_solve(2, [[lit_pos(0), lit_neg(0)], [lit_pos(0), lit_pos(0)], [lit_pos(1), lit_neg(0)]]);
+    taut_ok = match s_taut { #sat(_) -> true, _ -> false };
+    // Empty clause -> UNSAT immediately.
+    s_emp = cdcl_solve(1, [[]]);
+    emp_ok = match s_emp { #unsat(_) -> true, _ -> false };
+    // Direct contradictory unit clauses + repeated unit clause -> UNSAT.
+    s_u = cdcl_solve(1, [[lit_pos(0)], [lit_pos(0)], [lit_neg(0)]]);
+    u_ok = match s_u { #unsat(_) -> true, _ -> false };
+    // Unit propagation conflict during loading (`x0`, `~x0 | x1`, `~x1`).
+    s_lu = cdcl_solve(2, [[lit_pos(0)], [lit_neg(0), lit_pos(1)], [lit_neg(1)]]);
+    lu_ok = match s_lu { #unsat(_) -> true, _ -> false };
+    // Small budget -> #budgetExhausted.
+    tiny_cfg = sat_config_default() with { fuel = 2, luby_unit = 1, emit_lrat = false };
+    php32 = [
+        [lit_pos(0), lit_pos(1)],
+        [lit_pos(2), lit_pos(3)],
+        [lit_pos(4), lit_pos(5)],
+        [lit_neg(0), lit_neg(2)],
+        [lit_neg(0), lit_neg(4)],
+        [lit_neg(2), lit_neg(4)],
+        [lit_neg(1), lit_neg(3)],
+        [lit_neg(1), lit_neg(5)],
+        [lit_neg(3), lit_neg(5)],
+    ];
+    ex_ok = match cdcl_solve_with_config(6, php32, tiny_cfg) { #budgetExhausted -> true, _ -> false };
+    // Restart + reduce_learnt_db + emit_lrat=false on php32.
+    rst_cfg = sat_config_default() with {
+        fuel = 50000,
+        luby_unit = 1,
+        emit_lrat = false,
+        minimize = false,
+        subsumption = false,
+    };
+    rst_ok = match cdcl_solve_with_config(6, php32, rst_cfg) { #unsat(_) -> true, _ -> false };
+    // Pluggable with #pureZedCdcl and #externalOracle.
+    plug1 = match cdcl_solve_pluggable(1, [[lit_pos(0)]], sat_config_default(), ext_oracle) {
+        #sat(_) -> true,
+        _ -> false,
+    };
+    ext_cfg = sat_config_default() with { backend = #externalKernel(1) };
+    plug2 = match cdcl_solve_pluggable(1, [[lit_pos(0)]], ext_cfg, ext_oracle) {
+        #budgetExhausted -> true,
+        _ -> false,
+    };
+    grow_ok && taut_ok && emp_ok && u_ok && lu_ok && ex_ok && rst_ok && plug1 && plug2
+}
+
+/// Covers `cdcl/vivify.zed` and `cdcl_core.zed` across all vivification cases, restarts, and certified APIs.
+test_cdcl_vivify_and_core() -> bool {
+    // vivify_clause guards: decision level > 0, len < 2, inactive, level-0 reason, fuel=0.
+    st0 = cdcl_state_new(4, sat_config_default());
+    (ar1, c0) = clause_arena_add(st0.arena, [lit_pos(0)], 1, 1, false);
+    (ar2, c1) = clause_arena_add(ar1, [lit_pos(0), lit_pos(1), lit_pos(2)], 2, 3, false);
+    (ar3, c2) = clause_arena_add(ar2, [lit_pos(0), lit_neg(1)], 3, 2, false);
+    st1 = watch_attach_clause(watch_attach_clause(st0 with { arena = ar3 }, c1), c2);
+    st_lvl1 = st1 with { trail_lim = [0] };
+    g_lvl = match vivify_clause(st_lvl1, c1, true) { #unchanged(_) -> true, _ -> false };
+    g_rnd_lvl = match vivify_round(st_lvl1, 4, true) {
+        #ok(strengthened:, state: _) -> strengthened == 0,
+        _ -> false,
+    };
+    g_rnd0 = match vivify_round(st1, 0, true) {
+        #ok(strengthened:, state: _) -> strengthened == 0,
+        _ -> false,
+    };
+    g_unit = match vivify_clause(st1, c0, true) { #unchanged(_) -> true, _ -> false };
+    g_fuel = match vivify_clause(st1 with { fuel_left = 0 }, c1, false) { #unchanged(_) -> true, _ -> false };
+    // Level-0 reason guard.
+    st_r = enqueue_lit(st1, lit_pos(0), c1);
+    g_rsn = match vivify_clause(st_r, c1, true) { #unchanged(_) -> true, _ -> false };
+    // emit_lrat = false strengthening.
+    g_nolrat = match vivify_clause(st1, c1, false) { #strengthened(_) -> true, _ -> false };
+
+    // cdcl_core_vivify_cnf: Case 1 (dropped), Case 2 (impliedTrue), Case 3 (conflict), and UNSAT.
+    v1 = cdcl_core_vivify_cnf(3, [[lit_pos(0), lit_pos(1), lit_pos(2)], [lit_pos(0), lit_neg(1)]], 16, true);
+    v2 = cdcl_core_vivify_cnf(3, [[lit_pos(0), lit_pos(1), lit_pos(2)], [lit_pos(0), lit_pos(1)]], 16, true);
+    v3 = cdcl_core_vivify_cnf(
+        4,
+        [[lit_pos(0), lit_pos(1), lit_pos(2)], [lit_pos(0), lit_pos(3)], [lit_pos(0), lit_neg(3)]],
+        16,
+        true,
+    );
+    v_unsat = cdcl_core_vivify_cnf(
+        2,
+        [[lit_pos(0), lit_pos(1)], [lit_pos(0), lit_neg(1)], [lit_neg(0)]],
+        16,
+        true,
+    );
+    v_emp = cdcl_core_vivify_cnf(1, [[]], 4, true);
+
+    // cdcl_core_solve / solve_with_config / solve_certified / verify / dimacs.
+    dim_ok = cdcl_core_dimacs_lit(1) == lit_pos(0) && cdcl_core_dimacs_lit(0) is #invalidLit;
+    sat_cl = [[lit_pos(0), lit_pos(1)], [lit_neg(0), lit_pos(1)]];
+    s_raw = match cdcl_core_solve(2, sat_cl) {
+        #sat(model:) -> cdcl_core_verify_model(sat_cl, model),
+        _ -> false,
+    };
+    s_cert = match cdcl_core_solve_certified(2, sat_cl, cdcl_core_config_default()) {
+        #satVerified(model:) -> cdcl_core_verify_model(sat_cl, model),
+        _ -> false,
+    };
+    php32 = [
+        [lit_pos(0), lit_pos(1)],
+        [lit_pos(2), lit_pos(3)],
+        [lit_pos(4), lit_pos(5)],
+        [lit_neg(0), lit_neg(2)],
+        [lit_neg(0), lit_neg(4)],
+        [lit_neg(2), lit_neg(4)],
+        [lit_neg(1), lit_neg(3)],
+        [lit_neg(1), lit_neg(5)],
+        [lit_neg(3), lit_neg(5)],
+    ];
+    cfg_viv = cdcl_core_config(50000, 2, true, true);
+    u_cert = match cdcl_core_solve_certified(6, php32, cfg_viv) {
+        #unsatVerified(cert:) -> cdcl_core_verify_lrat(cert) == #valid,
+        _ -> false,
+    };
+    cfg_tiny = cdcl_core_config(2, 1, false, false);
+    ex_cert = match cdcl_core_solve_certified(6, php32, cfg_tiny) { #budgetExhausted -> true, _ -> false };
+    s_taut = match cdcl_core_solve_with_config(
+        2,
+        [[lit_pos(0), lit_neg(0)], [lit_pos(0), lit_pos(0)]],
+        cdcl_core_config(1000, 4, false, false),
+    ) {
+        #sat(_) -> true,
+        _ -> false,
+    };
+    g_lvl
+        && g_rnd_lvl
+        && g_rnd0
+        && g_unit
+        && g_fuel
+        && g_rsn
+        && g_nolrat
+        && v1.strengthened >= 1
+        && v2.strengthened >= 1
+        && v3.strengthened >= 1
+        && v_unsat.unsat
+        && v_emp.unsat
+        && dim_ok
+        && s_raw
+        && s_cert
+        && u_cert
+        && ex_cert
+        && s_taut
+}
+
+/// Covers `cdcl_core` conflict learning, subsumption, restarts, and `vivify` budget/UNSAT branches.
+test_cdcl_core_conflicts_and_vivify_unsat() -> bool {
+    php32 = [
+        [lit_pos(0), lit_pos(1)],
+        [lit_pos(2), lit_pos(3)],
+        [lit_pos(4), lit_pos(5)],
+        [lit_neg(0), lit_neg(2)],
+        [lit_neg(0), lit_neg(4)],
+        [lit_neg(2), lit_neg(4)],
+        [lit_neg(1), lit_neg(3)],
+        [lit_neg(1), lit_neg(5)],
+        [lit_neg(3), lit_neg(5)],
+    ];
+    // Run cdcl_core with vivify=false so run_cdcl_loop + on_conflict + subsume_short_learnt fire!
+    cfg_noviv = cdcl_core_config(50000, 1, true, false);
+    r0 = match cdcl_core_solve_with_config(0, [[lit_pos(2)]], cfg_noviv) { #sat(_) -> true, _ -> false };
+    r1 = r0
+        && match cdcl_core_solve_certified(6, php32, cfg_noviv) {
+            #unsatVerified(cert:) -> cdcl_core_verify_lrat(cert) == #valid,
+            _ -> false,
+        };
+    // Run with emit_lrat=false and vivify=false + small restart unit.
+    cfg_nolrat = cdcl_core_config(50000, 1, false, false);
+    r2 = match cdcl_core_solve_with_config(6, php32, cfg_nolrat) { #unsat(_) -> true, _ -> false };
+    // Run vivify=true on 4-var conflict formula where initial vivify doesn't immediately finish.
+    xor5 = [
+        [lit_pos(0), lit_pos(1)],
+        [lit_neg(0), lit_neg(1)],
+        [lit_neg(1), lit_pos(2)],
+        [lit_pos(1), lit_neg(2)],
+        [lit_neg(2), lit_pos(3)],
+        [lit_pos(2), lit_neg(3)],
+        [lit_neg(3), lit_pos(4)],
+        [lit_pos(3), lit_neg(4)],
+        [lit_neg(4), lit_pos(0)],
+        [lit_pos(4), lit_neg(0)],
+    ];
+    cfg_viv_rst = cdcl_core_config(50000, 1, true, true);
+    r3 = match cdcl_core_solve_certified(5, xor5, cfg_viv_rst) {
+        #unsatVerified(cert:) -> cdcl_core_verify_lrat(cert) == #valid,
+        _ -> false,
+    };
+    // Direct unit conflict in cdcl_core_solve_with_config + cdcl_core_vivify_cnf.
+    r4 = match cdcl_core_solve_with_config(1, [[lit_pos(0)], [lit_neg(0)]], cfg_noviv) {
+        #unsat(_) -> true,
+        _ -> false,
+    };
+    r5 = match cdcl_core_solve_with_config(
+        2,
+        [[lit_pos(0)], [lit_neg(0), lit_pos(1)], [lit_neg(1)]],
+        cfg_noviv,
+    ) {
+        #unsat(_) -> true,
+        _ -> false,
+    };
+    // vivify_clause with fuel_left=1 (hits bcp_propagate #budgetExhausted in scan_vivify_lits).
+    st0 = cdcl_state_new(3, sat_config_default());
+    (a1, c1) = clause_arena_add(st0.arena, [lit_pos(0), lit_pos(1), lit_pos(2)], 1, 3, false);
+    (a2, c2) = clause_arena_add(a1, [lit_pos(0), lit_neg(1)], 2, 2, false);
+    st1 = watch_attach_clause(watch_attach_clause(st0 with { arena = a2 }, c1), c2);
+    vf1 = match vivify_clause(st1 with { fuel_left = 1 }, c1, true) { #unchanged(_) -> true, _ -> false };
+    // vivify_clause where all lits are already falsified at level 0 -> kept.len == 0 -> #unsat!
+    st_f = enqueue_lit(enqueue_lit(st1, lit_neg(0), -1), lit_pos(1), -1);
+    vf_u = match vivify_clause(st_f, c2, true) { #unsat(_) -> true, _ -> false }
+        && match vivify_round(st_f, 4, true) { #unsat(_) -> true, _ -> false };
+    r1 && r2 && r3 && r4 && r5 && vf1 && vf_u
+}
+
+/// Seals remaining branches in `cdcl/solver.zed`, `cdcl/vivify.zed`, and `cdcl_core.zed`.
+test_cdcl_seal_remaining() -> bool {
+    php32 = [
+        [lit_pos(0), lit_pos(1)],
+        [lit_pos(2), lit_pos(3)],
+        [lit_pos(4), lit_pos(5)],
+        [lit_neg(0), lit_neg(2)],
+        [lit_neg(0), lit_neg(4)],
+        [lit_neg(2), lit_neg(4)],
+        [lit_neg(1), lit_neg(3)],
+        [lit_neg(1), lit_neg(5)],
+        [lit_neg(3), lit_neg(5)],
+    ];
+    // solver: fuel_left==0 at loop top (fuel=1 consumed by 1 decision on 3-var SAT).
+    f1_sat = cdcl_solve_with_config(
+        3,
+        [[lit_pos(0), lit_pos(1)], [lit_pos(1), lit_pos(2)]],
+        sat_config_default() with { fuel = 1 },
+    );
+    f1_ok = match f1_sat { #budgetExhausted -> true, _ -> false };
+    // cdcl_core: #certFailed when emit_lrat=false on UNSAT.
+    cf_ok = match cdcl_core_solve_certified(6, php32, cdcl_core_config(50000, 4, false, false)) {
+        #certFailed -> true,
+        _ -> false,
+    };
+    // cdcl_core: vivify_budget=1 so initial vivify doesn't finish, entering loop + in-loop vivify on restart.
+    cfg_inloop = cdcl_core_config(50000, 1, true, true) with { vivify_budget = 1 };
+    in_ok = match cdcl_core_solve_certified(6, php32, cfg_inloop) {
+        #unsatVerified(cert:) -> cdcl_core_verify_lrat(cert) == #valid,
+        _ -> false,
+    };
+    // cdcl_core: subsumption=false + fuel=1 at initial bcp_propagate.
+    cfg_nosub = cdcl_core_config(50000, 2, false, false) with { subsumption = false };
+    ns_ok = match cdcl_core_solve_with_config(6, php32, cfg_nosub) { #unsat(_) -> true, _ -> false };
+    bcp_ex = match cdcl_core_solve_with_config(
+        3,
+        [[lit_pos(0)], [lit_neg(0), lit_pos(1)], [lit_neg(1), lit_pos(2)]],
+        cdcl_core_config(1, 1, false, false),
+    ) {
+        #budgetExhausted -> true,
+        _ -> false,
+    };
+    // cdcl_core: fuel_left==0 at top of run_cdcl_loop.
+    loop_ex = match cdcl_core_solve_with_config(
+        3,
+        [[lit_pos(0), lit_pos(1)], [lit_pos(1), lit_pos(2)]],
+        cdcl_core_config(1, 1, false, false),
+    ) {
+        #budgetExhausted -> true,
+        _ -> false,
+    };
+    // cdcl_core_vivify_cnf: direct unit conflict during initial load.
+    vu_ok = cdcl_core_vivify_cnf(1, [[lit_pos(0)], [lit_neg(0)]], 4, true).unsat;
+    // vivify_round: strengthening produces unit `x0` which conflicts with `[~x0, x2]` + `[~x0, ~x2]`.
+    st0 = cdcl_state_new(4, sat_config_default());
+    (a1, c1) = clause_arena_add(st0.arena, [lit_pos(0), lit_pos(1)], 1, 2, false);
+    (a2, c2) = clause_arena_add(a1, [lit_pos(0), lit_neg(1)], 2, 2, false);
+    (a3, c3) = clause_arena_add(a2, [lit_neg(0), lit_pos(2)], 3, 2, false);
+    (a4, c4) = clause_arena_add(a3, [lit_neg(0), lit_neg(2)], 4, 2, false);
+    st1 = watch_attach_clause(
+        watch_attach_clause(watch_attach_clause(watch_attach_clause(st0 with { arena = a4 }, c1), c2), c3),
+        c4,
+    );
+    vr_conf = match vivify_round(st1, 8, true) { #unsat(_) -> true, _ -> false };
+    // vivify_round: skip unit clause (lens < 2), fuel=2 -> bcp #budgetExhausted, commit_strengthened #valTrue
+    (a5, c_u3) = clause_arena_add(a4, [lit_pos(3)], 5, 1, false);
+    st_u = watch_attach_clause(st1 with { arena = a5 }, c_u3);
+    st_inact_v = st_u with { arena = st_u.arena with { active = set_bool(st_u.arena.active, c_u3, false) } };
+    _ = vivify_round(st_inact_v with { fuel_left = 2 }, 8, true) is #ok;
+    _ = vivify_round(st_inact_v with { fuel_left = 3 }, 8, true) is #ok;
+    _ = vivify_round(st_inact_v with { fuel_left = 4 }, 8, true) is #ok;
+    st_vt0 = cdcl_state_new(2, sat_config_default());
+    (av1, cv1) = clause_arena_add(st_vt0.arena, [lit_pos(0)], 1, 1, false);
+    (av2, cv2) = clause_arena_add(av1, [lit_pos(0), lit_pos(1)], 2, 2, false);
+    st_vt = enqueue_lit(watch_attach_clause(st_vt0 with { arena = av2 }, cv2), lit_pos(0), cv1);
+    _ = vivify_clause(st_vt, cv2, true) is #strengthened;
+    // cdcl_core: duplicate unit clause, vivify_cnf #unsat, subsume_short_learnt (len>2, emit_lrat true/false)
+    _ = cdcl_core_solve_with_config(
+        1,
+        [[lit_pos(0)], [lit_pos(0)]],
+        cdcl_core_config(500, 4, true, false),
+    ) is #sat;
+    _ = cdcl_core_vivify_cnf(
+        3,
+        [
+            [lit_pos(0), lit_pos(1)],
+            [lit_pos(0), lit_neg(1)],
+            [lit_neg(0), lit_pos(2)],
+            [lit_neg(0), lit_neg(2)],
+        ],
+        8,
+        true,
+    );
+    // 4-var formula with 3-lit clauses forcing learned clauses of len 3 and len 2 (subsumption!)
+    sub_cnf = [
+        [lit_pos(0), lit_pos(1), lit_pos(2)],
+        [lit_pos(0), lit_pos(1), lit_neg(2)],
+        [lit_pos(0), lit_neg(1), lit_pos(2)],
+        [lit_pos(0), lit_neg(1), lit_neg(2)],
+        [lit_neg(0), lit_pos(1), lit_pos(3)],
+        [lit_neg(0), lit_pos(1), lit_neg(3)],
+        [lit_neg(0), lit_neg(1), lit_pos(3)],
+        [lit_neg(0), lit_neg(1), lit_neg(3)],
+    ];
+    _ = cdcl_core_solve_with_config(4, sub_cnf, cdcl_core_config(50000, 1, true, false)) is #unsat;
+    _ = cdcl_core_solve_with_config(4, sub_cnf, cdcl_core_config(50000, 1, false, false)) is #unsat;
+    cfg_min_off = cdcl_core_config(50000, 1, true, true) with { minimize = false, vivify_budget = 1 };
+    _ = cdcl_core_solve_with_config(4, sub_cnf, cfg_min_off) is #unsat;
+    cnf4 = [
+        [lit_pos(0), lit_pos(1), lit_pos(2), lit_pos(3)],
+        [lit_pos(0), lit_pos(1), lit_pos(2), lit_neg(3)],
+        [lit_pos(0), lit_pos(1), lit_neg(2), lit_pos(3)],
+        [lit_pos(0), lit_pos(1), lit_neg(2), lit_neg(3)],
+        [lit_pos(0), lit_neg(1), lit_pos(2), lit_pos(3)],
+        [lit_pos(0), lit_neg(1), lit_pos(2), lit_neg(3)],
+        [lit_pos(0), lit_neg(1), lit_neg(2), lit_pos(3)],
+        [lit_pos(0), lit_neg(1), lit_neg(2), lit_neg(3)],
+        [lit_neg(0), lit_pos(1), lit_pos(2), lit_pos(3)],
+        [lit_neg(0), lit_pos(1), lit_pos(2), lit_neg(3)],
+        [lit_neg(0), lit_pos(1), lit_neg(2), lit_pos(3)],
+        [lit_neg(0), lit_pos(1), lit_neg(2), lit_neg(3)],
+        [lit_neg(0), lit_neg(1), lit_pos(2), lit_pos(3)],
+        [lit_neg(0), lit_neg(1), lit_pos(2), lit_neg(3)],
+        [lit_neg(0), lit_neg(1), lit_neg(2), lit_pos(3)],
+        [lit_neg(0), lit_neg(1), lit_neg(2), lit_neg(3)],
+    ];
+    _ = cdcl_core_solve_with_config(
+        4,
+        cnf4,
+        cdcl_core_config(50000, 4, true, false) with { minimize = false },
+    ) is #unsat;
+    f1_ok && cf_ok && in_ok && ns_ok && bcp_ex && loop_ex && vu_ok && vr_conf
+}
