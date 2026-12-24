@@ -1,0 +1,99 @@
+//! Fail-closed negative-control tests for `src/db/` (`mvcc_bptree` and `lsm_wal`, `PortCaps = []`).
+//!
+//! Verifies mid-stream WAL tampering detection (`#badMagic`, `#badSeq`, `#badOp`, `#corruptWal`,
+//! `#truncatedWal`), empty WAL recovery, and MVCC snapshot isolation under deep branch-splitting mutations.
+
+import src.db.lsm_wal.{
+    lsm_delete,
+    lsm_get,
+    lsm_mem_len,
+    lsm_new,
+    lsm_put,
+    lsm_recover_wal,
+    lsm_sst_count,
+    lsm_wal_bytes,
+    wal_decode_and_verify,
+};
+import src.db.mvcc_bptree.{
+    mvcc_commit_batch,
+    mvcc_delete,
+    mvcc_get,
+    mvcc_height,
+    mvcc_len,
+    mvcc_new,
+    mvcc_put,
+    mvcc_snap_get,
+    mvcc_snap_len,
+    mvcc_snap_tx_id,
+    mvcc_snapshot,
+    mvcc_tx_id,
+};
+
+/// Returns a copy of [xs] with index [idx] replaced by [val] (unchanged if out of bounds).
+local patch_at(xs: [int], idx: int, val: int) -> [int] = xs.set(idx, val) else #outOfBounds -> @sentinel xs;
+
+/// Verifies fail-closed rejection of mid-stream WAL corruption (record 2 magic/seq/op/key/val/CRC) and
+/// trailing truncation on a valid multi-record WAL stream, plus clean empty-WAL recovery.
+test_lsm_wal_midstream_negative_controls() -> bool {
+    e0 = lsm_new(4, 4);
+    e1 = lsm_put(e0, 10, 100);
+    e2 = lsm_put(e1, 20, 200);
+    e3 = lsm_delete(e2, 10);
+    raw = lsm_wal_bytes(e3);
+    // Record stride is 6 ints; record 2 begins at index 6 (`magic, seq, op, key, val, crc`).
+    tamper_magic = patch_at(raw, 6, 0xDEAD);
+    tamper_seq = patch_at(raw, 7, 99);
+    tamper_op = patch_at(raw, 8, 7);
+    tamper_key = patch_at(raw, 9, 999);
+    tamper_val = patch_at(raw, 10, 999);
+    tamper_crc = patch_at(raw, 11, 0);
+    truncated = raw.push(1);
+    empty_ok = match lsm_recover_wal([], 4, 4) {
+        #ok(eng) -> lsm_mem_len(eng) == 0 && lsm_sst_count(eng) == 0 && lsm_get(eng, 10) is #missing,
+        #err(_) -> false,
+    };
+    raw.len == 18
+        && empty_ok
+        && lsm_recover_wal(tamper_magic, 4, 4) is #err(#badMagic)
+        && lsm_recover_wal(tamper_seq, 4, 4) is #err(#badSeq)
+        && lsm_recover_wal(tamper_op, 4, 4) is #err(#badOp)
+        && lsm_recover_wal(tamper_key, 4, 4) is #err(#corruptWal)
+        && lsm_recover_wal(tamper_val, 4, 4) is #err(#corruptWal)
+        && lsm_recover_wal(tamper_crc, 4, 4) is #err(#corruptWal)
+        && wal_decode_and_verify(truncated) is #err(#truncatedWal)
+} test { test_lsm_wal_midstream_negative_controls() -> true }
+
+/// Verifies MVCC snapshot isolation under deep multi-level splits, overwrites, deletes, and no-op deletes of
+/// absent keys (which must not advance `tx_id` or decrement `len`).
+test_mvcc_snapshot_isolation_negative_controls() -> bool {
+    base = loop i {
+        initial .cur = mvcc_new();
+        while i < 80;
+        cur' = mvcc_put(cur, i, i * 100);
+    }.cur;
+    snap = mvcc_snapshot(base);
+    // Mutate heavily after snapshot: overwrite, delete existing, delete absent, and batch commit.
+    mut1 = mvcc_put(base, 0, -1);
+    mut2 = mvcc_delete(mut1, 40);
+    mut3 = mvcc_delete(mut2, 9999);
+    mut4 = mvcc_commit_batch(mut3, [#put(79, -79), #del(1), #del(8888)]);
+    // Old snapshot must remain completely immutable and unaffected by subsequent commits.
+    snap_ok = mvcc_snap_len(snap) == 80
+        && mvcc_snap_tx_id(snap) == 80
+        && match mvcc_snap_get(snap, 0) { #found(v) -> v == 0, #missing -> false }
+        && match mvcc_snap_get(snap, 1) { #found(v) -> v == 100, #missing -> false }
+        && match mvcc_snap_get(snap, 40) { #found(v) -> v == 4000, #missing -> false }
+        && match mvcc_snap_get(snap, 79) { #found(v) -> v == 7900, #missing -> false };
+    // Deleting absent key `9999` leaves `tx_id` and `len` unchanged; total `tx_id` delta is +3.
+    live_ok = mvcc_height(mut4) >= 2
+        && mvcc_len(mut3) == mvcc_len(mut2)
+        && mvcc_tx_id(mut3) == mvcc_tx_id(mut2)
+        && mvcc_len(mut4) == 78
+        && mvcc_tx_id(mut4) == mvcc_tx_id(base) + 3
+        && match mvcc_get(mut4, 0) { #found(v) -> v == -1, #missing -> false }
+        && match mvcc_get(mut4, 79) { #found(v) -> v == -79, #missing -> false }
+        && mvcc_get(mut4, 1) is #missing
+        && mvcc_get(mut4, 40) is #missing
+        && mvcc_get(mut4, 9999) is #missing;
+    snap_ok && live_ok
+} test { test_mvcc_snapshot_isolation_negative_controls() -> true }
