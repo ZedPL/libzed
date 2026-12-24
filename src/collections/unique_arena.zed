@@ -1,0 +1,469 @@
+//! Checked generational unique-tracked arena, union-find (`DisjointSet`), and cyclic graph Tarjan SCC
+//! (`libzed.collections.unique_arena`, `PortCaps = []`).
+//!
+//! - `UniqueArena` stores `ArenaSlot` entries indexed by generational `ArenaId { idx, gen }`, preventing ABA
+//!   bugs and double-free while updating slots in-place under Perceus uniqueness (`rc == 1`).
+//! - `DisjointSet` provides iterative full path compression and union by rank (`O(α(n))` amortized).
+//! - `CyclicGraph` + iterative `tarjan_scc` represent and analyze arbitrary cyclic directed graphs over arena
+//!   IDs with zero heap reference cycles and zero leaks (`g_s1_live_objects == 0`).
+
+/// Sentinel and initial generation constants for `unique_arena`.
+UA_CFG = { #none -> -1, #initGen -> 1 };
+
+/// Generational handle identifying a slot and its allocation epoch inside a `UniqueArena`.
+struct ArenaId { idx: int, gen: int }
+
+/// Internal slot record stored inside `UniqueArena`.
+struct ArenaSlot { gen: int[0..], live: bool, value: int }
+
+/// Checked generational arena with freelist recycling and Perceus `rc == 1` in-place slot updates.
+struct UniqueArena {
+    local _tag: #uniqueArena = #uniqueArena,
+    slots: [ArenaSlot],
+    freelist: [int],
+    live_count: int[0..],
+}
+
+/// Disjoint-set forest supporting iterative path compression and union by rank.
+struct DisjointSet { local _tag: #disjointSet = #disjointSet, parent: [int], rank: [int], count: int[0..] }
+
+/// Directed cyclic graph backed by a generational `UniqueArena` and per-slot adjacency lists.
+struct CyclicGraph { local _tag: #cyclicGraph = #cyclicGraph, nodes: UniqueArena, adj: [[ArenaId]] }
+
+/// Packed CSR strongly connected components produced by iterative `tarjan_scc`.
+struct SccSummary {
+    local _tag: #sccSummary = #sccSummary,
+    comp_of: [int],
+    comp_offsets: [int],
+    comp_nodes: [int],
+    comp_count: int[0..],
+}
+
+/// Internal state threaded across iterative Tarjan SCC traversal.
+local struct TarjanState {
+    timer: int,
+    disc: [int],
+    low: [int],
+    on_stack: [bool],
+    t_stack: [int],
+    comp_of: [int],
+    comp_offsets: [int],
+    comp_nodes: [int],
+    comp_count: int[0..],
+}
+
+/// Empty placeholder slot used only as a total fallback on unreachable out-of-bounds reads.
+local EMPTY_SLOT = ArenaSlot(gen: 0, live: false, value: 0);
+
+/// Bounds-guarded integer array read with explicit `@sentinel` fallback.
+local get_i(xs: [int], idx: int, fallback: int) -> int = xs[idx] else #outOfBounds -> @sentinel fallback;
+
+/// Bounds-guarded integer array in-place write (`rc == 1`) with `@sentinel` passthrough.
+local set_i(xs: [int], idx: int, v: int) -> [int] = xs.set(idx, v) else #outOfBounds -> @sentinel xs;
+
+/// Bounds-guarded boolean array read with explicit `@sentinel` fallback.
+local get_b(xs: [bool], idx: int, fallback: bool) -> bool = xs[idx] else #outOfBounds -> @sentinel fallback;
+
+/// Bounds-guarded boolean array in-place write (`rc == 1`) with `@sentinel` passthrough.
+local set_b(xs: [bool], idx: int, v: bool) -> [bool] = xs.set(idx, v) else #outOfBounds -> @sentinel xs;
+
+/// Bounds-guarded slot read with explicit `@sentinel` fallback.
+local get_slot(xs: [ArenaSlot], idx: int) -> ArenaSlot = xs[idx] else #outOfBounds -> @sentinel EMPTY_SLOT;
+
+/// Bounds-guarded slot in-place write (`rc == 1`) with `@sentinel` passthrough.
+local set_slot(xs: [ArenaSlot], idx: int, s: ArenaSlot) -> [ArenaSlot] = xs.set(idx, s)
+    else #outOfBounds -> @sentinel xs;
+
+/// Bounds-guarded adjacency list read with explicit `@sentinel` fallback.
+local get_adj(xs: [[ArenaId]], idx: int) -> [ArenaId] = xs[idx] else #outOfBounds -> @sentinel [];
+
+/// Bounds-guarded adjacency list in-place write (`rc == 1`) with `@sentinel` passthrough.
+local set_adj(xs: [[ArenaId]], idx: int, row: [ArenaId]) -> [[ArenaId]] = xs.set(idx, row)
+    else #outOfBounds -> @sentinel xs;
+
+/// Allocates a dense integer array of length `n` filled with `val`.
+local fill_i(n: int[0..], val: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(val);
+}.out;
+
+/// Allocates a dense boolean array of length `n` filled with `val`.
+local fill_b(n: int[0..], val: bool) -> [bool] = loop i {
+    initial .out: [bool] = [];
+    while i < n;
+    out' = out.push(val);
+}.out;
+
+/// Pops the top element of an `int` stack, returning `[]` when empty.
+local pop_i(xs: [int]) -> [int] = match xs.pop() { #empty -> [], p -> p[0] };
+
+// --- Generational UniqueArena ---
+
+/// Creates an empty `UniqueArena`.
+arena_new() -> UniqueArena = UniqueArena(slots: [], freelist: [], live_count: 0);
+
+/// Returns total allocated slot capacity (live + freed slots) in `a`.
+arena_len(a: UniqueArena) -> int[0..] = a.slots.len;
+
+/// Returns the number of currently live slots in `a`.
+arena_live_count(a: UniqueArena) -> int[0..] = a.live_count;
+
+/// Returns `true` iff `id` refers to a currently live slot with a matching generation in `a`.
+arena_is_live(a: UniqueArena, id: ArenaId) -> bool = if id.idx < 0 || id.idx >= a.slots.len { false } else {
+    s = get_slot(a.slots, id.idx);
+    s.live && s.gen == id.gen
+};
+
+/// Allocates a slot storing `value`, recycling a freelist slot with bumped generation when available. Fails
+/// closed with `#corruptFreelist` if a recycled freelist index is out of bounds or already live.
+arena_alloc(a: UniqueArena, value: int) -> (UniqueArena, ArenaId) | #corruptFreelist {
+    match a.freelist.pop() {
+        #empty -> {
+            idx = a.slots.len;
+            gen = UA_CFG[#initGen];
+            nslots = a.slots.push(ArenaSlot(gen:, live: true, value:));
+            (
+                UniqueArena(slots: nslots, freelist: a.freelist, live_count: a.live_count + 1),
+                ArenaId(idx:, gen:),
+            )
+        },
+        popped -> {
+            nfree = popped[0];
+            idx = popped[1];
+            if idx < 0 || idx >= a.slots.len { #corruptFreelist } else {
+                prev = get_slot(a.slots, idx);
+                if prev.live { #corruptFreelist } else {
+                    ngen = prev.gen + 1;
+                    nslots = set_slot(a.slots, idx, ArenaSlot(gen: ngen, live: true, value:));
+                    (
+                        UniqueArena(slots: nslots, freelist: nfree, live_count: a.live_count + 1),
+                        ArenaId(idx:, gen: ngen),
+                    )
+                }
+            }
+        },
+    }
+}
+
+/// Reads the value at generational handle `id`, returning `#outOfBounds` or `#staleId` on invalid handles.
+arena_get(a: UniqueArena, id: ArenaId) -> int | #staleId | #outOfBounds {
+    if id.idx < 0 || id.idx >= a.slots.len { #outOfBounds } else {
+        s = get_slot(a.slots, id.idx);
+        if !s.live || s.gen != id.gen { #staleId } else { s.value }
+    }
+}
+
+/// Updates the value at `id` in-place under Perceus `rc == 1`, rejecting out-of-bounds or stale handles.
+arena_set(a: UniqueArena, id: ArenaId, value: int) -> UniqueArena | #staleId | #outOfBounds {
+    if id.idx < 0 || id.idx >= a.slots.len { #outOfBounds } else {
+        s = get_slot(a.slots, id.idx);
+        if !s.live || s.gen != id.gen { #staleId } else {
+            nslots = set_slot(a.slots, id.idx, ArenaSlot(gen: s.gen, live: true, value:));
+            UniqueArena(slots: nslots, freelist: a.freelist, live_count: a.live_count)
+        }
+    }
+}
+
+/// Frees `id`, incrementing its slot generation and pushing its index onto the freelist. Rejects double-free
+/// or stale handles with `#staleId`, and invalid indices with `#outOfBounds`.
+arena_free(a: UniqueArena, id: ArenaId) -> UniqueArena | #staleId | #outOfBounds {
+    if id.idx < 0 || id.idx >= a.slots.len { #outOfBounds } else {
+        s = get_slot(a.slots, id.idx);
+        if !s.live || s.gen != id.gen { #staleId } else {
+            nslots = set_slot(a.slots, id.idx, ArenaSlot(gen: s.gen + 1, live: false, value: 0));
+            nfree = a.freelist.push(id.idx);
+            UniqueArena(slots: nslots, freelist: nfree, live_count: max(0, a.live_count - 1))
+        }
+    }
+}
+
+// --- DisjointSet (Union-Find with Path Compression & Union by Rank) ---
+
+/// Creates a `DisjointSet` over `max(0, n)` singleton elements `0..<n`.
+dsu_new(n: int) -> DisjointSet {
+    sz = max(0, n);
+    init = loop i {
+        initial .ps: [int] = [];
+        initial .rs: [int] = [];
+        while i < sz;
+        ps' = ps.push(i);
+        rs' = rs.push(0);
+    };
+    DisjointSet(parent: init.ps, rank: init.rs, count: sz)
+}
+
+/// Returns the total number of elements managed by `dsu`.
+dsu_len(dsu: DisjointSet) -> int[0..] = dsu.parent.len;
+
+/// Returns the current number of disjoint connected components in `dsu`.
+dsu_component_count(dsu: DisjointSet) -> int[0..] = dsu.count;
+
+/// Read-only iterative root lookup for valid index `x` without mutating `parent`.
+local dsu_root_readonly(parent: [int], x: int) -> int = loop {
+    initial .cur = x;
+    initial .done = false;
+    while !done;
+    par = get_i(parent, cur, cur);
+    if par == cur {
+        done' = true;
+    } else {
+        cur' = par;
+    };
+}.cur;
+
+/// Finds the canonical representative of `x`, performing iterative in-place full path compression under
+/// Perceus `rc == 1`. Returns `#outOfBounds` if `x` is outside `0..<dsu_len(dsu)`.
+dsu_find(dsu: DisjointSet, x: int) -> (DisjointSet, int) | #outOfBounds {
+    if x < 0 || x >= dsu.parent.len { #outOfBounds } else {
+        root = dsu_root_readonly(dsu.parent, x);
+        compressed = loop {
+            initial .p = dsu.parent;
+            initial .cur = x;
+            while cur != root;
+            nxt = get_i(p, cur, root);
+            p' = set_i(p, cur, root);
+            cur' = nxt;
+        }.p;
+        (DisjointSet(parent: compressed, rank: dsu.rank, count: dsu.count), root)
+    }
+}
+
+/// Merges the components containing `a` and `b` using union by rank and path compression. Returns
+/// `(updated, true)` when two distinct components merged, `(updated, false)` if already connected.
+dsu_union(dsu: DisjointSet, a: int, b: int) -> (DisjointSet, bool) | #outOfBounds {
+    match dsu_find(dsu, a) {
+        #outOfBounds -> #outOfBounds,
+        fa -> match dsu_find(fa[0], b) {
+            #outOfBounds -> #outOfBounds,
+            fb -> {
+                d2 = fb[0];
+                ra = fa[1];
+                rb = fb[1];
+                if ra == rb { (d2, false) } else {
+                    rka = get_i(d2.rank, ra, 0);
+                    rkb = get_i(d2.rank, rb, 0);
+                    if rka < rkb {
+                        p = set_i(d2.parent, ra, rb);
+                        (DisjointSet(parent: p, rank: d2.rank, count: max(0, d2.count - 1)), true)
+                    } else if rka > rkb {
+                        p = set_i(d2.parent, rb, ra);
+                        (DisjointSet(parent: p, rank: d2.rank, count: max(0, d2.count - 1)), true)
+                    } else {
+                        p = set_i(d2.parent, rb, ra);
+                        rk = set_i(d2.rank, ra, rka + 1);
+                        (DisjointSet(parent: p, rank: rk, count: max(0, d2.count - 1)), true)
+                    }
+                }
+            },
+        },
+    }
+}
+
+/// Returns `true` iff `a` and `b` belong to the same connected component, or `#outOfBounds`.
+dsu_connected(dsu: DisjointSet, a: int, b: int) -> bool | #outOfBounds {
+    n = dsu.parent.len;
+    if a < 0 || a >= n || b < 0 || b >= n { #outOfBounds } else {
+        dsu_root_readonly(dsu.parent, a) == dsu_root_readonly(dsu.parent, b)
+    }
+}
+
+// --- CyclicGraph over ArenaId + Iterative Tarjan SCC ---
+
+/// Creates an empty directed `CyclicGraph` backed by a generational `UniqueArena`.
+cg_new() -> CyclicGraph = CyclicGraph(nodes: arena_new(), adj: []);
+
+/// Returns the number of live vertices in `g`.
+cg_node_count(g: CyclicGraph) -> int[0..] = arena_live_count(g.nodes);
+
+/// Reads the payload value stored at vertex `id`, or fails closed with `#staleId` / `#outOfBounds`.
+cg_get_value(g: CyclicGraph, id: ArenaId) -> int | #staleId | #outOfBounds = arena_get(g.nodes, id);
+
+/// Inserts a new vertex storing `value` into `g`, returning `(updated_graph, id)`.
+cg_add_node(g: CyclicGraph, value: int) -> (CyclicGraph, ArenaId) | #corruptFreelist {
+    match arena_alloc(g.nodes, value) {
+        #corruptFreelist -> #corruptFreelist,
+        res -> {
+            nnodes = res[0];
+            id = res[1];
+            nadj = if id.idx == g.adj.len { g.adj.push([]) } else { set_adj(g.adj, id.idx, []) };
+            (CyclicGraph(nodes: nnodes, adj: nadj), id)
+        },
+    }
+}
+
+/// Adds a directed edge `from -> to` after validating both generational handles are live.
+cg_add_edge(g: CyclicGraph, from: ArenaId, to: ArenaId) -> CyclicGraph | #staleId | #outOfBounds {
+    match arena_get(g.nodes, from) {
+        #outOfBounds -> #outOfBounds,
+        #staleId -> #staleId,
+        _ -> match arena_get(g.nodes, to) {
+            #outOfBounds -> #outOfBounds,
+            #staleId -> #staleId,
+            _ -> {
+                row = get_adj(g.adj, from.idx).push(to);
+                CyclicGraph(nodes: g.nodes, adj: set_adj(g.adj, from.idx, row))
+            },
+        },
+    }
+}
+
+/// Removes vertex `id` from `g`, invalidating its `ArenaId` generation and clearing its outgoing edges.
+cg_remove_node(g: CyclicGraph, id: ArenaId) -> CyclicGraph | #staleId | #outOfBounds {
+    match arena_free(g.nodes, id) {
+        #outOfBounds -> #outOfBounds,
+        #staleId -> #staleId,
+        nnodes -> CyclicGraph(nodes: nnodes, adj: set_adj(g.adj, id.idx, [])),
+    }
+}
+
+/// Pops vertices from Tarjan stack `t_stack` down through SCC root `u`, tagging each with `cid`.
+local tarjan_pop_scc(
+    t_stack: [int],
+    on_stack: [bool],
+    comp_of: [int],
+    comp_nodes: [int],
+    u: int,
+    cid: int,
+) -> ([int], [bool], [int], [int]) {
+    st = loop {
+        initial .ts = t_stack;
+        initial .os = on_stack;
+        initial .cof = comp_of;
+        initial .cn = comp_nodes;
+        initial done = false;
+        while !done && ts.len > 0;
+        popped = match ts.pop() { p -> p };
+        w = popped[1];
+        ts' = popped[0];
+        os' = set_b(os, w, false);
+        cof' = set_i(cof, w, cid);
+        cn' = cn.push(w);
+        done' = w == u;
+    };
+    (st.ts, st.os, st.cof, st.cn)
+}
+
+/// Lowers `low[idx]` in-place to `cand` when `cand < low[idx]`.
+local relax_low(low: [int], idx: int, cand: int) -> [int] = if cand < get_i(low, idx, cand) {
+    set_i(low, idx, cand)
+} else { low };
+
+/// Runs iterative Tarjan DFS from unvisited live slot `root`, ignoring stale/dead edge targets.
+local tarjan_explore(g: CyclicGraph, root: int, st: TarjanState) -> TarjanState {
+    res = loop {
+        initial dfs_u = [root];
+        initial dfs_e = [0];
+        initial .timer = st.timer + 1;
+        initial .disc = set_i(st.disc, root, st.timer);
+        initial .low = set_i(st.low, root, st.timer);
+        initial .on_stack = set_b(st.on_stack, root, true);
+        initial .t_stack = st.t_stack.push(root);
+        initial .comp_of = st.comp_of;
+        initial .comp_offsets = st.comp_offsets;
+        initial .comp_nodes = st.comp_nodes;
+        initial .comp_count = st.comp_count;
+        while dfs_u.len > 0;
+        top_i = dfs_u.len - 1;
+        u = get_i(dfs_u, top_i, root);
+        ei = get_i(dfs_e, top_i, 0);
+        row = get_adj(g.adj, u);
+        if ei < row.len {
+            nb = row[ei] else #outOfBounds -> @sentinel ArenaId(idx: UA_CFG[#none], gen: 0);
+            e1 = set_i(dfs_e, top_i, ei + 1);
+            if arena_is_live(g.nodes, nb) {
+                v = nb.idx;
+                v_disc = get_i(disc, v, UA_CFG[#none]);
+                if v_disc < 0 {
+                    dfs_u' = dfs_u.push(v);
+                    dfs_e' = e1.push(0);
+                    timer' = timer + 1;
+                    disc' = set_i(disc, v, timer);
+                    low' = set_i(low, v, timer);
+                    on_stack' = set_b(on_stack, v, true);
+                    t_stack' = t_stack.push(v);
+                } else {
+                    dfs_e' = e1;
+                    if get_b(on_stack, v, false) {
+                        low' = relax_low(low, u, v_disc);
+                    };
+                };
+            } else {
+                dfs_e' = e1;
+            };
+        } else {
+            lu = get_i(low, u, 0);
+            if top_i > 0 {
+                low' = relax_low(low, get_i(dfs_u, top_i - 1, u), lu);
+            };
+            dfs_u' = pop_i(dfs_u);
+            dfs_e' = pop_i(dfs_e);
+            if lu == get_i(disc, u, 0) {
+                popped = tarjan_pop_scc(t_stack, on_stack, comp_of, comp_nodes, u, comp_count);
+                t_stack' = popped[0];
+                on_stack' = popped[1];
+                comp_of' = popped[2];
+                comp_nodes' = popped[3];
+                comp_offsets' = comp_offsets.push(popped[3].len);
+                comp_count' = comp_count + 1;
+            };
+        };
+    };
+    TarjanState(
+        timer: res.timer,
+        disc: res.disc,
+        low: res.low,
+        on_stack: res.on_stack,
+        t_stack: res.t_stack,
+        comp_of: res.comp_of,
+        comp_offsets: res.comp_offsets,
+        comp_nodes: res.comp_nodes,
+        comp_count: max(0, res.comp_count),
+    )
+}
+
+/// Computes strongly connected components of `g` in reverse topological order using an explicit stack.
+tarjan_scc(g: CyclicGraph) -> SccSummary {
+    n = g.nodes.slots.len;
+    init = TarjanState(
+        timer: 0,
+        disc: fill_i(n, UA_CFG[#none]),
+        low: fill_i(n, 0),
+        on_stack: fill_b(n, false),
+        t_stack: [],
+        comp_of: fill_i(n, UA_CFG[#none]),
+        comp_offsets: [0],
+        comp_nodes: [],
+        comp_count: 0,
+    );
+    fin = loop root {
+        initial .st = init;
+        while root < n;
+        slot = get_slot(g.nodes.slots, root);
+        st' = if slot.live && get_i(st.disc, root, UA_CFG[#none]) < 0 { tarjan_explore(g, root, st) } else {
+            st
+        };
+    }.st;
+    SccSummary(
+        comp_of: fin.comp_of,
+        comp_offsets: fin.comp_offsets,
+        comp_nodes: fin.comp_nodes,
+        comp_count: fin.comp_count,
+    )
+}
+
+/// Returns the slot indices belonging to component `cid` (`[]` if `cid` is out of range).
+scc_nodes(res: SccSummary, cid: int) -> [int] = if cid < 0 || cid >= res.comp_count { [] } else {
+    lo = get_i(res.comp_offsets, cid, 0);
+    hi = get_i(res.comp_offsets, cid + 1, lo);
+    res.comp_nodes.slice(lo, hi)
+};
+
+/// Returns the SCC component id for live vertex `id` in `g`, or `#staleId` / `#outOfBounds`.
+scc_component_of(res: SccSummary, g: CyclicGraph, id: ArenaId) -> int | #staleId | #outOfBounds {
+    match arena_get(g.nodes, id) {
+        #outOfBounds -> #outOfBounds,
+        #staleId -> #staleId,
+        _ -> get_i(res.comp_of, id.idx, UA_CFG[#none]),
+    }
+}

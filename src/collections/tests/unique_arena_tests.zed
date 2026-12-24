@@ -1,0 +1,338 @@
+//! Comprehensive tests and negative controls for `libzed.collections.unique_arena` (`PortCaps = []`).
+//!
+//! Covers generational ABA protection, double-free and OOB fail-closed checks, `#corruptFreelist` negative
+//! controls, 1,000-element `DisjointSet` union-by-rank and path compression, and iterative `tarjan_scc` on
+//! cyclic, nested-cycle, self-loop, DAG, disconnected, and recycled-node graphs.
+
+import src.collections.unique_arena.{
+    ArenaId,
+    CyclicGraph,
+    UniqueArena,
+    arena_alloc,
+    arena_free,
+    arena_get,
+    arena_is_live,
+    arena_len,
+    arena_live_count,
+    arena_new,
+    arena_set,
+    cg_add_edge,
+    cg_add_node,
+    cg_get_value,
+    cg_new,
+    cg_node_count,
+    cg_remove_node,
+    dsu_component_count,
+    dsu_connected,
+    dsu_find,
+    dsu_len,
+    dsu_new,
+    dsu_union,
+    scc_component_of,
+    scc_nodes,
+    tarjan_scc,
+};
+
+/// Unwraps `arena_alloc` in tests, falling back to `(a, ArenaId(-1, 0))` on unexpected error.
+local alloc_or(a: UniqueArena, v: int) -> (UniqueArena, ArenaId) = match arena_alloc(a, v) {
+    #corruptFreelist -> @sentinel ((a, ArenaId(idx: -1, gen: 0))),
+    p -> p,
+};
+
+/// Unwraps `cg_add_node` in tests, falling back to `(g, ArenaId(-1, 0))` on unexpected error.
+local add_node_or(g: CyclicGraph, v: int) -> (CyclicGraph, ArenaId) = match cg_add_node(g, v) {
+    #corruptFreelist -> @sentinel ((g, ArenaId(idx: -1, gen: 0))),
+    p -> p,
+};
+
+/// Unwraps `cg_add_edge` in tests, returning `g` unchanged on unexpected error.
+local add_edge_or(g: CyclicGraph, u: ArenaId, v: ArenaId) -> CyclicGraph = match cg_add_edge(g, u, v) {
+    #staleId -> @sentinel g,
+    #outOfBounds -> @sentinel g,
+    ng -> ng,
+};
+
+/// Unwraps `scc_component_of` in tests, returning `-1` on unexpected error.
+local comp_or(res_c: int | #staleId | #outOfBounds) -> int = match res_c {
+    #staleId -> @sentinel -1,
+    #outOfBounds -> @sentinel -1,
+    cid -> cid,
+};
+
+/// Tests generational ABA protection, freelist slot reuse, in-place `arena_set`, and double-free rejection.
+test_arena_aba_and_lifecycle() -> bool {
+    a0 = arena_new();
+    empty_ok = arena_len(a0) == 0 && arena_live_count(a0) == 0;
+    r1 = alloc_or(a0, 100);
+    a1 = r1[0];
+    id1 = r1[1];
+    r2 = alloc_or(a1, 200);
+    a2 = r2[0];
+    id2 = r2[1];
+    // Update id1 in place and verify readback.
+    a3 = match arena_set(a2, id1, 150) { #staleId -> @sentinel a2, #outOfBounds -> @sentinel a2, na -> na };
+    get_ok = match arena_get(a3, id1) { #staleId -> false, #outOfBounds -> false, v -> v == 150 };
+    // Free id1 and verify stale handle + double-free fail closed with #staleId.
+    a4 = match arena_free(a3, id1) { #staleId -> @sentinel a3, #outOfBounds -> @sentinel a3, na -> na };
+    freed_ok = arena_len(a4) == 2
+        && arena_live_count(a4) == 1
+        && !arena_is_live(a4, id1)
+        && arena_get(a4, id1) is #staleId
+        && arena_set(a4, id1, 999) is #staleId
+        && arena_free(a4, id1) is #staleId;
+    // Reallocate: must reuse slot 0 with bumped generation; old id1 must STILL fail closed (ABA).
+    r3 = alloc_or(a4, 300);
+    a5 = r3[0];
+    id3 = r3[1];
+    aba_ok = id3.idx == id1.idx
+        && id3.gen > id1.gen
+        && arena_len(a5) == 2
+        && arena_live_count(a5) == 2
+        && arena_is_live(a5, id3)
+        && !arena_is_live(a5, id1)
+        && arena_get(a5, id1) is #staleId
+        && arena_set(a5, id1, 777) is #staleId
+        && arena_free(a5, id1) is #staleId;
+    live_ok = match arena_get(a5, id3) { #staleId -> false, #outOfBounds -> false, v -> v == 300 }
+        && match arena_get(a5, id2) { #staleId -> false, #outOfBounds -> false, v -> v == 200 };
+    empty_ok && get_ok && freed_ok && aba_ok && live_ok
+}
+
+/// Negative-control tests verifying OOB handles and corrupted freelists fail closed.
+test_arena_negative_controls() -> bool {
+    r1 = alloc_or(arena_new(), 42);
+    a1 = r1[0];
+    neg_id = ArenaId(idx: -1, gen: 1);
+    hi_id = ArenaId(idx: 5, gen: 1);
+    oob_ok = !arena_is_live(a1, neg_id)
+        && !arena_is_live(a1, hi_id)
+        && arena_get(a1, neg_id) is #outOfBounds
+        && arena_get(a1, hi_id) is #outOfBounds
+        && arena_set(a1, neg_id, 1) is #outOfBounds
+        && arena_set(a1, hi_id, 1) is #outOfBounds
+        && arena_free(a1, neg_id) is #outOfBounds
+        && arena_free(a1, hi_id) is #outOfBounds;
+    // Inject corrupt freelist entries (negative, out-of-range, and already-live slot 0).
+    a_bad_neg = a1 with { freelist = [-1] };
+    a_bad_hi = a1 with { freelist = [99] };
+    a_bad_live = a1 with { freelist = [0] };
+    corrupt_ok = arena_alloc(a_bad_neg, 1) is #corruptFreelist
+        && arena_alloc(a_bad_hi, 1) is #corruptFreelist
+        && arena_alloc(a_bad_live, 1) is #corruptFreelist;
+    oob_ok && corrupt_ok
+}
+
+/// Tests `DisjointSet` over 1,000 elements: union-by-rank, full path compression, and exact counts.
+test_dsu_1000_elements() -> bool {
+    n = 1000;
+    d0 = dsu_new(n);
+    init_ok = dsu_len(d0) == n && dsu_component_count(d0) == n && dsu_len(dsu_new(-5)) == 0;
+    // Build 10 disjoint components of 100 elements each: i % 10 determines component.
+    st1 = loop i {
+        initial .d = d0;
+        initial .merges = 0;
+        while i < 990;
+        u = match dsu_union(d, i, i + 10) { #outOfBounds -> @sentinel ((d, false)), p -> p };
+        d' = u[0];
+        merges' = merges + if u[1] { 1 } else { 0 };
+    };
+    d1 = st1.d;
+    ten_ok = st1.merges == 990 && dsu_component_count(d1) == 10;
+    // Redundant union must return false and preserve component count.
+    dup_res = match dsu_union(d1, 0, 990) { #outOfBounds -> @sentinel ((d1, true)), p -> p };
+    d2 = dup_res[0];
+    dup_ok = !dup_res[1] && dsu_component_count(d2) == 10;
+    // Verify path compression flattens leaf 990 directly to its root after dsu_find.
+    f_res = match dsu_find(d2, 990) { #outOfBounds -> @sentinel ((d2, -1)), p -> p };
+    d3 = f_res[0];
+    root0 = f_res[1];
+    compressed_ok = root0 >= 0
+        && (d3.parent[990] else #outOfBounds -> @sentinel -1) == root0
+        && match dsu_connected(d3, 0, 990) { #outOfBounds -> @sentinel false, b -> b }
+        && match dsu_connected(d3, 0, 1) { #outOfBounds -> true, b -> !b };
+    // Verify union-by-rank keeps max rank strictly logarithmic (<= 10 for 1,000 elements).
+    max_rk = loop i {
+        initial .mx = 0;
+        while i < n;
+        rk = d3.rank[i] else #outOfBounds -> @sentinel 999;
+        mx' = if rk > mx { rk } else { mx };
+    }.mx;
+    // Merge the 10 components into 1 and check connectivity + OOB negative controls.
+    d4 = loop k {
+        initial .d = d3;
+        while k < 9;
+        d' = match dsu_union(d, k, k + 1) { #outOfBounds -> d, p -> p[0] };
+    }.d;
+    all_one_ok = dsu_component_count(d4) == 1
+        && match dsu_connected(d4, 0, 999) { #outOfBounds -> @sentinel false, b -> b };
+    oob_ok = dsu_find(d4, -1) is #outOfBounds
+        && dsu_find(d4, n) is #outOfBounds
+        && dsu_union(d4, -1, 0) is #outOfBounds
+        && dsu_union(d4, 0, n) is #outOfBounds
+        && dsu_connected(d4, -1, 0) is #outOfBounds
+        && dsu_connected(d4, 0, n) is #outOfBounds;
+    init_ok && ten_ok && dup_ok && compressed_ok && max_rk <= 10 && all_one_ok && oob_ok
+}
+
+/// Tests `tarjan_scc` on a 3-cycle, self-loop, and pure DAG.
+test_tarjan_cycle_selfloop_dag() -> bool {
+    // 1) 3-cycle: A -> B -> C -> A.
+    n0 = add_node_or(cg_new(), 10);
+    n1 = add_node_or(n0[0], 20);
+    n2 = add_node_or(n1[0], 30);
+    a = n0[1];
+    b = n1[1];
+    c = n2[1];
+    g_cyc = add_edge_or(add_edge_or(add_edge_or(n2[0], a, b), b, c), c, a);
+    s_cyc = tarjan_scc(g_cyc);
+    ca = comp_or(scc_component_of(s_cyc, g_cyc, a));
+    cb = comp_or(scc_component_of(s_cyc, g_cyc, b));
+    cc = comp_or(scc_component_of(s_cyc, g_cyc, c));
+    cyc_ok = cg_node_count(g_cyc) == 3
+        && s_cyc.comp_count == 1
+        && ca == 0
+        && ca == cb
+        && cb == cc
+        && scc_nodes(s_cyc, 0).len == 3;
+    // 2) Self-loop (X -> X) + isolated Y.
+    x0 = add_node_or(cg_new(), 1);
+    y0 = add_node_or(x0[0], 2);
+    g_self = add_edge_or(y0[0], x0[1], x0[1]);
+    s_self = tarjan_scc(g_self);
+    self_ok = s_self.comp_count == 2
+        && comp_or(scc_component_of(s_self, g_self, x0[1]))
+            != comp_or(scc_component_of(s_self, g_self, y0[1]));
+    // 3) Pure DAG: D0 -> D1 -> D2 and D0 -> D2 (reverse topo: comp[D2] < comp[D1] < comp[D0]).
+    d0 = add_node_or(cg_new(), 0);
+    d1 = add_node_or(d0[0], 1);
+    d2 = add_node_or(d1[0], 2);
+    g_dag = add_edge_or(add_edge_or(add_edge_or(d2[0], d0[1], d1[1]), d1[1], d2[1]), d0[1], d2[1]);
+    s_dag = tarjan_scc(g_dag);
+    cd0 = comp_or(scc_component_of(s_dag, g_dag, d0[1]));
+    cd1 = comp_or(scc_component_of(s_dag, g_dag, d1[1]));
+    cd2 = comp_or(scc_component_of(s_dag, g_dag, d2[1]));
+    dag_ok = s_dag.comp_count == 3 && cd2 < cd1 && cd1 < cd0;
+    cyc_ok && self_ok && dag_ok
+}
+
+/// Tests `tarjan_scc` on nested overlapping cycles and disconnected components.
+test_tarjan_nested_and_disconnected() -> bool {
+    // Nested cycles: {0,1,2,3} (0->1->2->0 and 1->3->1) -> {4,5} (4<->5) -> {6}, plus empty graph check.
+    st = loop i {
+        initial .g = cg_new();
+        initial .ids: [ArenaId] = [];
+        while i < 7;
+        r = add_node_or(g, i * 10);
+        g' = r[0];
+        ids' = ids.push(r[1]);
+    };
+    id0 = st.ids[0] else #outOfBounds -> @sentinel ArenaId(idx: -1, gen: 0);
+    id1 = st.ids[1] else #outOfBounds -> @sentinel ArenaId(idx: -1, gen: 0);
+    id2 = st.ids[2] else #outOfBounds -> @sentinel ArenaId(idx: -1, gen: 0);
+    id3 = st.ids[3] else #outOfBounds -> @sentinel ArenaId(idx: -1, gen: 0);
+    id4 = st.ids[4] else #outOfBounds -> @sentinel ArenaId(idx: -1, gen: 0);
+    id5 = st.ids[5] else #outOfBounds -> @sentinel ArenaId(idx: -1, gen: 0);
+    id6 = st.ids[6] else #outOfBounds -> @sentinel ArenaId(idx: -1, gen: 0);
+    g1 = add_edge_or(add_edge_or(add_edge_or(st.g, id0, id1), id1, id2), id2, id0);
+    g2 = add_edge_or(add_edge_or(g1, id1, id3), id3, id1);
+    g3 = add_edge_or(add_edge_or(add_edge_or(add_edge_or(g2, id2, id4), id4, id5), id5, id4), id5, id6);
+    s = tarjan_scc(g3);
+    c0 = comp_or(scc_component_of(s, g3, id0));
+    c1 = comp_or(scc_component_of(s, g3, id1));
+    c2 = comp_or(scc_component_of(s, g3, id2));
+    c3 = comp_or(scc_component_of(s, g3, id3));
+    c4 = comp_or(scc_component_of(s, g3, id4));
+    c5 = comp_or(scc_component_of(s, g3, id5));
+    c6 = comp_or(scc_component_of(s, g3, id6));
+    nested_ok = s.comp_count == 3
+        && c0 == c1
+        && c1 == c2
+        && c2 == c3
+        && c4 == c5
+        && c6 < c4
+        && c4 < c0
+        && scc_nodes(s, c0).len == 4
+        && scc_nodes(s, c4).len == 2
+        && scc_nodes(s, c6).len == 1;
+    // Disconnected graph: two 2-cycles {0,1}, {2,3} + isolated {4}, plus empty graph.
+    ds = loop i {
+        initial .g = cg_new();
+        initial .ids: [ArenaId] = [];
+        while i < 5;
+        r = add_node_or(g, i);
+        g' = r[0];
+        ids' = ids.push(r[1]);
+    };
+    p0 = ds.ids[0] else #outOfBounds -> @sentinel ArenaId(idx: -1, gen: 0);
+    p1 = ds.ids[1] else #outOfBounds -> @sentinel ArenaId(idx: -1, gen: 0);
+    p2 = ds.ids[2] else #outOfBounds -> @sentinel ArenaId(idx: -1, gen: 0);
+    p3 = ds.ids[3] else #outOfBounds -> @sentinel ArenaId(idx: -1, gen: 0);
+    p4 = ds.ids[4] else #outOfBounds -> @sentinel ArenaId(idx: -1, gen: 0);
+    gd = add_edge_or(add_edge_or(add_edge_or(add_edge_or(ds.g, p0, p1), p1, p0), p2, p3), p3, p2);
+    sd = tarjan_scc(gd);
+    disc_ok = sd.comp_count == 3
+        && comp_or(scc_component_of(sd, gd, p0)) == comp_or(scc_component_of(sd, gd, p1))
+        && comp_or(scc_component_of(sd, gd, p2)) == comp_or(scc_component_of(sd, gd, p3))
+        && comp_or(scc_component_of(sd, gd, p0)) != comp_or(scc_component_of(sd, gd, p2))
+        && comp_or(scc_component_of(sd, gd, p4)) != comp_or(scc_component_of(sd, gd, p0))
+        && tarjan_scc(cg_new()).comp_count == 0;
+    nested_ok && disc_ok
+}
+
+/// Tests generational ABA safety in `CyclicGraph`: removing and recycling a vertex breaks stale edges.
+test_cyclic_graph_aba_and_negative_controls() -> bool {
+    n0 = add_node_or(cg_new(), 11);
+    n1 = add_node_or(n0[0], 22);
+    n2 = add_node_or(n1[0], 33);
+    a = n0[1];
+    b = n1[1];
+    c = n2[1];
+    g_cyc = add_edge_or(add_edge_or(add_edge_or(n2[0], a, b), b, c), c, a);
+    // Remove B, then allocate D which recycles B's slot with a bumped generation.
+    g_rem = match cg_remove_node(g_cyc, b) {
+        #staleId -> @sentinel g_cyc,
+        #outOfBounds -> @sentinel g_cyc,
+        ng -> ng,
+    };
+    r_d = add_node_or(g_rem, 44);
+    g_rec = r_d[0];
+    d = r_d[1];
+    // Stale edge A -> old B must be ignored by tarjan_scc; A, C, D are 3 distinct singletons.
+    s = tarjan_scc(g_rec);
+    ca = comp_or(scc_component_of(s, g_rec, a));
+    cc = comp_or(scc_component_of(s, g_rec, c));
+    cd = comp_or(scc_component_of(s, g_rec, d));
+    rec_ok = d.idx == b.idx
+        && d.gen > b.gen
+        && s.comp_count == 3
+        && ca != cc
+        && cc != cd
+        && ca != cd
+        && match cg_get_value(g_rec, d) { #staleId -> false, #outOfBounds -> false, v -> v == 44 };
+    // Negative controls: stale handle B and OOB handle fail closed across all graph operations.
+    oob_id = ArenaId(idx: 99, gen: 1);
+    neg_ok = cg_get_value(g_rec, b) is #staleId
+        && cg_get_value(g_rec, oob_id) is #outOfBounds
+        && cg_add_edge(g_rec, a, b) is #staleId
+        && cg_add_edge(g_rec, b, a) is #staleId
+        && cg_add_edge(g_rec, a, oob_id) is #outOfBounds
+        && cg_add_edge(g_rec, oob_id, a) is #outOfBounds
+        && cg_remove_node(g_rec, b) is #staleId
+        && cg_remove_node(g_rec, oob_id) is #outOfBounds
+        && scc_component_of(s, g_rec, b) is #staleId
+        && scc_component_of(s, g_rec, oob_id) is #outOfBounds
+        && scc_nodes(s, -1).len == 0
+        && scc_nodes(s, 99).len == 0;
+    rec_ok && neg_ok
+}
+
+/// Entry point running all `unique_arena` tests (`6` on pass).
+main() -> int {
+    r1 = if test_arena_aba_and_lifecycle() { 1 } else { 0 };
+    r2 = if test_arena_negative_controls() { 1 } else { 0 };
+    r3 = if test_dsu_1000_elements() { 1 } else { 0 };
+    r4 = if test_tarjan_cycle_selfloop_dag() { 1 } else { 0 };
+    r5 = if test_tarjan_nested_and_disconnected() { 1 } else { 0 };
+    r6 = if test_cyclic_graph_aba_and_negative_controls() { 1 } else { 0 };
+    r1 + r2 + r3 + r4 + r5 + r6
+}
