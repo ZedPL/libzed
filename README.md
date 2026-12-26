@@ -115,7 +115,7 @@ least-privilege grants in [`zed.manifest`](zed.manifest).
 - Post-bootstrap push-down extraction plan: [`docs/extract_plan.md`](docs/extract_plan.md)
 - Package manifest & capability grants: [`zed.manifest`](zed.manifest)
 - License: [`LICENSE`](LICENSE)
-- Standard `zedpl` verification gates (`zedc 0.9.0+`, pure `SyntaxMode::DotAssign`, `<= 500` LOC/file, `<= 110` cols, `<= 80` LOC/prod fn, `//!` + `///` ZedDoc):
+- Standard `zedpl` verification gates (`zedc`, pure `SyntaxMode::DotAssign`, `<= 500` LOC/file, `<= 110` cols, `<= 80` LOC/prod fn, `//!` + `///` ZedDoc):
   - `zedc fmt --check <file>`
   - `zedc check --deny-warnings --dot-assign <file>` (0 errors, 0 warnings)
   - `zedc test --dot-assign <test_file>`
