@@ -98,7 +98,7 @@ least-privilege grants in [`zed.manifest`](zed.manifest).
 - `src/embedded_synth/`: Fixed-point Q30 CORDIC trigonometric synthesis (`fixed_cordic.zed`), DSP filters, and bounded control synthesis.
 
 ### `src/smt/`, `src/fuzz_smt/`, `src/tla_model/`, `src/cert_oracle/`, `src/meta/`, `src/compiler_ext/`, `src/gpu_sym/`, `src/cache_abi/`, `src/backlink/`, `src/cluster/` & `src/sim/` — Verification, Symbolic & Systems Toolkits
-- `src/smt/`, `src/fuzz_smt/`, `src/tla_model/`, `src/cert_oracle/`: Pure-Zed SMT solvers, grammar/SMT fuzzing harnesses, TLA+ state-space model checking, and independent proof/certificate oracles.
+- `src/smt/`, `src/fuzz_smt/`, `src/tla_model/`, `src/cert_oracle/`: Pure-Zed SMT solvers, unified binary/concolic/SMT and structured Zed-program differential fuzzing (`taint_infer`, `concolic`, `mutator`, `corpus_shrink`, `smt_bridge*`, `zed_fuzz_gen`, `zed_ast_gen`, `zed_prog_shrink`, `zed_diff_oracle`, `zed_fuzz_cli`), TLA+ state-space model checking, and independent proof/certificate oracles.
 - `src/meta/`, `src/compiler_ext/`, `src/gpu_sym/`, `src/cache_abi/`: Metaprogramming AST utilities, compiler extension passes, symbolic GPU kernel modeling, and cache-line ABI layout verifiers.
 - `src/backlink/`, `src/cluster/`, `src/sim/`: Backlink graph indexing, deterministic cluster consensus/membership protocols, and discrete-event simulation kernels.
 
