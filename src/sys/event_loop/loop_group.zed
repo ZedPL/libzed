@@ -134,8 +134,8 @@ lg_add_loop(lg: LoopGroup, spec: LoopNodeSpec, seed: int, now_ms: int[0..]) -> (
     idx = nodes.len;
     rt = match spec.restart {
         #never -> #none,
-        #onError(reopen, _) -> reopen_new(reopen, seed + idx, now_ms),
-        #always(reopen, _) -> reopen_new(reopen, seed + idx, now_ms),
+        #onError(reopen:, handover: _) -> reopen_new(reopen, seed + idx, now_ms),
+        #always(reopen:, handover: _) -> reopen_new(reopen, seed + idx, now_ms),
     };
     node = LoopNode(spec:, status: #running, reopen_rt: rt, restart_count: 0);
     (
@@ -176,10 +176,9 @@ lg_add_edge(lg: LoopGroup, edge: ChannelEdge) -> LoopGroup {
 
 /// Builds compressed sparse row `(offsets, targets)` adjacency in `O(V + E)`.
 local build_csr(v_count: int[0..], edges: [ChannelEdge], rev: bool) -> ([int], [int]) {
-    m = edges.len;
     deg = loop i {
         initial .d = fill_ints(v_count, 0);
-        while i < m;
+        while i < edges.len;
         e = edges[i];
         u = if rev then e.to_loop else e.from_loop;
         w = if rev then e.from_loop else e.to_loop;
@@ -198,8 +197,8 @@ local build_csr(v_count: int[0..], edges: [ChannelEdge], rev: bool) -> ([int], [
     }.o;
     tgts = loop i {
         initial .cursor = offs;
-        initial .out = fill_ints(m, 0);
-        while i < m;
+        initial .out = fill_ints(edges.len, 0);
+        while i < edges.len;
         e = edges[i];
         u = if rev then e.to_loop else e.from_loop;
         w = if rev then e.from_loop else e.to_loop;
@@ -217,11 +216,10 @@ local lg_check_channel_ownership(lg: LoopGroup) -> bool {
     c_n = lg.channel_count;
     if c_n == 0 { true } else {
         nodes = lg.nodes;
-        n_nodes = nodes.len;
         marked = loop i {
             initial .has_r = fill_bools(c_n, false);
             initial .has_w = fill_bools(c_n, false);
-            while i < n_nodes;
+            while i < nodes.len;
             nd = nodes[i];
             rchs = nd.spec.owned_read_channels;
             wchs = nd.spec.owned_write_channels;
@@ -264,7 +262,7 @@ lg_verify_topology(lg: LoopGroup) -> TopologyCert | EventLoopError {
             scan = loop i {
                 initial .has_cycle = false;
                 initial .has_deadlock = false;
-                while i < m && !has_deadlock;
+                while i < edges.len && !has_deadlock;
                 e = edges[i];
                 valid_e = e.from_loop < v_n && e.to_loop < v_n;
                 if valid_e {
@@ -297,7 +295,8 @@ local drop_loop_channels(spec: LoopNodeSpec, channels: [Channel]) -> [Channel] {
         while i < rchs.len;
         cid = rchs[i];
         if cid >= 0 && cid < cs.len {
-            cs' = match cs[cid] { ch -> lg_set_chan(cs, cid, chan_close_reader(ch)) };
+            ch = cs[cid];
+            cs' = lg_set_chan(cs, cid, chan_close_reader(ch));
         };
     }.cs;
     loop i {
@@ -305,7 +304,8 @@ local drop_loop_channels(spec: LoopNodeSpec, channels: [Channel]) -> [Channel] {
         while i < wchs.len;
         cid = wchs[i];
         if cid >= 0 && cid < cs.len {
-            cs' = match cs[cid] { ch -> lg_set_chan(cs, cid, chan_abort_writer(ch)) };
+            ch = cs[cid];
+            cs' = lg_set_chan(cs, cid, chan_abort_writer(ch));
         };
     }.cs
 }
@@ -337,17 +337,20 @@ local lg_restart_or_fail(
     rt -> {
         (rt2, dec) = reopen_on_close(rt, reason, now_ms);
         match dec {
-            #schedule(attempt, _, retry_at_ms) -> {
-                nd2 = nd with { status = #restarting(attempt:, next_retry_ms: retry_at_ms), reopen_rt = rt2 };
+            #schedule(attempt:, delay_ms: _, retry_at_ms:) -> {
+                nd2 = nd with {
+                    status = #restarting(attempt: max(1, attempt), next_retry_ms: max(0, retry_at_ms)),
+                    reopen_rt = rt2,
+                };
                 ch2 = match handover {
                     #keepChannels -> channels,
                     #dropOnRestart -> drop_loop_channels(nd.spec, channels),
                 };
                 (lg_with_node(lg, loop_idx, nd2), ch2)
             },
-            #waitWindow(_, retry_at_ms) -> {
+            #waitWindow(delay_ms: _, retry_at_ms:) -> {
                 nd2 = nd with {
-                    status = #restarting(attempt: max(1, rt2.attempt), next_retry_ms: retry_at_ms),
+                    status = #restarting(attempt: max(1, rt2.attempt), next_retry_ms: max(0, retry_at_ms)),
                     reopen_rt = rt2,
                 };
                 ch2 = match handover {
@@ -382,7 +385,17 @@ lg_on_loop_crash(
                 lg1 = lg_with_node(lg, loop_idx, nd with { status = #failed(exit: exit_code) });
                 (apply_group_exit(lg1, exit_code), drop_loop_channels(nd.spec, channels))
             },
-            (#onError(_, handover) | #always(_, handover)) -> lg_restart_or_fail(
+            #onError(reopen: _, handover:) -> lg_restart_or_fail(
+                lg,
+                loop_idx,
+                nd,
+                handover,
+                reason,
+                exit_code,
+                now_ms,
+                channels,
+            ),
+            #always(reopen: _, handover:) -> lg_restart_or_fail(
                 lg,
                 loop_idx,
                 nd,
@@ -405,16 +418,19 @@ lg_tick_restarts(lg: LoopGroup, now_ms: int[0..]) -> LoopGroup {
     channel_count = lg.channel_count;
     group_cancelled = lg.group_cancelled;
     exit_code = lg.exit_code;
-    n = nodes0.len;
     updated = loop i {
         initial .nds = nodes0;
-        while i < n;
+        while i < nodes0.len;
         // Slot `i` is untouched before iteration `i`, so `nodes0[i]` is statically in bounds.
         nd = nodes0[i];
         nds2 = match nd.status {
-            #restarting(_, retry_at) -> if now_ms >= retry_at {
+            #restarting(attempt: _, next_retry_ms: retry_at) -> if now_ms >= retry_at {
                 rt2 = match nd.reopen_rt { #none -> #none, rt -> reopen_on_opened(rt, now_ms) };
-                nd2 = nd with { status = #running, reopen_rt = rt2, restart_count = nd.restart_count + 1 };
+                nd2 = nd with {
+                    status = #running,
+                    reopen_rt = rt2,
+                    restart_count = max(0, nd.restart_count + 1),
+                };
                 lg_set_node(nds, i, nd2)
             } else { nds },
             #running -> match nd.reopen_rt {

@@ -15,8 +15,6 @@ import src.sys.event_loop.types.{
     default_queue_bounds,
 };
 
-// --- 1. Channel Policy & 6-State Lifecycle FSM Types (§7.9) ---
-
 /// Channel fan-in / fan-out topology (`#spsc`, `#mpsc`, or `#broadcast`).
 type ChannelTopology = #spsc | #mpsc | #broadcast(subscribers: int[1..=4096]);
 
@@ -59,14 +57,11 @@ type RecvOutcome = #item(item: ChannelItem, writer_resumed: bool)
     | #eof
     | #unavailable(reason: CloseReason);
 
-/// Sentinel fallback `ChannelItem` used strictly inside unreachable `#outOfBounds` branches.
 local ch_fallback_item() -> ChannelItem = ChannelItem(value_id: 0, bytes: 0, sent_at_ms: 0);
 
-/// Bounds-checked in-place `ChannelItem` update preserving Perceus `RC = 1` reuse.
 local ch_set_item(xs: [ChannelItem], idx: int, val: ChannelItem) -> [ChannelItem] = xs.set(idx, val)
     else #outOfBounds -> @sentinel xs;
 
-/// Returns `xs[idx]` when in bounds, or fallback `fb` otherwise.
 local ch_get_item(xs: [ChannelItem], idx: int, fb: ChannelItem) -> ChannelItem = xs[idx]
     else #outOfBounds -> @sentinel fb;
 
@@ -78,8 +73,6 @@ default_channel_policy(topology: ChannelTopology = #spsc) -> ChannelPolicy = Cha
     close_drain: #drainBuffered,
     liveness: #availability,
 );
-
-// --- 2. Bounded Channel Control Block ---
 
 /// Bounded unidirectional channel control block supporting `#spsc`, `#mpsc`, and `#broadcast`.
 struct Channel {
@@ -105,7 +98,7 @@ struct Channel {
 chan_new(policy: ChannelPolicy, now_ms: int[0..]) -> Channel | #invalidQueueBounds {
     q = policy.queue;
     if q.low_water >= q.high_water || q.low_water_bytes >= q.max_bytes { #invalidQueueBounds } else {
-        subs = match policy.topology { #spsc -> 1, #mpsc -> 1, #broadcast(n) -> n };
+        subs = match policy.topology { #spsc -> 1, #mpsc -> 1, #broadcast(subscribers: n) -> max(1, n) };
         cursors = loop i {
             initial .out: [int] = [];
             while i < subs;
@@ -137,7 +130,7 @@ chan_len(ch: Channel) -> int[0..] = max(0, ch.tail_seq - ch.head_seq);
 /// Clones a writer handle: succeeds for `#mpsc` / `#broadcast`, fails closed with `#spscClone` on `#spsc`.
 chan_clone_writer(ch: Channel) -> Channel | EventLoopError = match ch.policy.topology {
     #spsc -> #spscClone,
-    (#mpsc | #broadcast(_)) -> ch with { writer_count = ch.writer_count + 1 },
+    (#mpsc | #broadcast(_)) -> ch with { writer_count = max(0, ch.writer_count + 1) },
 };
 
 /// Attaches the write endpoint to a running loop (`#unbound -> #halfAttached -> #active`).
@@ -165,7 +158,10 @@ chan_check_timeout(ch: Channel, now_ms: int[0..]) -> Channel {
         (#active | #halfClosed | #drained | #aborted) -> false,
     };
     if !is_pending { ch } else {
-        limit_opt = match ch.policy.start { #buffer(t) -> t, #waitForPeer(t) -> t };
+        limit_opt = match ch.policy.start {
+            #buffer(connect_timeout_ms: t) -> t,
+            #waitForPeer(timeout_ms: t) -> t,
+        };
         match limit_opt {
             #none -> ch,
             limit -> if now_ms >= ch.created_at_ms + limit {
@@ -175,16 +171,17 @@ chan_check_timeout(ch: Channel, now_ms: int[0..]) -> Channel {
     }
 }
 
-/// Ensures `ch.ring` has capacity for `needed` items, copying live slots once into
-/// `(head_seq + i) mod target`.
 local ch_ensure_cap(ch: Channel, needed: int[1..]) -> Channel {
     cur_cap = ch.ring.len;
     if cur_cap >= needed { ch } else {
         ring0 = ch.ring;
         hs = ch.head_seq;
-        target = min(
-            ch.policy.queue.high_water + 1,
-            max(CHAN_RING_CFG[#minCap], max(needed, cur_cap * CHAN_RING_CFG[#growth])),
+        target = max(
+            1,
+            min(
+                ch.policy.queue.high_water + 1,
+                max(CHAN_RING_CFG[#minCap], max(needed, cur_cap * CHAN_RING_CFG[#growth])),
+            ),
         );
         len = max(0, ch.tail_seq - hs);
         empty_it = ch_fallback_item();
@@ -208,7 +205,6 @@ local ch_ensure_cap(ch: Channel, needed: int[1..]) -> Channel {
     }
 }
 
-/// Appends `item` into `ch` at `tail_seq` assuming capacity is available (`RC = 1`).
 local ch_push_raw(ch: Channel, item: ChannelItem) -> (Channel, SendOutcome) {
     len = chan_len(ch);
     ch1 = ch_ensure_cap(ch, len + 1);
@@ -229,9 +225,9 @@ local ch_push_raw(ch: Channel, item: ChannelItem) -> (Channel, SendOutcome) {
     cap = max(1, ring.len);
     slot = ts mod cap;
     ring2 = ch_set_item(ring, slot, item);
-    next_tail = ts + 1;
+    next_tail = max(0, ts + 1);
     next_len = next_tail - hs;
-    next_bytes = qb + item.bytes;
+    next_bytes = max(0, qb + item.bytes);
     bp = next_len >= pol.queue.high_water || next_bytes >= pol.queue.max_bytes;
     ch2 = Channel(
         policy: pol,
@@ -253,7 +249,6 @@ local ch_push_raw(ch: Channel, item: ChannelItem) -> (Channel, SendOutcome) {
     (ch2, if bp then #backpressured else #ok)
 }
 
-/// Evicts oldest items from `ch0` until `item` fits within both `high_water` and `max_bytes` (`RC = 1`).
 local ch_drop_oldest_for(ch0: Channel, item: ChannelItem) -> (Channel, SendOutcome) {
     q = ch0.policy.queue;
     if item.bytes > q.max_bytes { (ch0, #rejected) } else {
@@ -309,12 +304,11 @@ local ch_drop_oldest_for(ch0: Channel, item: ChannelItem) -> (Channel, SendOutco
     }
 }
 
-/// Coalesces `item` onto the tail slot of `ch0` preserving Perceus `RC = 1` on `ring`.
 local ch_coalesce_tail(ch0: Channel, item: ChannelItem) -> (Channel, SendOutcome) {
     cap = max(1, ch0.ring.len);
     last_slot = (ch0.tail_seq - 1) mod cap;
     prev = ch_get_item(ch0.ring, last_slot, ch_fallback_item());
-    rem_bytes = max(0, ch0.queued_bytes - prev.bytes) + item.bytes;
+    rem_bytes = max(0, max(0, ch0.queued_bytes - prev.bytes) + item.bytes);
     if rem_bytes > ch0.policy.queue.max_bytes { (ch0, #rejected) } else {
         pol = ch0.policy;
         st = ch0.state;
@@ -371,7 +365,10 @@ chan_send(ch: Channel, item: ChannelItem, now_ms: int[0..]) -> (Channel, SendOut
                     match q.overflow {
                         #block -> (ch0 with { backpressured = true }, #backpressured),
                         #reject -> (ch0, #rejected),
-                        #dropNewest -> (ch0 with { dropped_count = ch0.dropped_count + 1 }, #droppedNewest),
+                        #dropNewest -> (
+                            ch0 with { dropped_count = max(0, ch0.dropped_count + 1) },
+                            #droppedNewest,
+                        ),
                         #dropOldest -> ch_drop_oldest_for(ch0, item),
                         #coalesce -> if item.bytes > q.max_bytes { (ch0, #rejected) } else {
                             ch_coalesce_tail(ch0, item)
@@ -407,7 +404,7 @@ chan_recv(ch: Channel, sub_idx: int[0..] = 0) -> (Channel, RecvOutcome) {
         slot = cur_seq mod cap;
         it = ch_get_item(ring, slot, ch_fallback_item());
         cursors2 = ch_set_int(sc, sub_idx, cur_seq + 1);
-        new_head = if cursors2.len == 1 { cur_seq + 1 } else { ch_min_cursor(cursors2, ts) };
+        new_head = max(0, if cursors2.len == 1 { cur_seq + 1 } else { ch_min_cursor(cursors2, ts) });
         evicted_bytes = if new_head > hs then it.bytes else 0;
         next_bytes = max(0, qb - evicted_bytes);
         next_len = max(0, ts - new_head);
@@ -469,7 +466,7 @@ chan_close_writer(ch: Channel) -> Channel {
 /// Abnormally aborts the write side; discards buffered items when `close_drain == #discardOnAbort`.
 chan_abort_writer(ch: Channel) -> Channel = match ch.policy.close_drain {
     #discardOnAbort -> {
-        ts = ch.tail_seq;
+        ts = max(0, ch.tail_seq);
         sc2 = ch_clamp_cursors(ch.sub_cursors, ts);
         ch with {
             writer_count = 0,

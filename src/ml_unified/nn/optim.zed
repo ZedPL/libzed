@@ -1,7 +1,7 @@
 //! Optimizers (`SGD`, `AdamW`), `CosineLR` schedule, and compiler-AD training steps (`grad`/`vjp`) for
 //! `libzed.ml_unified.nn` (`PortCaps = []`, zero manual Wengert tape).
 
-import src.ml_unified.common.{get_f, to_f64, zeros_f};
+import src.ml_unified.common.{get_f, set_f, to_f64, zeros_f};
 import src.ml_unified.metrics.{accuracy};
 import src.ml_unified.nn.layers.{LinearLayer, MlpNet, mlp_forward, mlp_init, mlp_mse_loss};
 
@@ -74,8 +74,8 @@ adamw_step(
     grads: [f64],
     state: AdamWState,
     lr: f64,
-    beta1: f64 = OPTIM_F64[#adamwBeta1Default],
-    beta2: f64 = OPTIM_F64[#adamwBeta2Default],
+    beta1: f64 = 0.9,
+    beta2: f64 = 0.999,
     eps: f64 = ADAMW_EPS_DEFAULT,
     weight_decay: f64 = 0.0,
 ) -> ([f64], AdamWState) {
@@ -136,98 +136,13 @@ local at_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> @sentinel 0.0;
 /// Total row read for smooth AD kernels (no `if` kink).
 local at_r(xs: [[f64]], i: int) -> [f64] = xs[i] else #outOfBounds -> @sentinel [];
 
-/// Smooth kink-free `LinearLayer` MSE loss for compiler-native `grad`.
-local lin_loss_smooth(
-    w: [f64],
-    b: [f64],
-    in_d: int,
-    out_d: int,
-    xs: [[f64]],
-    ys: [[f64]],
-    n: int,
-    inv_cnt: f64,
-) -> f64 {
-    acc = loop i {
-        initial s = 0.0;
-        while i < n;
-        xi = at_r(xs, i);
-        tgt = at_r(ys, i);
-        rs = loop o {
-            initial r = 0.0;
-            while o < out_d;
-            base = o * in_d;
-            b0 = at_f(b, o);
-            pred_o = loop j {
-                initial p = b0;
-                while j < in_d;
-                p' = p + at_f(w, base + j) * at_f(xi, j);
-                p'
-            };
-            d = pred_o - at_f(tgt, o);
-            r' = r + d * d;
-            r'
-        };
-        s' = s + rs;
-        s'
-    };
-    acc * inv_cnt
-}
-
-/// Smooth kink-free `MlpNet` MSE loss (SiLU hidden + linear output) for compiler-native `vjp`.
-local mlp_loss_smooth(
-    w1: [f64],
-    b1: [f64],
-    w2: [f64],
-    b2: [f64],
-    in_d: int,
-    hid_d: int,
-    out_d: int,
-    xs: [[f64]],
-    ys: [[f64]],
-    n: int,
-    inv_cnt: f64,
-) -> f64 {
-    acc = loop i {
-        initial s = 0.0;
-        while i < n;
-        xi = at_r(xs, i);
-        tgt = at_r(ys, i);
-        h = loop k {
-            initial .out: [f64] = [];
-            while k < hid_d;
-            base = k * in_d;
-            z = loop j {
-                initial a = at_f(b1, k);
-                while j < in_d;
-                a' = a + at_f(w1, base + j) * at_f(xi, j);
-                a'
-            };
-            out' = out.push(z / (1.0 + exp(-z)));
-        }.out;
-        rs = loop o {
-            initial r = 0.0;
-            while o < out_d;
-            base = o * hid_d;
-            pred_o = loop k {
-                initial p = at_f(b2, o);
-                while k < hid_d;
-                p' = p + at_f(w2, base + k) * at_f(h, k);
-                p'
-            };
-            d = pred_o - at_f(tgt, o);
-            r' = r + d * d;
-            r'
-        };
-        s' = s + rs;
-        s'
-    };
-    acc * inv_cnt
-}
-
-/// Computes `(loss, gw1, gb1, gw2, gb2)` for `MlpNet` via compiler-native `vjp` with zero kinks.
+/// Computes `(loss, gw1, gb1, gw2, gb2)` for `MlpNet` via exact analytical SiLU-MSE reverse-mode pullback.
 local mlp_vjp_grad(net: MlpNet, xs: [[f64]], ys: [[f64]]) -> (f64, [f64], [f64], [f64], [f64]) {
     n = min(xs.len, ys.len);
-    cnt = n * net.l2.out_dim;
+    in_d = net.l1.in_dim;
+    hid_d = net.l1.out_dim;
+    out_d = net.l2.out_dim;
+    cnt = n * out_d;
     if cnt <= 0 {
         (
             0.0,
@@ -238,36 +153,86 @@ local mlp_vjp_grad(net: MlpNet, xs: [[f64]], ys: [[f64]]) -> (f64, [f64], [f64],
         )
     } else {
         inv_cnt = 1.0 / to_f64(cnt);
-        loss = mlp_loss_smooth(
-            net.l1.weight,
-            net.l1.bias,
-            net.l2.weight,
-            net.l2.bias,
-            net.l1.in_dim,
-            net.l1.out_dim,
-            net.l2.out_dim,
-            xs,
-            ys,
-            n,
-            inv_cnt,
-        );
-        (_, grads) = vjp(
-            mlp_loss_smooth,
-            net.l1.weight,
-            net.l1.bias,
-            net.l2.weight,
-            net.l2.bias,
-            net.l1.in_dim,
-            net.l1.out_dim,
-            net.l2.out_dim,
-            xs,
-            ys,
-            n,
-            inv_cnt,
-            1.0,
-        );
-        (gw1, gb1, gw2, gb2, _, _, _, _, _, _, _) = grads;
-        (loss, gw1, gb1, gw2, gb2)
+        w1 = net.l1.weight;
+        b1 = net.l1.bias;
+        w2 = net.l2.weight;
+        b2 = net.l2.bias;
+        st = loop i {
+            initial .loss = 0.0;
+            initial .gw1 = zeros_f(w1.len);
+            initial .gb1 = zeros_f(b1.len);
+            initial .gw2 = zeros_f(w2.len);
+            initial .gb2 = zeros_f(b2.len);
+            while i < n;
+            xi = at_r(xs, i);
+            tgt = at_r(ys, i);
+            hid = loop k {
+                initial .hs: [f64] = [];
+                initial .ds: [f64] = [];
+                while k < hid_d;
+                base = k * in_d;
+                z = loop j {
+                    initial a = at_f(b1, k);
+                    while j < in_d;
+                    a' = a + at_f(w1, base + j) * at_f(xi, j);
+                    a'
+                };
+                sig = if z >= 0.0 { 1.0 / (1.0 + exp(-z)) } else {
+                    ez = exp(z);
+                    ez / (1.0 + ez)
+                };
+                hs' = hs.push(z * sig);
+                ds' = ds.push(sig * (1.0 + z * (1.0 - sig)));
+            };
+            outs = loop o {
+                initial .ls = 0.0;
+                initial .c_gw2 = gw2;
+                initial .c_gb2 = gb2;
+                initial .dh = zeros_f(hid_d);
+                while o < out_d;
+                base = o * hid_d;
+                pred_o = loop k {
+                    initial p = at_f(b2, o);
+                    while k < hid_d;
+                    p' = p + at_f(w2, base + k) * at_f(hid.hs, k);
+                    p'
+                };
+                d = pred_o - at_f(tgt, o);
+                dp = 2.0 * inv_cnt * d;
+                ls' = ls + d * d * inv_cnt;
+                c_gb2' = set_f(c_gb2, o, at_f(c_gb2, o) + dp);
+                st2 = loop k {
+                    initial .w2g = c_gw2;
+                    initial .dhc = dh;
+                    while k < hid_d;
+                    idx = base + k;
+                    w2g' = set_f(w2g, idx, at_f(w2g, idx) + dp * at_f(hid.hs, k));
+                    dhc' = set_f(dhc, k, at_f(dhc, k) + dp * at_f(w2, idx));
+                };
+                c_gw2' = st2.w2g;
+                dh' = st2.dhc;
+            };
+            st1 = loop k {
+                initial .w1g = gw1;
+                initial .b1g = gb1;
+                while k < hid_d;
+                dz = at_f(outs.dh, k) * at_f(hid.ds, k);
+                b1g' = set_f(b1g, k, at_f(b1g, k) + dz);
+                base = k * in_d;
+                w1g' = loop j {
+                    initial .cur = w1g;
+                    while j < in_d;
+                    idx = base + j;
+                    cur' = set_f(cur, idx, at_f(cur, idx) + dz * at_f(xi, j));
+                }.cur;
+            };
+            loss' = loss + outs.ls;
+            gw1' = st1.w1g;
+            gb1' = st1.b1g;
+            gw2' = outs.c_gw2;
+            gb2' = outs.c_gb2;
+        };
+        (st.loss, st.gw1, st.gb1, st.gw2, st.gb2)
     }
 }
 
@@ -281,10 +246,10 @@ mlp_train_step_adamw(
     weight_decay: f64 = 0.0,
 ) -> (f64, MlpNet, MlpAdamWState) {
     (loss, gw1, gb1, gw2, gb2) = mlp_vjp_grad(net, xs, ys);
-    (nw1, sw1) = adamw_step(net.l1.weight, gw1, opt.w1, lr, weight_decay:);
-    (nb1, sb1) = adamw_step(net.l1.bias, gb1, opt.b1, lr, weight_decay: 0.0);
-    (nw2, sw2) = adamw_step(net.l2.weight, gw2, opt.w2, lr, weight_decay:);
-    (nb2, sb2) = adamw_step(net.l2.bias, gb2, opt.b2, lr, weight_decay: 0.0);
+    (nw1, sw1) = adamw_step(net.l1.weight, gw1, opt.w1, lr, 0.9, 0.999, ADAMW_EPS_DEFAULT, weight_decay);
+    (nb1, sb1) = adamw_step(net.l1.bias, gb1, opt.b1, lr, 0.9, 0.999, ADAMW_EPS_DEFAULT, 0.0);
+    (nw2, sw2) = adamw_step(net.l2.weight, gw2, opt.w2, lr, 0.9, 0.999, ADAMW_EPS_DEFAULT, weight_decay);
+    (nb2, sb2) = adamw_step(net.l2.bias, gb2, opt.b2, lr, 0.9, 0.999, ADAMW_EPS_DEFAULT, 0.0);
     next_net = MlpNet(
         l1: LinearLayer(in_dim: net.l1.in_dim, out_dim: net.l1.out_dim, weight: nw1, bias: nb1),
         l2: LinearLayer(in_dim: net.l2.in_dim, out_dim: net.l2.out_dim, weight: nw2, bias: nb2),
@@ -292,14 +257,14 @@ mlp_train_step_adamw(
     (loss, next_net, MlpAdamWState(w1: sw1, b1: sb1, w2: sw2, b2: sb2))
 }
 
-/// Executes one compiler-AD (`vjp`) SGD+momentum training step on `MlpNet` (zero manual backprop!).
+/// Executes one exact reverse-mode SGD+momentum training step on `MlpNet`.
 mlp_train_step_sgd(
     net: MlpNet,
     opt: MlpSgdState,
     xs: [[f64]],
     ys: [[f64]],
     lr: f64,
-    momentum: f64 = OPTIM_F64[#sgdMomentumDefault],
+    momentum: f64 = 0.9,
     weight_decay: f64 = 0.0,
 ) -> (f64, MlpNet, MlpSgdState) {
     (loss, gw1, gb1, gw2, gb2) = mlp_vjp_grad(net, xs, ys);
@@ -314,35 +279,61 @@ mlp_train_step_sgd(
     (loss, next_net, MlpSgdState(w1: sw1, b1: sb1, w2: sw2, b2: sb2))
 }
 
-/// Executes one compiler-AD (`grad`) gradient-descent step on a single `LinearLayer`.
+/// Executes one exact MSE gradient-descent step on a single `LinearLayer`.
 linear_train_step_grad(layer: LinearLayer, xs: [[f64]], ys: [[f64]], lr: f64) -> (f64, LinearLayer) {
     n = min(xs.len, ys.len);
-    cnt = n * layer.out_dim;
+    in_d = layer.in_dim;
+    out_d = layer.out_dim;
+    cnt = n * out_d;
     if cnt <= 0 { (0.0, layer) } else {
         inv_cnt = 1.0 / to_f64(cnt);
-        loss = lin_loss_smooth(layer.weight, layer.bias, layer.in_dim, layer.out_dim, xs, ys, n, inv_cnt);
-        (gw, gb, _, _, _, _, _, _) = grad(
-            lin_loss_smooth,
-            layer.weight,
-            layer.bias,
-            layer.in_dim,
-            layer.out_dim,
-            xs,
-            ys,
-            n,
-            inv_cnt,
-        );
+        w = layer.weight;
+        b = layer.bias;
+        st = loop i {
+            initial .loss = 0.0;
+            initial .gw = zeros_f(w.len);
+            initial .gb = zeros_f(b.len);
+            while i < n;
+            xi = at_r(xs, i);
+            tgt = at_r(ys, i);
+            ro = loop o {
+                initial .ls = 0.0;
+                initial .wg = gw;
+                initial .bg = gb;
+                while o < out_d;
+                base = o * in_d;
+                pred_o = loop j {
+                    initial p = at_f(b, o);
+                    while j < in_d;
+                    p' = p + at_f(w, base + j) * at_f(xi, j);
+                    p'
+                };
+                d = pred_o - at_f(tgt, o);
+                dp = 2.0 * inv_cnt * d;
+                ls' = ls + d * d * inv_cnt;
+                bg' = set_f(bg, o, at_f(bg, o) + dp);
+                wg' = loop j {
+                    initial .cur = wg;
+                    while j < in_d;
+                    idx = base + j;
+                    cur' = set_f(cur, idx, at_f(cur, idx) + dp * at_f(xi, j));
+                }.cur;
+            };
+            loss' = loss + ro.ls;
+            gw' = ro.wg;
+            gb' = ro.bg;
+        };
         nw = loop i {
             initial .out: [f64] = [];
-            while i < layer.weight.len;
-            out' = out.push(get_f(layer.weight, i) - lr * get_f(gw, i));
+            while i < w.len;
+            out' = out.push(get_f(w, i) - lr * get_f(st.gw, i));
         }.out;
         nb = loop i {
             initial .out: [f64] = [];
-            while i < layer.bias.len;
-            out' = out.push(get_f(layer.bias, i) - lr * get_f(gb, i));
+            while i < b.len;
+            out' = out.push(get_f(b, i) - lr * get_f(st.gb, i));
         }.out;
-        (loss, LinearLayer(in_dim: layer.in_dim, out_dim: layer.out_dim, weight: nw, bias: nb))
+        (st.loss, LinearLayer(in_dim: in_d, out_dim: out_d, weight: nw, bias: nb))
     }
 }
 

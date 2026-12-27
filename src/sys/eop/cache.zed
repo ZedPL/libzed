@@ -57,7 +57,6 @@ struct SingleflightCache {
 /// Strictly `O(1)` zero-allocation integer key mixer returning a bucket index in `0..=mask`.
 sf_hash_slot_o1(key: int, mask: int[0..]) -> int[0..] = sf_hash_slot_core(key, mask);
 
-/// Updates an existing slot's value/expiry (optional when `update_val == false`) and promotes it to MRU head.
 local sf_update_or_touch(
     c: SingleflightCache,
     sid: int,
@@ -65,7 +64,9 @@ local sf_update_or_touch(
     value: int,
     exp: int,
     add_hit: int[0..],
-) -> SingleflightCache = if !update_val && c.lru_head == sid { c with { hits = c.hits + add_hit } } else {
+) -> SingleflightCache = if !update_val && c.lru_head == sid {
+    c with { hits = max(0, c.hits + add_hit) }
+} else {
     me = c.max_entries;
     ttl = c.default_ttl_ms;
     lc = c.live_count;
@@ -117,7 +118,6 @@ local sf_update_or_touch(
     )
 };
 
-/// Evicts the least-recently-used tail entry (`lru_tail`) in `O(1)`, recycling its slot (`RC = 1`).
 local sf_evict_lru_tail(c: SingleflightCache) -> SingleflightCache {
     me = c.max_entries;
     ttl = c.default_ttl_ms;
@@ -217,7 +217,6 @@ sf_cache_peek_o1(c: SingleflightCache, key: int, now_ms: int[0..]) -> int | #mis
     }
 }
 
-/// Closes the active in-flight entry for `key`, recycling its slot and returning `(cache, waiters)`.
 local sf_close_flight(c: SingleflightCache, key: int) -> (
     SingleflightCache,
     [int],
@@ -278,7 +277,6 @@ local sf_close_flight(c: SingleflightCache, key: int) -> (
     },
 };
 
-/// Inserts a brand-new key into `c0` (after optional eviction) preserving Perceus `RC = 1` on all arrays.
 local sf_put_new_entry(c0: SingleflightCache, key: int, value: int, exp: int) -> SingleflightCache {
     me = c0.max_entries;
     ttl = c0.default_ttl_ms;
@@ -339,8 +337,7 @@ sf_cache_put(
     now_ms: int[0..],
     ttl_ms: int[0..],
 ) -> SingleflightCache {
-    // Close any stale in-flight entry before storing so subsequent callers see the fresh value.
-    cb = sf_close_flight(c, key)[0];
+    (cb, _) = sf_close_flight(c, key);
     eff_ttl = if ttl_ms > 0 then ttl_ms else cb.default_ttl_ms;
     exp = now_ms + eff_ttl;
     mask = max(0, cb.ht.len - 1);
@@ -354,7 +351,6 @@ sf_cache_put(
     }
 }
 
-/// Handles singleflight miss/coalescing with Perceus `RC = 1` unpacking and waiter-row swap.
 local sf_acquire_miss(c: SingleflightCache, key: int, caller_id: int) -> (SingleflightCache, CacheAcquire) {
     me = c.max_entries;
     ttl = c.default_ttl_ms;
@@ -412,7 +408,6 @@ local sf_acquire_miss(c: SingleflightCache, key: int, caller_id: int) -> (Single
 }
 
 /// Acquires `key` for `caller_id` at `now_ms`: returns `#hit` when fresh, `#coalesced` when an upstream fetch
-/// for `key` is already in flight, or `#fetchLeader` for the single caller elected to load `key`.
 sf_cache_acquire(c: SingleflightCache, key: int, caller_id: int, now_ms: int[0..]) -> (
     SingleflightCache,
     CacheAcquire,
@@ -459,20 +454,47 @@ sf_cache_get_or_load(
     ttl_ms: int[0..],
     loader: () -> int | EopError,
 ) -> (SingleflightCache, int | EopError) {
-    acq = sf_cache_acquire(c, key, caller_id, now_ms);
-    match acq[1] {
-        #hit(val) -> (acq[0], val),
-        #coalesced(_, _) -> (acq[0], #err(msg: "in_flight")),
+    (c1, dec) = sf_cache_acquire(c, key, caller_id, now_ms);
+    match dec {
+        #hit(value: val) -> (c1, val),
+        #coalesced(_, _) -> (c1, #err(msg: "in_flight")),
         #fetchLeader(_) -> match loader() {
-            #timeout -> (sf_cache_fail_flight(acq[0], key)[0], #timeout),
-            #notIdempotent -> (sf_cache_fail_flight(acq[0], key)[0], #notIdempotent),
-            #retryExhausted -> (sf_cache_fail_flight(acq[0], key)[0], #retryExhausted),
-            #rateLimited(ms) -> (sf_cache_fail_flight(acq[0], key)[0], #rateLimited(retry_after_ms: ms)),
-            #bulkheadFull -> (sf_cache_fail_flight(acq[0], key)[0], #bulkheadFull),
-            #circuitOpen(ms) -> (sf_cache_fail_flight(acq[0], key)[0], #circuitOpen(retry_after_ms: ms)),
-            #cancelled -> (sf_cache_fail_flight(acq[0], key)[0], #cancelled),
-            #err(m) -> (sf_cache_fail_flight(acq[0], key)[0], #err(msg: m)),
-            v -> (sf_cache_complete(acq[0], key, v, now_ms, ttl_ms)[0], v),
+            #timeout -> {
+                (cf, _) = sf_cache_fail_flight(c1, key);
+                (cf, #timeout)
+            },
+            #notIdempotent -> {
+                (cf, _) = sf_cache_fail_flight(c1, key);
+                (cf, #notIdempotent)
+            },
+            #retryExhausted -> {
+                (cf, _) = sf_cache_fail_flight(c1, key);
+                (cf, #retryExhausted)
+            },
+            #rateLimited(retry_after_ms: ms) -> {
+                (cf, _) = sf_cache_fail_flight(c1, key);
+                (cf, #rateLimited(retry_after_ms: max(0, ms)))
+            },
+            #bulkheadFull -> {
+                (cf, _) = sf_cache_fail_flight(c1, key);
+                (cf, #bulkheadFull)
+            },
+            #circuitOpen(retry_after_ms: ms) -> {
+                (cf, _) = sf_cache_fail_flight(c1, key);
+                (cf, #circuitOpen(retry_after_ms: max(0, ms)))
+            },
+            #cancelled -> {
+                (cf, _) = sf_cache_fail_flight(c1, key);
+                (cf, #cancelled)
+            },
+            #err(msg: m) -> {
+                (cf, _) = sf_cache_fail_flight(c1, key);
+                (cf, #err(msg: m))
+            },
+            v -> {
+                (cc, _) = sf_cache_complete(c1, key, v, now_ms, ttl_ms);
+                (cc, v)
+            },
         },
     }
 }

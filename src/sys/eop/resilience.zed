@@ -113,12 +113,12 @@ rate_limiter_try_acquire(rl: RateLimiter, now_ms: int[0..], cost: int[1..]) -> (
     RateLimitDecision,
 ) {
     avail_m = rl_refilled_milli(rl, now_ms);
-    next_ts = max(rl.last_refill_ms, now_ms);
+    next_ts = max(0, max(rl.last_refill_ms, now_ms));
     if cost > rl.capacity {
         next_rl = rl with {
             tokens_milli = avail_m,
             last_refill_ms = next_ts,
-            rejected_count = rl.rejected_count + 1,
+            rejected_count = max(0, rl.rejected_count + 1),
         };
         (next_rl, #exceedsCapacity)
     } else {
@@ -127,16 +127,16 @@ rate_limiter_try_acquire(rl: RateLimiter, now_ms: int[0..], cost: int[1..]) -> (
             next_rl = rl with {
                 tokens_milli = max(0, avail_m - need_m),
                 last_refill_ms = next_ts,
-                allowed_count = rl.allowed_count + 1,
+                allowed_count = max(0, rl.allowed_count + 1),
             };
             (next_rl, #allowed)
         } else {
             deficit = need_m - avail_m;
-            retry_ms = max(1, (deficit + rl.refill_per_sec - 1) div rl.refill_per_sec);
+            retry_ms = max(1, (deficit + rl.refill_per_sec - 1) div max(1, rl.refill_per_sec));
             next_rl = rl with {
                 tokens_milli = avail_m,
                 last_refill_ms = next_ts,
-                rejected_count = rl.rejected_count + 1,
+                rejected_count = max(0, rl.rejected_count + 1),
             };
             (next_rl, #rateLimited(retry_after_ms: retry_ms))
         }
@@ -191,23 +191,23 @@ bulkhead_can_admit_o1(bh: Bulkhead) -> bool = bh_check_scalar_o1(
 
 /// Attempts to acquire an execution or queue slot on `bh` in `O(1)`.
 bulkhead_acquire(bh: Bulkhead) -> (Bulkhead, BulkheadDecision) = if bh.in_flight < bh.max_in_flight {
-    nf = bh.in_flight + 1;
+    nf = max(0, bh.in_flight + 1);
     next_bh = bh with {
         in_flight = nf,
-        peak_in_flight = max(bh.peak_in_flight, nf),
-        admitted_count = bh.admitted_count + 1,
+        peak_in_flight = max(0, max(bh.peak_in_flight, nf)),
+        admitted_count = max(0, bh.admitted_count + 1),
     };
     (next_bh, #admitted)
 } else if bh.queued < bh.max_queued {
-    nq = bh.queued + 1;
-    next_bh = bh with { queued = nq, peak_queued = max(bh.peak_queued, nq) };
+    nq = max(0, bh.queued + 1);
+    next_bh = bh with { queued = nq, peak_queued = max(0, max(bh.peak_queued, nq)) };
     (next_bh, #queued)
-} else { (bh with { prevented_count = bh.prevented_count + 1 }, #bulkheadFull) };
+} else { (bh with { prevented_count = max(0, bh.prevented_count + 1) }, #bulkheadFull) };
 
 /// Releases one active slot on `bh`, promoting a queued waiter immediately if `queued > 0` (`O(1)`).
 bulkhead_release(bh: Bulkhead) -> Bulkhead = if bh.queued > 0 {
     q = bh.queued;
-    bh with { queued = max(0, q - 1), admitted_count = bh.admitted_count + 1 }
+    bh with { queued = max(0, q - 1), admitted_count = max(0, bh.admitted_count + 1) }
 } else if bh.in_flight > 0 {
     f = bh.in_flight;
     bh with { in_flight = max(0, f - 1) }
@@ -280,7 +280,7 @@ circuit_breaker_with_window(
     half_open_max_probes: int[1..],
 ) -> CircuitBreaker = cb with {
     window_size = window_size,
-    min_window_samples = min(min_samples, window_size),
+    min_window_samples = clamp(min(min_samples, window_size), 1, 60),
     failure_rate_pct = failure_rate_pct,
     half_open_max_probes = half_open_max_probes,
     window_bits = 0,
@@ -311,25 +311,31 @@ local cb_push_window(
     evicted = if count >= win_sz { bitAnd(shr(bits, win_sz - 1), 1) } else { 0 };
     mask = shl(1, win_sz) - 1;
     next_bits = bitOr(bitAnd(shl(bits, 1), mask), is_fail);
-    next_cnt = min(win_sz, count + 1);
-    next_fails = min(win_sz, max(0, fails - evicted + is_fail));
+    next_cnt = clamp(min(win_sz, count + 1), 0, 60);
+    next_fails = clamp(min(win_sz, max(0, fails - evicted + is_fail)), 0, 60);
     (next_bits, next_cnt, next_fails)
 }
 
 /// Transitions `cb` into `#open(opened_at_ms: now_ms)`, advancing its `Schedule` reset backoff.
-local cb_trip_open(cb: CircuitBreaker, now_ms: int[0..]) -> CircuitBreaker {
-    stepped = match sched_step(cb.active_reset_schedule, cb.open_trips, 0) {
-        #stop -> (cb.current_reset_delay_ms, cb.active_reset_schedule),
-        #continue(delay_ms, next) -> (delay_ms, next),
-    };
-    cb with {
+local cb_trip_open(cb: CircuitBreaker, now_ms: int[0..]) -> CircuitBreaker = match sched_step(
+    cb.active_reset_schedule,
+    max(0, cb.open_trips),
+    0,
+) {
+    #stop -> cb with {
         state = #open(opened_at_ms: now_ms),
-        active_reset_schedule = stepped[1],
-        current_reset_delay_ms = stepped[0],
-        open_trips = cb.open_trips + 1,
+        current_reset_delay_ms = max(0, cb.current_reset_delay_ms),
+        open_trips = max(0, cb.open_trips + 1),
         half_open_successes = 0,
-    }
-}
+    },
+    #continue(delay_ms:, next:) -> cb with {
+        state = #open(opened_at_ms: now_ms),
+        active_reset_schedule = next,
+        current_reset_delay_ms = max(0, delay_ms),
+        open_trips = max(0, cb.open_trips + 1),
+        half_open_successes = 0,
+    },
+};
 
 /// Strictly `O(1)` zero-allocation scalar open-cooldown check (`0` = probe ready, else `retry_after_ms`).
 cb_check_open_scalar_o1(opened_at_ms: int[0..], reset_delay_ms: int[0..], now_ms: int[0..]) -> int[0..] {
@@ -340,37 +346,41 @@ cb_check_open_scalar_o1(opened_at_ms: int[0..], reset_delay_ms: int[0..], now_ms
 /// Strictly `O(1)` zero-allocation admission probe (`0` = allowed, `> 0` = `retry_after_ms`).
 cb_can_allow_o1(cb: CircuitBreaker, now_ms: int[0..]) -> int[0..] = match cb.state {
     #closed -> 0,
-    #open(opened_at_ms) -> cb_check_open_scalar_o1(opened_at_ms, cb.current_reset_delay_ms, now_ms),
-    #halfOpen(probes_in_flight) -> if probes_in_flight < cb.half_open_max_probes { 0 } else {
+    #open(opened_at_ms:) -> cb_check_open_scalar_o1(
+        max(0, opened_at_ms),
+        max(0, cb.current_reset_delay_ms),
+        now_ms,
+    ),
+    #halfOpen(probes_in_flight:) -> if probes_in_flight < cb.half_open_max_probes { 0 } else {
         max(1, cb.current_reset_delay_ms)
     },
 };
 
 /// Checks whether a call is permitted at `now_ms`, advancing `#open -> #halfOpen` when reset delay elapses.
 cb_allow(cb: CircuitBreaker, now_ms: int[0..]) -> (CircuitBreaker, BreakerDecision) = match cb.state {
-    #closed -> (cb with { allowed_count = cb.allowed_count + 1 }, #allowed),
-    #open(opened_at_ms) -> {
+    #closed -> (cb with { allowed_count = max(0, cb.allowed_count + 1) }, #allowed),
+    #open(opened_at_ms:) -> {
         elapsed = max(0, now_ms - opened_at_ms);
         if elapsed >= cb.current_reset_delay_ms {
             next_cb = cb with {
                 state = #halfOpen(probes_in_flight: 1),
-                allowed_count = cb.allowed_count + 1,
+                allowed_count = max(0, cb.allowed_count + 1),
             };
             (next_cb, #allowed)
         } else {
             rem = max(1, cb.current_reset_delay_ms - elapsed);
-            (cb with { prevented_count = cb.prevented_count + 1 }, #circuitOpen(retry_after_ms: rem))
+            (cb with { prevented_count = max(0, cb.prevented_count + 1) }, #circuitOpen(retry_after_ms: rem))
         }
     },
-    #halfOpen(probes_in_flight) -> if probes_in_flight < cb.half_open_max_probes {
+    #halfOpen(probes_in_flight:) -> if probes_in_flight < cb.half_open_max_probes {
         next_cb = cb with {
-            state = #halfOpen(probes_in_flight: probes_in_flight + 1),
-            allowed_count = cb.allowed_count + 1,
+            state = #halfOpen(probes_in_flight: max(0, probes_in_flight + 1)),
+            allowed_count = max(0, cb.allowed_count + 1),
         };
         (next_cb, #allowed)
     } else {
         (
-            cb with { prevented_count = cb.prevented_count + 1 },
+            cb with { prevented_count = max(0, cb.prevented_count + 1) },
             #circuitOpen(retry_after_ms: max(1, cb.current_reset_delay_ms)),
         )
     },
@@ -379,11 +389,22 @@ cb_allow(cb: CircuitBreaker, now_ms: int[0..]) -> (CircuitBreaker, BreakerDecisi
 /// Records a successful call outcome on `cb` (`#halfOpen` closes once `success_threshold` probes pass).
 cb_record_success(cb: CircuitBreaker) -> CircuitBreaker = match cb.state {
     #closed -> {
-        w = cb_push_window(cb.window_bits, cb.window_count, cb.window_failures, cb.window_size, 0);
-        cb with { consecutive_failures = 0, window_bits = w[0], window_count = w[1], window_failures = w[2] }
+        w = cb_push_window(
+            cb.window_bits,
+            clamp(cb.window_count, 0, 60),
+            clamp(cb.window_failures, 0, 60),
+            clamp(cb.window_size, 1, 60),
+            0,
+        );
+        cb with {
+            consecutive_failures = 0,
+            window_bits = w[0],
+            window_count = clamp(w[1], 0, 60),
+            window_failures = clamp(w[2], 0, 60),
+        }
     },
-    #halfOpen(probes_in_flight) -> {
-        succ = cb.half_open_successes + 1;
+    #halfOpen(probes_in_flight:) -> {
+        succ = max(0, cb.half_open_successes + 1);
         rem_probes = max(0, probes_in_flight - 1);
         if succ >= cb.success_threshold {
             // Recovery confirmed: return to `#closed` and reset backoff schedule and sliding window.
@@ -408,13 +429,19 @@ cb_record_failure(cb: CircuitBreaker, now_ms: int[0..]) -> CircuitBreaker = matc
     #halfOpen(_) -> cb_trip_open(cb, now_ms),
     #open(_) -> cb,
     #closed -> {
-        cf = cb.consecutive_failures + 1;
-        w = cb_push_window(cb.window_bits, cb.window_count, cb.window_failures, cb.window_size, 1);
+        cf = max(0, cb.consecutive_failures + 1);
+        w = cb_push_window(
+            cb.window_bits,
+            clamp(cb.window_count, 0, 60),
+            clamp(cb.window_failures, 0, 60),
+            clamp(cb.window_size, 1, 60),
+            1,
+        );
         updated = cb with {
             consecutive_failures = cf,
             window_bits = w[0],
-            window_count = w[1],
-            window_failures = w[2],
+            window_count = clamp(w[1], 0, 60),
+            window_failures = clamp(w[2], 0, 60),
         };
         rate_tripped = w[1] >= cb.min_window_samples && w[2] * 100 >= w[1] * cb.failure_rate_pct;
         if cf >= cb.failure_threshold || rate_tripped { cb_trip_open(updated, now_ms) } else { updated }
