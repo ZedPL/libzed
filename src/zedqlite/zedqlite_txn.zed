@@ -1,0 +1,312 @@
+//! Linear enforced-outcome SQLite 3 transaction handle for `zedqlite` (`libzed::zedqlite::zedqlite_txn`,
+//! `PortCaps = []`).
+//!
+//! `ZedqliteTxn` attaches Zed's linear `with mustConsume(by: [commit, rollback], else: "rollback")` and
+//! `with onAbort(onAbort)` facets so every opened transaction must explicitly conclude via `commit` or
+//! `rollback`, while abnormal stop-release unwinding invokes `onAbort` for guaranteed ACID auto-rollback.
+
+PortCaps = [];
+
+import src.zedqlite.ast.{get_stmt};
+import src.zedqlite.pager.{
+    Pager,
+    pager_begin,
+    pager_commit,
+    pager_release,
+    pager_rollback,
+    pager_rollback_to,
+    pager_savepoint,
+};
+import src.zedqlite.parser.{parse_sql};
+import src.zedqlite.schema.{Schema, schema_load};
+import src.zedqlite.value.{SqlValue};
+import src.zedqlite.value_fmt.{get_i};
+import src.zedqlite.zedqlite.{
+    ZedqliteDb,
+    ZedqliteStmt,
+    zedqlite_bind_value,
+    zedqlite_exec,
+    zedqlite_finalize,
+    zedqlite_prepare,
+    zedqlite_step,
+};
+
+/// Underlying state carried by a linear `ZedqliteTxn` handle.
+struct ZedqliteTxnState { db: ZedqliteDb, savepoints: [Utf8String], stmts_executed: int, active: bool }
+
+/// Linear enforced-outcome transaction handle requiring explicit `commit` or `rollback` (with `onAbort`
+/// auto-rollback during Step-2 abnormal stop-release).
+type ZedqliteTxn = ZedqliteTxnState with mustConsume(by: [commit, rollback], else: "rollback") with onAbort(
+    onAbort,
+);
+
+/// Outcome of executing SQL statements inside an active `ZedqliteTxn`, always returning the linear handle.
+type TxnExecResult = #txnOk(txn: ZedqliteTxn, rows: [[SqlValue]])
+    | #txnErr(txn: ZedqliteTxn, msg: Utf8String);
+
+/// Outcome of a parameterized query inside an active `ZedqliteTxn`, always returning the linear handle.
+type TxnQueryResult = #txnRows(txn: ZedqliteTxn, rows: [[SqlValue]], col_names: [Utf8String])
+    | #txnQueryErr(txn: ZedqliteTxn, msg: Utf8String);
+
+/// Outcome of a savepoint transition inside an active `ZedqliteTxn`, always returning the linear handle.
+type TxnSavepointResult = #txnSpOk(txn: ZedqliteTxn) | #txnSpErr(txn: ZedqliteTxn, msg: Utf8String);
+
+/// Wraps [st] with Zed's linear `mustConsume` and `onAbort` facets.
+local wrap_txn(st: ZedqliteTxnState) -> ZedqliteTxn = st with mustConsume(
+    by: [commit, rollback],
+    else: "rollback",
+) with onAbort(onAbort);
+
+/// Rebuilds [db] with updated [pager] and [schema] while preserving change counters.
+local db_replace(db: ZedqliteDb, pager: Pager, schema: Schema) -> ZedqliteDb = ZedqliteDb(
+    pager:,
+    schema:,
+    changes: db.changes,
+    total_changes: db.total_changes,
+    last_insert_rowid: db.last_insert_rowid,
+    closed: db.closed,
+);
+
+/// Extracts active savepoint names from [db]'s pager stack.
+local sync_savepoints(db: ZedqliteDb) -> [Utf8String] = loop i {
+    initial .out: [Utf8String] = [];
+    while i < db.pager.savepoints.len;
+    sp = db.pager.savepoints.get(i) else #outOfBounds -> @sentinel db.pager.journal;
+    out' = out.push(sp.name);
+}.out;
+
+/// Validates that [sql] does not smuggle raw `BEGIN`, `COMMIT`, or `ROLLBACK` outside `ZedqliteTxn`.
+local check_txn_sql(sql: Utf8String) -> #ok(int) | #err(Utf8String) = match parse_sql(sql) {
+    #err(e) -> #err(e),
+    ps -> if ps.top_stmts.len == 0 { #err("empty SQL statement") } else {
+        bad = loop i {
+            initial .err = "";
+            while i < ps.top_stmts.len && err == "";
+            sid = get_i(ps.top_stmts, i, 0);
+            err' = match get_stmt(ps.stmts, sid) {
+                #stBegin -> "cannot start nested transaction; use zedqlite_txn_savepoint",
+                #stCommit -> "use commit(tx) to commit a ZedqliteTxn",
+                #stRollback -> "use rollback(tx) to roll back a ZedqliteTxn",
+                _ -> "",
+            };
+        }.err;
+        if bad != "" then #err(bad) else #ok(ps.top_stmts.len)
+    },
+};
+
+/// Binds all positional [params] (1-indexed) onto prepared statement [stmt].
+local bind_params(stmt: ZedqliteStmt, params: [SqlValue]) -> ZedqliteStmt = loop i {
+    initial .st = stmt;
+    while i < params.len;
+    val = params.get(i) else #outOfBounds -> @sentinel #sqlNull;
+    st' = zedqlite_bind_value(st, i + 1, val);
+}.st;
+
+/// Begins a linear enforced-outcome transaction on [db], arming the copy-on-write rollback journal.
+zedqlite_begin_txn(db: ZedqliteDb) -> ZedqliteTxn | #err(Utf8String) {
+    if db.closed { #err("database is closed") } else if db.pager.meta.in_txn {
+        #err("cannot start a transaction within a transaction")
+    } else {
+        db_tx = db_replace(db, pager_begin(db.pager), db.schema);
+        wrap_txn(ZedqliteTxnState(db: db_tx, savepoints: [], stmts_executed: 0, active: true))
+    }
+}
+
+/// Executes one or more SQL statements inside [tx], preserving the linear handle and rollback journal on
+/// error.
+zedqlite_txn_exec(tx: ZedqliteTxn, sql: Utf8String) -> TxnExecResult {
+    if !tx.active || tx.db.closed || !tx.db.pager.meta.in_txn {
+        #txnErr(txn: tx, msg: "transaction is not active")
+    } else {
+        match check_txn_sql(sql) {
+            #err(e) -> #txnErr(txn: tx, msg: e),
+            #ok(cnt) -> match zedqlite_exec(tx.db, sql) {
+                #err(e) -> #txnErr(txn: tx, msg: e),
+                (db2, rows) -> if !db2.pager.meta.in_txn {
+                    #txnErr(txn: tx, msg: "transaction journal unexpectedly closed")
+                } else {
+                    tx2 = wrap_txn(
+                        ZedqliteTxnState(
+                            db: db2,
+                            savepoints: sync_savepoints(db2),
+                            stmts_executed: tx.stmts_executed + cnt,
+                            active: true,
+                        ),
+                    );
+                    #txnOk(txn: tx2, rows:)
+                },
+            },
+        }
+    }
+}
+
+/// Prepares and executes a single parameterized SQL query or DML statement inside [tx].
+zedqlite_txn_query(tx: ZedqliteTxn, sql: Utf8String, params: [SqlValue]) -> TxnQueryResult {
+    if !tx.active || tx.db.closed || !tx.db.pager.meta.in_txn {
+        #txnQueryErr(txn: tx, msg: "transaction is not active")
+    } else {
+        match check_txn_sql(sql) {
+            #err(e) -> #txnQueryErr(txn: tx, msg: e),
+            #ok(cnt) -> if cnt != 1 {
+                #txnQueryErr(txn: tx, msg: "zedqlite_txn_query expects exactly one SQL statement")
+            } else {
+                match zedqlite_prepare(tx.db, sql) {
+                    #err(e) -> #txnQueryErr(txn: tx, msg: e),
+                    st0 -> {
+                        st1 = bind_params(st0, params);
+                        match zedqlite_step(tx.db, st1) {
+                            #stepErr(e) -> {
+                                _ = zedqlite_finalize(st1);
+                                #txnQueryErr(txn: tx, msg: e)
+                            },
+                            #stepRow(db2, st2) -> {
+                                rows = st2.rows;
+                                cols = st2.col_names;
+                                _ = zedqlite_finalize(st2);
+                                tx2 = wrap_txn(
+                                    ZedqliteTxnState(
+                                        db: db2,
+                                        savepoints: sync_savepoints(db2),
+                                        stmts_executed: tx.stmts_executed + 1,
+                                        active: true,
+                                    ),
+                                );
+                                #txnRows(txn: tx2, rows:, col_names: cols)
+                            },
+                            #stepDone(db2, st2) -> {
+                                cols = st2.col_names;
+                                _ = zedqlite_finalize(st2);
+                                tx2 = wrap_txn(
+                                    ZedqliteTxnState(
+                                        db: db2,
+                                        savepoints: sync_savepoints(db2),
+                                        stmts_executed: tx.stmts_executed + 1,
+                                        active: true,
+                                    ),
+                                );
+                                #txnRows(txn: tx2, rows: [], col_names: cols)
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Opens a named nested savepoint [name] inside [tx].
+zedqlite_txn_savepoint(tx: ZedqliteTxn, name: Utf8String) -> TxnSavepointResult {
+    if !tx.active || tx.db.closed || !tx.db.pager.meta.in_txn {
+        #txnSpErr(txn: tx, msg: "transaction is not active")
+    } else if name.byte_len == 0 { #txnSpErr(txn: tx, msg: "savepoint name must not be empty") } else {
+        db2 = db_replace(tx.db, pager_savepoint(tx.db.pager, name), tx.db.schema);
+        tx2 = wrap_txn(
+            ZedqliteTxnState(
+                db: db2,
+                savepoints: sync_savepoints(db2),
+                stmts_executed: tx.stmts_executed + 1,
+                active: true,
+            ),
+        );
+        #txnSpOk(txn: tx2)
+    }
+}
+
+/// Releases named savepoint [name] (and any inner nested savepoints) inside [tx].
+zedqlite_txn_release(tx: ZedqliteTxn, name: Utf8String) -> TxnSavepointResult {
+    if !tx.active || tx.db.closed || !tx.db.pager.meta.in_txn {
+        #txnSpErr(txn: tx, msg: "transaction is not active")
+    } else {
+        match pager_release(tx.db.pager, name) {
+            #err(e) -> #txnSpErr(txn: tx, msg: e),
+            p2 -> {
+                db2 = db_replace(tx.db, p2, tx.db.schema);
+                tx2 = wrap_txn(
+                    ZedqliteTxnState(
+                        db: db2,
+                        savepoints: sync_savepoints(db2),
+                        stmts_executed: tx.stmts_executed + 1,
+                        active: true,
+                    ),
+                );
+                #txnSpOk(txn: tx2)
+            },
+        }
+    }
+}
+
+/// Rolls back [tx] to named savepoint [name] (restoring both pages and schema) while keeping [name] active.
+zedqlite_txn_rollback_to(tx: ZedqliteTxn, name: Utf8String) -> TxnSavepointResult {
+    if !tx.active || tx.db.closed || !tx.db.pager.meta.in_txn {
+        #txnSpErr(txn: tx, msg: "transaction is not active")
+    } else {
+        match pager_rollback_to(tx.db.pager, name) {
+            #err(e) -> #txnSpErr(txn: tx, msg: e),
+            p2 -> match schema_load(p2) {
+                #err(e) -> #txnSpErr(txn: tx, msg: e),
+                s2 -> {
+                    db2 = db_replace(tx.db, p2, s2);
+                    tx2 = wrap_txn(
+                        ZedqliteTxnState(
+                            db: db2,
+                            savepoints: sync_savepoints(db2),
+                            stmts_executed: tx.stmts_executed + 1,
+                            active: true,
+                        ),
+                    );
+                    #txnSpOk(txn: tx2)
+                },
+            },
+        }
+    }
+}
+
+/// Commits and consumes [tx], persisting all changes, incrementing `change_counter`, and syncing page 1.
+commit(tx: ZedqliteTxn) -> ZedqliteDb | #err(Utf8String) {
+    if !tx.active || tx.db.closed { #err("cannot commit inactive or closed transaction") } else {
+        db_replace(tx.db, pager_commit(tx.db.pager), tx.db.schema)
+    }
+}
+
+/// Rolls back and consumes [tx], restoring pre-transaction pages and schema atomically.
+rollback(tx: ZedqliteTxn) -> ZedqliteDb {
+    p2 = pager_rollback(tx.db.pager);
+    s2 = match schema_load(p2) { #err(_) -> tx.db.schema, s -> s };
+    db_replace(tx.db, p2, s2)
+}
+
+/// Step-2 abnormal stop-release auto-rollback cleanup handler paired via `with onAbort(onAbort)`.
+onAbort(tx: ZedqliteTxn) -> ZedqliteDb = rollback(tx);
+
+/// Named alias for abnormal stop-release auto-rollback cleanup.
+zedqlite_txn_on_abort(tx: ZedqliteTxn) -> ZedqliteDb = onAbort(tx);
+
+/// Returns `(tx, active)` indicating whether [tx] currently holds an open transaction journal.
+zedqlite_txn_is_active(tx: ZedqliteTxn) -> (ZedqliteTxn, bool) {
+    ok = tx.active && !tx.db.closed && tx.db.pager.meta.in_txn;
+    (tx, ok)
+}
+
+/// Returns `(tx, depth)` reporting the current nested savepoint depth of [tx].
+zedqlite_txn_savepoint_depth(tx: ZedqliteTxn) -> (ZedqliteTxn, int) {
+    n = tx.savepoints.len;
+    (tx, n)
+}
+
+/// Returns `(tx, count)` reporting how many SQL/savepoint operations have executed in [tx].
+zedqlite_txn_stmts_executed(tx: ZedqliteTxn) -> (ZedqliteTxn, int) {
+    n = tx.stmts_executed;
+    (tx, n)
+}
+
+/// Returns `(tx, changes)` reporting the most recent statement's modified row count in [tx].
+zedqlite_txn_changes(tx: ZedqliteTxn) -> (ZedqliteTxn, int) {
+    n = tx.db.changes;
+    (tx, n)
+}
+
+/// Returns `(tx, rowid)` reporting the most recent inserted rowid in [tx].
+zedqlite_txn_last_insert_rowid(tx: ZedqliteTxn) -> (ZedqliteTxn, int) {
+    n = tx.db.last_insert_rowid;
+    (tx, n)
+}

@@ -226,9 +226,87 @@ schema_table_indexes(s: Schema, tbl_name: Utf8String) -> [IndexSchema] = loop i 
     out' = if str_eq_nocase(ix.tbl_name, tbl_name) then out.push(ix) else out;
 }.out;
 
+/// Reconstructs an autoindex (`sql IS NULL`) entry for [tbl] by matching its [nth] single-column
+/// `UNIQUE`/`PRIMARY KEY` (non-rowid) column in declaration order.
+local load_autoindex(iname: Utf8String, tbl: TableSchema, rp: int, nth: int) -> IndexSchema | #notFound {
+    res = loop k {
+        initial .seen = 0;
+        initial .col_i = -1;
+        while k < tbl.cols.len && col_i < 0;
+        cd = get_col_def(tbl.cols, k);
+        if (cd.is_unique || cd.is_pk) && !cd.is_int_pk {
+            if seen == nth {
+                col_i' = k;
+            };
+            seen' = seen + 1;
+        };
+    }.col_i;
+    if res < 0 { #notFound } else {
+        cd = get_col_def(tbl.cols, res);
+        IndexSchema(
+            name: iname,
+            tbl_name: tbl.name,
+            rootpage: rp,
+            col_names: [cd.name],
+            col_idxs: [res],
+            is_unique: true,
+            sql: "",
+        )
+    }
+}
+
+/// Counts autoindexes already loaded for [tbl_name] in [idxs].
+local count_autoindexes(idxs: [IndexSchema], tbl_name: Utf8String) -> int = loop j {
+    initial .c = 0;
+    while j < idxs.len;
+    ix = get_idx_schema(idxs, j);
+    c' = if ix.sql == "" && str_eq_nocase(ix.tbl_name, tbl_name) then c + 1 else c;
+}.c;
+
+/// Parses explicit `CREATE INDEX` and `sqlite_autoindex_*` rows from raw Page 1 `sqlite_schema` rows.
+local load_schema_indexes(raw_rows: [[SqlValue]], s1: Schema) -> [IndexSchema] = loop i {
+    initial .idxs: [IndexSchema] = [];
+    while i < raw_rows.len;
+    row = raw_rows.get(i) else #outOfBounds -> @sentinel [];
+    typ = match get_val(row, 0) { #sqlText(s) -> s, _ -> "" };
+    iname = match get_val(row, 1) { #sqlText(s) -> s, _ -> "" };
+    tname = match get_val(row, 2) { #sqlText(s) -> s, _ -> "" };
+    rp = match get_val(row, 3) { #sqlInt(n) -> n, _ -> 0 };
+    sql_s = match get_val(row, 4) { #sqlText(s) -> s, _ -> "" };
+    if typ == "index" && rp > 0 && sql_s != "" {
+        match parse_sql(sql_s) {
+            #err(_) -> {},
+            ps -> if ps.top_stmts.len > 0 {
+                sid = ps.top_stmts.get(0) else #outOfBounds -> @sentinel 0;
+                match get_stmt(ps.stmts, sid) {
+                    #stCreateIndex(ci) -> match schema_find_table(s1, ci.tbl_name) {
+                        #notFound -> {},
+                        tbl -> match index_schema_from_ast(ci, tbl, rp) {
+                            #err(_) -> {},
+                            ix -> {
+                                idxs' = idxs.push(ix);
+                            },
+                        },
+                    },
+                    _ -> {},
+                };
+            },
+        };
+    } else if typ == "index" && rp > 0 && sql_s == "" && iname.starts_with("sqlite_autoindex_") {
+        match schema_find_table(s1, tname) {
+            #notFound -> {},
+            tbl -> match load_autoindex(iname, tbl, rp, count_autoindexes(idxs, tbl.name)) {
+                #notFound -> {},
+                ix -> {
+                    idxs' = idxs.push(ix);
+                },
+            },
+        };
+    };
+}.idxs;
+
 /// Loads the complete `Schema` catalog by scanning and parsing Page 1 `sqlite_schema` (authentic SQLite).
 schema_load(p: Pager) -> Schema | #err(Utf8String) {
-    // Collect raw catalog rows `(type, name, tbl_name, rootpage, sql)` from Page 1 B+-tree.
     raw = loop {
         initial .cur = bt_cursor_first(p, 1, false);
         initial .rows: [[SqlValue]] = [];
@@ -240,7 +318,6 @@ schema_load(p: Pager) -> Schema | #err(Utf8String) {
         max_rid' = if rid > max_rid then rid else max_rid;
         cur' = bt_cursor_next(p, cur);
     };
-    // Pass 1: parse all `table` entries.
     t_res = loop i {
         initial .tbls: [TableSchema] = [];
         while i < raw.rows.len;
@@ -264,36 +341,7 @@ schema_load(p: Pager) -> Schema | #err(Utf8String) {
         };
     }.tbls;
     s1 = Schema(tables: t_res, indexes: [], next_schema_rowid: raw.max_rid + 1);
-    // Pass 2: parse all `index` entries.
-    i_res = loop i {
-        initial .idxs: [IndexSchema] = [];
-        while i < raw.rows.len;
-        row = raw.rows.get(i) else #outOfBounds -> @sentinel [];
-        typ = match get_val(row, 0) { #sqlText(s) -> s, _ -> "" };
-        rp = match get_val(row, 3) { #sqlInt(n) -> n, _ -> 0 };
-        sql_s = match get_val(row, 4) { #sqlText(s) -> s, _ -> "" };
-        if typ == "index" && rp > 0 && sql_s != "" {
-            match parse_sql(sql_s) {
-                #err(_) -> {},
-                ps -> if ps.top_stmts.len > 0 {
-                    sid = ps.top_stmts.get(0) else #outOfBounds -> @sentinel 0;
-                    match get_stmt(ps.stmts, sid) {
-                        #stCreateIndex(ci) -> match schema_find_table(s1, ci.tbl_name) {
-                            #notFound -> {},
-                            tbl -> match index_schema_from_ast(ci, tbl, rp) {
-                                #err(_) -> {},
-                                ix -> {
-                                    idxs' = idxs.push(ix);
-                                },
-                            },
-                        },
-                        _ -> {},
-                    };
-                },
-            };
-        };
-    }.idxs;
-    Schema(tables: t_res, indexes: i_res, next_schema_rowid: raw.max_rid + 1)
+    Schema(tables: t_res, indexes: load_schema_indexes(raw.rows, s1), next_schema_rowid: raw.max_rid + 1)
 }
 
 /// Inserts a new row into Page 1 `sqlite_schema` and returns `(pager', rowid)`.
@@ -306,9 +354,8 @@ schema_write_entry(
     sql: Utf8String,
 ) -> (Pager, int) {
     rid = bt_table_max_rowid(p, 1) + 1;
-    rec = encode_record(
-        [#sqlText(typ), #sqlText(name), #sqlText(tbl_name), #sqlInt(rootpage), #sqlText(sql)],
-    );
+    sql_v: SqlValue = if sql == "" then #sqlNull else #sqlText(sql);
+    rec = encode_record([#sqlText(typ), #sqlText(name), #sqlText(tbl_name), #sqlInt(rootpage), sql_v]);
     match bt_table_insert(p, 1, rid, rec, true) { #constraintErr -> (p, rid), (p2, _) -> (p2, rid) }
 }
 

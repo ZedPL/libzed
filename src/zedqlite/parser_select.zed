@@ -207,22 +207,8 @@ local parse_limit_offset(p0: Parser) -> (Parser, int, int) | #err(Utf8String) {
     }
 }
 
-/// Parses `UNION [ALL]` / `INTERSECT` / `EXCEPT` compound tail.
-local parse_compound_rhs(p0: Parser) -> (Parser, CompoundOp, int) | #err(Utf8String) {
-    if p_is_kw(p0, "UNION") {
-        (pa, is_all) = p_eat_kw(p_advance(p0), "ALL");
-        cop: CompoundOp = if is_all then #compUnionAll else #compUnion;
-        match parse_select_stmt(pa) { #err(e) -> #err(e), (pb, rid) -> (pb, cop, rid) }
-    } else if p_is_kw(p0, "INTERSECT") {
-        match parse_select_stmt(p_advance(p0)) { #err(e) -> #err(e), (pb, rid) -> (pb, #compIntersect, rid) }
-    } else if p_is_kw(p0, "EXCEPT") {
-        match parse_select_stmt(p_advance(p0)) { #err(e) -> #err(e), (pb, rid) -> (pb, #compExcept, rid) }
-    } else { (p0, #compNone, -1) }
-}
-
-/// Parses a complete `SELECT` statement including joins, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, and
-/// compound set operations.
-parse_select_stmt(p0: Parser) -> (Parser, int) | #err(Utf8String) {
+/// Parses one `SELECT` core (without compound tail, `ORDER BY`, or `LIMIT`/`OFFSET`).
+local parse_select_core(p0: Parser) -> (Parser, SelectStmt) | #err(Utf8String) {
     (p1, is_dist) = p_eat_kw(p_advance(p0), "DISTINCT");
     (p1b, _) = if is_dist then (p1, false) else p_eat_kw(p1, "ALL");
     match parse_select_items(p1b) {
@@ -243,7 +229,7 @@ parse_select_stmt(p0: Parser) -> (Parser, int) | #err(Utf8String) {
                     w_res = if p_is_kw(p3, "WHERE") { parse_expr(p_advance(p3)) } else { (p3, -1) };
                     match w_res {
                         #err(e) -> #err(e),
-                        (p4, we) -> parse_select_tail(p4, is_dist, items, ftbl, falias, joins, we),
+                        (p4, we) -> parse_select_core_tail(p4, is_dist, items, ftbl, falias, joins, we),
                     }
                 },
             }
@@ -251,7 +237,7 @@ parse_select_stmt(p0: Parser) -> (Parser, int) | #err(Utf8String) {
     }
 }
 
-local parse_select_tail(
+local parse_select_core_tail(
     p0: Parser,
     distinct: bool,
     items: [SelectItem],
@@ -259,7 +245,7 @@ local parse_select_tail(
     from_alias: Utf8String,
     joins: [JoinClause],
     where_e: int,
-) -> (Parser, int) | #err(Utf8String) {
+) -> (Parser, SelectStmt) | #err(Utf8String) {
     gb_res = if p_is_kw(p0, "GROUP") {
         match p_expect_kw(p_advance(p0), "BY") { #err(e) -> #err(e), pa -> parse_expr_list(pa) }
     } else { (p0, []) };
@@ -269,44 +255,99 @@ local parse_select_tail(
             hv_res = if p_is_kw(p1, "HAVING") { parse_expr(p_advance(p1)) } else { (p1, -1) };
             match hv_res {
                 #err(e) -> #err(e),
-                (p2, hv) -> match parse_compound_rhs(p2) {
-                    #err(e) -> #err(e),
-                    (p3, cop, crhs) -> {
-                        ob_res = if p_is_kw(p3, "ORDER") {
-                            match p_expect_kw(p_advance(p3), "BY") {
-                                #err(e) -> #err(e),
-                                pa -> parse_order_by(pa),
-                            }
-                        } else { (p3, []) };
-                        match ob_res {
-                            #err(e) -> #err(e),
-                            (p4, ob) -> match parse_limit_offset(p4) {
-                                #err(e) -> #err(e),
-                                (p5, le, oe) -> p_add_stmt(
-                                    p5,
-                                    #stSelect(
-                                        SelectStmt(
-                                            distinct:,
-                                            items:,
-                                            from_tbl:,
-                                            from_alias:,
-                                            joins:,
-                                            where_e:,
-                                            group_by: gby,
-                                            having_e: hv,
-                                            order_by: ob,
-                                            limit_e: le,
-                                            offset_e: oe,
-                                            comp_op: cop,
-                                            comp_rhs: crhs,
-                                        ),
-                                    ),
-                                ),
-                            },
-                        }
-                    },
-                },
+                (p2, hv) -> (
+                    p2,
+                    SelectStmt(
+                        distinct:,
+                        items:,
+                        from_tbl:,
+                        from_alias:,
+                        joins:,
+                        where_e:,
+                        group_by: gby,
+                        having_e: hv,
+                        order_by: [],
+                        limit_e: -1,
+                        offset_e: -1,
+                        comp_ops: [],
+                        comp_rhss: [],
+                    ),
+                ),
             }
         },
     }
 }
+
+/// Parses zero or more left-associative compound `UNION [ALL]`/`INTERSECT`/`EXCEPT` core branches.
+local parse_compound_chain(p0: Parser) -> (Parser, [CompoundOp], [int]) | #err(Utf8String) {
+    st = loop {
+        initial .pr = p0;
+        initial .ops: [CompoundOp] = [];
+        initial .rhss: [int] = [];
+        initial .err = "";
+        initial .done = false;
+        while !done && err == "";
+        (pa, cop) = if p_is_kw(pr, "UNION") {
+            (pb, is_all) = p_eat_kw(p_advance(pr), "ALL");
+            (pb, if is_all then #compUnionAll else #compUnion)
+        } else if p_is_kw(pr, "INTERSECT") { (p_advance(pr), #compIntersect) } else if p_is_kw(pr, "EXCEPT") {
+            (p_advance(pr), #compExcept)
+        } else { (pr, #compNone) };
+        if cop is #compNone {
+            done' = true;
+        } else if !p_is_kw(pa, "SELECT") {
+            err' = "expected SELECT after compound operator";
+        } else {
+            match parse_select_core(pa) {
+                #err(e) -> {
+                    err' = e;
+                },
+                (pb, rsel) -> {
+                    (pc, rid) = p_add_stmt(pb, #stSelect(rsel));
+                    (pr', ops', rhss') = (pc, ops.push(cop), rhss.push(rid));
+                },
+            };
+        };
+    };
+    if st.err != "" then #err(st.err) else (st.pr, st.ops, st.rhss)
+}
+
+/// Parses a complete `SELECT` statement including joins, `GROUP BY`, `HAVING`, left-associative compound
+/// `UNION [ALL]`/`INTERSECT`/`EXCEPT`, and outer `ORDER BY`/`LIMIT`/`OFFSET`.
+parse_select_stmt(p0: Parser) -> (Parser, int) | #err(Utf8String) = match parse_select_core(p0) {
+    #err(e) -> #err(e),
+    (p1, core) -> match parse_compound_chain(p1) {
+        #err(e) -> #err(e),
+        (p2, cops, crhss) -> {
+            ob_res = if p_is_kw(p2, "ORDER") {
+                match p_expect_kw(p_advance(p2), "BY") { #err(e) -> #err(e), pa -> parse_order_by(pa) }
+            } else { (p2, []) };
+            match ob_res {
+                #err(e) -> #err(e),
+                (p3, ob) -> match parse_limit_offset(p3) {
+                    #err(e) -> #err(e),
+                    (p4, le, oe) -> p_add_stmt(
+                        p4,
+                        #stSelect(
+                            SelectStmt(
+                                distinct: core.distinct,
+                                items: core.items,
+                                from_tbl: core.from_tbl,
+                                from_alias: core.from_alias,
+                                joins: core.joins,
+                                where_e: core.where_e,
+                                group_by: core.group_by,
+                                having_e: core.having_e,
+                                order_by: ob,
+                                limit_e: le,
+                                offset_e: oe,
+                                comp_ops: cops,
+                                comp_rhss: crhss,
+                            ),
+                        ),
+                    ),
+                },
+            }
+        },
+    },
+};
