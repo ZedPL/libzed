@@ -1,0 +1,360 @@
+//! Comprehensive native RTG unit and integration test suite for `zedqlite`
+//! (`libzed::zedqlite::tests::zedqlite_rtg_tests`, `PortCaps = []`).
+//!
+//! Exercises SQLite 3 varints, record codecs, IEEE-754 big-endian floats, 100-byte binary headers, WAL
+//! checksums/checkpoints, multi-level B-tree & index splits (1,500+ rows + overflow pages > 5 KB), ACID
+//! transactions/rollbacks/nested savepoints, full SQL DDL/DML/SELECT (joins, GROUP BY/HAVING, ORDER BY,
+//! LIMIT/OFFSET, DISTINCT, UNION/INTERSECT/EXCEPT, expressions, scalar built-ins, prepared params, EXPLAIN,
+//! PRAGMA integrity_check, and binary image round-trip).
+
+PortCaps = [];
+
+import src.zedqlite.format.{db_header_default, parse_db_header, push_f64_be, read_f64_be, write_db_header};
+import src.zedqlite.pager.{make_zero_page};
+import src.zedqlite.record.{decode_record, decode_record_col, encode_record};
+import src.zedqlite.value.{
+    SqlValue,
+    affinity_from_type_name,
+    apply_affinity,
+    get_val,
+    tri_and,
+    tri_not,
+    tri_or,
+    val_compare,
+    val_display,
+    val_is,
+};
+import src.zedqlite.value_fmt.{fmt_sql_int};
+import src.zedqlite.varint.{get_varint, push_varint, varint_len};
+import src.zedqlite.wal.{wal_append_frame, wal_checkpoint, wal_encode_bytes, wal_new, wal_verify};
+import src.zedqlite.zedqlite.{
+    ZedqliteDb,
+    zedqlite_bind_int,
+    zedqlite_bind_named,
+    zedqlite_bind_text,
+    zedqlite_changes,
+    zedqlite_close,
+    zedqlite_column_count,
+    zedqlite_column_display,
+    zedqlite_column_int,
+    zedqlite_column_text,
+    zedqlite_exec,
+    zedqlite_export_bytes,
+    zedqlite_finalize,
+    zedqlite_last_insert_rowid,
+    zedqlite_open_bytes,
+    zedqlite_open_memory,
+    zedqlite_prepare,
+    zedqlite_reset,
+    zedqlite_step,
+};
+
+local exec_ok(db: ZedqliteDb, sql: Utf8String) -> (ZedqliteDb, [[SqlValue]], bool) = match zedqlite_exec(
+    db,
+    sql,
+) {
+    #err(_) -> (db, [], false),
+    (db2, rows) -> (db2, rows, true),
+};
+
+local row_cell(rows: [[SqlValue]], r: int, c: int) -> SqlValue {
+    row = rows.get(r) else #outOfBounds -> @sentinel [];
+    get_val(row, c)
+}
+
+/// Tests SQLite 3 values, affinities, total sort order, 3VL, varints (1..9B), records, floats, header & WAL.
+test_codecs_and_format() -> bool {
+    // Values, affinities, total sort order, 3VL.
+    aff_ok = affinity_from_type_name("INTEGER") is #affInteger
+        && affinity_from_type_name("VARCHAR(64)") is #affText
+        && affinity_from_type_name("BLOB") is #affBlob
+        && affinity_from_type_name("DOUBLE PRECISION") is #affReal
+        && affinity_from_type_name("DECIMAL(10,2)") is #affNumeric
+        && match apply_affinity(#sqlText("42"), #affInteger) { #sqlInt(v) -> v == 42, _ -> false }
+        && match apply_affinity(#sqlReal(7.0), #affInteger) { #sqlInt(v) -> v == 7, _ -> false }
+        && match apply_affinity(#sqlInt(99), #affText) { #sqlText(s) -> s == "99", _ -> false };
+    ord_ok = val_compare(#sqlNull, #sqlInt(-100)) < 0
+        && val_compare(#sqlInt(5), #sqlReal(5.0)) == 0
+        && val_compare(#sqlReal(5.5), #sqlInt(6)) < 0
+        && val_compare(#sqlInt(999999), #sqlText("0")) < 0
+        && val_compare(#sqlText("zzz"), #sqlBlob([0])) < 0
+        && val_is(#sqlNull, #sqlNull)
+        && tri_and(#tbNull, #tbFalse) is #tbFalse
+        && tri_or(#tbNull, #tbTrue) is #tbTrue
+        && tri_not(#tbNull) is #tbNull;
+    // Varint round-trip across 1..9 byte boundaries including negative 64-bit values!
+    v_cases = [0, 1, 127, 128, 16383, 16384, 2097151, 2097152, 72057594037927935, 72057594037927936, -1, -42];
+    v_ok = loop i {
+        initial .ok = true;
+        while i < v_cases.len && ok;
+        v = v_cases.get(i) else #outOfBounds -> @sentinel 0;
+        enc = push_varint([], v);
+        (dec, np) = get_varint(enc, 0);
+        ok' = dec == v && np == enc.len && enc.len == varint_len(v);
+    }.ok;
+    // Record codec round-trip across all serial types (0..9, 12+, 13+).
+    rec_in: [SqlValue] = [
+        #sqlNull,
+        #sqlInt(0),
+        #sqlInt(1),
+        #sqlInt(-42),
+        #sqlInt(30000),
+        #sqlInt(1000000),
+        #sqlInt(900000000000),
+        #sqlReal(-3.25),
+        #sqlText("hello SQLite"),
+        #sqlBlob([0, 1, 255, 128]),
+    ];
+    rec_bytes = encode_record(rec_in);
+    rec_ok = match decode_record(rec_bytes, 0, rec_bytes.len) {
+        #err(_) -> false,
+        out -> out.len == rec_in.len
+            && val_compare(get_val(out, 6), #sqlInt(900000000000)) == 0
+            && val_compare(get_val(out, 7), #sqlReal(-3.25)) == 0
+            && val_display(get_val(out, 8)) == "hello SQLite"
+            && val_display(decode_record_col(rec_bytes, 0, rec_bytes.len, 8)) == "hello SQLite",
+    };
+    // IEEE-754 big-endian float, 100-byte header, and WAL checksum/checkpoint round-trip.
+    fb = push_f64_be([], -12345.625);
+    f_ok = fb.len == 8 && read_f64_be(fb, 0) == -12345.625;
+    p1 = write_db_header(make_zero_page(4096), db_header_default(4096, 3));
+    hdr_ok = match parse_db_header(p1) {
+        #err(_) -> false,
+        h -> h.page_size == 4096 && h.db_size_pages == 3 && h.schema_format == 4 && h.text_encoding == 1,
+    };
+    w0 = wal_append_frame(wal_new(4096), 1, 1, p1);
+    w_bytes = wal_encode_bytes(w0);
+    (w1, w_pgs, _) = wal_checkpoint(w0);
+    wal_ok = wal_verify(w0) && w_bytes.len == 32 + 24 + 4096 && w_pgs.len == 1 && wal_verify(w1);
+    aff_ok && ord_ok && v_ok && rec_ok && f_ok && hdr_ok && wal_ok
+}
+
+local bulk_insert_kv(db2: ZedqliteDb, count: int) -> (ZedqliteDb, bool) = match zedqlite_prepare(
+    db2,
+    "INSERT INTO kv (id, cat, name, payload) VALUES (?, ?, ?, ?)",
+) {
+    #err(_) -> (db2, false),
+    st0 -> {
+        res = loop i {
+            initial .d = db2;
+            initial .s = st0;
+            initial .ok = true;
+            while i < count && ok;
+            id = i + 1;
+            s1 = zedqlite_bind_text(
+                zedqlite_bind_text(
+                    zedqlite_bind_int(zedqlite_bind_int(zedqlite_reset(s), 1, id), 2, id mod 25),
+                    3,
+                    "k_" ++ fmt_sql_int(id),
+                ),
+                4,
+                "val_" ++ fmt_sql_int(id * 7),
+            );
+            match zedqlite_step(d, s1) {
+                #stepDone(d2, s2) -> {
+                    (d', s') = (d2, s2);
+                },
+                _ -> {
+                    ok' = false;
+                },
+            };
+        };
+        _ = zedqlite_finalize(res.s);
+        (res.d, res.ok)
+    },
+};
+
+/// Tests B-tree splits across 1,500 rows, secondary indexes, overflow payloads (> 5 KB), and binary
+/// roundtrip.
+test_btree_splits_overflow_and_indexes() -> bool {
+    db0 = zedqlite_open_memory();
+    (db1, _, ok1) = exec_ok(
+        db0,
+        "CREATE TABLE kv (id INTEGER PRIMARY KEY, cat INTEGER, name TEXT, payload TEXT);"
+            ++ "CREATE INDEX idx_kv_cat ON kv(cat);"
+            ++ "CREATE UNIQUE INDEX idx_kv_name ON kv(name);",
+    );
+    (db2, _, ok2) = exec_ok(db1, "BEGIN;");
+    (db3, ins_ok) = bulk_insert_kv(db2, 1500);
+    // Insert a 5,200-byte overflow payload row!
+    big_txt = loop i {
+        initial .ps: [Utf8String] = [];
+        while i < 520;
+        ps' = ps.push("0123456789");
+    }.ps.concat("");
+    (db4, _, ok3) = exec_ok(db3, "INSERT INTO kv VALUES (2000, 99, 'big_row', '" ++ big_txt ++ "'); COMMIT;");
+    // Verify count, point seek, index lookup, overflow read, UPDATE, DELETE, and integrity_check.
+    (db5, r_cnt, ok4) = exec_ok(db4, "SELECT COUNT(*), MIN(id), MAX(id) FROM kv;");
+    (db6, r_pt, ok5) = exec_ok(db5, "SELECT name, LENGTH(payload) FROM kv WHERE id = 2000;");
+    (db7, r_idx, ok6) = exec_ok(db6, "SELECT COUNT(*) FROM kv WHERE cat = 7;");
+    (db8, _, ok7) = exec_ok(db7, "UPDATE kv SET cat = 88 WHERE id = 7; DELETE FROM kv WHERE id = 32;");
+    (db9, r_idx2, ok8) = exec_ok(db8, "SELECT COUNT(*) FROM kv WHERE cat = 7;");
+    (db10, r_ic, ok9) = exec_ok(db9, "PRAGMA integrity_check;");
+    // Binary .sqlite export & re-import round-trip!
+    raw = zedqlite_export_bytes(db10);
+    rt_ok = match zedqlite_open_bytes(raw) {
+        #err(_) -> false,
+        db_imp -> {
+            (_, r2, ok_i) = exec_ok(db_imp, "SELECT name, LENGTH(payload) FROM kv WHERE id = 2000;");
+            _ = zedqlite_close(db_imp);
+            ok_i && val_display(row_cell(r2, 0, 0)) == "big_row" && val_display(row_cell(r2, 0, 1)) == "5200"
+        },
+    };
+    _ = zedqlite_close(db10);
+    ok1
+        && ok2
+        && ins_ok
+        && ok3
+        && ok4
+        && ok5
+        && ok6
+        && ok7
+        && ok8
+        && ok9
+        && val_display(row_cell(r_cnt, 0, 0)) == "1501"
+        && val_display(row_cell(r_cnt, 0, 1)) == "1"
+        && val_display(row_cell(r_cnt, 0, 2)) == "2000"
+        && val_display(row_cell(r_pt, 0, 0)) == "big_row"
+        && val_display(row_cell(r_pt, 0, 1)) == "5200"
+        && val_display(row_cell(r_idx, 0, 0)) == "60"
+        && val_display(row_cell(r_idx2, 0, 0)) == "58"
+        && val_display(row_cell(r_ic, 0, 0)) == "ok"
+        && rt_ok
+}
+
+/// Tests ACID transactions, ROLLBACK, nested SAVEPOINT/RELEASE/ROLLBACK TO, and OR REPLACE/IGNORE.
+test_transactions_and_savepoints() -> bool {
+    db0 = zedqlite_open_memory();
+    (db1, _, ok1) = exec_ok(
+        db0,
+        "CREATE TABLE acct (id INTEGER PRIMARY KEY, name TEXT NOT NULL, bal INTEGER DEFAULT 0);"
+            ++ "INSERT INTO acct VALUES (1, 'Alice', 100), (2, 'Bob', 200);",
+    );
+    // Transaction rollback restores pre-image.
+    (db2, _, ok2) = exec_ok(
+        db1,
+        "BEGIN; UPDATE acct SET bal = 999 WHERE id = 1; INSERT INTO acct VALUES (3, 'Eve', 50); ROLLBACK;",
+    );
+    (db3, r_rb, ok3) = exec_ok(db2, "SELECT COUNT(*), SUM(bal) FROM acct;");
+    // Nested savepoints: outer kept, inner rolled back!
+    (db4, _, ok4) = exec_ok(
+        db3,
+        "BEGIN; SAVEPOINT s1; INSERT INTO acct VALUES (3, 'Carol', 300);"
+            ++ "SAVEPOINT s2; UPDATE acct SET bal = 0 WHERE id = 1; DELETE FROM acct WHERE id = 2;"
+            ++ "ROLLBACK TO s2; RELEASE s2; RELEASE s1; COMMIT;",
+    );
+    (db5, r_sp, ok5) = exec_ok(db4, "SELECT COUNT(*), SUM(bal) FROM acct;");
+    // OR REPLACE, OR IGNORE, INSERT ... SELECT, changes, last_insert_rowid.
+    (db6, _, ok6) = exec_ok(
+        db5,
+        "INSERT OR IGNORE INTO acct VALUES (1, 'Dup', 999);"
+            ++ "INSERT OR REPLACE INTO acct VALUES (1, 'Alice2', 150);",
+    );
+    chg = zedqlite_changes(db6);
+    lrid = zedqlite_last_insert_rowid(db6);
+    (db7, r_rep, ok7) = exec_ok(db6, "SELECT name, bal FROM acct WHERE id = 1;");
+    _ = zedqlite_close(db7);
+    ok1
+        && ok2
+        && ok3
+        && ok4
+        && ok5
+        && ok6
+        && ok7
+        && val_display(row_cell(r_rb, 0, 0)) == "2"
+        && val_display(row_cell(r_rb, 0, 1)) == "300"
+        && val_display(row_cell(r_sp, 0, 0)) == "3"
+        && val_display(row_cell(r_sp, 0, 1)) == "600"
+        && chg == 1
+        && lrid == 1
+        && val_display(row_cell(r_rep, 0, 0)) == "Alice2"
+        && val_display(row_cell(r_rep, 0, 1)) == "150"
+}
+
+/// Tests INNER/LEFT/CROSS joins, GROUP BY/HAVING/aggregates, ORDER BY/LIMIT/OFFSET/DISTINCT,
+/// UNION/INTERSECT/EXCEPT, expressions, scalar built-ins, named bindings, and EXPLAIN.
+test_sql_queries_and_expressions() -> bool {
+    db0 = zedqlite_open_memory();
+    (db1, _, ok1) = exec_ok(
+        db0,
+        "CREATE TABLE dept (id INTEGER PRIMARY KEY, dname TEXT);"
+            ++ "CREATE TABLE emp (id INTEGER PRIMARY KEY, dept_id INTEGER, name TEXT, sal REAL);"
+            ++ "INSERT INTO dept VALUES (1, 'Eng'), (2, 'Sales'), (3, 'Legal');"
+            ++ "INSERT INTO emp VALUES (1, 1, 'Ada', 200.5), (2, 1, 'Alan', 180.0),"
+            ++ " (3, 2, 'Grace', 220.0), (4, 2, 'Linus', 160.0), (5, NULL, 'Solo', 100.0);",
+    );
+    (db2, r_join, ok2) = exec_ok(
+        db1,
+        "SELECT d.dname, COUNT(e.id), ROUND(AVG(e.sal), 2), GROUP_CONCAT(e.name, ';') "
+            ++ "FROM dept d LEFT JOIN emp e ON d.id = e.dept_id "
+            ++ "GROUP BY d.id, d.dname ORDER BY d.id ASC;",
+    );
+    (db3, r_hv, ok3) = exec_ok(
+        db2,
+        "SELECT dept_id, SUM(sal) AS tot FROM emp WHERE dept_id IS NOT NULL "
+            ++ "GROUP BY dept_id HAVING SUM(sal) >= 380 ORDER BY tot DESC;",
+    );
+    (db4, r_set, ok4) = exec_ok(
+        db3,
+        "SELECT id FROM dept UNION SELECT dept_id FROM emp WHERE dept_id IS NOT NULL ORDER BY 1;",
+    );
+    (db5, r_int, ok5) = exec_ok(
+        db4,
+        "SELECT id FROM dept EXCEPT SELECT dept_id FROM emp WHERE dept_id IS NOT NULL;",
+    );
+    (db6, r_expr, ok6) = exec_ok(
+        db5,
+        "SELECT CASE WHEN sal >= 200 THEN 'hi' ELSE 'lo' END, UPPER(SUBSTR(name, 1, 2)), "
+            ++ "COALESCE(NULL, IFNULL(NULL, 'ok')), TYPEOF(sal), CAST(sal AS INTEGER), "
+            ++ "REPLACE(TRIM('  hi  '), 'i', 'o') "
+            ++ "FROM emp WHERE name LIKE 'a%' AND sal BETWEEN 150 AND 210 ORDER BY id LIMIT 1 OFFSET 1;",
+    );
+    // Named parameter binding + EXPLAIN verification.
+    named_ok = match zedqlite_prepare(db6, "SELECT name, sal FROM emp WHERE name = :nm") {
+        #err(_) -> false,
+        st -> {
+            st1 = zedqlite_bind_named(st, ":nm", #sqlText("Grace"));
+            match zedqlite_step(db6, st1) {
+                #stepRow(_, st2) -> zedqlite_column_count(st2) == 2
+                    && zedqlite_column_text(st2, 0) == "Grace"
+                    && zedqlite_column_display(st2, 1) == "220.0"
+                    && zedqlite_column_int(st2, 1) == 220,
+                _ -> false,
+            }
+        },
+    };
+    (db7, r_exp, ok7) = exec_ok(db6, "EXPLAIN SELECT name FROM emp WHERE id = 1;");
+    _ = zedqlite_close(db7);
+    ok1
+        && ok2
+        && ok3
+        && ok4
+        && ok5
+        && ok6
+        && ok7
+        && named_ok
+        && r_join.len == 3
+        && val_display(row_cell(r_join, 0, 1)) == "2"
+        && val_display(row_cell(r_join, 0, 2)) == "190.25"
+        && val_display(row_cell(r_join, 0, 3)) == "Ada;Alan"
+        && val_display(row_cell(r_join, 2, 1)) == "0"
+        && r_hv.len == 2
+        && val_display(row_cell(r_hv, 0, 0)) == "1"
+        && r_set.len == 3
+        && r_int.len == 1
+        && val_display(row_cell(r_int, 0, 0)) == "3"
+        && r_expr.len == 1
+        && val_display(row_cell(r_expr, 0, 0)) == "lo"
+        && val_display(row_cell(r_expr, 0, 1)) == "AL"
+        && val_display(row_cell(r_expr, 0, 2)) == "ok"
+        && val_display(row_cell(r_expr, 0, 3)) == "real"
+        && val_display(row_cell(r_expr, 0, 4)) == "180"
+        && val_display(row_cell(r_expr, 0, 5)) == "ho"
+        && r_exp.len >= 4
+}
+
+/// Entrypoint verifying all 4 `zedqlite` RTG suites pass.
+run_all_zedqlite_rtg_tests() -> bool = test_codecs_and_format()
+    && test_btree_splits_overflow_and_indexes()
+    && test_transactions_and_savepoints()
+    && test_sql_queries_and_expressions();

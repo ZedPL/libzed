@@ -1,0 +1,245 @@
+//! SQLite 3 dynamic values, column type affinities, 3-valued logic, and total sort order
+//! (`libzed::zedqlite::value`, `PortCaps = []`).
+
+PortCaps = [];
+
+import src.zedqlite.value_fmt.{
+    bytes_cmp,
+    bytes_to_upper_hex,
+    bytes_to_utf8,
+    fmt_sql_int,
+    fmt_sql_real,
+    parse_sql_int_exact,
+    parse_sql_real_exact,
+    safe_trunc,
+    skip_ws,
+    str_byte,
+    str_cmp,
+};
+
+/// Dynamic SQLite 3 storage classes (`NULL`, `INTEGER`, `REAL`, `TEXT`, `BLOB`).
+type SqlValue = #sqlNull | #sqlInt(v: int) | #sqlReal(v: f64) | #sqlText(v: Utf8String) | #sqlBlob(v: [int]);
+
+/// Authentic SQLite 3 column type affinities (Section 3.1).
+type SqlAffinity = #affBlob | #affText | #affNumeric | #affInteger | #affReal;
+
+/// Authentic SQLite 3-valued logic truth value (`FALSE`, `TRUE`, `NULL`).
+type TriBool = #tbFalse | #tbTrue | #tbNull;
+
+local VAL_CFG = { #i64Max -> 9223372036854775807, #f64ExactIntLim -> 9007199254740992 };
+
+local F64_LIM = { #i64MinF -> -9223372036854775808.0, #i64MaxPlus1F -> 9223372036854775808.0 };
+
+/// Safe `SqlValue` array read with `@sentinel #sqlNull`.
+get_val(xs: [SqlValue], idx: int) -> SqlValue = xs.get(idx) else #outOfBounds -> @sentinel #sqlNull;
+
+/// Safe `SqlValue` array write with `@sentinel`.
+set_val(xs: [SqlValue], idx: int, v: SqlValue) -> [SqlValue] = xs.set(idx, v)
+    else #outOfBounds -> @sentinel [];
+
+/// Determines SQLite 3 column type affinity from declared type name (Section 3.1).
+affinity_from_type_name(type_name: Utf8String) -> SqlAffinity {
+    up = type_name.upper();
+    if up.contains("INT") { #affInteger } else if up.contains("CHAR")
+        || up.contains("CLOB")
+        || up.contains("TEXT") { #affText } else if up == "" || up.contains("BLOB") {
+        #affBlob
+    } else if up.contains("REAL") || up.contains("FLOA") || up.contains("DOUB") { #affReal } else {
+        #affNumeric
+    }
+}
+
+/// Applies SQLite 3 type affinity coercion to [v].
+apply_affinity(v: SqlValue, aff: SqlAffinity) -> SqlValue = match aff {
+    #affBlob -> v,
+    #affText -> match v {
+        #sqlInt(i) -> #sqlText(fmt_sql_int(i)),
+        #sqlReal(r) -> #sqlText(fmt_sql_real(r)),
+        _ -> v,
+    },
+    #affReal -> match v {
+        #sqlInt(i) -> #sqlReal(f64(i)),
+        #sqlText(s) -> match parse_sql_real_exact(s) { #invalid -> v, r -> #sqlReal(r) },
+        _ -> v,
+    },
+    (#affNumeric | #affInteger) -> match v {
+        #sqlReal(r) -> {
+            if r >= F64_LIM[#i64MinF] && r < F64_LIM[#i64MaxPlus1F] {
+                ti = safe_trunc(r);
+                if f64(ti) == r then #sqlInt(ti) else v
+            } else { v }
+        },
+        #sqlText(s) -> match parse_sql_int_exact(s) {
+            #invalid -> match parse_sql_real_exact(s) {
+                #invalid -> v,
+                r -> if r >= F64_LIM[#i64MinF] && r < F64_LIM[#i64MaxPlus1F] && f64(safe_trunc(r)) == r {
+                    #sqlInt(safe_trunc(r))
+                } else { #sqlReal(r) },
+            },
+            i -> #sqlInt(i),
+        },
+        _ -> v,
+    },
+};
+
+/// Exact comparison of a signed 64-bit integer [i] against an IEEE-754 `f64` [r] (`-1`, `0`, `1`).
+local cmp_int_real(i: int, r: f64) -> int {
+    if r != r { 1 } else if r < F64_LIM[#i64MinF] { 1 } else if r >= F64_LIM[#i64MaxPlus1F] { -1 } else {
+        i64_min = -VAL_CFG[#i64Max] - 1;
+        ai = if i < 0 && i > i64_min then -i else i;
+        if i != i64_min && ai < VAL_CFG[#f64ExactIntLim] {
+            fi = f64(i);
+            if fi < r then -1 else if fi > r then 1 else 0
+        } else {
+            ti = safe_trunc(r);
+            if i < ti { -1 } else if i > ti { 1 } else if f64(ti) < r { -1 } else if f64(ti) > r { 1 } else {
+                0
+            }
+        }
+    }
+}
+
+/// Storage class rank in SQLite's total sort order: `NULL < INT/REAL < TEXT < BLOB`.
+local val_sort_rank(v: SqlValue) -> int = match v {
+    #sqlNull -> 0,
+    #sqlInt(_) -> 1,
+    #sqlReal(_) -> 1,
+    #sqlText(_) -> 2,
+    #sqlBlob(_) -> 3,
+};
+
+/// Exact SQLite 3 total sort order comparison (`-1`, `0`, `1`).
+val_compare(a: SqlValue, b: SqlValue) -> int {
+    ra = val_sort_rank(a);
+    rb = val_sort_rank(b);
+    if ra != rb { if ra < rb then -1 else 1 } else {
+        match a {
+            #sqlNull -> 0,
+            #sqlInt(ia) -> match b {
+                #sqlInt(ib) -> if ia < ib then -1 else if ia > ib then 1 else 0,
+                #sqlReal(rb_v) -> cmp_int_real(ia, rb_v),
+                _ -> 0,
+            },
+            #sqlReal(ra_v) -> match b {
+                #sqlInt(ib) -> -cmp_int_real(ib, ra_v),
+                #sqlReal(rb_v) -> if ra_v < rb_v then -1 else if ra_v > rb_v then 1 else 0,
+                _ -> 0,
+            },
+            #sqlText(sa) -> match b { #sqlText(sb) -> str_cmp(sa, sb), _ -> 0 },
+            #sqlBlob(ba) -> match b { #sqlBlob(bb) -> bytes_cmp(ba, bb), _ -> 0 },
+        }
+    }
+}
+
+/// 3-valued logic comparison returning `#tbNull` if either operand is `#sqlNull`.
+val_cmp_3vl(a: SqlValue, b: SqlValue, op: int) -> TriBool {
+    if a is #sqlNull || b is #sqlNull { #tbNull } else {
+        c = val_compare(a, b);
+        ok = match op { 0 -> c == 0, 1 -> c != 0, 2 -> c < 0, 3 -> c <= 0, 4 -> c > 0, _ -> c >= 0 };
+        if ok then #tbTrue else #tbFalse
+    }
+}
+
+/// SQLite `IS` comparison (`NULL IS NULL` is true).
+val_is(a: SqlValue, b: SqlValue) -> bool = match a {
+    #sqlNull -> b is #sqlNull,
+    _ -> !(b is #sqlNull) && val_compare(a, b) == 0,
+};
+
+/// 3-valued logical AND.
+tri_and(a: TriBool, b: TriBool) -> TriBool = match a {
+    #tbFalse -> #tbFalse,
+    #tbTrue -> b,
+    #tbNull -> match b { #tbFalse -> #tbFalse, _ -> #tbNull },
+};
+
+/// 3-valued logical OR.
+tri_or(a: TriBool, b: TriBool) -> TriBool = match a {
+    #tbTrue -> #tbTrue,
+    #tbFalse -> b,
+    #tbNull -> match b { #tbTrue -> #tbTrue, _ -> #tbNull },
+};
+
+/// 3-valued logical NOT.
+tri_not(a: TriBool) -> TriBool = match a { #tbTrue -> #tbFalse, #tbFalse -> #tbTrue, #tbNull -> #tbNull };
+
+/// Converts a `SqlValue` into a 3-valued truth value (SQLite numeric truthiness).
+val_to_tri(v: SqlValue) -> TriBool = match v {
+    #sqlNull -> #tbNull,
+    #sqlInt(i) -> if i != 0 then #tbTrue else #tbFalse,
+    #sqlReal(r) -> if r != 0.0 then #tbTrue else #tbFalse,
+    #sqlText(_) -> if val_to_real(v) != 0.0 then #tbTrue else #tbFalse,
+    #sqlBlob(_) -> #tbFalse,
+};
+
+/// Converts a `TriBool` into a `SqlValue` (`#sqlInt(1)` / `#sqlInt(0)` / `#sqlNull`).
+tri_to_val(t: TriBool) -> SqlValue = match t {
+    #tbTrue -> #sqlInt(1),
+    #tbFalse -> #sqlInt(0),
+    #tbNull -> #sqlNull,
+};
+
+/// Returns `true` iff [v] is truthy under SQLite `WHERE` / `HAVING` semantics.
+val_is_truthy(v: SqlValue) -> bool = val_to_tri(v) is #tbTrue;
+
+/// Converts [v] to a signed integer following SQLite coercion rules (`CAST(v AS INTEGER)`).
+val_to_int(v: SqlValue) -> int = match v {
+    #sqlNull -> 0,
+    #sqlInt(i) -> i,
+    #sqlReal(r) -> safe_trunc(r),
+    #sqlText(s) -> {
+        n = s.byte_len;
+        i0 = skip_ws(s, 0);
+        if i0 >= n { 0 } else {
+            c0 = str_byte(s, i0);
+            (neg, i1) = if c0 == 45 { (true, i0 + 1) } else if c0 == 43 { (false, i0 + 1) } else {
+                (false, i0)
+            };
+            acc = loop {
+                initial .i = i1;
+                initial .a = 0;
+                while i < n && str_byte(s, i) >= 48 && str_byte(s, i) <= 57;
+                a' = a * 10 + (str_byte(s, i) - 48);
+                i' = i + 1;
+            }.a;
+            if neg then -acc else acc
+        }
+    },
+    #sqlBlob(bs) -> val_to_int(#sqlText(bytes_to_utf8(bs, 0, bs.len))),
+};
+
+/// Converts [v] to `f64` following SQLite numeric coercion rules (`CAST(v AS REAL)`).
+val_to_real(v: SqlValue) -> f64 = match v {
+    #sqlNull -> 0.0,
+    #sqlInt(i) -> f64(i),
+    #sqlReal(r) -> r,
+    #sqlText(s) -> match parse_sql_real_exact(s) { #invalid -> f64(val_to_int(v)), r -> r },
+    #sqlBlob(bs) -> val_to_real(#sqlText(bytes_to_utf8(bs, 0, bs.len))),
+};
+
+/// Converts [v] to UTF-8 text following SQLite `TEXT` conversion rules.
+val_to_text(v: SqlValue) -> Utf8String = match v {
+    #sqlNull -> "",
+    #sqlInt(i) -> fmt_sql_int(i),
+    #sqlReal(r) -> fmt_sql_real(r),
+    #sqlText(s) -> s,
+    #sqlBlob(bs) -> bytes_to_utf8(bs, 0, bs.len),
+};
+
+/// Returns SQLite `TYPEOF(v)` name (`"null"`, `"integer"`, `"real"`, `"text"`, `"blob"`).
+val_typeof(v: SqlValue) -> Utf8String = match v {
+    #sqlNull -> "null",
+    #sqlInt(_) -> "integer",
+    #sqlReal(_) -> "real",
+    #sqlText(_) -> "text",
+    #sqlBlob(_) -> "blob",
+};
+
+/// Formats [v] into deterministic display text (`"NULL"` for `#sqlNull`, uppercase hex for blob).
+val_display(v: SqlValue) -> Utf8String = match v {
+    #sqlNull -> "NULL",
+    #sqlInt(i) -> fmt_sql_int(i),
+    #sqlReal(r) -> fmt_sql_real(r),
+    #sqlText(s) -> s,
+    #sqlBlob(bs) -> bytes_to_upper_hex(bs),
+};

@@ -1,0 +1,382 @@
+//! SQLite 3 schema catalog (`sqlite_schema` on Page 1), DDL metadata loading, and table row record
+//! encoding/decoding with `INTEGER PRIMARY KEY` rowid aliasing (`libzed::zedqlite::schema`, `PortCaps = []`).
+
+PortCaps = [];
+
+import src.zedqlite.ast.{ColSpec, CreateIndexStmt, CreateTableStmt, ExprNode, get_expr, get_stmt};
+import src.zedqlite.btree.{bt_table_delete, bt_table_insert, bt_table_max_rowid};
+import src.zedqlite.btree_cursor.{bt_cursor_first, bt_cursor_next, bt_cursor_rowid, bt_cursor_values};
+import src.zedqlite.pager.{Pager};
+import src.zedqlite.parser.{parse_sql};
+import src.zedqlite.record.{decode_record, encode_record};
+import src.zedqlite.value.{SqlAffinity, SqlValue, affinity_from_type_name, apply_affinity, get_val};
+import src.zedqlite.value_fmt.{get_s, str_eq_nocase};
+
+/// Resolved column schema definition.
+struct ColDef {
+    name: Utf8String,
+    type_name: Utf8String,
+    affinity: SqlAffinity,
+    is_pk: bool,
+    is_int_pk: bool,
+    autoinc: bool,
+    not_null: bool,
+    is_unique: bool,
+    has_default: bool,
+    default_val: SqlValue,
+}
+
+/// Resolved table schema entry stored in `sqlite_schema`.
+struct TableSchema { name: Utf8String, rootpage: int, cols: [ColDef], rowid_col: int, sql: Utf8String }
+
+/// Resolved secondary index schema entry stored in `sqlite_schema`.
+struct IndexSchema {
+    name: Utf8String,
+    tbl_name: Utf8String,
+    rootpage: int,
+    col_names: [Utf8String],
+    col_idxs: [int],
+    is_unique: bool,
+    sql: Utf8String,
+}
+
+/// In-memory database schema catalog synchronized with Page 1 `sqlite_schema`.
+struct Schema { tables: [TableSchema], indexes: [IndexSchema], next_schema_rowid: int }
+
+/// Creates an empty schema catalog.
+schema_empty() -> Schema = Schema(tables: [], indexes: [], next_schema_rowid: 1);
+
+/// Safe column definition lookup.
+get_col_def(cols: [ColDef], idx: int) -> ColDef = cols.get(idx)
+    else #outOfBounds -> @sentinel ColDef(
+        name: "",
+        type_name: "",
+        affinity: #affBlob,
+        is_pk: false,
+        is_int_pk: false,
+        autoinc: false,
+        not_null: false,
+        is_unique: false,
+        has_default: false,
+        default_val: #sqlNull,
+    );
+
+/// Safe table schema lookup.
+get_tbl_schema(ts: [TableSchema], idx: int) -> TableSchema = ts.get(idx)
+    else #outOfBounds -> @sentinel TableSchema(name: "", rootpage: 0, cols: [], rowid_col: -1, sql: "");
+
+/// Safe index schema lookup.
+get_idx_schema(xs: [IndexSchema], idx: int) -> IndexSchema = xs.get(idx)
+    else #outOfBounds -> @sentinel IndexSchema(
+        name: "",
+        tbl_name: "",
+        rootpage: 0,
+        col_names: [],
+        col_idxs: [],
+        is_unique: false,
+        sql: "",
+    );
+
+/// Evaluates a constant default expression (literal or unary `-`/`+` literal) at DDL time.
+local eval_default_const(exprs: [ExprNode], eid: int) -> SqlValue {
+    if eid < 0 { #sqlNull } else {
+        match get_expr(exprs, eid) {
+            #exLit(v) -> v,
+            #exUnary(op, arg) -> match op {
+                #unNeg -> match eval_default_const(exprs, arg) {
+                    #sqlInt(i) -> #sqlInt(-i),
+                    #sqlReal(r) -> #sqlReal(-r),
+                    _ -> #sqlNull,
+                },
+                #unPos -> eval_default_const(exprs, arg),
+                _ -> #sqlNull,
+            },
+            _ -> #sqlNull,
+        }
+    }
+}
+
+/// Builds a `TableSchema` from a parsed `CreateTableStmt` and assigned [rootpage].
+table_schema_from_ast(exprs: [ExprNode], ct: CreateTableStmt, rootpage: int) -> TableSchema {
+    single_tbl_pk = if ct.pk_cols.len == 1 then get_s(ct.pk_cols, 0, "") else "";
+    pk_count = loop i {
+        initial .c = 0;
+        while i < ct.cols.len;
+        cs = ct.cols.get(i)
+            else #outOfBounds -> @sentinel ColSpec(
+                name: "",
+                type_name: "",
+                is_pk: false,
+                autoinc: false,
+                not_null: false,
+                is_unique: false,
+                default_expr: -1,
+            );
+        is_p = cs.is_pk || single_tbl_pk != "" && str_eq_nocase(cs.name, single_tbl_pk);
+        c' = if is_p then c + 1 else c;
+    }.c;
+    st = loop i {
+        initial .defs: [ColDef] = [];
+        initial .rid_col = -1;
+        while i < ct.cols.len;
+        cs = ct.cols.get(i)
+            else #outOfBounds -> @sentinel ColSpec(
+                name: "",
+                type_name: "",
+                is_pk: false,
+                autoinc: false,
+                not_null: false,
+                is_unique: false,
+                default_expr: -1,
+            );
+        is_p = cs.is_pk || single_tbl_pk != "" && str_eq_nocase(cs.name, single_tbl_pk);
+        is_ipk = is_p && pk_count == 1 && ct.pk_cols.len <= 1 && str_eq_nocase(cs.type_name, "INTEGER");
+        aff = affinity_from_type_name(cs.type_name);
+        dval = eval_default_const(exprs, cs.default_expr);
+        cd = ColDef(
+            name: cs.name,
+            type_name: cs.type_name,
+            affinity: aff,
+            is_pk: is_p,
+            is_int_pk: is_ipk,
+            autoinc: cs.autoinc,
+            not_null: cs.not_null,
+            is_unique: cs.is_unique,
+            has_default: cs.default_expr >= 0,
+            default_val: dval,
+        );
+        defs' = defs.push(cd);
+        rid_col' = if is_ipk then i else rid_col;
+    };
+    TableSchema(name: ct.name, rootpage:, cols: st.defs, rowid_col: st.rid_col, sql: ct.raw_sql)
+}
+
+/// Resolves a column name in [tbl] (`-2` for `rowid`/`_rowid_`/`oid` alias if no column matches, `-1` if
+/// absent).
+schema_col_index(tbl: TableSchema, col_name: Utf8String) -> int {
+    hit = loop i {
+        initial .idx = -1;
+        while i < tbl.cols.len && idx < 0;
+        if str_eq_nocase(get_col_def(tbl.cols, i).name, col_name) {
+            idx' = i;
+        };
+    }.idx;
+    if hit >= 0 { hit } else if str_eq_nocase(col_name, "rowid")
+        || str_eq_nocase(col_name, "_rowid_")
+        || str_eq_nocase(col_name, "oid") { -2 } else { -1 }
+}
+
+/// Builds an `IndexSchema` from a parsed `CreateIndexStmt`, target table [tbl], and [rootpage].
+index_schema_from_ast(ci: CreateIndexStmt, tbl: TableSchema, rootpage: int) -> IndexSchema
+    | #err(Utf8String) {
+    st = loop i {
+        initial .cidxs: [int] = [];
+        initial .err = "";
+        while i < ci.cols.len && err == "";
+        cn = get_s(ci.cols, i, "");
+        cidx = schema_col_index(tbl, cn);
+        if cidx < 0 {
+            err' = "no such column: " ++ cn ++ " in table " ++ tbl.name;
+        } else {
+            cidxs' = cidxs.push(cidx);
+        };
+    };
+    if st.err != "" { #err(st.err) } else {
+        IndexSchema(
+            name: ci.name,
+            tbl_name: tbl.name,
+            rootpage:,
+            col_names: ci.cols,
+            col_idxs: st.cidxs,
+            is_unique: ci.is_unique,
+            sql: ci.raw_sql,
+        )
+    }
+}
+
+/// Looks up a table by case-insensitive name in [s].
+schema_find_table(s: Schema, name: Utf8String) -> TableSchema | #notFound {
+    st = loop i {
+        initial .idx = -1;
+        while i < s.tables.len && idx < 0;
+        if str_eq_nocase(get_tbl_schema(s.tables, i).name, name) {
+            idx' = i;
+        };
+    }.idx;
+    if st < 0 then #notFound else get_tbl_schema(s.tables, st)
+}
+
+/// Looks up an index by case-insensitive name in [s].
+schema_find_index(s: Schema, name: Utf8String) -> IndexSchema | #notFound {
+    st = loop i {
+        initial .idx = -1;
+        while i < s.indexes.len && idx < 0;
+        if str_eq_nocase(get_idx_schema(s.indexes, i).name, name) {
+            idx' = i;
+        };
+    }.idx;
+    if st < 0 then #notFound else get_idx_schema(s.indexes, st)
+}
+
+/// Returns all secondary indexes belonging to table [tbl_name].
+schema_table_indexes(s: Schema, tbl_name: Utf8String) -> [IndexSchema] = loop i {
+    initial .out: [IndexSchema] = [];
+    while i < s.indexes.len;
+    ix = get_idx_schema(s.indexes, i);
+    out' = if str_eq_nocase(ix.tbl_name, tbl_name) then out.push(ix) else out;
+}.out;
+
+/// Loads the complete `Schema` catalog by scanning and parsing Page 1 `sqlite_schema` (authentic SQLite).
+schema_load(p: Pager) -> Schema | #err(Utf8String) {
+    // Collect raw catalog rows `(type, name, tbl_name, rootpage, sql)` from Page 1 B+-tree.
+    raw = loop {
+        initial .cur = bt_cursor_first(p, 1, false);
+        initial .rows: [[SqlValue]] = [];
+        initial .max_rid = 0;
+        while cur.valid;
+        rid = bt_cursor_rowid(p, cur);
+        vals = bt_cursor_values(p, cur);
+        rows' = rows.push(vals);
+        max_rid' = if rid > max_rid then rid else max_rid;
+        cur' = bt_cursor_next(p, cur);
+    };
+    // Pass 1: parse all `table` entries.
+    t_res = loop i {
+        initial .tbls: [TableSchema] = [];
+        while i < raw.rows.len;
+        row = raw.rows.get(i) else #outOfBounds -> @sentinel [];
+        typ = match get_val(row, 0) { #sqlText(s) -> s, _ -> "" };
+        rp = match get_val(row, 3) { #sqlInt(n) -> n, _ -> 0 };
+        sql_s = match get_val(row, 4) { #sqlText(s) -> s, _ -> "" };
+        if typ == "table" && rp > 0 && sql_s != "" {
+            match parse_sql(sql_s) {
+                #err(_) -> {},
+                ps -> if ps.top_stmts.len > 0 {
+                    sid = ps.top_stmts.get(0) else #outOfBounds -> @sentinel 0;
+                    match get_stmt(ps.stmts, sid) {
+                        #stCreateTable(ct) -> {
+                            tbls' = tbls.push(table_schema_from_ast(ps.exprs, ct, rp));
+                        },
+                        _ -> {},
+                    };
+                },
+            };
+        };
+    }.tbls;
+    s1 = Schema(tables: t_res, indexes: [], next_schema_rowid: raw.max_rid + 1);
+    // Pass 2: parse all `index` entries.
+    i_res = loop i {
+        initial .idxs: [IndexSchema] = [];
+        while i < raw.rows.len;
+        row = raw.rows.get(i) else #outOfBounds -> @sentinel [];
+        typ = match get_val(row, 0) { #sqlText(s) -> s, _ -> "" };
+        rp = match get_val(row, 3) { #sqlInt(n) -> n, _ -> 0 };
+        sql_s = match get_val(row, 4) { #sqlText(s) -> s, _ -> "" };
+        if typ == "index" && rp > 0 && sql_s != "" {
+            match parse_sql(sql_s) {
+                #err(_) -> {},
+                ps -> if ps.top_stmts.len > 0 {
+                    sid = ps.top_stmts.get(0) else #outOfBounds -> @sentinel 0;
+                    match get_stmt(ps.stmts, sid) {
+                        #stCreateIndex(ci) -> match schema_find_table(s1, ci.tbl_name) {
+                            #notFound -> {},
+                            tbl -> match index_schema_from_ast(ci, tbl, rp) {
+                                #err(_) -> {},
+                                ix -> {
+                                    idxs' = idxs.push(ix);
+                                },
+                            },
+                        },
+                        _ -> {},
+                    };
+                },
+            };
+        };
+    }.idxs;
+    Schema(tables: t_res, indexes: i_res, next_schema_rowid: raw.max_rid + 1)
+}
+
+/// Inserts a new row into Page 1 `sqlite_schema` and returns `(pager', rowid)`.
+schema_write_entry(
+    p: Pager,
+    typ: Utf8String,
+    name: Utf8String,
+    tbl_name: Utf8String,
+    rootpage: int,
+    sql: Utf8String,
+) -> (Pager, int) {
+    rid = bt_table_max_rowid(p, 1) + 1;
+    rec = encode_record(
+        [#sqlText(typ), #sqlText(name), #sqlText(tbl_name), #sqlInt(rootpage), #sqlText(sql)],
+    );
+    match bt_table_insert(p, 1, rid, rec, true) { #constraintErr -> (p, rid), (p2, _) -> (p2, rid) }
+}
+
+/// Deletes every row in Page 1 `sqlite_schema` matching `(typ, name)` (or all entries for dropped table).
+schema_delete_entries(p: Pager, typ: Utf8String, name: Utf8String, match_tbl: bool) -> Pager {
+    rids = loop {
+        initial .cur = bt_cursor_first(p, 1, false);
+        initial .out: [int] = [];
+        while cur.valid;
+        vals = bt_cursor_values(p, cur);
+        rt = match get_val(vals, 0) { #sqlText(s) -> s, _ -> "" };
+        rn = match get_val(vals, 1) { #sqlText(s) -> s, _ -> "" };
+        rtn = match get_val(vals, 2) { #sqlText(s) -> s, _ -> "" };
+        hit = if match_tbl then str_eq_nocase(rtn, name) else rt == typ && str_eq_nocase(rn, name);
+        out' = if hit then out.push(bt_cursor_rowid(p, cur)) else out;
+        cur' = bt_cursor_next(p, cur);
+    }.out;
+    loop i {
+        initial .pr = p;
+        while i < rids.len;
+        rid = rids.get(i) else #outOfBounds -> @sentinel 0;
+        (pr2, _) = bt_table_delete(pr, 1, rid);
+        pr' = pr2;
+    }.pr
+}
+
+/// Decodes a table record directly from `buf[pos .. pos+len)`, substituting `rowid` into
+/// `INTEGER PRIMARY KEY`.
+table_decode_row_at(tbl: TableSchema, rowid: int, buf: [int], pos: int, len: int) -> [SqlValue] {
+    vals = match decode_record(buf, pos, len) { #err(_) -> [], vs -> vs };
+    loop i {
+        initial .out: [SqlValue] = [];
+        while i < tbl.cols.len;
+        v = if i == tbl.rowid_col { #sqlInt(rowid) } else if i < vals.len { get_val(vals, i) } else {
+            cd = get_col_def(tbl.cols, i);
+            if cd.has_default then cd.default_val else #sqlNull
+        };
+        out' = out.push(v);
+    }.out
+}
+
+/// Decodes a table record payload into column values, substituting `rowid` into `INTEGER PRIMARY KEY`.
+table_decode_row(tbl: TableSchema, rowid: int, raw: [int]) -> [SqlValue] = table_decode_row_at(
+    tbl,
+    rowid,
+    raw,
+    0,
+    raw.len,
+);
+
+/// Encodes column values for [tbl] into authentic SQLite 3 record bytes (writing NULL for rowid alias).
+table_encode_row(tbl: TableSchema, vals: [SqlValue]) -> [int] {
+    disk_vals = loop i {
+        initial .out: [SqlValue] = [];
+        while i < tbl.cols.len;
+        v = if i == tbl.rowid_col { #sqlNull } else {
+            cd = get_col_def(tbl.cols, i);
+            apply_affinity(get_val(vals, i), cd.affinity)
+        };
+        out' = out.push(v);
+    }.out;
+    encode_record(disk_vals)
+}
+
+/// Extracts the secondary index key tuple `[col_0, ..., col_{k-1}, rowid]` for [ix] from table row [vals].
+index_key_from_row(ix: IndexSchema, vals: [SqlValue], rowid: int) -> [SqlValue] = loop i {
+    initial .out: [SqlValue] = [];
+    while i < ix.col_idxs.len;
+    ci = ix.col_idxs.get(i) else #outOfBounds -> @sentinel 0;
+    out' = out.push(get_val(vals, ci));
+}.out.push(#sqlInt(rowid));

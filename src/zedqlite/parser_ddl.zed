@@ -1,0 +1,452 @@
+//! SQL DDL, DML (`UPDATE`/`DELETE`), transaction, and `PRAGMA` statement parsers
+//! (`libzed::zedqlite::parser_ddl`, `PortCaps = []`).
+
+PortCaps = [];
+
+import src.zedqlite.ast.{
+    ColSpec,
+    CreateIndexStmt,
+    CreateTableStmt,
+    DeleteStmt,
+    Parser,
+    Stmt,
+    UpdateStmt,
+    p_add_stmt,
+    p_advance,
+    p_eat_kw,
+    p_expect_ident,
+    p_expect_kw,
+    p_is_kw,
+    p_peek,
+};
+import src.zedqlite.parser_expr.{parse_expr};
+
+/// Parses a comma-separated list of column identifiers inside `(col1, col2, ...)`.
+parse_ident_paren_list(p0: Parser) -> (Parser, [Utf8String]) | #err(Utf8String) {
+    if !(p_peek(p0).kind is #tkLParen) { #err("expected '(' before column list") } else {
+        st = loop {
+            initial .pr = p_advance(p0);
+            initial .cols: [Utf8String] = [];
+            initial .err = "";
+            initial .done = false;
+            while !done && err == "";
+            match p_expect_ident(pr) {
+                #err(e) -> {
+                    err' = e;
+                },
+                (pa, cname) -> {
+                    cols' = cols.push(cname);
+                    // Skip optional ASC/DESC/COLLATE on index column terms
+                    (pb, _) = p_eat_kw(pa, "ASC");
+                    (pc, _) = p_eat_kw(pb, "DESC");
+                    if p_peek(pc).kind is #tkComma {
+                        pr' = p_advance(pc);
+                    } else {
+                        pr' = pc;
+                        done' = true;
+                    };
+                },
+            };
+        };
+        if st.err != "" { #err(st.err) } else if !(p_peek(st.pr).kind is #tkRParen) {
+            #err("expected ')' closing column list")
+        } else { (p_advance(st.pr), st.cols) }
+    }
+}
+
+local is_col_constraint_kw(p: Parser) -> bool = p_is_kw(p, "PRIMARY")
+    || p_is_kw(p, "NOT")
+    || p_is_kw(p, "NULL")
+    || p_is_kw(p, "UNIQUE")
+    || p_is_kw(p, "DEFAULT")
+    || p_is_kw(p, "CHECK")
+    || p_is_kw(p, "REFERENCES")
+    || p_is_kw(p, "CONSTRAINT")
+    || p_is_kw(p, "COLLATE")
+    || p_is_kw(p, "AUTOINCREMENT");
+
+/// Parses column type tokens (e.g. `VARCHAR(64)`, `DOUBLE PRECISION`, `INTEGER`) until constraint/`,`/`)`.
+local parse_col_type_name(p0: Parser) -> (Parser, Utf8String) {
+    st = loop {
+        initial .pr = p0;
+        initial .parts: [Utf8String] = [];
+        initial .done = false;
+        while !done;
+        tk = p_peek(pr).kind;
+        if tk is #tkComma || tk is #tkRParen || tk is #tkEof || is_col_constraint_kw(pr) {
+            done' = true;
+        } else if tk is #tkLParen {
+            pr' = loop {
+                initial .q = p_advance(pr);
+                initial .d = 1;
+                while d > 0 && !(p_peek(q).kind is #tkEof);
+                k = p_peek(q).kind;
+                d' = if k is #tkLParen { d + 1 } else if k is #tkRParen { d - 1 } else { d };
+                q' = p_advance(q);
+            }.q;
+        } else {
+            parts' = parts.push(p_peek(pr).text);
+            pr' = p_advance(pr);
+        };
+    };
+    (st.pr, st.parts.concat(" "))
+}
+
+local skip_paren_group(p0: Parser) -> Parser = loop {
+    initial .q = p_advance(p0);
+    initial .d = 1;
+    while d > 0 && !(p_peek(q).kind is #tkEof);
+    k = p_peek(q).kind;
+    d' = if k is #tkLParen { d + 1 } else if k is #tkRParen { d - 1 } else { d };
+    q' = p_advance(q);
+}.q;
+
+/// Parses one column definition inside `CREATE TABLE (...)`.
+local parse_col_def(p0: Parser) -> (Parser, ColSpec) | #err(Utf8String) = match p_expect_ident(p0) {
+    #err(e) -> #err(e),
+    (p1, cname) -> {
+        (p2, tname) = parse_col_type_name(p1);
+        st = loop {
+            initial .pr = p2;
+            initial .is_pk = false;
+            initial .autoinc = false;
+            initial .not_null = false;
+            initial .is_unique = false;
+            initial .def_e = -1;
+            initial .err = "";
+            initial .done = false;
+            while !done && err == "";
+            if p_is_kw(pr, "PRIMARY") {
+                match p_expect_kw(p_advance(pr), "KEY") {
+                    #err(e) -> {
+                        err' = e;
+                    },
+                    pa -> {
+                        (pb, _) = p_eat_kw(pa, "ASC");
+                        (pc, _) = p_eat_kw(pb, "DESC");
+                        (pd, ai) = p_eat_kw(pc, "AUTOINCREMENT");
+                        (is_pk', autoinc', pr') = (true, autoinc || ai, pd);
+                    },
+                };
+            } else if p_is_kw(pr, "AUTOINCREMENT") {
+                (autoinc', pr') = (true, p_advance(pr));
+            } else if p_is_kw(pr, "NOT") {
+                match p_expect_kw(p_advance(pr), "NULL") {
+                    #err(e) -> {
+                        err' = e;
+                    },
+                    pa -> {
+                        (not_null', pr') = (true, pa);
+                    },
+                };
+            } else if p_is_kw(pr, "NULL") {
+                pr' = p_advance(pr);
+            } else if p_is_kw(pr, "UNIQUE") {
+                (is_unique', pr') = (true, p_advance(pr));
+            } else if p_is_kw(pr, "DEFAULT") {
+                match parse_expr(p_advance(pr)) {
+                    #err(e) -> {
+                        err' = e;
+                    },
+                    (pa, eid) -> {
+                        (def_e', pr') = (eid, pa);
+                    },
+                };
+            } else if p_is_kw(pr, "COLLATE") {
+                pr' = p_advance(p_advance(pr));
+            } else if p_is_kw(pr, "CHECK") && p_peek(p_advance(pr)).kind is #tkLParen {
+                pr' = skip_paren_group(p_advance(pr));
+            } else {
+                done' = true;
+            };
+        };
+        if st.err != "" { #err(st.err) } else {
+            (
+                st.pr,
+                ColSpec(
+                    name: cname,
+                    type_name: tname,
+                    is_pk: st.is_pk,
+                    autoinc: st.autoinc,
+                    not_null: st.not_null,
+                    is_unique: st.is_unique,
+                    default_expr: st.def_e,
+                ),
+            )
+        }
+    },
+};
+
+/// Skips a table-level constraint (`UNIQUE`/`CHECK`/`FOREIGN`) up to top-level `,` or `)`.
+local skip_table_constraint(p0: Parser) -> Parser = loop {
+    initial .q = p0;
+    initial .d = 0;
+    initial .stop = false;
+    while !stop && !(p_peek(q).kind is #tkEof);
+    k = p_peek(q).kind;
+    if d == 0 && (k is #tkComma || k is #tkRParen) {
+        stop' = true;
+    } else {
+        d' = if k is #tkLParen { d + 1 } else if k is #tkRParen { d - 1 } else { d };
+        q' = p_advance(q);
+    };
+}.q;
+
+/// Parses the parenthesized column and table-constraint list inside `CREATE TABLE name (...)`.
+local parse_table_body(p0: Parser) -> (Parser, [ColSpec], [Utf8String]) | #err(Utf8String) {
+    st = loop {
+        initial .pr = p0;
+        initial .cols: [ColSpec] = [];
+        initial .pks: [Utf8String] = [];
+        initial .err = "";
+        initial .done = false;
+        while !done && err == "";
+        if p_is_kw(pr, "PRIMARY") {
+            match p_expect_kw(p_advance(pr), "KEY") {
+                #err(e) -> {
+                    err' = e;
+                },
+                pa -> match parse_ident_paren_list(pa) {
+                    #err(e) -> {
+                        err' = e;
+                    },
+                    (pb, pkc) -> {
+                        pks' = pkc;
+                        pr' = if p_peek(pb).kind is #tkComma then p_advance(pb) else pb;
+                        done' = !(p_peek(pb).kind is #tkComma);
+                    },
+                },
+            };
+        } else if p_is_kw(pr, "UNIQUE") || p_is_kw(pr, "CHECK") || p_is_kw(pr, "FOREIGN") {
+            pa = skip_table_constraint(pr);
+            pr' = if p_peek(pa).kind is #tkComma then p_advance(pa) else pa;
+            done' = !(p_peek(pa).kind is #tkComma);
+        } else {
+            match parse_col_def(pr) {
+                #err(e) -> {
+                    err' = e;
+                },
+                (pa, cspec) -> {
+                    cols' = cols.push(cspec);
+                    pr' = if p_peek(pa).kind is #tkComma then p_advance(pa) else pa;
+                    done' = !(p_peek(pa).kind is #tkComma);
+                },
+            };
+        };
+    };
+    if st.err != "" then #err(st.err) else (st.pr, st.cols, st.pks)
+}
+
+/// Parses `CREATE [TEMP|TEMPORARY] TABLE [IF NOT EXISTS] name (...)`.
+parse_create_table(p0: Parser, start_byte: int, is_temp: bool) -> (Parser, int) | #err(Utf8String) {
+    (p1, has_if) = p_eat_kw(p0, "IF");
+    p2_res = if has_if {
+        match p_expect_kw(p1, "NOT") { #err(e) -> #err(e), pa -> p_expect_kw(pa, "EXISTS") }
+    } else { p1 };
+    match p2_res {
+        #err(e) -> #err(e),
+        p2 -> match p_expect_ident(p2) {
+            #err(e) -> #err(e),
+            (p3, tname) -> if !(p_peek(p3).kind is #tkLParen) {
+                #err("expected '(' in CREATE TABLE " ++ tname)
+            } else {
+                match parse_table_body(p_advance(p3)) {
+                    #err(e) -> #err(e),
+                    (p4, cols, pks) -> if !(p_peek(p4).kind is #tkRParen) {
+                        #err("expected ')' closing CREATE TABLE " ++ tname)
+                    } else {
+                        end_pos = p_peek(p4).pos + 1;
+                        raw = p0.sql.slice(start_byte, end_pos);
+                        p_add_stmt(
+                            p_advance(p4),
+                            #stCreateTable(
+                                CreateTableStmt(
+                                    name: tname,
+                                    if_not_exists: has_if,
+                                    is_temp:,
+                                    cols:,
+                                    pk_cols: pks,
+                                    raw_sql: raw,
+                                ),
+                            ),
+                        )
+                    },
+                }
+            },
+        },
+    }
+}
+
+/// Parses `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON tbl (cols...)`.
+parse_create_index(p0: Parser, start_byte: int, is_unique: bool) -> (Parser, int) | #err(Utf8String) {
+    (p1, has_if) = p_eat_kw(p0, "IF");
+    p2_res = if has_if {
+        match p_expect_kw(p1, "NOT") { #err(e) -> #err(e), pa -> p_expect_kw(pa, "EXISTS") }
+    } else { p1 };
+    match p2_res {
+        #err(e) -> #err(e),
+        p2 -> match p_expect_ident(p2) {
+            #err(e) -> #err(e),
+            (p3, iname) -> match p_expect_kw(p3, "ON") {
+                #err(e) -> #err(e),
+                p4 -> match p_expect_ident(p4) {
+                    #err(e) -> #err(e),
+                    (p5, tname) -> match parse_ident_paren_list(p5) {
+                        #err(e) -> #err(e),
+                        (p6, cols) -> {
+                            end_byte = if p6.pos > 0 {
+                                (p6.toks.get(p6.pos - 1) else #outOfBounds -> @sentinel p_peek(p6)).pos + 1
+                            } else { p0.sql.byte_len };
+                            raw = p0.sql.slice(start_byte, end_byte);
+                            p_add_stmt(
+                                p6,
+                                #stCreateIndex(
+                                    CreateIndexStmt(
+                                        name: iname,
+                                        tbl_name: tname,
+                                        cols:,
+                                        is_unique:,
+                                        if_not_exists: has_if,
+                                        raw_sql: raw,
+                                    ),
+                                ),
+                            )
+                        },
+                    },
+                },
+            },
+        },
+    }
+}
+
+/// Parses `DROP TABLE/INDEX [IF EXISTS] name`.
+parse_drop_stmt(p0: Parser) -> (Parser, int) | #err(Utf8String) {
+    p1 = p_advance(p0);
+    is_tbl = p_is_kw(p1, "TABLE");
+    is_idx = p_is_kw(p1, "INDEX");
+    if !is_tbl && !is_idx { #err("expected TABLE or INDEX after DROP") } else {
+        (p2, has_if) = p_eat_kw(p_advance(p1), "IF");
+        p3_res = if has_if then p_expect_kw(p2, "EXISTS") else p2;
+        match p3_res {
+            #err(e) -> #err(e),
+            p3 -> match p_expect_ident(p3) {
+                #err(e) -> #err(e),
+                (p4, nm) -> p_add_stmt(
+                    p4,
+                    if is_tbl then #stDropTable(nm, has_if) else #stDropIndex(nm, has_if),
+                ),
+            },
+        }
+    }
+}
+
+/// Parses `UPDATE tbl SET col = expr, ... [WHERE expr]`.
+parse_update_stmt(p0: Parser) -> (Parser, int) | #err(Utf8String) = match p_expect_ident(p_advance(p0)) {
+    #err(e) -> #err(e),
+    (p1, tname) -> match p_expect_kw(p1, "SET") {
+        #err(e) -> #err(e),
+        p2 -> {
+            st = loop {
+                initial .pr = p2;
+                initial .cols: [Utf8String] = [];
+                initial .exprs: [int] = [];
+                initial .err = "";
+                initial .done = false;
+                while !done && err == "";
+                match p_expect_ident(pr) {
+                    #err(e) -> {
+                        err' = e;
+                    },
+                    (pa, cname) -> if !(p_peek(pa).kind is #tkEq) {
+                        err' = "expected '=' in UPDATE SET";
+                    } else {
+                        match parse_expr(p_advance(pa)) {
+                            #err(e) -> {
+                                err' = e;
+                            },
+                            (pb, eid) -> {
+                                cols' = cols.push(cname);
+                                exprs' = exprs.push(eid);
+                                if p_peek(pb).kind is #tkComma {
+                                    pr' = p_advance(pb);
+                                } else {
+                                    pr' = pb;
+                                    done' = true;
+                                };
+                            },
+                        };
+                    },
+                };
+            };
+            if st.err != "" { #err(st.err) } else {
+                wres = if p_is_kw(st.pr, "WHERE") { parse_expr(p_advance(st.pr)) } else { (st.pr, -1) };
+                match wres {
+                    #err(e) -> #err(e),
+                    (pf, we) -> p_add_stmt(
+                        pf,
+                        #stUpdate(
+                            UpdateStmt(tbl_name: tname, set_cols: st.cols, set_exprs: st.exprs, where_e: we),
+                        ),
+                    ),
+                }
+            }
+        },
+    },
+};
+
+/// Parses `DELETE FROM tbl [WHERE expr]`.
+parse_delete_stmt(p0: Parser) -> (Parser, int) | #err(Utf8String) = match p_expect_kw(p_advance(p0), "FROM") {
+    #err(e) -> #err(e),
+    p1 -> match p_expect_ident(p1) {
+        #err(e) -> #err(e),
+        (p2, tname) -> {
+            wres = if p_is_kw(p2, "WHERE") { parse_expr(p_advance(p2)) } else { (p2, -1) };
+            match wres {
+                #err(e) -> #err(e),
+                (p3, we) -> p_add_stmt(p3, #stDelete(DeleteStmt(tbl_name: tname, where_e: we))),
+            }
+        },
+    },
+};
+
+/// Parses `BEGIN`, `COMMIT`/`END`, `ROLLBACK [TO [SAVEPOINT] name]`, `SAVEPOINT name`, `RELEASE name`,
+/// `PRAGMA`.
+parse_txn_or_pragma(p0: Parser) -> (Parser, int) | #err(Utf8String) {
+    kw = p_peek(p0).upper;
+    p1 = p_advance(p0);
+    if kw == "BEGIN" {
+        (pa, _) = p_eat_kw(p1, "DEFERRED");
+        (pb, _) = p_eat_kw(pa, "IMMEDIATE");
+        (pc, _) = p_eat_kw(pb, "EXCLUSIVE");
+        (pd, _) = p_eat_kw(pc, "TRANSACTION");
+        p_add_stmt(pd, #stBegin)
+    } else if kw == "COMMIT" || kw == "END" {
+        (pa, _) = p_eat_kw(p1, "TRANSACTION");
+        p_add_stmt(pa, #stCommit)
+    } else if kw == "ROLLBACK" {
+        (pa, _) = p_eat_kw(p1, "TRANSACTION");
+        if p_is_kw(pa, "TO") {
+            (pb, _) = p_eat_kw(p_advance(pa), "SAVEPOINT");
+            match p_expect_ident(pb) { #err(e) -> #err(e), (pc, nm) -> p_add_stmt(pc, #stRollbackTo(nm)) }
+        } else { p_add_stmt(pa, #stRollback) }
+    } else if kw == "SAVEPOINT" {
+        match p_expect_ident(p1) { #err(e) -> #err(e), (pa, nm) -> p_add_stmt(pa, #stSavepoint(nm)) }
+    } else if kw == "RELEASE" {
+        (pa, _) = p_eat_kw(p1, "SAVEPOINT");
+        match p_expect_ident(pa) { #err(e) -> #err(e), (pb, nm) -> p_add_stmt(pb, #stRelease(nm)) }
+    } else if kw == "PRAGMA" {
+        match p_expect_ident(p1) {
+            #err(e) -> #err(e),
+            (pa, nm) -> if p_peek(pa).kind is #tkEq {
+                pb = p_advance(pa);
+                p_add_stmt(p_advance(pb), #stPragma(nm.lower(), p_peek(pb).text))
+            } else if p_peek(pa).kind is #tkLParen {
+                pb = p_advance(pa);
+                arg_t = p_peek(pb).text;
+                pc = p_advance(pb);
+                pd = if p_peek(pc).kind is #tkRParen then p_advance(pc) else pc;
+                p_add_stmt(pd, #stPragma(nm.lower(), arg_t))
+            } else { p_add_stmt(pa, #stPragma(nm.lower(), "")) },
+        }
+    } else { #err("unexpected statement keyword: " ++ kw) }
+}

@@ -1,0 +1,336 @@
+//! SQL DML execution (`INSERT`, `INSERT...SELECT`, `UPDATE`, `DELETE`) with constraint checks and secondary
+//! index maintenance (`libzed::zedqlite::vdbe_dml`, `PortCaps = []`).
+
+PortCaps = [];
+
+import src.zedqlite.ast.{ConflictMode, DeleteStmt, ExprNode, InsertStmt, Stmt, UpdateStmt, get_stmt};
+import src.zedqlite.btree.{bt_table_delete, bt_table_get, bt_table_insert, bt_table_max_rowid};
+import src.zedqlite.btree_index.{bt_index_delete, bt_index_has_prefix, bt_index_insert};
+import src.zedqlite.pager.{Pager};
+import src.zedqlite.planner.{plan_table_access};
+import src.zedqlite.record.{encode_record};
+import src.zedqlite.schema.{
+    IndexSchema,
+    Schema,
+    TableSchema,
+    get_col_def,
+    get_idx_schema,
+    index_key_from_row,
+    schema_col_index,
+    schema_find_table,
+    schema_table_indexes,
+    table_decode_row,
+    table_encode_row,
+};
+import src.zedqlite.value.{
+    SqlValue,
+    apply_affinity,
+    get_val,
+    set_val,
+    val_compare,
+    val_is_truthy,
+    val_to_int,
+};
+import src.zedqlite.value_fmt.{get_i, get_s, str_eq_nocase};
+import src.zedqlite.vdbe_funcs.{EvalCtx, eval_expr_pure};
+import src.zedqlite.vdbe_join.{QueryParams, build_tbl_col_meta, scan_table_with_plan};
+import src.zedqlite.vdbe_query.{exec_select_stmt};
+
+/// Result of executing a DML or DDL statement.
+struct DdlResult {
+    pager: Pager,
+    schema: Schema,
+    rows: [[SqlValue]],
+    col_names: [Utf8String],
+    changes: int,
+    last_rowid: int,
+}
+
+/// Constructs a row-less `DdlResult`.
+ok_ddl(p: Pager, s: Schema, changes: int, last_rowid: int) -> DdlResult = DdlResult(
+    pager: p,
+    schema: s,
+    rows: [],
+    col_names: [],
+    changes:,
+    last_rowid:,
+);
+
+/// Extracts the indexed prefix columns (without trailing rowid) for [ix].
+index_prefix_from_row(ix: IndexSchema, vals: [SqlValue]) -> [SqlValue] = loop i {
+    initial .out: [SqlValue] = [];
+    while i < ix.col_idxs.len;
+    out' = out.push(get_val(vals, get_i(ix.col_idxs, i, 0)));
+}.out;
+
+/// Validates `NOT NULL` and `UNIQUE` constraints on [vals] for [tbl].
+local check_insert_constraints(
+    p: Pager,
+    tbl: TableSchema,
+    idxs: [IndexSchema],
+    vals: [SqlValue],
+) -> Utf8String {
+    nn_err = loop k {
+        initial .e = "";
+        while k < tbl.cols.len && e == "";
+        cd = get_col_def(tbl.cols, k);
+        if cd.not_null && !cd.is_int_pk && get_val(vals, k) is #sqlNull {
+            e' = "NOT NULL constraint failed: " ++ tbl.name ++ "." ++ cd.name;
+        };
+    }.e;
+    if nn_err != "" { nn_err } else {
+        loop j {
+            initial .e = "";
+            while j < idxs.len && e == "";
+            ix = get_idx_schema(idxs, j);
+            if ix.is_unique && bt_index_has_prefix(p, ix.rootpage, index_prefix_from_row(ix, vals)) {
+                e' = "UNIQUE constraint failed: " ++ ix.name;
+            };
+        }.e
+    }
+}
+
+/// Inserts one row into [tbl] and updates every secondary index atomically.
+insert_row_into_table(
+    p: Pager,
+    schema: Schema,
+    tbl: TableSchema,
+    raw_vals: [SqlValue],
+    explicit_rid: int,
+    has_rid: bool,
+    conf: ConflictMode,
+) -> (Pager, int, int) | #err(Utf8String) {
+    vals0 = loop k {
+        initial .o: [SqlValue] = [];
+        while k < tbl.cols.len;
+        cd = get_col_def(tbl.cols, k);
+        o' = o.push(apply_affinity(get_val(raw_vals, k), cd.affinity));
+    }.o;
+    rid = if has_rid { explicit_rid } else if tbl.rowid_col >= 0
+        && !(get_val(vals0, tbl.rowid_col) is #sqlNull) { val_to_int(get_val(vals0, tbl.rowid_col)) } else {
+        bt_table_max_rowid(p, tbl.rootpage) + 1
+    };
+    vals = if tbl.rowid_col >= 0 then set_val(vals0, tbl.rowid_col, #sqlInt(rid)) else vals0;
+    idxs = schema_table_indexes(schema, tbl.name);
+    cerr = check_insert_constraints(p, tbl, idxs, vals);
+    if cerr != "" {
+        if cerr.starts_with("UNIQUE") && conf is #confIgnore then (p, 0, rid) else #err(cerr)
+    } else {
+        p0 = if conf is #confReplace {
+            match bt_table_get(p, tbl.rootpage, rid) {
+                #notFound -> p,
+                old_raw -> {
+                    old_vals = table_decode_row(tbl, rid, old_raw);
+                    loop j {
+                        initial .pr = p;
+                        while j < idxs.len;
+                        ix = get_idx_schema(idxs, j);
+                        (pr2, _) = bt_index_delete(pr, ix.rootpage, index_key_from_row(ix, old_vals, rid));
+                        pr' = pr2;
+                    }.pr
+                },
+            }
+        } else { p };
+        rec = table_encode_row(tbl, vals);
+        match bt_table_insert(p0, tbl.rootpage, rid, rec, conf is #confReplace) {
+            #constraintErr -> match conf {
+                #confIgnore -> (p0, 0, rid),
+                _ -> #err("UNIQUE constraint failed: " ++ tbl.name ++ ".rowid"),
+            },
+            (p1, _) -> {
+                p2 = loop j {
+                    initial .pr = p1;
+                    while j < idxs.len;
+                    ix = get_idx_schema(idxs, j);
+                    ikey = index_key_from_row(ix, vals, rid);
+                    pr' = bt_index_insert(pr, ix.rootpage, ikey, encode_record(ikey));
+                }.pr;
+                (p2, 1, rid)
+            },
+        }
+    }
+}
+
+/// Executes `UPDATE tbl SET ... [WHERE ...]` using query-planned access and secondary index maintenance.
+exec_update_stmt(p: Pager, schema: Schema, exprs: [ExprNode], upd: UpdateStmt, qp: QueryParams) -> DdlResult
+    | #err(Utf8String) = match schema_find_table(schema, upd.tbl_name) {
+    #notFound -> #err("no such table: " ++ upd.tbl_name),
+    tbl -> {
+        plan = plan_table_access(exprs, schema, tbl, "", upd.where_e);
+        (rids, rows) = scan_table_with_plan(p, exprs, tbl, plan, qp);
+        (col_ts, col_ns) = build_tbl_col_meta(tbl, "");
+        idxs = schema_table_indexes(schema, tbl.name);
+        st = loop i {
+            initial .pr = p;
+            initial .cnt = 0;
+            initial .err = "";
+            while i < rows.len && err == "";
+            rid = get_i(rids, i, 0);
+            old_vals = rows.get(i) else #outOfBounds -> @sentinel [];
+            ctx = EvalCtx(
+                col_tbls: col_ts,
+                col_names: col_ns,
+                vals: old_vals,
+                rowid: rid,
+                params: qp.params,
+                named_keys: qp.named_keys,
+                named_vals: qp.named_vals,
+            );
+            if upd.where_e < 0 || val_is_truthy(eval_expr_pure(exprs, upd.where_e, ctx)) {
+                new_vals = loop k {
+                    initial .vs = old_vals;
+                    while k < upd.set_cols.len;
+                    ci = schema_col_index(tbl, get_s(upd.set_cols, k, ""));
+                    nv = eval_expr_pure(exprs, get_i(upd.set_exprs, k, -1), ctx);
+                    vs' = if ci >= 0 {
+                        set_val(vs, ci, apply_affinity(nv, get_col_def(tbl.cols, ci).affinity))
+                    } else { vs };
+                }.vs;
+                new_rid = if tbl.rowid_col >= 0 then val_to_int(get_val(new_vals, tbl.rowid_col)) else rid;
+                p_del_idx = loop j {
+                    initial .q = pr;
+                    while j < idxs.len;
+                    ix = get_idx_schema(idxs, j);
+                    changed = new_rid != rid || index_cols_changed(ix, old_vals, new_vals);
+                    q' = if !changed { q } else {
+                        (q2, _) = bt_index_delete(q, ix.rootpage, index_key_from_row(ix, old_vals, rid));
+                        q2
+                    };
+                }.q;
+                p_del_old = if new_rid != rid {
+                    (q2, _) = bt_table_delete(p_del_idx, tbl.rootpage, rid);
+                    q2
+                } else { p_del_idx };
+                match bt_table_insert(
+                    p_del_old,
+                    tbl.rootpage,
+                    new_rid,
+                    table_encode_row(tbl, new_vals),
+                    true,
+                ) {
+                    #constraintErr -> {
+                        err' = "UNIQUE constraint failed in UPDATE";
+                    },
+                    (p_ins, _) -> {
+                        p_add_idx = loop j {
+                            initial .q = p_ins;
+                            while j < idxs.len;
+                            ix = get_idx_schema(idxs, j);
+                            changed = new_rid != rid || index_cols_changed(ix, old_vals, new_vals);
+                            q' = if !changed { q } else {
+                                ikey = index_key_from_row(ix, new_vals, new_rid);
+                                bt_index_insert(q, ix.rootpage, ikey, encode_record(ikey))
+                            };
+                        }.q;
+                        (pr', cnt') = (p_add_idx, cnt + 1);
+                    },
+                };
+            };
+        };
+        if st.err != "" then #err(st.err) else ok_ddl(st.pr, schema, st.cnt, 0)
+    },
+};
+
+/// Returns `true` iff any column indexed by [ix] changed between [old_vals] and [new_vals].
+local index_cols_changed(ix: IndexSchema, old_vals: [SqlValue], new_vals: [SqlValue]) -> bool = loop k {
+    initial .diff = false;
+    while k < ix.col_idxs.len && !diff;
+    ci = get_i(ix.col_idxs, k, 0);
+    diff' = val_compare(get_val(old_vals, ci), get_val(new_vals, ci)) != 0;
+}.diff;
+
+/// Executes `DELETE FROM tbl [WHERE ...]` using query-planned access and secondary index cleanup.
+exec_delete_stmt(p: Pager, schema: Schema, exprs: [ExprNode], del: DeleteStmt, qp: QueryParams) -> DdlResult
+    | #err(Utf8String) = match schema_find_table(schema, del.tbl_name) {
+    #notFound -> #err("no such table: " ++ del.tbl_name),
+    tbl -> {
+        plan = plan_table_access(exprs, schema, tbl, "", del.where_e);
+        (rids, rows) = scan_table_with_plan(p, exprs, tbl, plan, qp);
+        (col_ts, col_ns) = build_tbl_col_meta(tbl, "");
+        idxs = schema_table_indexes(schema, tbl.name);
+        st = loop i {
+            initial .pr = p;
+            initial .cnt = 0;
+            while i < rows.len;
+            rid = get_i(rids, i, 0);
+            old_vals = rows.get(i) else #outOfBounds -> @sentinel [];
+            ctx = EvalCtx(
+                col_tbls: col_ts,
+                col_names: col_ns,
+                vals: old_vals,
+                rowid: rid,
+                params: qp.params,
+                named_keys: qp.named_keys,
+                named_vals: qp.named_vals,
+            );
+            if del.where_e < 0 || val_is_truthy(eval_expr_pure(exprs, del.where_e, ctx)) {
+                p1 = loop j {
+                    initial .q = pr;
+                    while j < idxs.len;
+                    ix = get_idx_schema(idxs, j);
+                    (q2, _) = bt_index_delete(q, ix.rootpage, index_key_from_row(ix, old_vals, rid));
+                    q' = q2;
+                }.q;
+                (p2, _) = bt_table_delete(p1, tbl.rootpage, rid);
+                (pr', cnt') = (p2, cnt + 1);
+            };
+        };
+        ok_ddl(st.pr, schema, st.cnt, 0)
+    },
+};
+
+/// Executes `INSERT INTO ... SELECT ...`.
+exec_insert_select(
+    p: Pager,
+    schema: Schema,
+    exprs: [ExprNode],
+    stmts: [Stmt],
+    ins: InsertStmt,
+    qp: QueryParams,
+) -> DdlResult | #err(Utf8String) = match schema_find_table(schema, ins.tbl_name) {
+    #notFound -> #err("no such table: " ++ ins.tbl_name),
+    tbl -> match get_stmt(stmts, ins.select_stmt) {
+        #stSelect(sel) -> match exec_select_stmt(p, schema, exprs, stmts, sel, qp) {
+            #err(e) -> #err(e),
+            src_rows -> {
+                st = loop i {
+                    initial .pr = p;
+                    initial .cnt = 0;
+                    initial .lrid = 0;
+                    initial .err = "";
+                    while i < src_rows.len && err == "";
+                    srow = src_rows.get(i) else #outOfBounds -> @sentinel [];
+                    full_vals = if ins.col_names.len == 0 { srow } else {
+                        loop k {
+                            initial .o: [SqlValue] = [];
+                            while k < tbl.cols.len;
+                            cd = get_col_def(tbl.cols, k);
+                            pos = loop j {
+                                initial .f = -1;
+                                while j < ins.col_names.len && f < 0;
+                                if str_eq_nocase(get_s(ins.col_names, j, ""), cd.name) {
+                                    f' = j;
+                                };
+                            }.f;
+                            o' = o.push(
+                                if pos >= 0 { get_val(srow, pos) } else if cd.has_default {
+                                    cd.default_val
+                                } else { #sqlNull },
+                            );
+                        }.o
+                    };
+                    match insert_row_into_table(pr, schema, tbl, full_vals, 0, false, ins.conflict) {
+                        #err(e) -> {
+                            err' = e;
+                        },
+                        (p2, c, rid) -> {
+                            (pr', cnt', lrid') = (p2, cnt + c, rid);
+                        },
+                    };
+                };
+                if st.err != "" then #err(st.err) else ok_ddl(st.pr, schema, st.cnt, st.lrid)
+            },
+        },
+        _ -> #err("invalid SELECT inside INSERT"),
+    },
+};

@@ -1,0 +1,366 @@
+//! Authentic SQLite 3 B-Tree & B+-Tree cursors supporting `first`, `last`, `next`, `prev`, `seek_rowid`, and
+//! `seek_index_ge` over SQLite page stacks (`libzed::zedqlite::btree_cursor`, `PortCaps = []`).
+
+PortCaps = [];
+
+import src.zedqlite.btree.{bt_read_payload};
+import src.zedqlite.btree_index.{bt_search_index_prefix};
+import src.zedqlite.btree_page.{
+    BT_PTYPE,
+    bt_cell_count,
+    bt_cell_ptr,
+    bt_page_type,
+    bt_parse_index_cell,
+    bt_parse_table_int_cell,
+    bt_parse_table_leaf_cell,
+    bt_right_child,
+    bt_search_table_int,
+    bt_search_table_leaf,
+    bt_table_leaf_rowid_at,
+};
+import src.zedqlite.format.{read_be32};
+import src.zedqlite.pager.{Pager, pager_get_page};
+import src.zedqlite.record.{decode_record};
+import src.zedqlite.value.{SqlValue};
+import src.zedqlite.value_fmt.{get_i, set_i};
+
+/// Explicit root-to-current-cell page stack cursor over a SQLite 3 Table or Index B-tree.
+struct BtCursor { root: int, is_index: bool, valid: bool, pgnos: [int], idxs: [int] }
+
+local invalid_cursor(root: int, is_index: bool) -> BtCursor = BtCursor(
+    root:,
+    is_index:,
+    valid: false,
+    pgnos: [],
+    idxs: [],
+);
+
+local pop_int(xs: [int]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < xs.len - 1;
+    out' = out.push(get_i(xs, i, 0));
+}.out;
+
+local int_child_pgno(page: [int], pgno: int, ptype: int, slot: int) -> int {
+    n = bt_cell_count(page, pgno);
+    if slot >= n { bt_right_child(page, pgno) } else if ptype == BT_PTYPE[#intTable] {
+        bt_parse_table_int_cell(page, bt_cell_ptr(page, pgno, slot)).left_child
+    } else { read_be32(page, bt_cell_ptr(page, pgno, slot)) }
+}
+
+/// Descends leftmost from `(pgnos, idxs)` to the first available entry (skipping empty leaves).
+local descend_leftmost(p: Pager, root: int, is_index: bool, pgnos_in: [int], idxs_in: [int]) -> BtCursor {
+    st = loop {
+        initial .ps = pgnos_in;
+        initial .slots = idxs_in;
+        initial .done = false;
+        initial .valid = false;
+        while !done && ps.len > 0;
+        top_p = get_i(ps, ps.len - 1, 0);
+        pg = pager_get_page(p, top_p);
+        ptype = bt_page_type(pg, top_p);
+        n = bt_cell_count(pg, top_p);
+        if ptype == BT_PTYPE[#leafTable] || ptype == BT_PTYPE[#leafIndex] {
+            if n > 0 {
+                slots' = set_i(slots, slots.len - 1, 0);
+                (valid', done') = (true, true);
+            } else {
+                done' = true;
+            };
+        } else {
+            child = int_child_pgno(pg, top_p, ptype, 0);
+            slots' = set_i(slots, slots.len - 1, 0).push(0);
+            ps' = ps.push(child);
+        };
+    };
+    if st.valid { BtCursor(root:, is_index:, valid: true, pgnos: st.ps, idxs: st.slots) } else {
+        advance_from_empty_leaf(p, root, is_index, st.ps, st.slots)
+    }
+}
+
+/// Advances upward after landing on an empty leaf page.
+local advance_from_empty_leaf(p: Pager, root: int, is_index: bool, ps_in: [int], is_in: [int]) -> BtCursor {
+    st = loop {
+        initial .ps = pop_int(ps_in);
+        initial .slots = pop_int(is_in);
+        initial .done = false;
+        initial .found_parent = false;
+        while !done && ps.len > 0;
+        top_p = get_i(ps, ps.len - 1, 0);
+        top_i = get_i(slots, slots.len - 1, 0);
+        pg = pager_get_page(p, top_p);
+        n = bt_cell_count(pg, top_p);
+        if is_index && top_i < n {
+            (found_parent', done') = (true, true);
+        } else if !is_index && top_i < n {
+            slots' = set_i(slots, slots.len - 1, top_i + 1);
+            (found_parent', done') = (true, true);
+        } else {
+            ps' = pop_int(ps);
+            slots' = pop_int(slots);
+        };
+    };
+    if !st.found_parent { invalid_cursor(root, is_index) } else if is_index {
+        BtCursor(root:, is_index:, valid: true, pgnos: st.ps, idxs: st.slots)
+    } else {
+        top_p = get_i(st.ps, st.ps.len - 1, 0);
+        top_i = get_i(st.slots, st.slots.len - 1, 0);
+        pg = pager_get_page(p, top_p);
+        child = int_child_pgno(pg, top_p, bt_page_type(pg, top_p), top_i);
+        descend_leftmost(p, root, false, st.ps.push(child), st.slots.push(0))
+    }
+}
+
+/// Positions a cursor at the first (smallest) entry in B-tree [root].
+bt_cursor_first(p: Pager, root: int, is_index: bool) -> BtCursor = descend_leftmost(
+    p,
+    root,
+    is_index,
+    [root],
+    [0],
+);
+
+/// Descends rightmost from `(ps_in, is_in)` to the last available entry.
+local descend_rightmost(p: Pager, root: int, is_index: bool, ps_in: [int], is_in: [int]) -> BtCursor {
+    st = loop {
+        initial .ps = ps_in;
+        initial .slots = is_in;
+        initial .done = false;
+        initial .valid = false;
+        while !done && ps.len > 0;
+        top_p = get_i(ps, ps.len - 1, 0);
+        pg = pager_get_page(p, top_p);
+        ptype = bt_page_type(pg, top_p);
+        n = bt_cell_count(pg, top_p);
+        if ptype == BT_PTYPE[#leafTable] || ptype == BT_PTYPE[#leafIndex] {
+            if n > 0 {
+                slots' = set_i(slots, slots.len - 1, n - 1);
+                (valid', done') = (true, true);
+            } else {
+                done' = true;
+            };
+        } else {
+            child = bt_right_child(pg, top_p);
+            slots' = set_i(slots, slots.len - 1, n).push(0);
+            ps' = ps.push(child);
+        };
+    };
+    if st.valid { BtCursor(root:, is_index:, valid: true, pgnos: st.ps, idxs: st.slots) } else {
+        bt_cursor_prev_from_stack(p, root, is_index, pop_int(st.ps), pop_int(st.slots))
+    }
+}
+
+/// Positions a cursor at the last (largest) entry in B-tree [root].
+bt_cursor_last(p: Pager, root: int, is_index: bool) -> BtCursor = descend_rightmost(
+    p,
+    root,
+    is_index,
+    [root],
+    [0],
+);
+
+/// Advances a cursor to the next entry in sorted key order (in-place `RC == 1` when unshared).
+bt_cursor_next(p: Pager, cur: BtCursor) -> BtCursor {
+    if !cur.valid || cur.pgnos.len == 0 { cur } else {
+        root = cur.root;
+        is_index = cur.is_index;
+        ps = cur.pgnos;
+        slots = cur.idxs;
+        top_p = get_i(ps, ps.len - 1, 0);
+        top_i = get_i(slots, slots.len - 1, 0);
+        pg = pager_get_page(p, top_p);
+        ptype = bt_page_type(pg, top_p);
+        n = bt_cell_count(pg, top_p);
+        if is_index && ptype == BT_PTYPE[#intIndex] {
+            nxt_slot = top_i + 1;
+            child = int_child_pgno(pg, top_p, ptype, nxt_slot);
+            is1 = set_i(slots, slots.len - 1, nxt_slot);
+            descend_leftmost(p, root, true, ps.push(child), is1.push(0))
+        } else if top_i + 1 < n {
+            slots2 = set_i(slots, slots.len - 1, top_i + 1);
+            BtCursor(root:, is_index:, valid: true, pgnos: ps, idxs: slots2)
+        } else { advance_from_empty_leaf(p, root, is_index, ps, slots) }
+    }
+}
+
+/// Steps backward up a parent stack to the previous entry.
+local bt_cursor_prev_from_stack(p: Pager, root: int, is_index: bool, ps_in: [int], is_in: [int]) -> BtCursor {
+    st = loop {
+        initial .ps = ps_in;
+        initial .slots = is_in;
+        initial .done = false;
+        initial .found = false;
+        while !done && ps.len > 0;
+        top_i = get_i(slots, slots.len - 1, 0);
+        if top_i > 0 {
+            slots' = set_i(slots, slots.len - 1, top_i - 1);
+            (found', done') = (true, true);
+        } else {
+            ps' = pop_int(ps);
+            slots' = pop_int(slots);
+        };
+    };
+    if !st.found { invalid_cursor(root, is_index) } else if is_index {
+        BtCursor(root:, is_index:, valid: true, pgnos: st.ps, idxs: st.slots)
+    } else {
+        top_p = get_i(st.ps, st.ps.len - 1, 0);
+        top_i = get_i(st.slots, st.slots.len - 1, 0);
+        pg = pager_get_page(p, top_p);
+        child = int_child_pgno(pg, top_p, bt_page_type(pg, top_p), top_i);
+        descend_rightmost(p, root, false, st.ps.push(child), st.slots.push(0))
+    }
+}
+
+/// Moves a cursor to the previous entry in sorted key order.
+bt_cursor_prev(p: Pager, cur: BtCursor) -> BtCursor {
+    if !cur.valid || cur.pgnos.len == 0 { cur } else {
+        top_p = get_i(cur.pgnos, cur.pgnos.len - 1, 0);
+        top_i = get_i(cur.idxs, cur.idxs.len - 1, 0);
+        pg = pager_get_page(p, top_p);
+        ptype = bt_page_type(pg, top_p);
+        if cur.is_index && ptype == BT_PTYPE[#intIndex] {
+            child = int_child_pgno(pg, top_p, ptype, top_i);
+            descend_rightmost(p, cur.root, true, cur.pgnos.push(child), cur.idxs.push(0))
+        } else if top_i > 0 {
+            BtCursor(
+                root: cur.root,
+                is_index: cur.is_index,
+                valid: true,
+                pgnos: cur.pgnos,
+                idxs: set_i(cur.idxs, cur.idxs.len - 1, top_i - 1),
+            )
+        } else { bt_cursor_prev_from_stack(p, cur.root, cur.is_index, pop_int(cur.pgnos), pop_int(cur.idxs)) }
+    }
+}
+
+/// Seeks a Table B+-tree cursor to the smallest rowid `>= target_rowid`, returning `(cursor, exact)`.
+bt_cursor_seek_rowid(p: Pager, root: int, target_rowid: int) -> (BtCursor, bool) {
+    st = loop {
+        initial .ps: [int] = [root];
+        initial .slots: [int] = [0];
+        initial .done = false;
+        initial .exact = false;
+        initial .at_end = false;
+        while !done;
+        cur = get_i(ps, ps.len - 1, 0);
+        pg = pager_get_page(p, cur);
+        ptype = bt_page_type(pg, cur);
+        if ptype == BT_PTYPE[#leafTable] {
+            (idx, found) = bt_search_table_leaf(pg, cur, target_rowid);
+            n = bt_cell_count(pg, cur);
+            if idx < n {
+                slots' = set_i(slots, slots.len - 1, idx);
+                (exact', done') = (found, true);
+            } else {
+                (at_end', done') = (true, true);
+            };
+        } else {
+            cidx = bt_search_table_int(pg, cur, target_rowid);
+            child = int_child_pgno(pg, cur, ptype, cidx);
+            slots' = set_i(slots, slots.len - 1, cidx).push(0);
+            ps' = ps.push(child);
+        };
+    };
+    if st.at_end { (advance_from_empty_leaf(p, root, false, st.ps, st.slots), false) } else {
+        (BtCursor(root:, is_index: false, valid: true, pgnos: st.ps, idxs: st.slots), st.exact)
+    }
+}
+
+/// Seeks an Index B-tree cursor to the first key `>= prefix` (or `> prefix` when [strict_gt]).
+bt_cursor_seek_index_ge(p: Pager, root: int, prefix: [SqlValue], strict_gt: bool) -> BtCursor {
+    st = loop {
+        initial .ps: [int] = [root];
+        initial .slots: [int] = [0];
+        initial .done = false;
+        initial .found_leaf = false;
+        while !done;
+        cur = get_i(ps, ps.len - 1, 0);
+        pg = pager_get_page(p, cur);
+        ptype = bt_page_type(pg, cur);
+        n = bt_cell_count(pg, cur);
+        idx = bt_search_index_prefix(p, pg, cur, prefix, strict_gt);
+        if ptype == BT_PTYPE[#leafIndex] {
+            if idx < n {
+                slots' = set_i(slots, slots.len - 1, idx);
+                (found_leaf', done') = (true, true);
+            } else {
+                done' = true;
+            };
+        } else {
+            child = int_child_pgno(pg, cur, ptype, idx);
+            slots' = set_i(slots, slots.len - 1, idx).push(0);
+            ps' = ps.push(child);
+        };
+    };
+    if st.found_leaf { BtCursor(root:, is_index: true, valid: true, pgnos: st.ps, idxs: st.slots) } else {
+        advance_from_empty_leaf(p, root, true, st.ps, st.slots)
+    }
+}
+
+/// Reads the current rowid from a valid Table B+-tree cursor.
+bt_cursor_rowid(p: Pager, cur: BtCursor) -> int {
+    if !cur.valid || cur.pgnos.len == 0 { 0 } else {
+        pgno = get_i(cur.pgnos, cur.pgnos.len - 1, 0);
+        idx = get_i(cur.idxs, cur.idxs.len - 1, 0);
+        bt_table_leaf_rowid_at(pager_get_page(p, pgno), pgno, idx)
+    }
+}
+
+/// Reads the full record payload bytes at [cur] (handling overflow pages transparently).
+bt_cursor_payload(p: Pager, cur: BtCursor) -> [int] {
+    if !cur.valid || cur.pgnos.len == 0 { [] } else {
+        pgno = get_i(cur.pgnos, cur.pgnos.len - 1, 0);
+        idx = get_i(cur.idxs, cur.idxs.len - 1, 0);
+        pg = pager_get_page(p, pgno);
+        ptr = bt_cell_ptr(pg, pgno, idx);
+        usable = p.meta.usable_size;
+        if !cur.is_index {
+            c = bt_parse_table_leaf_cell(pg, ptr, usable);
+            bt_read_payload(p, pg, c.local_off, c.local_len, c.payload_size, c.overflow_pgno)
+        } else {
+            is_int = bt_page_type(pg, pgno) == BT_PTYPE[#intIndex];
+            c = bt_parse_index_cell(pg, ptr, is_int, usable);
+            bt_read_payload(p, pg, c.local_off, c.local_len, c.payload_size, c.overflow_pgno)
+        }
+    }
+}
+
+/// Decodes the current cursor's record payload directly into `[SqlValue]` (zero-copy when local).
+bt_cursor_values(p: Pager, cur: BtCursor) -> [SqlValue] {
+    if !cur.valid || cur.pgnos.len == 0 { [] } else {
+        pgno = get_i(cur.pgnos, cur.pgnos.len - 1, 0);
+        idx = get_i(cur.idxs, cur.idxs.len - 1, 0);
+        pg = pager_get_page(p, pgno);
+        ptr = bt_cell_ptr(pg, pgno, idx);
+        usable = p.meta.usable_size;
+        if !cur.is_index {
+            c = bt_parse_table_leaf_cell(pg, ptr, usable);
+            if c.overflow_pgno <= 0 {
+                match decode_record(pg, c.local_off, c.local_len) { #err(_) -> [], vs -> vs }
+            } else {
+                raw = bt_read_payload(p, pg, c.local_off, c.local_len, c.payload_size, c.overflow_pgno);
+                match decode_record(raw, 0, raw.len) { #err(_) -> [], vs -> vs }
+            }
+        } else {
+            is_int = bt_page_type(pg, pgno) == BT_PTYPE[#intIndex];
+            c = bt_parse_index_cell(pg, ptr, is_int, usable);
+            if c.overflow_pgno <= 0 {
+                match decode_record(pg, c.local_off, c.local_len) { #err(_) -> [], vs -> vs }
+            } else {
+                raw = bt_read_payload(p, pg, c.local_off, c.local_len, c.payload_size, c.overflow_pgno);
+                match decode_record(raw, 0, raw.len) { #err(_) -> [], vs -> vs }
+            }
+        }
+    }
+}
+
+/// Fast zero-copy reader returning `(pgno, local_off, local_len, payload_size, ovf_pgno)` for a table cursor.
+bt_cursor_table_loc(p: Pager, cur: BtCursor) -> (int, int, int, int, int) {
+    if !cur.valid || cur.pgnos.len == 0 { (0, 0, 0, 0, 0) } else {
+        pgno = get_i(cur.pgnos, cur.pgnos.len - 1, 0);
+        idx = get_i(cur.idxs, cur.idxs.len - 1, 0);
+        pg = pager_get_page(p, pgno);
+        c = bt_parse_table_leaf_cell(pg, bt_cell_ptr(pg, pgno, idx), p.meta.usable_size);
+        (pgno, c.local_off, c.local_len, c.payload_size, c.overflow_pgno)
+    }
+}

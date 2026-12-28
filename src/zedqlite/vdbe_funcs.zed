@@ -1,0 +1,442 @@
+//! SQLite 3 scalar built-in functions, `LIKE` / `GLOB` matchers, `CAST`, arithmetic/logical operators, and
+//! pure expression evaluator (`libzed::zedqlite::vdbe_funcs`, `PortCaps = []`).
+
+PortCaps = [];
+
+import src.zedqlite.ast.{BinOp, ExprNode, UnOp, get_expr};
+import src.zedqlite.value.{
+    SqlValue,
+    apply_affinity,
+    affinity_from_type_name,
+    get_val,
+    tri_and,
+    tri_not,
+    tri_or,
+    tri_to_val,
+    val_cmp_3vl,
+    val_compare,
+    val_is,
+    val_is_truthy,
+    val_to_int,
+    val_to_real,
+    val_to_text,
+    val_to_tri,
+    val_typeof,
+};
+import src.zedqlite.value_fmt.{
+    bytes_to_upper_hex,
+    get_s,
+    pow10_f64,
+    safe_trunc,
+    sql_glob_match,
+    sql_like_match,
+    str_eq_nocase,
+    utf8_to_bytes,
+};
+
+/// Evaluation context for a single row (or joined row) plus bound parameters.
+struct EvalCtx {
+    col_tbls: [Utf8String],
+    col_names: [Utf8String],
+    vals: [SqlValue],
+    rowid: int,
+    params: [SqlValue],
+    named_keys: [Utf8String],
+    named_vals: [SqlValue],
+}
+
+/// Creates an empty `EvalCtx` with bound parameters only.
+empty_eval_ctx(params: [SqlValue], named_keys: [Utf8String], named_vals: [SqlValue]) -> EvalCtx = EvalCtx(
+    col_tbls: [],
+    col_names: [],
+    vals: [],
+    rowid: 0,
+    params:,
+    named_keys:,
+    named_vals:,
+);
+
+/// Authentic SQLite `CAST(val AS type_name)`.
+sql_cast(v: SqlValue, type_name: Utf8String) -> SqlValue {
+    if v is #sqlNull { #sqlNull } else {
+        match affinity_from_type_name(type_name) {
+            #affInteger -> #sqlInt(val_to_int(v)),
+            #affReal -> #sqlReal(val_to_real(v)),
+            #affText -> #sqlText(val_to_text(v)),
+            #affBlob -> match v {
+                #sqlBlob(bs) -> #sqlBlob(bs),
+                _ -> #sqlBlob(utf8_to_bytes(val_to_text(v))),
+            },
+            #affNumeric -> apply_affinity(v, #affNumeric),
+        }
+    }
+}
+
+/// Trims bytes in [chars] from left and/or right of [s].
+local trim_bytes(s: Utf8String, chars: Utf8String, do_left: bool, do_right: bool) -> Utf8String {
+    n = s.byte_len;
+    lo = if !do_left { 0 } else {
+        loop {
+            initial .i = 0;
+            while i < n && chars.contains(s.slice(i, i + 1));
+            i' = i + 1;
+        }.i
+    };
+    hi = if !do_right { n } else {
+        loop {
+            initial .j = n;
+            while j > lo && chars.contains(s.slice(j - 1, j));
+            j' = j - 1;
+        }.j
+    };
+    s.slice(lo, hi)
+}
+
+/// SQLite 1-indexed `SUBSTR(s, start [, len])` supporting negative indices.
+local eval_substr(args: [SqlValue]) -> SqlValue {
+    a0 = get_val(args, 0);
+    a1 = get_val(args, 1);
+    if a0 is #sqlNull || a1 is #sqlNull { #sqlNull } else {
+        s = val_to_text(a0);
+        n = s.byte_len;
+        raw_start = val_to_int(a1);
+        has_len = args.len >= 3;
+        if has_len && get_val(args, 2) is #sqlNull { #sqlNull } else {
+            req_len = if has_len then val_to_int(get_val(args, 2)) else n;
+            (st0, len0) = if raw_start == 0 { (0, if has_len then req_len - 1 else n) } else if raw_start
+                > 0 { (raw_start - 1, req_len) } else {
+                p = n + raw_start;
+                if p < 0 then (0, if has_len then req_len + p else n) else (p, req_len)
+            };
+            (st1, len1) = if len0 < 0 {
+                end_p = st0;
+                ns = end_p + len0;
+                if ns < 0 then (0, end_p) else (ns, -len0)
+            } else { (st0, len0) };
+            lo = if st1 < 0 then 0 else if st1 > n then n else st1;
+            hi = if lo + len1 > n then n else if lo + len1 < lo then lo else lo + len1;
+            #sqlText(s.slice(lo, hi))
+        }
+    }
+}
+
+/// SQLite `ROUND(x [, digits])` returning `REAL`.
+local eval_round(args: [SqlValue]) -> SqlValue {
+    a0 = get_val(args, 0);
+    if a0 is #sqlNull { #sqlNull } else if args.len >= 2 && get_val(args, 1) is #sqlNull { #sqlNull } else {
+        x = val_to_real(a0);
+        d = if args.len >= 2 then val_to_int(get_val(args, 1)) else 0;
+        dc = if d < 0 then 0 else if d > 12 then 12 else d;
+        sc = pow10_f64(dc);
+        y = x * sc;
+        r = if y >= 0.0 then f64(safe_trunc(y + 0.5)) else f64(safe_trunc(y - 0.5));
+        #sqlReal(r / sc)
+    }
+}
+
+/// Evaluates string-oriented SQLite scalar functions (`LOWER`, `UPPER`, `LENGTH`, `SUBSTR`, `TRIM`,
+/// `REPLACE`, `HEX`, `INSTR`).
+local eval_string_fn(nm: Utf8String, args: [SqlValue]) -> SqlValue {
+    a0 = get_val(args, 0);
+    if nm == "LENGTH" {
+        match a0 {
+            #sqlNull -> #sqlNull,
+            #sqlBlob(bs) -> #sqlInt(bs.len),
+            _ -> #sqlInt(val_to_text(a0).byte_len),
+        }
+    } else if nm == "LOWER" {
+        if a0 is #sqlNull then #sqlNull else #sqlText(val_to_text(a0).lower())
+    } else if nm == "UPPER" {
+        if a0 is #sqlNull then #sqlNull else #sqlText(val_to_text(a0).upper())
+    } else if nm == "SUBSTR" || nm == "SUBSTRING" { eval_substr(args) } else if nm == "TRIM"
+        || nm == "LTRIM"
+        || nm == "RTRIM" {
+        if a0 is #sqlNull { #sqlNull } else if args.len >= 2 && get_val(args, 1) is #sqlNull {
+            #sqlNull
+        } else {
+            chars = if args.len >= 2 then val_to_text(get_val(args, 1)) else " ";
+            #sqlText(trim_bytes(val_to_text(a0), chars, nm != "RTRIM", nm != "LTRIM"))
+        }
+    } else if nm == "REPLACE" {
+        a1 = get_val(args, 1);
+        a2 = get_val(args, 2);
+        if a0 is #sqlNull || a1 is #sqlNull || a2 is #sqlNull { #sqlNull } else {
+            from_s = val_to_text(a1);
+            if from_s == "" then #sqlText(val_to_text(a0)) else #sqlText(
+                val_to_text(a0).replace(from_s, val_to_text(a2)),
+            )
+        }
+    } else if nm == "HEX" {
+        match a0 {
+            #sqlNull -> #sqlText(""),
+            #sqlBlob(bs) -> #sqlText(bytes_to_upper_hex(bs)),
+            _ -> #sqlText(bytes_to_upper_hex(utf8_to_bytes(val_to_text(a0)))),
+        }
+    } else if nm == "INSTR" {
+        a1 = get_val(args, 1);
+        if a0 is #sqlNull || a1 is #sqlNull { #sqlNull } else {
+            hay = val_to_text(a0);
+            ndl = val_to_text(a1);
+            if ndl == "" { #sqlInt(1) } else {
+                nh = hay.byte_len;
+                nn = ndl.byte_len;
+                pos = loop i {
+                    initial .found = 0;
+                    while i + nn <= nh && found == 0;
+                    if hay.slice(i, i + nn) == ndl {
+                        found' = i + 1;
+                    };
+                }.found;
+                #sqlInt(pos)
+            }
+        }
+    } else { #sqlNull }
+}
+
+/// Evaluates all SQLite scalar built-in functions (`ABS`, `ROUND`, `COALESCE`, `IFNULL`, `NULLIF`, `TYPEOF`,
+/// multi-arg `MIN`/`MAX`, `ZEROBLOB`, plus string functions).
+eval_scalar_fn(name_up: Utf8String, args: [SqlValue]) -> SqlValue {
+    a0 = get_val(args, 0);
+    if name_up == "ABS" {
+        match a0 {
+            #sqlNull -> #sqlNull,
+            #sqlInt(i) -> #sqlInt(abs(i)),
+            #sqlReal(r) -> #sqlReal(fabs(r)),
+            _ -> #sqlReal(fabs(val_to_real(a0))),
+        }
+    } else if name_up == "ROUND" { eval_round(args) } else if name_up == "COALESCE" || name_up == "IFNULL" {
+        loop i {
+            initial .res: SqlValue = #sqlNull;
+            while i < args.len && res is #sqlNull;
+            v = get_val(args, i);
+            if !(v is #sqlNull) {
+                res' = v;
+            };
+        }.res
+    } else if name_up == "NULLIF" {
+        a1 = get_val(args, 1);
+        if a0 is #sqlNull { #sqlNull } else if !(a1 is #sqlNull) && val_compare(a0, a1) == 0 {
+            #sqlNull
+        } else { a0 }
+    } else if name_up == "TYPEOF" { #sqlText(val_typeof(a0)) } else if name_up == "ZEROBLOB" {
+        n = val_to_int(a0);
+        cnt = if n < 0 then 0 else n;
+        #sqlBlob(
+            loop i {
+                initial .o: [int] = [];
+                while i < cnt;
+                o' = o.push(0);
+            }.o,
+        )
+    } else if (name_up == "MIN" || name_up == "MAX") && args.len >= 2 {
+        want_min = name_up == "MIN";
+        loop i {
+            initial .best = get_val(args, 0);
+            initial .has_null = get_val(args, 0) is #sqlNull;
+            while i < args.len && !has_null;
+            v = get_val(args, i);
+            if v is #sqlNull {
+                (has_null', best') = (true, #sqlNull);
+            } else {
+                c = val_compare(v, best);
+                if want_min && c < 0 || !want_min && c > 0 {
+                    best' = v;
+                };
+            };
+        }.best
+    } else { eval_string_fn(name_up, args) }
+}
+
+/// Evaluates unary SQL operator (`-`, `+`, `NOT`, `~`).
+eval_un_op(op: UnOp, v: SqlValue) -> SqlValue = match op {
+    #unNot -> tri_to_val(tri_not(val_to_tri(v))),
+    #unPos -> v,
+    #unNeg -> match v {
+        #sqlNull -> #sqlNull,
+        #sqlInt(i) -> #sqlInt(-i),
+        #sqlReal(r) -> #sqlReal(-r),
+        _ -> #sqlReal(-val_to_real(v)),
+    },
+    #unBitNot -> if v is #sqlNull then #sqlNull else #sqlInt(bitNot(val_to_int(v))),
+};
+
+/// Evaluates arithmetic (`+`, `-`, `*`, `/`, `%`) and bitwise operators with SQLite NULL/type rules.
+local eval_arith_op(op: BinOp, lv: SqlValue, rv: SqlValue) -> SqlValue {
+    if lv is #sqlNull || rv is #sqlNull { #sqlNull } else {
+        both_int = lv is #sqlInt(_) && rv is #sqlInt(_);
+        match op {
+            #opAdd -> if both_int { #sqlInt(val_to_int(lv) + val_to_int(rv)) } else {
+                #sqlReal(val_to_real(lv) + val_to_real(rv))
+            },
+            #opSub -> if both_int { #sqlInt(val_to_int(lv) - val_to_int(rv)) } else {
+                #sqlReal(val_to_real(lv) - val_to_real(rv))
+            },
+            #opMul -> if both_int { #sqlInt(val_to_int(lv) * val_to_int(rv)) } else {
+                #sqlReal(val_to_real(lv) * val_to_real(rv))
+            },
+            #opDiv -> if both_int {
+                b = val_to_int(rv);
+                if b == 0 { #sqlNull } else { #sqlInt(safe_trunc(f64(val_to_int(lv)) / f64(b))) }
+            } else {
+                b = val_to_real(rv);
+                if b == 0.0 then #sqlNull else #sqlReal(val_to_real(lv) / b)
+            },
+            #opMod -> {
+                a = val_to_int(lv);
+                b = val_to_int(rv);
+                if b == 0 { #sqlNull } else {
+                    q = safe_trunc(f64(a) / f64(b));
+                    #sqlInt(a - q * b)
+                }
+            },
+            #opBitAnd -> #sqlInt(bitAnd(val_to_int(lv), val_to_int(rv))),
+            #opBitOr -> #sqlInt(bitOr(val_to_int(lv), val_to_int(rv))),
+            #opShl -> #sqlInt(shl(val_to_int(lv), val_to_int(rv))),
+            #opShr -> #sqlInt(shr(val_to_int(lv), val_to_int(rv))),
+            _ -> #sqlNull,
+        }
+    }
+}
+
+/// Evaluates any binary SQL operator (`+`, `-`, `*`, `/`, `%`, `||`, comparisons, `IS`, `AND`, `OR`, bits).
+eval_bin_op(op: BinOp, lv: SqlValue, rv: SqlValue) -> SqlValue = match op {
+    #opAnd -> tri_to_val(tri_and(val_to_tri(lv), val_to_tri(rv))),
+    #opOr -> tri_to_val(tri_or(val_to_tri(lv), val_to_tri(rv))),
+    #opIs -> #sqlInt(if val_is(lv, rv) then 1 else 0),
+    #opIsNot -> #sqlInt(if val_is(lv, rv) then 0 else 1),
+    #opEq -> tri_to_val(val_cmp_3vl(lv, rv, 0)),
+    #opNe -> tri_to_val(val_cmp_3vl(lv, rv, 1)),
+    #opLt -> tri_to_val(val_cmp_3vl(lv, rv, 2)),
+    #opLe -> tri_to_val(val_cmp_3vl(lv, rv, 3)),
+    #opGt -> tri_to_val(val_cmp_3vl(lv, rv, 4)),
+    #opGe -> tri_to_val(val_cmp_3vl(lv, rv, 5)),
+    #opConcat -> if lv is #sqlNull || rv is #sqlNull { #sqlNull } else {
+        #sqlText(val_to_text(lv) ++ val_to_text(rv))
+    },
+    _ -> eval_arith_op(op, lv, rv),
+};
+
+/// Resolves a column reference `(tbl, col)` against [ctx] (supporting `rowid`/`_rowid_`/`oid`).
+local resolve_col_ctx(ctx: EvalCtx, tbl: Utf8String, col: Utf8String) -> SqlValue {
+    hit = loop i {
+        initial .idx = -1;
+        while i < ctx.col_names.len && idx < 0;
+        cn = get_s(ctx.col_names, i, "");
+        ct = get_s(ctx.col_tbls, i, "");
+        if str_eq_nocase(cn, col) && (tbl == "" || str_eq_nocase(ct, tbl)) {
+            idx' = i;
+        };
+    }.idx;
+    if hit >= 0 { get_val(ctx.vals, hit) } else if str_eq_nocase(col, "rowid")
+        || str_eq_nocase(col, "_rowid_")
+        || str_eq_nocase(col, "oid") { #sqlInt(ctx.rowid) } else { #sqlNull }
+}
+
+/// Resolves positional (`?` / `?N`) or named (`:name`) bound parameter against [ctx].
+resolve_param_ctx(ctx: EvalCtx, idx: int, name: Utf8String) -> SqlValue {
+    if name != "" {
+        hit = loop i {
+            initial .found = -1;
+            while i < ctx.named_keys.len && found < 0;
+            if get_s(ctx.named_keys, i, "") == name {
+                found' = i;
+            };
+        }.found;
+        if hit >= 0 then get_val(ctx.named_vals, hit) else get_val(ctx.params, idx - 1)
+    } else { get_val(ctx.params, idx - 1) }
+}
+
+/// Evaluates `CASE [base] WHEN ... THEN ... [ELSE ...] END`.
+local eval_case_pure(
+    exprs: [ExprNode],
+    base: int,
+    whens: [int],
+    thens: [int],
+    else_e: int,
+    ctx: EvalCtx,
+) -> SqlValue {
+    has_base = base >= 0;
+    bv = if has_base then eval_expr_pure(exprs, base, ctx) else #sqlNull;
+    st = loop i {
+        initial .matched = false;
+        initial .res: SqlValue = #sqlNull;
+        while i < whens.len && !matched;
+        we = whens.get(i) else #outOfBounds -> @sentinel -1;
+        wv = eval_expr_pure(exprs, we, ctx);
+        ok = if has_base { !(bv is #sqlNull) && !(wv is #sqlNull) && val_compare(bv, wv) == 0 } else {
+            val_is_truthy(wv)
+        };
+        if ok {
+            te = thens.get(i) else #outOfBounds -> @sentinel -1;
+            (matched', res') = (true, eval_expr_pure(exprs, te, ctx));
+        };
+    };
+    if st.matched { st.res } else if else_e >= 0 { eval_expr_pure(exprs, else_e, ctx) } else { #sqlNull }
+}
+
+/// Evaluates a pure SQL expression node [eid] against row context [ctx].
+eval_expr_pure(exprs: [ExprNode], eid: int, ctx: EvalCtx) -> SqlValue {
+    if eid < 0 { #sqlNull } else {
+        match get_expr(exprs, eid) {
+            #exLit(v) -> v,
+            #exCol(tbl, col) -> resolve_col_ctx(ctx, tbl, col),
+            #exParam(idx, nm) -> resolve_param_ctx(ctx, idx, nm),
+            #exUnary(op, arg) -> eval_un_op(op, eval_expr_pure(exprs, arg, ctx)),
+            #exBinary(op, l, r) -> eval_bin_op(
+                op,
+                eval_expr_pure(exprs, l, ctx),
+                eval_expr_pure(exprs, r, ctx),
+            ),
+            #exIsNull(arg, neg) -> {
+                isn = eval_expr_pure(exprs, arg, ctx) is #sqlNull;
+                #sqlInt(if neg then if isn then 0 else 1 else if isn then 1 else 0)
+            },
+            #exBetween(arg, lo, hi, neg) -> {
+                av = eval_expr_pure(exprs, arg, ctx);
+                lov = eval_expr_pure(exprs, lo, ctx);
+                hiv = eval_expr_pure(exprs, hi, ctx);
+                t = tri_and(val_cmp_3vl(av, lov, 5), val_cmp_3vl(av, hiv, 3));
+                tri_to_val(if neg then tri_not(t) else t)
+            },
+            #exInList(arg, items, neg) -> {
+                av = eval_expr_pure(exprs, arg, ctx);
+                if items.len == 0 { #sqlInt(if neg then 1 else 0) } else if av is #sqlNull { #sqlNull } else {
+                    st = loop i {
+                        initial .hit = false;
+                        initial .saw_null = false;
+                        while i < items.len && !hit;
+                        iv = eval_expr_pure(exprs, items.get(i) else #outOfBounds -> @sentinel -1, ctx);
+                        if iv is #sqlNull {
+                            saw_null' = true;
+                        } else if val_compare(av, iv) == 0 {
+                            hit' = true;
+                        };
+                    };
+                    t = if st.hit { #tbTrue } else if st.saw_null { #tbNull } else { #tbFalse };
+                    tri_to_val(if neg then tri_not(t) else t)
+                }
+            },
+            #exLike(arg, pat, is_glob, neg) -> {
+                av = eval_expr_pure(exprs, arg, ctx);
+                pv = eval_expr_pure(exprs, pat, ctx);
+                if av is #sqlNull || pv is #sqlNull { #sqlNull } else {
+                    m = if is_glob { sql_glob_match(val_to_text(av), val_to_text(pv)) } else {
+                        sql_like_match(val_to_text(av), val_to_text(pv))
+                    };
+                    #sqlInt(if neg then if m then 0 else 1 else if m then 1 else 0)
+                }
+            },
+            #exCase(base, ws, ts, el) -> eval_case_pure(exprs, base, ws, ts, el, ctx),
+            #exCast(arg, tn) -> sql_cast(eval_expr_pure(exprs, arg, ctx), tn),
+            #exCall(nm, args, _, _) -> {
+                avs = loop i {
+                    initial .o: [SqlValue] = [];
+                    while i < args.len;
+                    o' = o.push(eval_expr_pure(exprs, args.get(i) else #outOfBounds -> @sentinel -1, ctx));
+                }.o;
+                eval_scalar_fn(nm, avs)
+            },
+            _ -> #sqlNull,
+        }
+    }
+}

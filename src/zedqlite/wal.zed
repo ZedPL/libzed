@@ -1,0 +1,188 @@
+//! SQLite 3 Write-Ahead Log (WAL) with authentic two-word rolling big-endian checksums, frame encoding,
+//! verification, and checkpointing (`libzed::zedqlite::wal`, `PortCaps = []`).
+
+PortCaps = [];
+
+import src.zedqlite.format.{push_be32, read_be32};
+import src.zedqlite.value_fmt.{get_i};
+
+local WAL_CONST = {
+    #magicBe -> 0x377F0683,
+    #formatVer -> 3007000,
+    #u32Mask -> 4294967295,
+    #initSalt1 -> 0x5A454431,
+    #initSalt2 -> 0x514C4954,
+    #saltStep -> 2654435761,
+};
+
+/// In-memory SQLite 3 Write-Ahead Log state with authentic cumulative frame checksums.
+struct WalLog {
+    page_size: int,
+    ckpt_seq: int,
+    salt1: int,
+    salt2: int,
+    cksum1: int,
+    cksum2: int,
+    pgnos: [int],
+    db_sizes: [int],
+    frames: [[int]],
+}
+
+/// Authentic SQLite 3 big-endian 32-bit two-word WAL rolling checksum (`walChecksumBytes`).
+wal_checksum_be(buf: [int], pos: int, len: int, s0_in: int, s1_in: int) -> (int, int) {
+    words = len div 8;
+    mask = WAL_CONST[#u32Mask];
+    res = loop i {
+        initial .s0 = bitAnd(s0_in, mask);
+        initial .s1 = bitAnd(s1_in, mask);
+        while i < words;
+        off = pos + i * 8;
+        x0 = read_be32(buf, off);
+        x1 = read_be32(buf, off + 4);
+        n0 = bitAnd(s0 + x0 + s1, mask);
+        n1 = bitAnd(s1 + x1 + n0, mask);
+        s0' = n0;
+        s1' = n1;
+    };
+    (res.s0, res.s1)
+}
+
+/// Encodes the 32-byte SQLite 3 WAL header and returns `(header_bytes, s0, s1)`.
+local build_wal_header(page_size: int, ckpt_seq: int, salt1: int, salt2: int) -> ([int], int, int) {
+    h0 = push_be32(
+        push_be32(
+            push_be32(
+                push_be32(push_be32(push_be32([], WAL_CONST[#magicBe]), WAL_CONST[#formatVer]), page_size),
+                ckpt_seq,
+            ),
+            salt1,
+        ),
+        salt2,
+    );
+    (s0, s1) = wal_checksum_be(h0, 0, 24, 0, 0);
+    (push_be32(push_be32(h0, s0), s1), s0, s1)
+}
+
+/// Creates an empty SQLite 3 WAL for databases with [page_size].
+wal_new(page_size: int) -> WalLog {
+    s1 = WAL_CONST[#initSalt1];
+    s2 = WAL_CONST[#initSalt2];
+    (_, c1, c2) = build_wal_header(page_size, 0, s1, s2);
+    WalLog(
+        page_size:,
+        ckpt_seq: 0,
+        salt1: s1,
+        salt2: s2,
+        cksum1: c1,
+        cksum2: c2,
+        pgnos: [],
+        db_sizes: [],
+        frames: [],
+    )
+}
+
+/// Appends one WAL frame for [pgno] (with [db_size_commit] > 0 on commit frames), updating checksums.
+wal_append_frame(w: WalLog, pgno: int, db_size_commit: int, page: [int]) -> WalLog {
+    fh = push_be32(push_be32([], pgno), db_size_commit);
+    (c1a, c2a) = wal_checksum_be(fh, 0, 8, w.cksum1, w.cksum2);
+    (c1b, c2b) = wal_checksum_be(page, 0, page.len, c1a, c2a);
+    WalLog(
+        page_size: w.page_size,
+        ckpt_seq: w.ckpt_seq,
+        salt1: w.salt1,
+        salt2: w.salt2,
+        cksum1: c1b,
+        cksum2: c2b,
+        pgnos: w.pgnos.push(pgno),
+        db_sizes: w.db_sizes.push(db_size_commit),
+        frames: w.frames.push(page),
+    )
+}
+
+/// Serializes [w] into authentic SQLite 3 `-wal` binary bytes (32B header + 24B frame headers + pages).
+wal_encode_bytes(w: WalLog) -> [int] {
+    (hdr, s0_init, s1_init) = build_wal_header(w.page_size, w.ckpt_seq, w.salt1, w.salt2);
+    empty_pg: [int] = [];
+    st = loop i {
+        initial .out = hdr;
+        initial .s0 = s0_init;
+        initial .s1 = s1_init;
+        while i < w.pgnos.len;
+        pgno = get_i(w.pgnos, i, 0);
+        dbsz = get_i(w.db_sizes, i, 0);
+        pg = w.frames.get(i) else #outOfBounds -> @sentinel empty_pg;
+        fh = push_be32(push_be32([], pgno), dbsz);
+        (c1a, c2a) = wal_checksum_be(fh, 0, 8, s0, s1);
+        (c1b, c2b) = wal_checksum_be(pg, 0, pg.len, c1a, c2a);
+        o1 = push_be32(
+            push_be32(push_be32(push_be32(push_be32(push_be32(out, pgno), dbsz), w.salt1), w.salt2), c1b),
+            c2b,
+        );
+        o2 = loop k {
+            initial .b = o1;
+            while k < pg.len;
+            b' = b.push(bitAnd(get_i(pg, k, 0), 255));
+        }.b;
+        out' = o2;
+        s0' = c1b;
+        s1' = c2b;
+    };
+    st.out
+}
+
+/// Verifies cumulative checksum integrity of all frames in [w].
+wal_verify(w: WalLog) -> bool {
+    (_, s0_init, s1_init) = build_wal_header(w.page_size, w.ckpt_seq, w.salt1, w.salt2);
+    empty_pg: [int] = [];
+    res = loop i {
+        initial .s0 = s0_init;
+        initial .s1 = s1_init;
+        while i < w.pgnos.len;
+        pgno = get_i(w.pgnos, i, 0);
+        dbsz = get_i(w.db_sizes, i, 0);
+        pg = w.frames.get(i) else #outOfBounds -> @sentinel empty_pg;
+        fh = push_be32(push_be32([], pgno), dbsz);
+        (c1a, c2a) = wal_checksum_be(fh, 0, 8, s0, s1);
+        (c1b, c2b) = wal_checksum_be(pg, 0, pg.len, c1a, c2a);
+        s0' = c1b;
+        s1' = c2b;
+    };
+    res.s0 == w.cksum1 && res.s1 == w.cksum2
+}
+
+/// Checkpoints committed frames (up to last frame with `db_size > 0`) and resets WAL with new salts.
+wal_checkpoint(w: WalLog) -> (WalLog, [int], [[int]]) {
+    last_commit = loop i {
+        initial .lc = -1;
+        while i < w.db_sizes.len;
+        if get_i(w.db_sizes, i, 0) > 0 {
+            lc' = i;
+        };
+    }.lc;
+    empty_pg: [int] = [];
+    res = loop i {
+        initial .ps: [int] = [];
+        initial .fs: [[int]] = [];
+        while i <= last_commit;
+        ps' = ps.push(get_i(w.pgnos, i, 0));
+        pg = w.frames.get(i) else #outOfBounds -> @sentinel empty_pg;
+        fs' = fs.push(pg);
+    };
+    next_seq = w.ckpt_seq + 1;
+    mask = WAL_CONST[#u32Mask];
+    ns1 = bitAnd(w.salt1 + 1, mask);
+    ns2 = bitAnd(w.salt2 + WAL_CONST[#saltStep], mask);
+    (_, c1, c2) = build_wal_header(w.page_size, next_seq, ns1, ns2);
+    fresh = WalLog(
+        page_size: w.page_size,
+        ckpt_seq: next_seq,
+        salt1: ns1,
+        salt2: ns2,
+        cksum1: c1,
+        cksum2: c2,
+        pgnos: [],
+        db_sizes: [],
+        frames: [],
+    );
+    (fresh, res.ps, res.fs)
+}

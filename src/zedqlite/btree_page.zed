@@ -1,0 +1,354 @@
+//! Authentic SQLite 3 B-Tree page layout (`0x0d` leaf table, `0x05` interior table, `0x0a` leaf index, `0x02`
+//! interior index): cell encoding, binary search, in-place insertion, and page compaction
+//! (`libzed::zedqlite::btree_page`, `PortCaps = []`).
+
+PortCaps = [];
+
+import src.zedqlite.format.{push_be32, read_be16, read_be32, write_be16, write_be32};
+import src.zedqlite.value_fmt.{get_i, set_i};
+import src.zedqlite.varint.{get_varint, push_varint};
+
+/// SQLite 3 B-tree page type bytes.
+BT_PTYPE = { #intIndex -> 2, #intTable -> 5, #leafIndex -> 10, #leafTable -> 13 };
+
+/// Parsed leaf table (`0x0d`) cell metadata.
+struct TableLeafCell {
+    payload_size: int,
+    rowid: int,
+    local_off: int,
+    local_len: int,
+    overflow_pgno: int,
+    cell_len: int,
+}
+
+/// Parsed interior table (`0x05`) cell metadata.
+struct TableIntCell { left_child: int, key_rowid: int, cell_len: int }
+
+/// Parsed leaf (`0x0a`) or interior (`0x02`) index cell metadata.
+struct IndexCell {
+    left_child: int,
+    payload_size: int,
+    local_off: int,
+    local_len: int,
+    overflow_pgno: int,
+    cell_len: int,
+}
+
+/// Returns the B-tree page header offset (`100` on page 1, `0` on all other pages).
+bt_hdr_off(pgno: int) -> int = if pgno == 1 then 100 else 0;
+
+/// Returns `true` iff [ptype] is an interior B-tree page (`0x02` or `0x05`).
+bt_is_interior(ptype: int) -> bool = ptype == BT_PTYPE[#intIndex] || ptype == BT_PTYPE[#intTable];
+
+/// Returns the B-tree header byte length (`12` for interior pages, `8` for leaf pages).
+bt_hdr_size(ptype: int) -> int = if bt_is_interior(ptype) then 12 else 8;
+
+/// Reads the B-tree page type byte from [page].
+bt_page_type(page: [int], pgno: int) -> int = bitAnd(get_i(page, bt_hdr_off(pgno), 0), 255);
+
+/// Reads the number of cells stored on [page].
+bt_cell_count(page: [int], pgno: int) -> int = read_be16(page, bt_hdr_off(pgno) + 3);
+
+/// Reads the start offset of the cell content area on [page] (`0` decodes to `65536`).
+bt_content_off(page: [int], pgno: int) -> int {
+    raw = read_be16(page, bt_hdr_off(pgno) + 5);
+    if raw == 0 then 65536 else raw
+}
+
+/// Reads the rightmost child page number from an interior B-tree page.
+bt_right_child(page: [int], pgno: int) -> int = read_be32(page, bt_hdr_off(pgno) + 8);
+
+/// Writes the rightmost child page number into an interior B-tree page.
+bt_set_right_child(page: [int], pgno: int, child: int) -> [int] = write_be32(
+    page,
+    bt_hdr_off(pgno) + 8,
+    child,
+);
+
+/// Reads cell pointer [idx] (`0 <= idx < cell_count`) from [page].
+bt_cell_ptr(page: [int], pgno: int, idx: int) -> int {
+    ptype = bt_page_type(page, pgno);
+    off = bt_hdr_off(pgno) + bt_hdr_size(ptype) + idx * 2;
+    read_be16(page, off)
+}
+
+/// Initializes an empty B-tree page header of type [ptype] in [page] (preserving bytes `0..99` on page 1).
+bt_init_page(page: [int], pgno: int, ptype: int, usable_size: int) -> [int] {
+    ho = bt_hdr_off(pgno);
+    raw_co = if usable_size == 65536 then 0 else usable_size;
+    p1 = set_i(page, ho, ptype);
+    p2 = write_be16(write_be16(p1, ho + 1, 0), ho + 3, 0);
+    p3 = set_i(write_be16(p2, ho + 5, raw_co), ho + 7, 0);
+    if bt_is_interior(ptype) then write_be32(p3, ho + 8, 0) else p3
+}
+
+/// Authentic SQLite 3 local payload length calculation (`X`, `M`, `K` overflow formulas).
+bt_local_payload_len(payload_size: int, usable_size: int, is_table_leaf: bool) -> int {
+    x = if is_table_leaf { usable_size - 35 } else { (usable_size - 12) * 64 div 255 - 23 };
+    if payload_size <= x { payload_size } else {
+        m = (usable_size - 12) * 32 div 255 - 23;
+        rem = (payload_size - m) mod (usable_size - 4) else #divByZero -> @sentinel 0;
+        k = m + rem;
+        if k <= x then k else m
+    }
+}
+
+/// Parses a leaf table (`0x0d`) cell starting at [ptr] in [page].
+bt_parse_table_leaf_cell(page: [int], ptr: int, usable_size: int) -> TableLeafCell {
+    (psz, p1) = get_varint(page, ptr);
+    (rid, p2) = get_varint(page, p1);
+    ll = bt_local_payload_len(psz, usable_size, true);
+    has_ovf = ll < psz;
+    ovf = if has_ovf then read_be32(page, p2 + ll) else 0;
+    clen = p2 - ptr + ll + (if has_ovf then 4 else 0);
+    TableLeafCell(
+        payload_size: psz,
+        rowid: rid,
+        local_off: p2,
+        local_len: ll,
+        overflow_pgno: ovf,
+        cell_len: clen,
+    )
+}
+
+/// Parses an interior table (`0x05`) cell starting at [ptr] in [page].
+bt_parse_table_int_cell(page: [int], ptr: int) -> TableIntCell {
+    lc = read_be32(page, ptr);
+    (rid, p1) = get_varint(page, ptr + 4);
+    TableIntCell(left_child: lc, key_rowid: rid, cell_len: p1 - ptr)
+}
+
+/// Parses a leaf (`0x0a`) or interior (`0x02`) index cell starting at [ptr] in [page].
+bt_parse_index_cell(page: [int], ptr: int, is_interior: bool, usable_size: int) -> IndexCell {
+    lc = if is_interior then read_be32(page, ptr) else 0;
+    p0 = if is_interior then ptr + 4 else ptr;
+    (psz, p1) = get_varint(page, p0);
+    ll = bt_local_payload_len(psz, usable_size, false);
+    has_ovf = ll < psz;
+    ovf = if has_ovf then read_be32(page, p1 + ll) else 0;
+    clen = p1 - ptr + ll + (if has_ovf then 4 else 0);
+    IndexCell(
+        left_child: lc,
+        payload_size: psz,
+        local_off: p1,
+        local_len: ll,
+        overflow_pgno: ovf,
+        cell_len: clen,
+    )
+}
+
+/// Encodes a leaf table (`0x0d`) cell from [rowid], full [payload_size], [local_bytes], and [overflow_pgno].
+bt_make_table_leaf_cell(rowid: int, payload_size: int, local_bytes: [int], overflow_pgno: int) -> [int] {
+    b0 = push_varint(push_varint([], payload_size), rowid);
+    b1 = loop i {
+        initial .o = b0;
+        while i < local_bytes.len;
+        o' = o.push(bitAnd(get_i(local_bytes, i, 0), 255));
+    }.o;
+    if overflow_pgno > 0 then push_be32(b1, overflow_pgno) else b1
+}
+
+/// Encodes an interior table (`0x05`) cell `(left_child, key_rowid)`.
+bt_make_table_int_cell(left_child: int, key_rowid: int) -> [int] = push_varint(
+    push_be32([], left_child),
+    key_rowid,
+);
+
+/// Encodes a leaf (`0x0a`) or interior (`0x02`) index cell.
+bt_make_index_cell(
+    is_interior: bool,
+    left_child: int,
+    payload_size: int,
+    local_bytes: [int],
+    overflow_pgno: int,
+) -> [int] {
+    b0 = if is_interior then push_be32([], left_child) else [];
+    b1 = push_varint(b0, payload_size);
+    b2 = loop i {
+        initial .o = b1;
+        while i < local_bytes.len;
+        o' = o.push(bitAnd(get_i(local_bytes, i, 0), 255));
+    }.o;
+    if overflow_pgno > 0 then push_be32(b2, overflow_pgno) else b2
+}
+
+/// Reads the rowid of cell [idx] on a leaf table (`0x0d`) page.
+bt_table_leaf_rowid_at(page: [int], pgno: int, idx: int) -> int {
+    ptr = bt_cell_ptr(page, pgno, idx);
+    (_, p1) = get_varint(page, ptr);
+    (rid, _) = get_varint(page, p1);
+    rid
+}
+
+/// Binary search on a leaf table (`0x0d`) page returning `(idx, found)`.
+bt_search_table_leaf(page: [int], pgno: int, target_rowid: int) -> (int, bool) {
+    n = bt_cell_count(page, pgno);
+    ptrs_off = bt_hdr_off(pgno) + 8;
+    st = loop {
+        initial .l = 0;
+        initial .h = n;
+        initial .exact = false;
+        initial .hit = 0;
+        while l < h && !exact;
+        mid = l + shr(h - l, 1);
+        ptr = read_be16(page, ptrs_off + mid * 2);
+        (_, p1) = get_varint(page, ptr);
+        (rid, _) = get_varint(page, p1);
+        if rid == target_rowid {
+            (exact', hit') = (true, mid);
+        } else if rid < target_rowid {
+            l' = mid + 1;
+        } else {
+            h' = mid;
+        };
+    };
+    if st.exact then (st.hit, true) else (st.l, false)
+}
+
+/// Binary search on an interior table (`0x05`) page returning child slot `0..=n` (`n` = right_child).
+bt_search_table_int(page: [int], pgno: int, target_rowid: int) -> int {
+    n = bt_cell_count(page, pgno);
+    ptrs_off = bt_hdr_off(pgno) + 12;
+    loop {
+        initial .l = 0;
+        initial .h = n;
+        while l < h;
+        mid = l + shr(h - l, 1);
+        ptr = read_be16(page, ptrs_off + mid * 2);
+        (key_rid, _) = get_varint(page, ptr + 4);
+        l' = if key_rid < target_rowid then mid + 1 else l;
+        h' = if key_rid < target_rowid then h else mid;
+    }.l
+}
+
+/// Computes the serialized byte length of cell at [ptr] on a page of type [ptype].
+bt_cell_byte_len(page: [int], ptr: int, ptype: int, usable_size: int) -> int {
+    if ptype == BT_PTYPE[#leafTable] {
+        bt_parse_table_leaf_cell(page, ptr, usable_size).cell_len
+    } else if ptype == BT_PTYPE[#intTable] { bt_parse_table_int_cell(page, ptr).cell_len } else {
+        bt_parse_index_cell(page, ptr, ptype == BT_PTYPE[#intIndex], usable_size).cell_len
+    }
+}
+
+/// Extracts all raw cell byte arrays from [page] in sorted pointer order.
+bt_extract_cells(page: [int], pgno: int, usable_size: int) -> [[int]] {
+    ptype = bt_page_type(page, pgno);
+    n = bt_cell_count(page, pgno);
+    loop i {
+        initial .out: [[int]] = [];
+        while i < n;
+        ptr = bt_cell_ptr(page, pgno, i);
+        clen = bt_cell_byte_len(page, ptr, ptype, usable_size);
+        cb = loop k {
+            initial .b: [int] = [];
+            while k < clen;
+            b' = b.push(bitAnd(get_i(page, ptr + k, 0), 255));
+        }.b;
+        out' = out.push(cb);
+    }.out
+}
+
+/// Rebuilds a defragmented, SQLite-integrity-clean page from [cells] (preserving `0..99` on page 1).
+bt_rebuild_page(
+    base_page: [int],
+    pgno: int,
+    ptype: int,
+    usable_size: int,
+    cells: [[int]],
+    right_child: int,
+) -> [int] {
+    ho = bt_hdr_off(pgno);
+    hsz = bt_hdr_size(ptype);
+    p0 = bt_init_page(base_page, pgno, ptype, usable_size);
+    p1 = if bt_is_interior(ptype) then bt_set_right_child(p0, pgno, right_child) else p0;
+    empty_c: [int] = [];
+    res = loop i {
+        initial .pg = p1;
+        initial .coff = usable_size;
+        while i < cells.len;
+        cb = cells.get(i) else #outOfBounds -> @sentinel empty_c;
+        ncoff = coff - cb.len;
+        pg_w = loop k {
+            initial .b = pg;
+            while k < cb.len;
+            b' = set_i(b, ncoff + k, get_i(cb, k, 0));
+        }.b;
+        pg_p = write_be16(pg_w, ho + hsz + i * 2, ncoff);
+        pg' = pg_p;
+        coff' = ncoff;
+    };
+    raw_co = if res.coff == 65536 then 0 else res.coff;
+    write_be16(write_be16(res.pg, ho + 3, cells.len), ho + 5, raw_co)
+}
+
+/// Computes total cell bytes + pointer array overhead needed to store [cells] on page [pgno].
+bt_cells_fit_page(pgno: int, ptype: int, usable_size: int, cells: [[int]]) -> bool {
+    ho = bt_hdr_off(pgno);
+    hsz = bt_hdr_size(ptype);
+    empty_c: [int] = [];
+    used = loop i {
+        initial .tot = ho + hsz;
+        while i < cells.len;
+        cb = cells.get(i) else #outOfBounds -> @sentinel empty_c;
+        tot' = tot + 2 + cb.len;
+    }.tot;
+    used <= usable_size
+}
+
+/// Inserts [cell_bytes] at slot [idx] in [page] in-place (`RC == 1`), compacting if needed or returning
+/// `#pageFull`.
+bt_page_insert_cell(page: [int], pgno: int, usable_size: int, idx: int, cell_bytes: [int]) -> [int]
+    | #pageFull {
+    ptype = bt_page_type(page, pgno);
+    ho = bt_hdr_off(pgno);
+    hsz = bt_hdr_size(ptype);
+    n = bt_cell_count(page, pgno);
+    coff = bt_content_off(page, pgno);
+    ptr_end = ho + hsz + (n + 1) * 2;
+    ncoff = coff - cell_bytes.len;
+    if ncoff >= ptr_end {
+        p1 = loop k {
+            initial .b = page;
+            while k < cell_bytes.len;
+            b' = set_i(b, ncoff + k, get_i(cell_bytes, k, 0));
+        }.b;
+        p2 = loop {
+            initial .j = n;
+            initial .b = p1;
+            while j > idx;
+            prev_ptr = read_be16(b, ho + hsz + (j - 1) * 2);
+            b' = write_be16(b, ho + hsz + j * 2, prev_ptr);
+            j' = j - 1;
+        }.b;
+        p3 = write_be16(p2, ho + hsz + idx * 2, ncoff);
+        raw_co = if ncoff == 65536 then 0 else ncoff;
+        write_be16(write_be16(p3, ho + 3, n + 1), ho + 5, raw_co)
+    } else {
+        old_cells = bt_extract_cells(page, pgno, usable_size);
+        new_cells = loop i {
+            initial .out: [[int]] = [];
+            while i < n + 1;
+            out' = if i < idx { out.push(old_cells.get(i) else #outOfBounds -> @sentinel []) } else if i
+                == idx { out.push(cell_bytes) } else {
+                out.push(old_cells.get(i - 1) else #outOfBounds -> @sentinel [])
+            };
+        }.out;
+        if !bt_cells_fit_page(pgno, ptype, usable_size, new_cells) { #pageFull } else {
+            rc = if bt_is_interior(ptype) then bt_right_child(page, pgno) else 0;
+            bt_rebuild_page(page, pgno, ptype, usable_size, new_cells, rc)
+        }
+    }
+}
+
+/// Deletes cell [idx] from [page] and defragments the page so zero unreferenced bytes remain.
+bt_page_delete_cell(page: [int], pgno: int, usable_size: int, idx: int) -> [int] {
+    ptype = bt_page_type(page, pgno);
+    old_cells = bt_extract_cells(page, pgno, usable_size);
+    new_cells = loop i {
+        initial .out: [[int]] = [];
+        while i < old_cells.len;
+        out' = if i == idx then out else out.push(old_cells.get(i) else #outOfBounds -> @sentinel []);
+    }.out;
+    rc = if bt_is_interior(ptype) then bt_right_child(page, pgno) else 0;
+    bt_rebuild_page(page, pgno, ptype, usable_size, new_cells, rc)
+}

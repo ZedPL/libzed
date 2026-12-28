@@ -1,0 +1,486 @@
+//! SQLite 3 fixed-size page buffer pool, copy-on-write rollback journal, nested savepoints, freelist
+//! management, and `.sqlite` binary image import/export (`libzed::zedqlite::pager`, `PortCaps = []`).
+
+PortCaps = [];
+
+import src.zedqlite.format.{
+    DbHeader,
+    FMT_CFG,
+    db_header_default,
+    parse_db_header,
+    read_be32,
+    write_be16,
+    write_be32,
+    write_db_header,
+};
+import src.zedqlite.value_fmt.{get_i, set_i};
+import src.zedqlite.wal.{WalLog, wal_append_frame, wal_checkpoint, wal_new};
+
+/// Empty page sentinel used to preserve Perceus `RC == 1` in-place page mutation.
+EMPTY_PAGE: [int] = [];
+
+/// Compact pager header metadata counters.
+struct PagerMeta {
+    page_size: int,
+    usable_size: int,
+    page_count: int,
+    change_counter: int,
+    schema_cookie: int,
+    freelist_trunk: int,
+    freelist_count: int,
+    user_version: int,
+    in_txn: bool,
+    wal_mode: bool,
+}
+
+/// Snapshot of pre-modification pages for rollback journal or named savepoint.
+struct JournalSnap { name: Utf8String, meta: PagerMeta, saved_pgnos: [int], saved_pages: [[int]] }
+
+/// Pure SQLite 3 page buffer pool with ACID rollback journal, nested savepoints, freelist, and WAL.
+struct Pager { pages: [[int]], meta: PagerMeta, journal: JournalSnap, savepoints: [JournalSnap], wal: WalLog }
+
+local get_page_slot(ps: [[int]], idx: int) -> [int] = ps.get(idx) else #outOfBounds -> @sentinel EMPTY_PAGE;
+
+local set_page_slot(ps: [[int]], idx: int, pg: [int]) -> [[int]] = ps.set(idx, pg)
+    else #outOfBounds -> @sentinel [];
+
+local default_meta(ps: int, pc: int) -> PagerMeta = PagerMeta(
+    page_size: ps,
+    usable_size: ps,
+    page_count: pc,
+    change_counter: 1,
+    schema_cookie: 1,
+    freelist_trunk: 0,
+    freelist_count: 0,
+    user_version: 0,
+    in_txn: false,
+    wal_mode: false,
+);
+
+local empty_journal(name: Utf8String, m: PagerMeta) -> JournalSnap = JournalSnap(
+    name:,
+    meta: m,
+    saved_pgnos: [],
+    saved_pages: [],
+);
+
+local get_snap(xs: [JournalSnap], idx: int) -> JournalSnap = xs.get(idx)
+    else #outOfBounds -> @sentinel empty_journal("", default_meta(4096, 1));
+
+local set_snap(xs: [JournalSnap], idx: int, v: JournalSnap) -> [JournalSnap] = xs.set(idx, v)
+    else #outOfBounds -> @sentinel [];
+
+local with_meta(p: Pager, m: PagerMeta) -> Pager = Pager(
+    pages: p.pages,
+    meta: m,
+    journal: p.journal,
+    savepoints: p.savepoints,
+    wal: p.wal,
+);
+
+/// Allocates a zero-filled page buffer of [page_size] bytes.
+make_zero_page(page_size: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < page_size;
+    out' = out.push(0);
+}.out;
+
+/// Initializes page 1 with the 100-byte SQLite header and an empty `sqlite_schema` leaf table (`0x0d`).
+local init_page1(page_size: int) -> [int] {
+    p0 = make_zero_page(page_size);
+    p1 = write_db_header(p0, db_header_default(page_size, 1));
+    p2 = set_i(p1, 100, 13);
+    p3 = write_be16(write_be16(p2, 101, 0), 103, 0);
+    raw_co = if page_size == 65536 then 0 else page_size;
+    set_i(write_be16(p3, 105, raw_co), 107, 0)
+}
+
+/// Creates a fresh in-memory 4096-byte-page SQLite 3 `Pager` with an empty `sqlite_schema` on page 1.
+pager_new() -> Pager {
+    ps = FMT_CFG[#defaultPageSize];
+    m = default_meta(ps, 1);
+    Pager(pages: [init_page1(ps)], meta: m, journal: empty_journal("", m), savepoints: [], wal: wal_new(ps))
+}
+
+local snap_has_page(snap: JournalSnap, pgno: int) -> bool = loop i {
+    initial .hit = false;
+    while i < snap.saved_pgnos.len && !hit;
+    hit' = get_i(snap.saved_pgnos, i, 0) == pgno;
+}.hit;
+
+local snap_save_if_needed(snap: JournalSnap, pgno: int, page: [int]) -> JournalSnap {
+    if pgno > snap.meta.page_count || snap_has_page(snap, pgno) { snap } else {
+        JournalSnap(
+            name: snap.name,
+            meta: snap.meta,
+            saved_pgnos: snap.saved_pgnos.push(pgno),
+            saved_pages: snap.saved_pages.push(page),
+        )
+    }
+}
+
+local pager_journal_page(p: Pager, pgno: int, page: [int]) -> Pager {
+    j2 = if p.meta.in_txn then snap_save_if_needed(p.journal, pgno, page) else p.journal;
+    sps2 = if p.savepoints.len == 0 { p.savepoints } else {
+        loop i {
+            initial .arr = p.savepoints;
+            while i < arr.len;
+            arr' = set_snap(arr, i, snap_save_if_needed(get_snap(arr, i), pgno, page));
+        }.arr
+    };
+    Pager(pages: p.pages, meta: p.meta, journal: j2, savepoints: sps2, wal: p.wal)
+}
+
+/// Reads 1-indexed page [pgno] without taking ownership.
+pager_get_page(p: Pager, pgno: int) -> [int] = get_page_slot(p.pages, pgno - 1);
+
+/// Takes ownership of 1-indexed page [pgno] for `RC == 1` in-place modification (journaling pre-image first).
+pager_take_page(p: Pager, pgno: int) -> (Pager, [int]) {
+    idx = pgno - 1;
+    pg = get_page_slot(p.pages, idx);
+    need_j = p.meta.in_txn && pgno <= p.journal.meta.page_count && !snap_has_page(p.journal, pgno);
+    p1 = if need_j || p.savepoints.len > 0 then pager_journal_page(p, pgno, pg) else p;
+    ps = p1.pages;
+    meta = p1.meta;
+    j = p1.journal;
+    sps = p1.savepoints;
+    w = p1.wal;
+    ps2 = set_page_slot(ps, idx, EMPTY_PAGE);
+    (Pager(pages: ps2, meta:, journal: j, savepoints: sps, wal: w), pg)
+}
+
+/// Returns modified page [page] back into slot [pgno] (1-indexed).
+pager_put_page(p: Pager, pgno: int, page: [int]) -> Pager {
+    ps = p.pages;
+    meta = p.meta;
+    j = p.journal;
+    sps = p.savepoints;
+    w = p.wal;
+    w2 = if meta.wal_mode then wal_append_frame(w, pgno, 0, page) else w;
+    ps2 = set_page_slot(ps, pgno - 1, page);
+    Pager(pages: ps2, meta:, journal: j, savepoints: sps, wal: w2)
+}
+
+local set_freelist(m: PagerMeta, trunk: int, cnt: int) -> PagerMeta = PagerMeta(
+    page_size: m.page_size,
+    usable_size: m.usable_size,
+    page_count: m.page_count,
+    change_counter: m.change_counter,
+    schema_cookie: m.schema_cookie,
+    freelist_trunk: trunk,
+    freelist_count: cnt,
+    user_version: m.user_version,
+    in_txn: m.in_txn,
+    wal_mode: m.wal_mode,
+);
+
+/// Allocates a new zeroed page (reusing from SQLite freelist when available) and returns `(pager', pgno)`.
+pager_alloc_page(p: Pager) -> (Pager, int) {
+    m = p.meta;
+    if m.freelist_trunk > 0 {
+        trunk_pgno = m.freelist_trunk;
+        (p1, trunk) = pager_take_page(p, trunk_pgno);
+        next_trunk = read_be32(trunk, 0);
+        leaf_cnt = read_be32(trunk, 4);
+        if leaf_cnt > 0 {
+            leaf_pgno = read_be32(trunk, 8 + (leaf_cnt - 1) * 4);
+            p2 = pager_put_page(p1, trunk_pgno, write_be32(trunk, 4, leaf_cnt - 1));
+            (p3, _) = pager_take_page(p2, leaf_pgno);
+            p4 = pager_put_page(p3, leaf_pgno, make_zero_page(m.page_size));
+            (with_meta(p4, set_freelist(p4.meta, m.freelist_trunk, m.freelist_count - 1)), leaf_pgno)
+        } else {
+            p2 = pager_put_page(p1, trunk_pgno, make_zero_page(m.page_size));
+            (with_meta(p2, set_freelist(p2.meta, next_trunk, m.freelist_count - 1)), trunk_pgno)
+        }
+    } else {
+        ps = p.pages;
+        j = p.journal;
+        sps = p.savepoints;
+        w = p.wal;
+        new_pgno = m.page_count + 1;
+        ps2 = ps.push(make_zero_page(m.page_size));
+        m2 = PagerMeta(
+            page_size: m.page_size,
+            usable_size: m.usable_size,
+            page_count: new_pgno,
+            change_counter: m.change_counter,
+            schema_cookie: m.schema_cookie,
+            freelist_trunk: m.freelist_trunk,
+            freelist_count: m.freelist_count,
+            user_version: m.user_version,
+            in_txn: m.in_txn,
+            wal_mode: m.wal_mode,
+        );
+        (Pager(pages: ps2, meta: m2, journal: j, savepoints: sps, wal: w), new_pgno)
+    }
+}
+
+/// Returns page [pgno] (`pgno > 1`) onto the SQLite 3 freelist trunk/leaf chain.
+pager_free_page(p: Pager, pgno: int) -> Pager {
+    m = p.meta;
+    if pgno <= 1 || pgno > m.page_count { p } else {
+        max_leaves = (m.usable_size - 8) div 4;
+        if m.freelist_trunk == 0 {
+            (p1, _) = pager_take_page(p, pgno);
+            p2 = pager_put_page(p1, pgno, make_zero_page(m.page_size));
+            with_meta(p2, set_freelist(p2.meta, pgno, m.freelist_count + 1))
+        } else {
+            trunk_pgno = m.freelist_trunk;
+            (p1, trunk) = pager_take_page(p, trunk_pgno);
+            leaf_cnt = read_be32(trunk, 4);
+            if leaf_cnt < max_leaves {
+                t2 = write_be32(write_be32(trunk, 4, leaf_cnt + 1), 8 + leaf_cnt * 4, pgno);
+                p2 = pager_put_page(p1, trunk_pgno, t2);
+                with_meta(p2, set_freelist(p2.meta, trunk_pgno, m.freelist_count + 1))
+            } else {
+                p1b = pager_put_page(p1, trunk_pgno, trunk);
+                (p2, _) = pager_take_page(p1b, pgno);
+                nt = write_be32(make_zero_page(m.page_size), 0, trunk_pgno);
+                p3 = pager_put_page(p2, pgno, nt);
+                with_meta(p3, set_freelist(p3.meta, pgno, m.freelist_count + 1))
+            }
+        }
+    }
+}
+
+local apply_snap(p: Pager, snap: JournalSnap) -> Pager {
+    pc = snap.meta.page_count;
+    ps0 = loop i {
+        initial .arr: [[int]] = [];
+        while i < pc;
+        arr' = arr.push(get_page_slot(p.pages, i));
+    }.arr;
+    ps1 = loop i {
+        initial .arr = ps0;
+        while i < snap.saved_pgnos.len;
+        pgno = get_i(snap.saved_pgnos, i, 0);
+        pg = get_page_slot(snap.saved_pages, i);
+        arr' = if pgno >= 1 && pgno <= pc then set_page_slot(arr, pgno - 1, pg) else arr;
+    }.arr;
+    m = PagerMeta(
+        page_size: p.meta.page_size,
+        usable_size: p.meta.usable_size,
+        page_count: pc,
+        change_counter: snap.meta.change_counter,
+        schema_cookie: snap.meta.schema_cookie,
+        freelist_trunk: snap.meta.freelist_trunk,
+        freelist_count: snap.meta.freelist_count,
+        user_version: p.meta.user_version,
+        in_txn: p.meta.in_txn,
+        wal_mode: p.meta.wal_mode,
+    );
+    Pager(pages: ps1, meta: m, journal: p.journal, savepoints: p.savepoints, wal: p.wal)
+}
+
+/// Starts an explicit transaction, arming the copy-on-write rollback journal.
+pager_begin(p: Pager) -> Pager {
+    m = p.meta;
+    m2 = PagerMeta(
+        page_size: m.page_size,
+        usable_size: m.usable_size,
+        page_count: m.page_count,
+        change_counter: m.change_counter,
+        schema_cookie: m.schema_cookie,
+        freelist_trunk: m.freelist_trunk,
+        freelist_count: m.freelist_count,
+        user_version: m.user_version,
+        in_txn: true,
+        wal_mode: m.wal_mode,
+    );
+    Pager(pages: p.pages, meta: m2, journal: empty_journal("", m), savepoints: [], wal: p.wal)
+}
+
+/// Commits the active transaction, increments `change_counter`, and syncs the 100-byte page 1 header.
+pager_commit(p: Pager) -> Pager {
+    m = p.meta;
+    m2 = PagerMeta(
+        page_size: m.page_size,
+        usable_size: m.usable_size,
+        page_count: m.page_count,
+        change_counter: m.change_counter + 1,
+        schema_cookie: m.schema_cookie,
+        freelist_trunk: m.freelist_trunk,
+        freelist_count: m.freelist_count,
+        user_version: m.user_version,
+        in_txn: false,
+        wal_mode: m.wal_mode,
+    );
+    w2 = if m.wal_mode { wal_append_frame(p.wal, 1, m.page_count, get_page_slot(p.pages, 0)) } else { p.wal };
+    pager_sync_header(
+        Pager(pages: p.pages, meta: m2, journal: empty_journal("", m2), savepoints: [], wal: w2),
+    )
+}
+
+/// Rolls back the active transaction, restoring every modified page from the rollback journal.
+pager_rollback(p: Pager) -> Pager {
+    p1 = if p.meta.in_txn then apply_snap(p, p.journal) else p;
+    m = p1.meta;
+    m2 = PagerMeta(
+        page_size: m.page_size,
+        usable_size: m.usable_size,
+        page_count: m.page_count,
+        change_counter: m.change_counter,
+        schema_cookie: m.schema_cookie,
+        freelist_trunk: m.freelist_trunk,
+        freelist_count: m.freelist_count,
+        user_version: m.user_version,
+        in_txn: false,
+        wal_mode: m.wal_mode,
+    );
+    Pager(pages: p1.pages, meta: m2, journal: empty_journal("", m2), savepoints: [], wal: p1.wal)
+}
+
+/// Pushes a named savepoint onto the savepoint stack.
+pager_savepoint(p: Pager, name: Utf8String) -> Pager = Pager(
+    pages: p.pages,
+    meta: p.meta,
+    journal: p.journal,
+    savepoints: p.savepoints.push(empty_journal(name, p.meta)),
+    wal: p.wal,
+);
+
+local find_savepoint(sps: [JournalSnap], name: Utf8String) -> int = loop {
+    initial .i = sps.len - 1;
+    initial .found = -1;
+    while i >= 0 && found < 0;
+    if get_snap(sps, i).name.lower() == name.lower() {
+        found' = i;
+    };
+    i' = i - 1;
+}.found;
+
+/// Releases named savepoint [name] and any newer nested savepoints.
+pager_release(p: Pager, name: Utf8String) -> Pager | #err(Utf8String) {
+    idx = find_savepoint(p.savepoints, name);
+    if idx < 0 { #err("no such savepoint: " ++ name) } else {
+        sps2 = loop i {
+            initial .out: [JournalSnap] = [];
+            while i < idx;
+            out' = out.push(get_snap(p.savepoints, i));
+        }.out;
+        Pager(pages: p.pages, meta: p.meta, journal: p.journal, savepoints: sps2, wal: p.wal)
+    }
+}
+
+/// Rolls back state to named savepoint [name] while keeping [name] active on the stack.
+pager_rollback_to(p: Pager, name: Utf8String) -> Pager | #err(Utf8String) {
+    idx = find_savepoint(p.savepoints, name);
+    if idx < 0 { #err("no such savepoint: " ++ name) } else {
+        target = get_snap(p.savepoints, idx);
+        p1 = apply_snap(p, target);
+        sps2 = loop i {
+            initial .out: [JournalSnap] = [];
+            while i < idx;
+            out' = out.push(get_snap(p.savepoints, i));
+        }.out;
+        Pager(
+            pages: p1.pages,
+            meta: p1.meta,
+            journal: p1.journal,
+            savepoints: sps2.push(empty_journal(target.name, p1.meta)),
+            wal: p1.wal,
+        )
+    }
+}
+
+/// Increments schema cookie (on DDL changes).
+pager_bump_schema_cookie(p: Pager) -> Pager {
+    m = p.meta;
+    with_meta(
+        p,
+        PagerMeta(
+            page_size: m.page_size,
+            usable_size: m.usable_size,
+            page_count: m.page_count,
+            change_counter: m.change_counter,
+            schema_cookie: m.schema_cookie + 1,
+            freelist_trunk: m.freelist_trunk,
+            freelist_count: m.freelist_count,
+            user_version: m.user_version,
+            in_txn: m.in_txn,
+            wal_mode: m.wal_mode,
+        ),
+    )
+}
+
+/// Checkpoints committed WAL frames and resets the WAL log.
+pager_wal_checkpoint(p: Pager) -> (Pager, int) {
+    (w2, pgnos, _) = wal_checkpoint(p.wal);
+    (Pager(pages: p.pages, meta: p.meta, journal: p.journal, savepoints: p.savepoints, wal: w2), pgnos.len)
+}
+
+/// Synchronizes the 100-byte SQLite 3 database header on Page 1.
+pager_sync_header(p: Pager) -> Pager {
+    m = p.meta;
+    hdr = DbHeader(
+        page_size: m.page_size,
+        write_version: 1,
+        read_version: 1,
+        reserved_space: m.page_size - m.usable_size,
+        change_counter: m.change_counter,
+        db_size_pages: m.page_count,
+        freelist_trunk: m.freelist_trunk,
+        freelist_count: m.freelist_count,
+        schema_cookie: m.schema_cookie,
+        schema_format: FMT_CFG[#schemaFormat4],
+        text_encoding: FMT_CFG[#encodingUtf8],
+        user_version: m.user_version,
+        app_id: 0,
+    );
+    p1 = get_page_slot(p.pages, 0);
+    ps0 = set_page_slot(p.pages, 0, EMPTY_PAGE);
+    ps1 = set_page_slot(ps0, 0, write_db_header(p1, hdr));
+    Pager(pages: ps1, meta: m, journal: p.journal, savepoints: p.savepoints, wal: p.wal)
+}
+
+/// Exports the full database as an authentic SQLite 3 `.sqlite` binary byte array.
+pager_export_bytes(p: Pager) -> [int] {
+    ps = pager_sync_header(p);
+    loop i {
+        initial .out: [int] = [];
+        while i < ps.meta.page_count;
+        pg = get_page_slot(ps.pages, i);
+        out' = loop k {
+            initial .b = out;
+            while k < ps.meta.page_size;
+            b' = b.push(bitAnd(get_i(pg, k, 0), 255));
+        }.b;
+    }.out
+}
+
+/// Imports an authentic SQLite 3 `.sqlite` binary byte array into a `Pager`.
+pager_import_bytes(raw: [int]) -> Pager | #err(Utf8String) = match parse_db_header(raw) {
+    #err(e) -> #err(e),
+    hdr -> {
+        ps = hdr.page_size;
+        usable = ps - hdr.reserved_space;
+        pc_calc = raw.len div ps else #divByZero -> @sentinel 0;
+        pc = if hdr.db_size_pages > 0 { hdr.db_size_pages } else { pc_calc };
+        if pc <= 0 || raw.len < pc * ps { #err("truncated SQLite 3 database image") } else {
+            pages = loop i {
+                initial .arr: [[int]] = [];
+                while i < pc;
+                base = i * ps;
+                pg = loop k {
+                    initial .b: [int] = [];
+                    while k < ps;
+                    b' = b.push(bitAnd(get_i(raw, base + k, 0), 255));
+                }.b;
+                arr' = arr.push(pg);
+            }.arr;
+            m = PagerMeta(
+                page_size: ps,
+                usable_size: usable,
+                page_count: pc,
+                change_counter: hdr.change_counter,
+                schema_cookie: hdr.schema_cookie,
+                freelist_trunk: hdr.freelist_trunk,
+                freelist_count: hdr.freelist_count,
+                user_version: hdr.user_version,
+                in_txn: false,
+                wal_mode: false,
+            );
+            Pager(pages:, meta: m, journal: empty_journal("", m), savepoints: [], wal: wal_new(ps))
+        }
+    },
+};

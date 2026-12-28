@@ -1,0 +1,208 @@
+//! Authentic SQLite 3 record format encoder, decoder, and index-key comparator (`libzed::zedqlite::record`,
+//! `PortCaps = []`).
+//!
+//! Serial types match SQLite 3 schema format 4: `0` NULL, `1..6` big-endian signed 1/2/3/4/6/8-byte int, `7`
+//! IEEE-754 big-endian f64, `8` const 0, `9` const 1, `>=12` even BLOB, `>=13` odd TEXT.
+
+PortCaps = [];
+
+import src.zedqlite.format.{push_f64_be, push_signed_be, read_f64_be, read_signed_be};
+import src.zedqlite.value.{SqlValue, get_val, val_compare};
+import src.zedqlite.value_fmt.{bytes_to_utf8, get_i, push_utf8_bytes};
+import src.zedqlite.varint.{get_varint, push_varint, varint_len};
+
+local REC_LIM = {
+    #i8Min -> -128,
+    #i8Max -> 127,
+    #i16Min -> -32768,
+    #i16Max -> 32767,
+    #i24Min -> -8388608,
+    #i24Max -> 8388607,
+    #i32Min -> -2147483648,
+    #i32Max -> 2147483647,
+    #i48Min -> -140737488355328,
+    #i48Max -> 140737488355327,
+};
+
+/// Returns the canonical SQLite 3 serial type code for [v].
+serial_type_for(v: SqlValue) -> int = match v {
+    #sqlNull -> 0,
+    #sqlInt(i) -> if i == 0 { 8 } else if i == 1 { 9 } else if i >= REC_LIM[#i8Min] && i <= REC_LIM[#i8Max] {
+        1
+    } else if i >= REC_LIM[#i16Min] && i <= REC_LIM[#i16Max] { 2 } else if i >= REC_LIM[#i24Min]
+        && i <= REC_LIM[#i24Max] { 3 } else if i >= REC_LIM[#i32Min] && i <= REC_LIM[#i32Max] { 4 } else if i
+        >= REC_LIM[#i48Min]
+        && i <= REC_LIM[#i48Max] { 5 } else { 6 },
+    #sqlReal(r) -> if r != r then 0 else 7,
+    #sqlText(s) -> s.byte_len * 2 + 13,
+    #sqlBlob(bs) -> bs.len * 2 + 12,
+};
+
+/// Returns the payload body byte length for SQLite 3 serial type [st].
+serial_type_len(st: int) -> int = match st {
+    0 -> 0,
+    1 -> 1,
+    2 -> 2,
+    3 -> 3,
+    4 -> 4,
+    5 -> 6,
+    6 -> 8,
+    7 -> 8,
+    8 -> 0,
+    9 -> 0,
+    10 -> 0,
+    11 -> 0,
+    _ -> if st >= 12 then shr(st - 12, 1) else 0,
+};
+
+/// Appends the serialized body bytes of [v] (matching [st]) onto [buf].
+local push_val_body(buf: [int], v: SqlValue, st: int) -> [int] = match v {
+    #sqlNull -> buf,
+    #sqlInt(i) -> match st {
+        8 -> buf,
+        9 -> buf,
+        1 -> push_signed_be(buf, i, 1),
+        2 -> push_signed_be(buf, i, 2),
+        3 -> push_signed_be(buf, i, 3),
+        4 -> push_signed_be(buf, i, 4),
+        5 -> push_signed_be(buf, i, 6),
+        _ -> push_signed_be(buf, i, 8),
+    },
+    #sqlReal(r) -> if st == 0 then buf else push_f64_be(buf, r),
+    #sqlText(s) -> push_utf8_bytes(buf, s),
+    #sqlBlob(bs) -> loop i {
+        initial .out = buf;
+        while i < bs.len;
+        out' = out.push(bitAnd(get_i(bs, i, 0), 255));
+    }.out,
+};
+
+/// Encodes a row [vals] into authentic SQLite 3 record bytes.
+encode_record(vals: [SqlValue]) -> [int] {
+    n = vals.len;
+    hdr = loop i {
+        initial .sts: [int] = [];
+        initial .body: [int] = [];
+        while i < n;
+        st = serial_type_for(get_val(vals, i));
+        sts' = sts.push(st);
+        body' = push_varint(body, st);
+    };
+    st_bytes = hdr.body.len;
+    hsz0 = st_bytes + varint_len(st_bytes + 1);
+    hsz = if varint_len(hsz0) > varint_len(st_bytes + 1) then st_bytes + varint_len(hsz0) else hsz0;
+    out0 = push_varint([], hsz);
+    out1 = loop i {
+        initial .o = out0;
+        while i < hdr.body.len;
+        o' = o.push(get_i(hdr.body, i, 0));
+    }.o;
+    loop i {
+        initial .o = out1;
+        while i < n;
+        o' = push_val_body(o, get_val(vals, i), get_i(hdr.sts, i, 0));
+    }.o
+}
+
+/// Decodes a single value of serial type [st] from [buf] at [pos].
+local decode_val_body(buf: [int], pos: int, st: int) -> SqlValue {
+    if st == 0 { #sqlNull } else if st == 8 { #sqlInt(0) } else if st == 9 { #sqlInt(1) } else if st == 1 {
+        #sqlInt(read_signed_be(buf, pos, 1))
+    } else if st == 2 { #sqlInt(read_signed_be(buf, pos, 2)) } else if st == 3 {
+        #sqlInt(read_signed_be(buf, pos, 3))
+    } else if st == 4 { #sqlInt(read_signed_be(buf, pos, 4)) } else if st == 5 {
+        #sqlInt(read_signed_be(buf, pos, 6))
+    } else if st == 6 { #sqlInt(read_signed_be(buf, pos, 8)) } else if st == 7 {
+        #sqlReal(read_f64_be(buf, pos))
+    } else if st >= 12 {
+        blen = shr(st - 12, 1);
+        if bitAnd(st, 1) == 1 { #sqlText(bytes_to_utf8(buf, pos, blen)) } else {
+            bs = loop i {
+                initial .out: [int] = [];
+                while i < blen;
+                out' = out.push(bitAnd(get_i(buf, pos + i, 0), 255));
+            }.out;
+            #sqlBlob(bs)
+        }
+    } else { #sqlNull }
+}
+
+/// Decodes a SQLite 3 record from `buf[pos .. pos+len)` into `[SqlValue]`.
+decode_record(buf: [int], pos: int, len: int) -> [SqlValue] | #err(Utf8String) {
+    if pos < 0 || len <= 0 || pos + len > buf.len { #err("truncated SQLite record") } else {
+        (hsz, p0) = get_varint(buf, pos);
+        hdr_end = pos + hsz;
+        if hsz <= 0 || hdr_end > pos + len { #err("corrupt SQLite record header size") } else {
+            sts = loop {
+                initial .p = p0;
+                initial .out: [int] = [];
+                while p < hdr_end;
+                (st, np) = get_varint(buf, p);
+                out' = out.push(st);
+                p' = np;
+            }.out;
+            res = loop i {
+                initial .dp = hdr_end;
+                initial .vals: [SqlValue] = [];
+                while i < sts.len;
+                st = get_i(sts, i, 0);
+                blen = serial_type_len(st);
+                vals' = vals.push(decode_val_body(buf, dp, st));
+                dp' = dp + blen;
+            };
+            res.vals
+        }
+    }
+}
+
+/// Decodes only column [col_idx] from SQLite 3 record `buf[pos .. pos+len)`, returning `#sqlNull` if absent.
+decode_record_col(buf: [int], pos: int, len: int, col_idx: int) -> SqlValue {
+    if pos < 0 || len <= 0 || col_idx < 0 || pos + len > buf.len { #sqlNull } else {
+        (hsz, p0) = get_varint(buf, pos);
+        hdr_end = pos + hsz;
+        if hsz <= 0 || hdr_end > pos + len { #sqlNull } else {
+            st = loop i {
+                initial .p = p0;
+                initial .off = hdr_end;
+                initial .found = false;
+                initial .found_st = 0;
+                while p < hdr_end && !found;
+                (cur_st, np) = get_varint(buf, p);
+                if i == col_idx {
+                    (found', found_st') = (true, cur_st);
+                } else {
+                    off' = off + serial_type_len(cur_st);
+                };
+                p' = np;
+            };
+            if st.found then decode_val_body(buf, st.off, st.found_st) else #sqlNull
+        }
+    }
+}
+
+/// Lexicographic SQLite total-order comparison of two decoded index-key records (`-1`, `0`, `1`).
+compare_index_keys(a: [SqlValue], b: [SqlValue]) -> int {
+    na = a.len;
+    nb = b.len;
+    lim = if na < nb then na else nb;
+    res = loop i {
+        initial .cmp = 0;
+        while i < lim && cmp == 0;
+        cmp' = val_compare(get_val(a, i), get_val(b, i));
+    }.cmp;
+    if res != 0 then res else if na < nb then -1 else if na > nb then 1 else 0
+}
+
+/// Prefix comparison of index key [key] against search prefix [prefix] (`-1` if `key < prefix`, `0` if prefix
+/// matches, `1` if `key > prefix`).
+compare_index_prefix(key: [SqlValue], prefix: [SqlValue]) -> int {
+    np = prefix.len;
+    nk = key.len;
+    lim = if np < nk then np else nk;
+    res = loop i {
+        initial .cmp = 0;
+        while i < lim && cmp == 0;
+        cmp' = val_compare(get_val(key, i), get_val(prefix, i));
+    }.cmp;
+    if res != 0 then res else if nk < np then -1 else 0
+}

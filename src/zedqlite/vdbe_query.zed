@@ -1,0 +1,381 @@
+//! Full SQL `SELECT` query execution engine: index/rowid driving scans, PK/hash/nested-loop joins, scalar &
+//! `IN` subqueries, `GROUP BY`/`HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`/`OFFSET`, and compound
+//! `UNION`/`INTERSECT`/`EXCEPT` (`libzed::zedqlite::vdbe_query`, `PortCaps = []`).
+
+PortCaps = [];
+
+import src.zedqlite.ast.{ExprNode, JoinClause, OrderItem, SelectItem, SelectStmt, Stmt, get_expr, get_stmt};
+import src.zedqlite.pager.{Pager};
+import src.zedqlite.planner.{plan_table_access, select_is_aggregate};
+import src.zedqlite.schema.{Schema, schema_find_table};
+import src.zedqlite.value.{SqlValue, get_val, val_compare, val_is_truthy, val_to_int};
+import src.zedqlite.value_fmt.{get_i, get_s, str_eq_nocase};
+import src.zedqlite.vdbe_funcs.{EvalCtx, empty_eval_ctx, eval_bin_op, eval_expr_pure, eval_un_op};
+import src.zedqlite.vdbe_join.{
+    QueryParams,
+    build_tbl_col_meta,
+    exec_join_step,
+    find_equi_join_pair,
+    scan_table_with_plan,
+};
+import src.zedqlite.vdbe_sort_agg.{
+    apply_compound_op,
+    dedup_rows,
+    eval_agg_expr,
+    group_ctx_indices,
+    sort_row_indices,
+};
+
+/// Evaluates an expression [eid] with subquery support (`#exSubquery`, `#exInSub`) falling back to pure eval.
+eval_expr_sub(
+    p: Pager,
+    schema: Schema,
+    exprs: [ExprNode],
+    stmts: [Stmt],
+    eid: int,
+    ctx: EvalCtx,
+    qp: QueryParams,
+) -> SqlValue {
+    if eid < 0 { #sqlNull } else {
+        match get_expr(exprs, eid) {
+            #exSubquery(sid) -> match get_stmt(stmts, sid) {
+                #stSelect(sub_s) -> match exec_select_stmt(p, schema, exprs, stmts, sub_s, qp) {
+                    #err(_) -> #sqlNull,
+                    rows -> if rows.len == 0 { #sqlNull } else {
+                        get_val(rows.get(0) else #outOfBounds -> @sentinel [], 0)
+                    },
+                },
+                _ -> #sqlNull,
+            },
+            #exInSub(arg, sid, neg) -> {
+                av = eval_expr_sub(p, schema, exprs, stmts, arg, ctx, qp);
+                if av is #sqlNull { #sqlNull } else {
+                    match get_stmt(stmts, sid) {
+                        #stSelect(sub_s) -> match exec_select_stmt(p, schema, exprs, stmts, sub_s, qp) {
+                            #err(_) -> #sqlNull,
+                            rows -> {
+                                st = loop i {
+                                    initial .hit = false;
+                                    initial .saw_null = false;
+                                    while i < rows.len && !hit;
+                                    rv = get_val(rows.get(i) else #outOfBounds -> @sentinel [], 0);
+                                    if rv is #sqlNull {
+                                        saw_null' = true;
+                                    } else if val_compare(av, rv) == 0 {
+                                        hit' = true;
+                                    };
+                                };
+                                if st.hit { #sqlInt(if neg then 0 else 1) } else if st.saw_null {
+                                    #sqlNull
+                                } else { #sqlInt(if neg then 1 else 0) }
+                            },
+                        },
+                        _ -> #sqlNull,
+                    }
+                }
+            },
+            #exBinary(op, l, r) -> eval_bin_op(
+                op,
+                eval_expr_sub(p, schema, exprs, stmts, l, ctx, qp),
+                eval_expr_sub(p, schema, exprs, stmts, r, ctx, qp),
+            ),
+            #exUnary(op, a) -> eval_un_op(op, eval_expr_sub(p, schema, exprs, stmts, a, ctx, qp)),
+            _ -> eval_expr_pure(exprs, eid, ctx),
+        }
+    }
+}
+
+/// Projects one non-aggregate row from [ctx] according to [items].
+local project_row_ctx(
+    p: Pager,
+    schema: Schema,
+    exprs: [ExprNode],
+    stmts: [Stmt],
+    items: [SelectItem],
+    ctx: EvalCtx,
+    qp: QueryParams,
+) -> [SqlValue] = loop i {
+    initial .out: [SqlValue] = [];
+    while i < items.len;
+    it = items.get(i)
+        else #outOfBounds -> @sentinel SelectItem(expr: -1, alias: "", is_star: false, star_tbl: "");
+    if it.is_star {
+        out' = loop k {
+            initial .o = out;
+            while k < ctx.vals.len;
+            o' = if it.star_tbl == "" || str_eq_nocase(get_s(ctx.col_tbls, k, ""), it.star_tbl) {
+                o.push(get_val(ctx.vals, k))
+            } else { o };
+        }.o;
+    } else {
+        out' = out.push(eval_expr_sub(p, schema, exprs, stmts, it.expr, ctx, qp));
+    };
+}.out;
+
+/// Loads the driving `FROM` table and executes all `JOIN` clauses into joined row contexts.
+local build_from_ctxs(
+    p: Pager,
+    schema: Schema,
+    exprs: [ExprNode],
+    sel: SelectStmt,
+    qp: QueryParams,
+) -> [EvalCtx] | #err(Utf8String) {
+    empty_ctx = empty_eval_ctx(qp.params, qp.named_keys, qp.named_vals);
+    if sel.from_tbl == "" { [empty_ctx] } else {
+        match schema_find_table(schema, sel.from_tbl) {
+            #notFound -> #err("no such table: " ++ sel.from_tbl),
+            tbl -> {
+                (ts0, cs0) = build_tbl_col_meta(tbl, sel.from_alias);
+                plan = plan_table_access(exprs, schema, tbl, sel.from_alias, sel.where_e);
+                (rids, rows) = scan_table_with_plan(p, exprs, tbl, plan, qp);
+                ctxs0 = loop i {
+                    initial .o: [EvalCtx] = [];
+                    while i < rows.len;
+                    o' = o.push(
+                        EvalCtx(
+                            col_tbls: ts0,
+                            col_names: cs0,
+                            vals: rows.get(i) else #outOfBounds -> @sentinel [],
+                            rowid: get_i(rids, i, 0),
+                            params: qp.params,
+                            named_keys: qp.named_keys,
+                            named_vals: qp.named_vals,
+                        ),
+                    );
+                }.o;
+                st = loop j {
+                    initial .cs = ctxs0;
+                    initial .ts = ts0;
+                    initial .cn = cs0;
+                    initial .err = "";
+                    while j < sel.joins.len && err == "";
+                    jc = sel.joins.get(j)
+                        else #outOfBounds -> @sentinel JoinClause(
+                            kind: #joinInner,
+                            tbl_name: "",
+                            alias: "",
+                            on_expr: -1,
+                        );
+                    match schema_find_table(schema, jc.tbl_name) {
+                        #notFound -> {
+                            err' = "no such table: " ++ jc.tbl_name;
+                        },
+                        rtbl -> {
+                            (_, r_ci) = if jc.on_expr >= 0 {
+                                find_equi_join_pair(exprs, jc.on_expr, rtbl, jc.alias)
+                            } else { (-1, -1) };
+                            rrows = if r_ci >= 0 && r_ci == rtbl.rowid_col { [] } else {
+                                (_, rr) = scan_table_with_plan(p, exprs, rtbl, #planFullScan, qp);
+                                rr
+                            };
+                            (cs2, ts2, cn2) = exec_join_step(p, exprs, cs, ts, cn, rtbl, rrows, jc, qp);
+                            (cs', ts', cn') = (cs2, ts2, cn2);
+                        },
+                    };
+                };
+                if st.err != "" then #err(st.err) else st.cs
+            },
+        }
+    }
+}
+
+/// Evaluates `ORDER BY` key values (supporting projection aliases, 1-based column ordinals, and expressions).
+local compute_order_key(
+    exprs: [ExprNode],
+    sel: SelectStmt,
+    prow: [SqlValue],
+    ctxs: [EvalCtx],
+    idxs: [int],
+    is_agg: bool,
+    row_ctx: EvalCtx,
+) -> [SqlValue] = loop k {
+    initial .out: [SqlValue] = [];
+    while k < sel.order_by.len;
+    oi = sel.order_by.get(k) else #outOfBounds -> @sentinel OrderItem(expr: -1, is_desc: false);
+    v = match get_expr(exprs, oi.expr) {
+        #exLit(lv) -> match lv {
+            #sqlInt(ord_i) -> if ord_i >= 1 && ord_i <= prow.len { get_val(prow, ord_i - 1) } else { lv },
+            _ -> lv,
+        },
+        #exCol(t, cn) -> {
+            alias_idx = if t != "" { -1 } else {
+                loop j {
+                    initial .f = -1;
+                    while j < sel.items.len && f < 0;
+                    it = sel.items.get(j)
+                        else #outOfBounds -> @sentinel SelectItem(
+                            expr: -1,
+                            alias: "",
+                            is_star: false,
+                            star_tbl: "",
+                        );
+                    if it.alias != "" && str_eq_nocase(it.alias, cn) {
+                        f' = j;
+                    } else if it.alias == "" && !it.is_star {
+                        match get_expr(exprs, it.expr) {
+                            #exCol(_, ic) -> if str_eq_nocase(ic, cn) {
+                                f' = j;
+                            },
+                            _ -> {},
+                        };
+                    };
+                }.f
+            };
+            if alias_idx >= 0 { get_val(prow, alias_idx) } else if is_agg {
+                eval_agg_expr(exprs, oi.expr, ctxs, idxs)
+            } else { eval_expr_pure(exprs, oi.expr, row_ctx) }
+        },
+        _ -> if is_agg { eval_agg_expr(exprs, oi.expr, ctxs, idxs) } else {
+            eval_expr_pure(exprs, oi.expr, row_ctx)
+        },
+    };
+    out' = out.push(v);
+}.out;
+
+local apply_order_by(
+    exprs: [ExprNode],
+    sel: SelectStmt,
+    rows_c: [[SqlValue]],
+    order_keys: [[SqlValue]],
+    empty_ctx: EvalCtx,
+) -> [[SqlValue]] {
+    if sel.order_by.len == 0 { rows_c } else {
+        dflags = loop k {
+            initial .fs: [bool] = [];
+            while k < sel.order_by.len;
+            oi = sel.order_by.get(k) else #outOfBounds -> @sentinel OrderItem(expr: -1, is_desc: false);
+            fs' = fs.push(oi.is_desc);
+        }.fs;
+        use_keys = if !sel.distinct && sel.comp_op is #compNone { order_keys } else {
+            loop i {
+                initial .ks: [[SqlValue]] = [];
+                while i < rows_c.len;
+                r = rows_c.get(i) else #outOfBounds -> @sentinel [];
+                ks' = ks.push(compute_order_key(exprs, sel, r, [], [], false, empty_ctx));
+            }.ks
+        };
+        ord = sort_row_indices(use_keys, dflags);
+        loop i {
+            initial .o: [[SqlValue]] = [];
+            while i < ord.len;
+            o' = o.push(rows_c.get(get_i(ord, i, 0)) else #outOfBounds -> @sentinel []);
+        }.o
+    }
+}
+
+local apply_limit_offset(
+    exprs: [ExprNode],
+    sel: SelectStmt,
+    rows: [[SqlValue]],
+    pctx: EvalCtx,
+) -> [[SqlValue]] {
+    off = if sel.offset_e >= 0 {
+        v = val_to_int(eval_expr_pure(exprs, sel.offset_e, pctx));
+        if v < 0 then 0 else v
+    } else { 0 };
+    lim = if sel.limit_e >= 0 { val_to_int(eval_expr_pure(exprs, sel.limit_e, pctx)) } else { -1 };
+    if off == 0 && lim < 0 { rows } else {
+        end = if lim < 0 { rows.len } else if off + lim < rows.len { off + lim } else { rows.len };
+        loop i {
+            initial .o: [[SqlValue]] = [];
+            while off + i < end;
+            o' = o.push(rows.get(off + i) else #outOfBounds -> @sentinel []);
+        }.o
+    }
+}
+
+/// Projects filtered contexts with or without `GROUP BY` / `HAVING`, returning `(rows, order_keys)`.
+local project_filtered_rows(
+    p: Pager,
+    schema: Schema,
+    exprs: [ExprNode],
+    stmts: [Stmt],
+    sel: SelectStmt,
+    filtered: [EvalCtx],
+    qp: QueryParams,
+) -> ([[SqlValue]], [[SqlValue]]) {
+    empty_ctx = empty_eval_ctx(qp.params, qp.named_keys, qp.named_vals);
+    if select_is_aggregate(exprs, sel) {
+        buckets = group_ctx_indices(exprs, filtered, sel.group_by);
+        st = loop b {
+            initial .rs: [[SqlValue]] = [];
+            initial .ks: [[SqlValue]] = [];
+            while b < buckets.len;
+            idxs = buckets.get(b) else #outOfBounds -> @sentinel [];
+            pass_hv = sel.having_e < 0 || val_is_truthy(eval_agg_expr(exprs, sel.having_e, filtered, idxs));
+            if pass_hv {
+                prow = loop k {
+                    initial .o: [SqlValue] = [];
+                    while k < sel.items.len;
+                    it = sel.items.get(k)
+                        else #outOfBounds -> @sentinel SelectItem(
+                            expr: -1,
+                            alias: "",
+                            is_star: false,
+                            star_tbl: "",
+                        );
+                    o' = o.push(eval_agg_expr(exprs, it.expr, filtered, idxs));
+                }.o;
+                okey = compute_order_key(exprs, sel, prow, filtered, idxs, true, empty_ctx);
+                (rs', ks') = (rs.push(prow), ks.push(okey));
+            };
+        };
+        (st.rs, st.ks)
+    } else {
+        st = loop i {
+            initial .rs: [[SqlValue]] = [];
+            initial .ks: [[SqlValue]] = [];
+            while i < filtered.len;
+            c = filtered.get(i) else #outOfBounds -> @sentinel empty_ctx;
+            prow = project_row_ctx(p, schema, exprs, stmts, sel.items, c, qp);
+            okey = compute_order_key(exprs, sel, prow, [], [], false, c);
+            (rs', ks') = (rs.push(prow), ks.push(okey));
+        };
+        (st.rs, st.ks)
+    }
+}
+
+/// Executes a full SQL `SELECT` statement returning all result rows.
+exec_select_stmt(
+    p: Pager,
+    schema: Schema,
+    exprs: [ExprNode],
+    stmts: [Stmt],
+    sel: SelectStmt,
+    qp: QueryParams,
+) -> [[SqlValue]] | #err(Utf8String) = match build_from_ctxs(p, schema, exprs, sel, qp) {
+    #err(e) -> #err(e),
+    ctxs_in -> {
+        empty_ctx = empty_eval_ctx(qp.params, qp.named_keys, qp.named_vals);
+        filtered = if sel.where_e < 0 { ctxs_in } else {
+            loop i {
+                initial .o: [EvalCtx] = [];
+                while i < ctxs_in.len;
+                c = ctxs_in.get(i) else #outOfBounds -> @sentinel empty_ctx;
+                if val_is_truthy(eval_expr_sub(p, schema, exprs, stmts, sel.where_e, c, qp)) {
+                    o' = o.push(c);
+                };
+            }.o
+        };
+        (proj_rows, order_keys) = project_filtered_rows(p, schema, exprs, stmts, sel, filtered, qp);
+        rows_d = if sel.distinct then dedup_rows(proj_rows) else proj_rows;
+        rows_c_res = if !(sel.comp_op is #compNone) && sel.comp_rhs >= 0 {
+            match get_stmt(stmts, sel.comp_rhs) {
+                #stSelect(rsel) -> match exec_select_stmt(p, schema, exprs, stmts, rsel, qp) {
+                    #err(e) -> #err(e),
+                    rrows -> apply_compound_op(sel.comp_op, rows_d, rrows),
+                },
+                _ -> rows_d,
+            }
+        } else { rows_d };
+        match rows_c_res {
+            #err(e) -> #err(e),
+            rows_c -> apply_limit_offset(
+                exprs,
+                sel,
+                apply_order_by(exprs, sel, rows_c, order_keys, empty_ctx),
+                empty_ctx,
+            ),
+        }
+    },
+};

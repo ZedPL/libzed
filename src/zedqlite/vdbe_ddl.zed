@@ -1,0 +1,310 @@
+//! SQL DDL (`CREATE`/`DROP TABLE`/`INDEX`), ACID transactions, and `PRAGMA` execution
+//! (`libzed::zedqlite::vdbe_ddl`, `PortCaps = []`).
+
+PortCaps = [];
+
+import src.zedqlite.ast.{CreateIndexStmt, CreateTableStmt, ExprNode, Stmt, get_stmt};
+import src.zedqlite.btree.{bt_create_index, bt_create_table, bt_drop_tree};
+import src.zedqlite.btree_cursor.{bt_cursor_first, bt_cursor_next, bt_cursor_rowid, bt_cursor_values};
+import src.zedqlite.btree_index.{bt_index_has_prefix, bt_index_insert};
+import src.zedqlite.pager.{
+    Pager,
+    pager_begin,
+    pager_bump_schema_cookie,
+    pager_commit,
+    pager_release,
+    pager_rollback,
+    pager_rollback_to,
+    pager_savepoint,
+    pager_wal_checkpoint,
+};
+import src.zedqlite.record.{compare_index_keys, encode_record};
+import src.zedqlite.schema.{
+    IndexSchema,
+    Schema,
+    TableSchema,
+    get_col_def,
+    get_idx_schema,
+    get_tbl_schema,
+    index_key_from_row,
+    index_schema_from_ast,
+    schema_delete_entries,
+    schema_find_index,
+    schema_find_table,
+    schema_load,
+    schema_table_indexes,
+    schema_write_entry,
+    table_schema_from_ast,
+};
+import src.zedqlite.value.{SqlValue, get_val};
+import src.zedqlite.value_fmt.{str_eq_nocase};
+import src.zedqlite.vdbe_dml.{DdlResult, exec_insert_select, index_prefix_from_row, ok_ddl};
+import src.zedqlite.vdbe_join.{QueryParams};
+
+/// Executes `CREATE TABLE`.
+local exec_create_table(p: Pager, schema: Schema, exprs: [ExprNode], ct: CreateTableStmt) -> DdlResult
+    | #err(Utf8String) = match schema_find_table(schema, ct.name) {
+    #notFound -> {
+        (p1, rp) = bt_create_table(p);
+        tbl = table_schema_from_ast(exprs, ct, rp);
+        (p2, srid) = schema_write_entry(p1, "table", tbl.name, tbl.name, rp, ct.raw_sql);
+        p3 = pager_bump_schema_cookie(p2);
+        s2 = Schema(tables: schema.tables.push(tbl), indexes: schema.indexes, next_schema_rowid: srid + 1);
+        ok_ddl(p3, s2, 0, 0)
+    },
+    _ -> if ct.if_not_exists then ok_ddl(p, schema, 0, 0) else #err("table already exists: " ++ ct.name),
+};
+
+/// Executes `CREATE [UNIQUE] INDEX` and backfills all existing rows from the target table.
+local exec_create_index(p: Pager, schema: Schema, ci: CreateIndexStmt) -> DdlResult
+    | #err(Utf8String) = match schema_find_index(schema, ci.name) {
+    #notFound -> match schema_find_table(schema, ci.tbl_name) {
+        #notFound -> #err("no such table: " ++ ci.tbl_name),
+        tbl -> {
+            (p1, rp) = bt_create_index(p);
+            match index_schema_from_ast(ci, tbl, rp) {
+                #err(e) -> #err(e),
+                ix -> {
+                    st = loop {
+                        initial .cur = bt_cursor_first(p1, tbl.rootpage, false);
+                        initial .pr = p1;
+                        initial .err = "";
+                        while cur.valid && err == "";
+                        rid = bt_cursor_rowid(pr, cur);
+                        raw = bt_cursor_values(pr, cur);
+                        vals = loop k {
+                            initial .o: [SqlValue] = [];
+                            while k < tbl.cols.len;
+                            o' = o.push(if k == tbl.rowid_col then #sqlInt(rid) else get_val(raw, k));
+                        }.o;
+                        if ix.is_unique && bt_index_has_prefix(pr, rp, index_prefix_from_row(ix, vals)) {
+                            err' = "UNIQUE constraint failed while creating index " ++ ix.name;
+                        } else {
+                            ikey = index_key_from_row(ix, vals, rid);
+                            pr' = bt_index_insert(pr, rp, ikey, encode_record(ikey));
+                        };
+                        cur' = bt_cursor_next(p1, cur);
+                    };
+                    if st.err != "" { #err(st.err) } else {
+                        (p2, srid) = schema_write_entry(st.pr, "index", ix.name, tbl.name, rp, ci.raw_sql);
+                        p3 = pager_bump_schema_cookie(p2);
+                        s2 = Schema(
+                            tables: schema.tables,
+                            indexes: schema.indexes.push(ix),
+                            next_schema_rowid: srid + 1,
+                        );
+                        ok_ddl(p3, s2, 0, 0)
+                    }
+                },
+            }
+        },
+    },
+    _ -> if ci.if_not_exists then ok_ddl(p, schema, 0, 0) else #err("index already exists: " ++ ci.name),
+};
+
+/// Executes `DROP TABLE [IF EXISTS]`, freeing the table and all its index B-trees.
+local exec_drop_table(p: Pager, schema: Schema, name: Utf8String, if_exists: bool) -> DdlResult
+    | #err(Utf8String) = match schema_find_table(schema, name) {
+    #notFound -> if if_exists then ok_ddl(p, schema, 0, 0) else #err("no such table: " ++ name),
+    tbl -> {
+        idxs = schema_table_indexes(schema, tbl.name);
+        p1 = loop j {
+            initial .pr = bt_drop_tree(p, tbl.rootpage);
+            while j < idxs.len;
+            pr' = bt_drop_tree(pr, get_idx_schema(idxs, j).rootpage);
+        }.pr;
+        p2 = pager_bump_schema_cookie(schema_delete_entries(p1, "table", tbl.name, true));
+        ts2 = loop i {
+            initial .o: [TableSchema] = [];
+            while i < schema.tables.len;
+            t = get_tbl_schema(schema.tables, i);
+            o' = if str_eq_nocase(t.name, tbl.name) then o else o.push(t);
+        }.o;
+        is2 = loop i {
+            initial .o: [IndexSchema] = [];
+            while i < schema.indexes.len;
+            ix = get_idx_schema(schema.indexes, i);
+            o' = if str_eq_nocase(ix.tbl_name, tbl.name) then o else o.push(ix);
+        }.o;
+        ok_ddl(p2, Schema(tables: ts2, indexes: is2, next_schema_rowid: schema.next_schema_rowid), 0, 0)
+    },
+};
+
+/// Executes `DROP INDEX [IF EXISTS]`.
+local exec_drop_index(p: Pager, schema: Schema, name: Utf8String, if_exists: bool) -> DdlResult
+    | #err(Utf8String) = match schema_find_index(schema, name) {
+    #notFound -> if if_exists then ok_ddl(p, schema, 0, 0) else #err("no such index: " ++ name),
+    ix -> {
+        p1 = pager_bump_schema_cookie(
+            schema_delete_entries(bt_drop_tree(p, ix.rootpage), "index", ix.name, false),
+        );
+        is2 = loop i {
+            initial .o: [IndexSchema] = [];
+            while i < schema.indexes.len;
+            cur = get_idx_schema(schema.indexes, i);
+            o' = if str_eq_nocase(cur.name, ix.name) then o else o.push(cur);
+        }.o;
+        ok_ddl(
+            p1,
+            Schema(tables: schema.tables, indexes: is2, next_schema_rowid: schema.next_schema_rowid),
+            0,
+            0,
+        )
+    },
+};
+
+/// Verifies B-tree cell ordering and table/index cardinality parity for `PRAGMA integrity_check`.
+local run_integrity_check(p: Pager, schema: Schema) -> Utf8String {
+    st = loop i {
+        initial .err = "";
+        while i < schema.tables.len && err == "";
+        tbl = get_tbl_schema(schema.tables, i);
+        t_st = loop {
+            initial .cur = bt_cursor_first(p, tbl.rootpage, false);
+            initial .prev = 0;
+            initial .has_prev = false;
+            initial .cnt = 0;
+            initial .bad = false;
+            while cur.valid && !bad;
+            rid = bt_cursor_rowid(p, cur);
+            if has_prev && rid <= prev {
+                bad' = true;
+            } else {
+                (prev', has_prev', cnt') = (rid, true, cnt + 1);
+            };
+            cur' = bt_cursor_next(p, cur);
+        };
+        if t_st.bad {
+            err' = "out-of-order table B-tree: " ++ tbl.name;
+        } else {
+            idxs = schema_table_indexes(schema, tbl.name);
+            i_err = loop j {
+                initial .ie = "";
+                while j < idxs.len && ie == "";
+                ix = get_idx_schema(idxs, j);
+                ix_st = loop {
+                    initial .cur = bt_cursor_first(p, ix.rootpage, true);
+                    initial .prev_k: [SqlValue] = [];
+                    initial .has_prev = false;
+                    initial .cnt = 0;
+                    initial .bad = false;
+                    while cur.valid && !bad;
+                    kv = bt_cursor_values(p, cur);
+                    if has_prev && compare_index_keys(kv, prev_k) < 0 {
+                        bad' = true;
+                    } else {
+                        (prev_k', has_prev', cnt') = (kv, true, cnt + 1);
+                    };
+                    cur' = bt_cursor_next(p, cur);
+                };
+                if ix_st.bad || ix_st.cnt != t_st.cnt {
+                    ie' = "index mismatch on " ++ ix.name;
+                };
+            }.ie;
+            if i_err != "" {
+                err' = i_err;
+            };
+        };
+    };
+    if st.err == "" then "ok" else st.err
+}
+
+/// Executes `PRAGMA` statements (`integrity_check`, `page_count`, `page_size`, `table_info`,
+/// `wal_checkpoint`).
+local exec_pragma(p: Pager, schema: Schema, name: Utf8String, arg: Utf8String) -> DdlResult {
+    if name == "integrity_check" {
+        DdlResult(
+            pager: p,
+            schema:,
+            rows: [[#sqlText(run_integrity_check(p, schema))]],
+            col_names: ["integrity_check"],
+            changes: 0,
+            last_rowid: 0,
+        )
+    } else if name == "page_count" {
+        DdlResult(
+            pager: p,
+            schema:,
+            rows: [[#sqlInt(p.meta.page_count)]],
+            col_names: ["page_count"],
+            changes: 0,
+            last_rowid: 0,
+        )
+    } else if name == "page_size" {
+        DdlResult(
+            pager: p,
+            schema:,
+            rows: [[#sqlInt(p.meta.page_size)]],
+            col_names: ["page_size"],
+            changes: 0,
+            last_rowid: 0,
+        )
+    } else if name == "wal_checkpoint" {
+        (p2, n) = pager_wal_checkpoint(p);
+        DdlResult(
+            pager: p2,
+            schema:,
+            rows: [[#sqlInt(0), #sqlInt(n), #sqlInt(n)]],
+            col_names: ["busy", "log", "checkpointed"],
+            changes: 0,
+            last_rowid: 0,
+        )
+    } else if name == "table_info" {
+        rows = match schema_find_table(schema, arg) {
+            #notFound -> [],
+            tbl -> loop i {
+                initial .o: [[SqlValue]] = [];
+                while i < tbl.cols.len;
+                cd = get_col_def(tbl.cols, i);
+                o' = o.push(
+                    [
+                        #sqlInt(i),
+                        #sqlText(cd.name),
+                        #sqlText(cd.type_name),
+                        #sqlInt(if cd.not_null then 1 else 0),
+                        if cd.has_default then cd.default_val else #sqlNull,
+                        #sqlInt(if cd.is_pk then 1 else 0),
+                    ],
+                );
+            }.o,
+        };
+        DdlResult(
+            pager: p,
+            schema:,
+            rows:,
+            col_names: ["cid", "name", "type", "notnull", "dflt_value", "pk"],
+            changes: 0,
+            last_rowid: 0,
+        )
+    } else { ok_ddl(p, schema, 0, 0) }
+}
+
+/// Dispatches DDL, `INSERT ... SELECT`, transactions, and `PRAGMA` statements.
+exec_ddl_stmt(
+    p: Pager,
+    schema: Schema,
+    exprs: [ExprNode],
+    stmts: [Stmt],
+    stmt_id: int,
+    qp: QueryParams,
+) -> DdlResult | #err(Utf8String) = match get_stmt(stmts, stmt_id) {
+    #stCreateTable(ct) -> exec_create_table(p, schema, exprs, ct),
+    #stCreateIndex(ci) -> exec_create_index(p, schema, ci),
+    #stDropTable(nm, ie) -> exec_drop_table(p, schema, nm, ie),
+    #stDropIndex(nm, ie) -> exec_drop_index(p, schema, nm, ie),
+    #stInsert(ins) -> exec_insert_select(p, schema, exprs, stmts, ins, qp),
+    #stBegin -> ok_ddl(pager_begin(p), schema, 0, 0),
+    #stCommit -> ok_ddl(pager_commit(p), schema, 0, 0),
+    #stRollback -> {
+        p2 = pager_rollback(p);
+        match schema_load(p2) { #err(e) -> #err(e), s2 -> ok_ddl(p2, s2, 0, 0) }
+    },
+    #stSavepoint(nm) -> ok_ddl(pager_savepoint(p, nm), schema, 0, 0),
+    #stRelease(nm) -> match pager_release(p, nm) { #err(e) -> #err(e), p2 -> ok_ddl(p2, schema, 0, 0) },
+    #stRollbackTo(nm) -> match pager_rollback_to(p, nm) {
+        #err(e) -> #err(e),
+        p2 -> match schema_load(p2) { #err(e) -> #err(e), s2 -> ok_ddl(p2, s2, 0, 0) },
+    },
+    #stPragma(nm, arg) -> exec_pragma(p, schema, nm, arg),
+    _ -> ok_ddl(p, schema, 0, 0),
+};

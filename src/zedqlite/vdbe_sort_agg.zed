@@ -1,0 +1,368 @@
+//! VDBE query operators: SQLite-semantic hash keys, `O(N log N)` merge sort (`ORDER BY`), hash `DISTINCT`,
+//! hash `GROUP BY`, SQL aggregates (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP_CONCAT`), and compound
+//! `UNION`/`INTERSECT`/`EXCEPT` (`libzed::zedqlite::vdbe_sort_agg`, `PortCaps = []`).
+
+PortCaps = [];
+
+import src.zedqlite.ast.{CompoundOp, ExprNode, get_expr};
+import src.zedqlite.value.{SqlValue, get_val, val_compare, val_to_int, val_to_real, val_to_text};
+import src.zedqlite.value_fmt.{bytes_to_upper_hex, fmt_sql_int, fmt_sql_real, get_i, safe_trunc};
+import src.zedqlite.vdbe_funcs.{EvalCtx, eval_bin_op, eval_expr_pure, eval_scalar_fn, eval_un_op, sql_cast};
+
+local F64_LIM = { #i64MinF -> -9223372036854775808.0, #i64MaxPlus1F -> 9223372036854775808.0 };
+
+/// Encodes one `SqlValue` into a canonical hash key matching SQLite equality (`1 == 1.0`, distinct from `"1"`
+/// and `NULL`).
+val_hash_key(v: SqlValue) -> Utf8String = match v {
+    #sqlNull -> "Z",
+    #sqlInt(i) -> "N:" ++ fmt_sql_int(i),
+    #sqlReal(r) -> if r != r { "Z" } else if r >= F64_LIM[#i64MinF]
+        && r < F64_LIM[#i64MaxPlus1F]
+        && f64(safe_trunc(r)) == r { "N:" ++ fmt_sql_int(safe_trunc(r)) } else { "F:" ++ fmt_sql_real(r) },
+    #sqlText(s) -> "T:" ++ fmt_sql_int(s.byte_len) ++ ":" ++ s,
+    #sqlBlob(bs) -> "B:" ++ bytes_to_upper_hex(bs),
+};
+
+/// Encodes a tuple of `SqlValue`s into a canonical hash key for `GROUP BY`, `DISTINCT`, and set ops.
+row_hash_key(row: [SqlValue]) -> Utf8String = loop i {
+    initial .parts: [Utf8String] = [];
+    while i < row.len;
+    parts' = parts.push(val_hash_key(get_val(row, i)));
+}.parts.concat("\u{001f}");
+
+/// Compares two sort-key tuples [ka] and [kb] under per-column [desc_flags] using SQLite total order.
+local compare_sort_keys(ka: [SqlValue], kb: [SqlValue], desc_flags: [bool]) -> int = loop i {
+    initial .cmp = 0;
+    while i < desc_flags.len && cmp == 0;
+    c = val_compare(get_val(ka, i), get_val(kb, i));
+    is_d = desc_flags.get(i) else #outOfBounds -> @sentinel false;
+    cmp' = if is_d then -c else c;
+}.cmp;
+
+/// Merges sorted index runs `ord[lo..mid)` and `ord[mid..hi)` by comparing `keys[idx]`.
+local merge_idx_run(ord: [int], keys: [[SqlValue]], desc_flags: [bool], lo: int, mid: int, hi: int) -> [int] {
+    empty_r: [SqlValue] = [];
+    loop {
+        initial .i = lo;
+        initial .j = mid;
+        initial .out: [int] = [];
+        while i < mid || j < hi;
+        if i >= mid {
+            out' = out.push(get_i(ord, j, 0));
+            j' = j + 1;
+        } else if j >= hi {
+            out' = out.push(get_i(ord, i, 0));
+            i' = i + 1;
+        } else {
+            ia = get_i(ord, i, 0);
+            ib = get_i(ord, j, 0);
+            ka = keys.get(ia) else #outOfBounds -> @sentinel empty_r;
+            kb = keys.get(ib) else #outOfBounds -> @sentinel empty_r;
+            if compare_sort_keys(ka, kb, desc_flags) <= 0 {
+                (out', i') = (out.push(ia), i + 1);
+            } else {
+                (out', j') = (out.push(ib), j + 1);
+            };
+        };
+    }.out
+}
+
+/// Stable `O(N log N)` iterative bottom-up merge sort returning sorted row indices.
+sort_row_indices(keys: [[SqlValue]], desc_flags: [bool]) -> [int] {
+    n = keys.len;
+    ord0 = loop i {
+        initial .o: [int] = [];
+        while i < n;
+        o' = o.push(i);
+    }.o;
+    if n <= 1 { ord0 } else {
+        loop {
+            initial .ord = ord0;
+            initial .width = 1;
+            while width < n;
+            ord' = loop {
+                initial .lo = 0;
+                initial .nxt: [int] = [];
+                while lo < n;
+                mid = if lo + width < n then lo + width else n;
+                hi = if lo + width * 2 < n then lo + width * 2 else n;
+                merged = merge_idx_run(ord, keys, desc_flags, lo, mid, hi);
+                nxt' = loop k {
+                    initial .b = nxt;
+                    while k < merged.len;
+                    b' = b.push(get_i(merged, k, 0));
+                }.b;
+                lo' = hi;
+            }.nxt;
+            width' = width * 2;
+        }.ord
+    }
+}
+
+/// Deduplicates [rows] in `O(N)` preserving first-occurrence order (`SELECT DISTINCT` / `UNION`).
+dedup_rows(rows: [[SqlValue]]) -> [[SqlValue]] {
+    empty_r: [SqlValue] = [];
+    loop i {
+        initial .seen: Map(Utf8String, bool) = Map();
+        initial .out: [[SqlValue]] = [];
+        while i < rows.len;
+        r = rows.get(i) else #outOfBounds -> @sentinel empty_r;
+        k = row_hash_key(r);
+        if !seen.contains(k) {
+            seen' = seen.set(k, true);
+            out' = out.push(r);
+        };
+    }.out
+}
+
+/// Applies SQLite compound set operators (`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`).
+apply_compound_op(op: CompoundOp, lhs: [[SqlValue]], rhs: [[SqlValue]]) -> [[SqlValue]] {
+    empty_r: [SqlValue] = [];
+    match op {
+        #compNone -> lhs,
+        #compUnionAll -> loop i {
+            initial .o = lhs;
+            while i < rhs.len;
+            o' = o.push(rhs.get(i) else #outOfBounds -> @sentinel empty_r);
+        }.o,
+        #compUnion -> dedup_rows(
+            loop i {
+                initial .o = lhs;
+                while i < rhs.len;
+                o' = o.push(rhs.get(i) else #outOfBounds -> @sentinel empty_r);
+            }.o,
+        ),
+        #compIntersect -> {
+            rset = loop i {
+                initial .m: Map(Utf8String, bool) = Map();
+                while i < rhs.len;
+                m' = m.set(row_hash_key(rhs.get(i) else #outOfBounds -> @sentinel empty_r), true);
+            }.m;
+            loop i {
+                initial .seen: Map(Utf8String, bool) = Map();
+                initial .out: [[SqlValue]] = [];
+                while i < lhs.len;
+                r = lhs.get(i) else #outOfBounds -> @sentinel empty_r;
+                k = row_hash_key(r);
+                if rset.contains(k) && !seen.contains(k) {
+                    (seen', out') = (seen.set(k, true), out.push(r));
+                };
+            }.out
+        },
+        #compExcept -> {
+            rset = loop i {
+                initial .m: Map(Utf8String, bool) = Map();
+                while i < rhs.len;
+                m' = m.set(row_hash_key(rhs.get(i) else #outOfBounds -> @sentinel empty_r), true);
+            }.m;
+            loop i {
+                initial .seen: Map(Utf8String, bool) = Map();
+                initial .out: [[SqlValue]] = [];
+                while i < lhs.len;
+                r = lhs.get(i) else #outOfBounds -> @sentinel empty_r;
+                k = row_hash_key(r);
+                if !rset.contains(k) && !seen.contains(k) {
+                    (seen', out') = (seen.set(k, true), out.push(r));
+                };
+            }.out
+        },
+    }
+}
+
+/// Groups row indices into buckets in `O(N)` by evaluating [group_by] expressions on each context.
+group_ctx_indices(exprs: [ExprNode], ctxs: [EvalCtx], group_by: [int]) -> [[int]] {
+    if group_by.len == 0 {
+        if ctxs.len == 0 { [[]] } else {
+            [
+                loop i {
+                    initial .o: [int] = [];
+                    while i < ctxs.len;
+                    o' = o.push(i);
+                }.o,
+            ]
+        }
+    } else {
+        empty_ctx = EvalCtx(
+            col_tbls: [],
+            col_names: [],
+            vals: [],
+            rowid: 0,
+            params: [],
+            named_keys: [],
+            named_vals: [],
+        );
+        loop i {
+            initial .gmap: Map(Utf8String, int) = Map();
+            initial .groups: [[int]] = [];
+            while i < ctxs.len;
+            ctx = ctxs.get(i) else #outOfBounds -> @sentinel empty_ctx;
+            gvals = loop k {
+                initial .vs: [SqlValue] = [];
+                while k < group_by.len;
+                vs' = vs.push(eval_expr_pure(exprs, get_i(group_by, k, -1), ctx));
+            }.vs;
+            gk = row_hash_key(gvals);
+            if gmap.contains(gk) {
+                gidx = gmap.get(gk) else #notFound -> @sentinel 0;
+                old_b = groups.get(gidx) else #outOfBounds -> @sentinel [];
+                g_clr = groups.set(gidx, []) else #outOfBounds -> @sentinel groups;
+                groups' = g_clr.set(gidx, old_b.push(i)) else #outOfBounds -> @sentinel g_clr;
+            } else {
+                gmap' = gmap.set(gk, groups.len);
+                groups' = groups.push([i]);
+            };
+        }.groups
+    }
+}
+
+local reduce_agg_vals(nm: Utf8String, vals: [SqlValue], sep: Utf8String) -> SqlValue {
+    if nm == "COUNT" { #sqlInt(vals.len) } else if nm == "SUM" || nm == "TOTAL" {
+        if vals.len == 0 { if nm == "TOTAL" then #sqlReal(0.0) else #sqlNull } else {
+            st = loop i {
+                initial .is_f = nm == "TOTAL";
+                initial .si = 0;
+                initial .sf = 0.0;
+                while i < vals.len;
+                v = get_val(vals, i);
+                match v {
+                    #sqlInt(iv) -> if is_f {
+                        sf' = sf + f64(iv);
+                    } else {
+                        si' = si + iv;
+                    },
+                    _ -> {
+                        sf' = (if is_f then sf else f64(si)) + val_to_real(v);
+                        is_f' = true;
+                    },
+                };
+            };
+            if st.is_f then #sqlReal(st.sf) else #sqlInt(st.si)
+        }
+    } else if nm == "AVG" {
+        if vals.len == 0 { #sqlNull } else {
+            tot = loop i {
+                initial .s = 0.0;
+                while i < vals.len;
+                s' = s + val_to_real(get_val(vals, i));
+            }.s;
+            #sqlReal(tot / f64(vals.len))
+        }
+    } else if nm == "MIN" || nm == "MAX" {
+        if vals.len == 0 { #sqlNull } else {
+            want_min = nm == "MIN";
+            loop i {
+                initial .best = get_val(vals, 0);
+                while i < vals.len;
+                v = get_val(vals, i);
+                c = val_compare(v, best);
+                if want_min && c < 0 || !want_min && c > 0 {
+                    best' = v;
+                };
+            }.best
+        }
+    } else if nm == "GROUP_CONCAT" {
+        if vals.len == 0 { #sqlNull } else {
+            #sqlText(
+                loop i {
+                    initial .o: [Utf8String] = [];
+                    while i < vals.len;
+                    o' = o.push(val_to_text(get_val(vals, i)));
+                }.o.concat(sep),
+            )
+        }
+    } else { #sqlNull }
+}
+
+/// Evaluates an aggregate call (`COUNT`, `SUM`, `TOTAL`, `AVG`, `MIN`, `MAX`, `GROUP_CONCAT`) over [idxs].
+local eval_agg_call(
+    exprs: [ExprNode],
+    nm: Utf8String,
+    args: [int],
+    distinct: bool,
+    star: bool,
+    ctxs: [EvalCtx],
+    idxs: [int],
+) -> SqlValue {
+    empty_ctx = EvalCtx(
+        col_tbls: [],
+        col_names: [],
+        vals: [],
+        rowid: 0,
+        params: [],
+        named_keys: [],
+        named_vals: [],
+    );
+    if nm == "COUNT" && star { #sqlInt(idxs.len) } else {
+        arg0 = get_i(args, 0, -1);
+        vals = loop i {
+            initial .seen: Map(Utf8String, bool) = Map();
+            initial .out: [SqlValue] = [];
+            while i < idxs.len;
+            ctx = ctxs.get(get_i(idxs, i, 0)) else #outOfBounds -> @sentinel empty_ctx;
+            v = eval_expr_pure(exprs, arg0, ctx);
+            if !(v is #sqlNull) {
+                if !distinct {
+                    out' = out.push(v);
+                } else {
+                    k = val_hash_key(v);
+                    if !seen.contains(k) {
+                        (seen', out') = (seen.set(k, true), out.push(v));
+                    };
+                };
+            };
+        }.out;
+        sep = if nm == "GROUP_CONCAT" && args.len >= 2 && idxs.len > 0 {
+            c0 = ctxs.get(get_i(idxs, 0, 0)) else #outOfBounds -> @sentinel empty_ctx;
+            val_to_text(eval_expr_pure(exprs, get_i(args, 1, -1), c0))
+        } else { "," };
+        reduce_agg_vals(nm, vals, sep)
+    }
+}
+
+/// Evaluates an expression [eid] in an aggregate / `GROUP BY` context over bucket [idxs] of [ctxs].
+eval_agg_expr(exprs: [ExprNode], eid: int, ctxs: [EvalCtx], idxs: [int]) -> SqlValue {
+    empty_ctx = EvalCtx(
+        col_tbls: [],
+        col_names: [],
+        vals: [],
+        rowid: 0,
+        params: [],
+        named_keys: [],
+        named_vals: [],
+    );
+    rep = if idxs.len > 0 { ctxs.get(get_i(idxs, 0, 0)) else #outOfBounds -> @sentinel empty_ctx } else {
+        empty_ctx
+    };
+    if eid < 0 { #sqlNull } else {
+        match get_expr(exprs, eid) {
+            #exCall(nm, args, dist, star) -> {
+                is_agg = nm == "COUNT"
+                    || nm == "SUM"
+                    || nm == "TOTAL"
+                    || nm == "AVG"
+                    || nm == "GROUP_CONCAT"
+                    || (nm == "MIN" || nm == "MAX") && (args.len == 1 || star);
+                if is_agg { eval_agg_call(exprs, nm, args, dist, star, ctxs, idxs) } else {
+                    avs = loop i {
+                        initial .o: [SqlValue] = [];
+                        while i < args.len;
+                        o' = o.push(eval_agg_expr(exprs, get_i(args, i, -1), ctxs, idxs));
+                    }.o;
+                    eval_scalar_fn(nm, avs)
+                }
+            },
+            #exUnary(op, a) -> eval_un_op(op, eval_agg_expr(exprs, a, ctxs, idxs)),
+            #exBinary(op, l, r) -> eval_bin_op(
+                op,
+                eval_agg_expr(exprs, l, ctxs, idxs),
+                eval_agg_expr(exprs, r, ctxs, idxs),
+            ),
+            #exCast(a, tn) -> sql_cast(eval_agg_expr(exprs, a, ctxs, idxs), tn),
+            #exIsNull(a, neg) -> {
+                isn = eval_agg_expr(exprs, a, ctxs, idxs) is #sqlNull;
+                #sqlInt(if neg then if isn then 0 else 1 else if isn then 1 else 0)
+            },
+            _ -> eval_expr_pure(exprs, eid, rep),
+        }
+    }
+}
