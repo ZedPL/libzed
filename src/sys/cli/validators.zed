@@ -1,0 +1,169 @@
+//! Declarative CLI typed flag parsers, range/enum/boolean validators, and flag-constraint checkers
+//! (`libzed::sys::cli::validators`, `PortCaps = []`).
+//!
+//! Pushed down from `zed/selfhost/cli/{args_types,args_parse}.zed` and `w225_07` (P21/D19). Layers cleanly
+//! atop `src.sys.cli` and `src.text.text` with zero ambient capabilities and zero duplicate decimal parsers.
+
+PortCaps = [];
+
+import src.sys.cli.{ParsedCli, cli_get_value, cli_has_flag};
+import src.text.text.{dec_bytes_to_int, join_str};
+
+/// ASCII delimiter and digit-length bounds for CLI option validation.
+local CV_K = { #dash -> 45, #plus -> 43, #maxUintBytes -> 18 };
+
+/// Closed failure union emitted by declarative CLI argument validators.
+type CliValError = #missingFlag(flag: Utf8String)
+    | #invalidInt(flag: Utf8String, raw: Utf8String)
+    | #outOfRange(flag: Utf8String, raw: Utf8String, min_v: int, max_v: int)
+    | #invalidEnum(flag: Utf8String, raw: Utf8String, allowed: Utf8String)
+    | #invalidBool(flag: Utf8String, raw: Utf8String)
+    | #conflictingFlags(flag_a: Utf8String, flag_b: Utf8String)
+    | #missingDependency(flag: Utf8String, requires: Utf8String)
+    | #missingPositional(name: Utf8String)
+    | #extraPositional(tok: Utf8String);
+
+/// Returns `true` iff [tok] starts with `'-'` and has at least 2 bytes (`"--flag"` or `"-o"`, not `"-"`).
+cli_is_flag_token(tok: Utf8String) -> bool {
+    bs = tok.bytes();
+    bs.len >= 2 && bs[0] == CV_K[#dash]
+} test { "--strip" -> true, "-o" -> true, "-" -> false, "main.zed" -> false }
+
+/// Fetches the argument value at `args[idx]`, returning `#missingFlag(flag:)` when absent.
+cli_need_arg_val(args: [Utf8String], idx: int, flag: Utf8String) -> Utf8String | CliValError = args[idx]
+    else #outOfBounds -> #missingFlag(flag:);
+
+/// Parses a non-negative ASCII decimal integer (`0..`, rejecting signs and `> 18` digits), or `#invalidInt`.
+cli_parse_uint(raw: Utf8String) -> int[0..] | #invalidInt {
+    bs = raw.bytes();
+    if bs.len == 0 || bs.len > CV_K[#maxUintBytes] { #invalidInt } else if bs[0] == CV_K[#dash]
+        || bs[0] == CV_K[#plus] { #invalidInt } else {
+        match dec_bytes_to_int(bs) { #invalidInt -> #invalidInt, v -> if v < 0 { #invalidInt } else { v } }
+    }
+} test { "0" -> 0, "64" -> 64, "1024" -> 1024, "" -> #invalidInt, "-1" -> #invalidInt, "+5" -> #invalidInt }
+
+/// Parses a strictly positive ASCII decimal integer (`>= 1`), or `#invalidInt`.
+cli_parse_pos_int(raw: Utf8String) -> int[1..] | #invalidInt = match cli_parse_uint(raw) {
+    #invalidInt -> #invalidInt,
+    v -> if v <= 0 { #invalidInt } else { v },
+} test { "1" -> 1, "42" -> 42, "0" -> #invalidInt, "abc" -> #invalidInt }
+
+/// Parses a signed ASCII integer constrained to `[lo..=hi]`, returning `#invalidInt` or `#outOfRange`.
+cli_parse_int_range(raw: Utf8String, lo: int, hi: int) -> int
+    | #invalidInt
+    | #outOfRange = match dec_bytes_to_int(raw.bytes()) {
+    #invalidInt -> #invalidInt,
+    v -> if v < lo || v > hi { #outOfRange } else { v },
+};
+
+/// Parses a signed ASCII integer clamped to `[lo..=hi]`, returning `clamp(fallback, lo, hi)` on invalid
+/// input.
+cli_parse_clamped_int(raw: Utf8String, lo: int, hi: int, fallback: int) -> int {
+    lo2 = min(lo, hi);
+    hi2 = max(lo, hi);
+    match dec_bytes_to_int(raw.bytes()) { #invalidInt -> clamp(fallback, lo2, hi2), v -> clamp(v, lo2, hi2) }
+}
+
+/// Parses an ASCII boolean literal (`"true"`, `"1"`, `"yes"`, `"on"` vs `"false"`, `"0"`, `"no"`, `"off"`).
+cli_parse_bool(raw: Utf8String) -> bool | #invalidBool = match raw.lower {
+    ("true" | "1" | "yes" | "on") -> true,
+    ("false" | "0" | "no" | "off") -> false,
+    _ -> #invalidBool,
+} test { "true" -> true, "1" -> true, "FALSE" -> false, "0" -> false, "maybe" -> #invalidBool }
+
+/// Validates that [raw] appears in [allowed], returning its canonical matching string or `#invalidEnum`.
+cli_parse_enum(raw: Utf8String, allowed: [Utf8String]) -> Utf8String | #invalidEnum {
+    hit = loop i {
+        initial .found = false;
+        while i < allowed.len && !found;
+        found' = allowed[i] == raw;
+    }.found;
+    if hit { raw } else { #invalidEnum }
+}
+
+/// Formats flag name [name] with leading `"--"` for diagnostics.
+local fmt_flag(name: Utf8String) -> Utf8String = "--" ++ name;
+
+/// Returns the value of required option `--[name]`, or `#missingFlag`.
+cli_require_value(p: ParsedCli, name: Utf8String) -> Utf8String | CliValError = match cli_get_value(p, name) {
+    #notFound -> #missingFlag(flag: fmt_flag(name)),
+    v -> v,
+};
+
+/// Returns the value of option `--[name]`, or [fallback] when absent.
+cli_get_value_or(p: ParsedCli, name: Utf8String, fallback: Utf8String) -> Utf8String = match cli_get_value(
+    p,
+    name,
+) {
+    #notFound -> fallback,
+    v -> v,
+};
+
+/// Extracts non-negative integer option `--[name]` (defaulting to [fallback] when absent).
+cli_get_uint_or(p: ParsedCli, name: Utf8String, fallback: int[0..]) -> int[0..]
+    | CliValError = match cli_get_value(p, name) {
+    #notFound -> fallback,
+    raw -> match cli_parse_uint(raw) { #invalidInt -> #invalidInt(flag: fmt_flag(name), raw:), v -> v },
+};
+
+/// Extracts strictly positive integer option `--[name]` (defaulting to [fallback] when absent).
+cli_get_pos_int_or(p: ParsedCli, name: Utf8String, fallback: int[1..]) -> int[1..]
+    | CliValError = match cli_get_value(p, name) {
+    #notFound -> fallback,
+    raw -> match cli_parse_pos_int(raw) { #invalidInt -> #invalidInt(flag: fmt_flag(name), raw:), v -> v },
+};
+
+/// Extracts integer option `--[name]` constrained to `[lo..=hi]` (defaulting to [fallback] when absent).
+cli_get_int_range_or(p: ParsedCli, name: Utf8String, lo: int, hi: int, fallback: int) -> int
+    | CliValError = match cli_get_value(p, name) {
+    #notFound -> fallback,
+    raw -> match cli_parse_int_range(raw, lo, hi) {
+        #invalidInt -> #invalidInt(flag: fmt_flag(name), raw:),
+        #outOfRange -> #outOfRange(flag: fmt_flag(name), raw:, min_v: lo, max_v: hi),
+        v -> v,
+    },
+};
+
+/// Extracts boolean-valued option `--[name]` (defaulting to [fallback] when absent).
+cli_get_bool_opt_or(p: ParsedCli, name: Utf8String, fallback: bool) -> bool
+    | CliValError = match cli_get_value(p, name) {
+    #notFound -> fallback,
+    raw -> match cli_parse_bool(raw) { #invalidBool -> #invalidBool(flag: fmt_flag(name), raw:), v -> v },
+};
+
+/// Extracts enumerated option `--[name]` validated against [allowed] (defaulting to [fallback] when absent).
+cli_get_enum_or(p: ParsedCli, name: Utf8String, allowed: [Utf8String], fallback: Utf8String) -> Utf8String
+    | CliValError = match cli_get_value(p, name) {
+    #notFound -> fallback,
+    raw -> match cli_parse_enum(raw, allowed) {
+        #invalidEnum -> #invalidEnum(flag: fmt_flag(name), raw:, allowed: join_str(allowed, ", ")),
+        v -> v,
+    },
+};
+
+/// Extracts required positional argument at index [idx], failing with `#missingPositional(name: label)`.
+cli_require_positional(p: ParsedCli, idx: int, label: Utf8String) -> Utf8String
+    | CliValError = p.positionals[idx] else #outOfBounds -> #missingPositional(name: label);
+
+/// Rejects any positional arguments beyond [max_count], failing with `#extraPositional` on the first excess.
+cli_reject_extra_positionals(p: ParsedCli, max_count: int[0..]) -> #ok | CliValError = if p.positionals.len
+    <= max_count { #ok } else {
+    tok = p.positionals[max_count] else #outOfBounds -> @sentinel "";
+    #extraPositional(tok:)
+};
+
+/// Returns `true` iff `--[name]` was supplied as either a boolean flag or value option in [p].
+local flag_present(p: ParsedCli, name: Utf8String) -> bool = cli_has_flag(p, name)
+    || !(cli_get_value(p, name) is #notFound);
+
+/// Fails with `#conflictingFlags` if both `--[flag_a]` and `--[flag_b]` are set in [p].
+cli_check_mutually_exclusive(p: ParsedCli, flag_a: Utf8String, flag_b: Utf8String) -> #ok
+    | CliValError = if flag_present(p, flag_a) && flag_present(p, flag_b) {
+    #conflictingFlags(flag_a: fmt_flag(flag_a), flag_b: fmt_flag(flag_b))
+} else { #ok };
+
+/// Fails with `#missingDependency` if `--[flag]` is set in [p] without `--[req_flag]`.
+cli_check_requires(p: ParsedCli, flag: Utf8String, req_flag: Utf8String) -> #ok
+    | CliValError = if flag_present(p, flag) && !flag_present(p, req_flag) {
+    #missingDependency(flag: fmt_flag(flag), requires: fmt_flag(req_flag))
+} else { #ok };

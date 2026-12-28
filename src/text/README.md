@@ -172,6 +172,8 @@ example_structured_log() -> (Utf8String, Utf8String, int) {
 | **RFC 3629 UTF-8** | `utf8_is_cont(b)`, `utf8_lead_len(b) -> int[0..=4]`, `utf8_validate_u8(bs) -> #ok \| #badUtf8(at: int)`, `utf8_validate_b(bs)`, `utf8_floor_boundary(bs, idx)`, `utf8_ceil_boundary(bs, idx)`, `utf8_scalar_count_range(bs, lo, hi)`, `utf8_scalar_count_range_b(bs, lo, hi)` |
 | **Spans & LineIndex** | `Span { file, start, end }`: `span_new`, `span_len`, `span_is_empty`, `span_merge`, `span_contains_off`, `span_overlaps`, `span_cmp`; `LineCol { line, col }`, `LineIndex`: `line_index_build`, `line_index_line_count`, `line_index_line_at`, `line_index_col_at` |
 | **SourceMap** | `SourceFile { id, name, content, lines }`, `SourceMap`: `source_map_new()`, `source_map_len(sm)`, `source_map_add(sm, name, content) -> (SourceMap, FileIdx)`, `source_map_get(sm, fid) -> SourceFile \| #outOfBounds`, `source_map_line_col(sm, fid, off) -> LineCol \| #outOfBounds` |
+| **`O(1)` Block LineIndex (`line_index.zed`)** | `FastLineIndex`: `fast_line_index_new`, `fast_line_index_from_bytes`, `fast_line_index_try_new`, `fast_line_count`, `fast_line_start`, `fast_line_col` (`O(1)` UTF-8 scalar col), `fast_line_col_byte`, `fast_line_col_utf16` (LSP UTF-16 col), `fast_line_byte_range` |
+| **Unicode 18.0.0 Case Folding (`unicode_case*.zed`)** | `unicode_lower_runs()` (194 runs), `utf8_decode_scalars(text)`, `lowercase_with(runs, cp)`, `unicode_to_lower(cp)`, `fold_scalars(text)` (including `U+0130 -> i + U+0307`) |
 
 ### Diagnostics & Repair Plans (`src/text/diag.zed`)
 
@@ -203,11 +205,15 @@ example_structured_log() -> (Utf8String, Utf8String, int) {
 | `src/text/text.zed` | Public facade for ASCII/integer helpers, byte slices, RFC 3629 UTF-8, `Span`, `LineIndex`, and `SourceMap` (`PortCaps = []`) |
 | `src/text/text/ascii.zed` | ASCII classifiers, case folding, base-10/16 formatters & parsers, `Bytes` fast paths, and rope joining (`PortCaps = []`) |
 | `src/text/text/utf8_slices.zed` | Byte-slice ops, RFC 3629 UTF-8 validators (`[int]` & `Bytes`), scalar boundary clamps, and `O(log L)` line-start binary search (`PortCaps = []`) |
+| `src/text/line_index.zed` | 128-byte block-indexed `FastLineIndex` with worst-case `O(1)` UTF-8/byte `line_col`, LSP UTF-16 `line_col_utf16`, and `line_byte_range` (`PortCaps = []`) |
+| `src/text/unicode_case_table.zed` | Unicode 18.0.0 simple-lowercase 194-run lookup table (`unicode_lower_runs`, `PortCaps = []`) |
+| `src/text/unicode_case.zed` | UTF-8 scalar decoding and Unicode lowercase / underscore identifier folding (`PortCaps = []`) |
 | `src/text/diag.zed` | Public facade for `DiagDoc`, `DiagBag`, `RepairOption`, `FixPlan`, `sanitize_u8`, and plain/ANSI/JSON renderers (`PortCaps = []`) |
 | `src/text/diag/fix_plan.zed` | Pure `O(K + E)` two-pass `(file, start)` 8-bit LSD radix sort and non-overlapping interval conflict sweep (`PortCaps = []`) |
 | `src/text/diag/render.zed` | Control/bidi sanitizer, `<file>:<line>:<col>` formatter, ANSI header styling, and JSON field writers (`PortCaps = []`) |
 | `src/text/log.zed` | Deterministic `LogSink`, plain/JSON formatters, and capability-checked OS clock/log/stdio ports (`PortCaps = [stdio, clock, log]`) |
 | `src/text/text_audit_test.zed` | Full RFC 3629 UTF-8, `diag`, `FixPlan`, `log` (deterministic + OS), bimap, and PMU test suite (`main(m: MainArgs) -> int`) |
+| `src/text/tests/text_pushdown_tests.zed` | Unit tests for `unicode_case`, `unicode_case_table`, and `O(1)` `FastLineIndex` (`PortCaps = []`) |
 
 ---
 

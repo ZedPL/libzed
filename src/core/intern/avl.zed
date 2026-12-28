@@ -1,0 +1,264 @@
+//! Flat-arena iterative AVL tree engine ordered by `(interner_resolve(it, sym), sym)`
+//! (`libzed::core::intern::avl`, `PortCaps = []`).
+//!
+//! Pushed down from `zed/selfhost/intern/spelling/avl.zed` (per `w225_06`). Uses flat contiguous node storage
+//! with an intrusive `O(1)` free list, exact `O(1)` subtree `sub_min`/`sub_max` maintenance, and strictly
+//! iterative traversals (zero native recursion).
+
+PortCaps = [];
+
+import src.core.brand.{SymIdx, sym_idx, sym_raw};
+import src.core.intern.{StringInterner, interner_resolve};
+
+/// Null node index sentinel (`u32::MAX = 4294967295`).
+local AVL_NONE = 4294967295;
+
+/// Returns the null AVL node index sentinel (`4294967295`).
+avl_none() -> int = AVL_NONE;
+
+/// One node in the flat-arena AVL forest ordered by interned spelling.
+struct AvlNode { sym: SymIdx, sub_min: SymIdx, sub_max: SymIdx, left: int, right: int, height: int }
+
+/// Flat-arena storage and intrusive free list shared by AVL symbol trees.
+struct AvlArena { local _tag: #avlArena = #avlArena, nodes: [AvlNode], free_head: int, free_count: int }
+
+/// Creates an empty [AvlArena].
+avl_arena_new() -> AvlArena = AvlArena(nodes: [], free_head: AVL_NONE, free_count: 0);
+
+/// Returns a sentinel empty [AvlNode] used for out-of-bounds guards.
+local avl_empty_node() -> AvlNode {
+    n = sym_idx(AVL_NONE);
+    AvlNode(sym: n, sub_min: n, sub_max: n, left: AVL_NONE, right: AVL_NONE, height: 0)
+}
+
+/// Reads `nodes[idx]` when in bounds, or returns [avl_empty_node].
+local avl_get(nodes: [AvlNode], idx: int) -> AvlNode = nodes[idx]
+    else #outOfBounds -> @sentinel avl_empty_node();
+
+/// Replaces `nodes[idx]` via bounds-checked `RC = 1` in-place update.
+local avl_set(nodes: [AvlNode], idx: int, nd: AvlNode) -> [AvlNode] = if idx >= 0 && idx < nodes.len {
+    nodes.set(idx, nd)
+} else { nodes };
+
+/// Resolves [sym] in [it], returning `""` when out of bounds.
+local resolve_or_empty(it: StringInterner, sym: SymIdx) -> Utf8String = interner_resolve(it, sym)
+    else #outOfBounds -> @sentinel "";
+
+/// Compares two symbols strictly by `(resolve_or_empty(it, sym), sym_raw(sym))`.
+avl_cmp_sym(it: StringInterner, a: SymIdx, b: SymIdx) -> int {
+    ta = resolve_or_empty(it, a);
+    tb = resolve_or_empty(it, b);
+    ra = sym_raw(a);
+    rb = sym_raw(b);
+    if ta < tb { -1 } else if ta > tb { 1 } else if ra < rb { -1 } else if ra > rb { 1 } else { 0 }
+}
+
+/// Allocates a leaf [AvlNode] for [sym], reusing a freed slot in `O(1)` when available.
+avl_alloc_node(arena: AvlArena, sym: SymIdx) -> (AvlArena, int | #none) {
+    leaf = AvlNode(sym:, sub_min: sym, sub_max: sym, left: AVL_NONE, right: AVL_NONE, height: 1);
+    if arena.free_head != AVL_NONE {
+        idx = arena.free_head;
+        next_free = avl_get(arena.nodes, idx).left;
+        ns = avl_set(arena.nodes, idx, leaf);
+        (arena with { nodes = ns, free_head = next_free, free_count = arena.free_count - 1 }, idx)
+    } else if arena.nodes.len >= AVL_NONE { (arena, #none) } else {
+        idx = arena.nodes.len;
+        (arena with { nodes = arena.nodes.push(leaf) }, idx)
+    }
+}
+
+/// Reclaims node slot [idx] onto [arena]'s intrusive free list in `O(1)`.
+avl_free_node(arena: AvlArena, idx: int) -> AvlArena {
+    n_sym = sym_idx(AVL_NONE);
+    freed = AvlNode(
+        sym: n_sym,
+        sub_min: n_sym,
+        sub_max: n_sym,
+        left: arena.free_head,
+        right: AVL_NONE,
+        height: 0,
+    );
+    arena with {
+        nodes = avl_set(arena.nodes, idx, freed),
+        free_head = idx,
+        free_count = arena.free_count + 1,
+    }
+}
+
+/// Returns the cached height of node [idx] (`0` for `AVL_NONE`).
+local avl_height(nodes: [AvlNode], idx: int) -> int = if idx == AVL_NONE { 0 } else {
+    avl_get(nodes, idx).height
+};
+
+/// Recomputes `height`, `sub_min`, and `sub_max` for node [idx] from its children in `O(1)`.
+local avl_update_meta(nodes: [AvlNode], idx: int) -> [AvlNode] {
+    nd = avl_get(nodes, idx);
+    s_raw = sym_raw(nd.sym);
+    (hl, min1, max1) = if nd.left == AVL_NONE { (0, nd.sym, nd.sym) } else {
+        l = avl_get(nodes, nd.left);
+        mn = if sym_raw(l.sub_min) < s_raw then l.sub_min else nd.sym;
+        mx = if sym_raw(l.sub_max) > s_raw then l.sub_max else nd.sym;
+        (l.height, mn, mx)
+    };
+    (hr, min2, max2) = if nd.right == AVL_NONE { (0, min1, max1) } else {
+        r = avl_get(nodes, nd.right);
+        mn = if sym_raw(r.sub_min) < sym_raw(min1) then r.sub_min else min1;
+        mx = if sym_raw(r.sub_max) > sym_raw(max1) then r.sub_max else max1;
+        (r.height, mn, mx)
+    };
+    avl_set(nodes, idx, nd with { height = max(hl, hr) + 1, sub_min = min2, sub_max = max2 })
+}
+
+/// Performs a single left AVL rotation around [x].
+local avl_rot_left(nodes: [AvlNode], x: int) -> ([AvlNode], int) {
+    nx = avl_get(nodes, x);
+    y = nx.right;
+    ny = avl_get(nodes, y);
+    n1 = avl_set(nodes, y, ny with { left = x });
+    n2 = avl_set(n1, x, nx with { right = ny.left });
+    (avl_update_meta(avl_update_meta(n2, x), y), y)
+}
+
+/// Performs a single right AVL rotation around [y].
+local avl_rot_right(nodes: [AvlNode], y: int) -> ([AvlNode], int) {
+    ny = avl_get(nodes, y);
+    x = ny.left;
+    nx = avl_get(nodes, x);
+    n1 = avl_set(nodes, x, nx with { right = y });
+    n2 = avl_set(n1, y, ny with { left = nx.right });
+    (avl_update_meta(avl_update_meta(n2, y), x), x)
+}
+
+/// Restores the AVL height-balance invariant (`|h(left) - h(right)| <= 1`) at [idx].
+local avl_rebalance_node(nodes0: [AvlNode], idx: int) -> ([AvlNode], int) {
+    nodes = avl_update_meta(nodes0, idx);
+    nd = avl_get(nodes, idx);
+    bf = avl_height(nodes, nd.left) - avl_height(nodes, nd.right);
+    if bf > 1 {
+        lnd = avl_get(nodes, nd.left);
+        n1 = if avl_height(nodes, lnd.left) < avl_height(nodes, lnd.right) {
+            (na, nl) = avl_rot_left(nodes, nd.left);
+            avl_set(na, idx, nd with { left = nl })
+        } else { nodes };
+        avl_rot_right(n1, idx)
+    } else if bf < -1 {
+        rnd = avl_get(nodes, nd.right);
+        n1 = if avl_height(nodes, rnd.right) < avl_height(nodes, rnd.left) {
+            (na, nr) = avl_rot_right(nodes, nd.right);
+            avl_set(na, idx, nd with { right = nr })
+        } else { nodes };
+        avl_rot_left(n1, idx)
+    } else { (nodes, idx) }
+}
+
+/// Unwinds an iterative ancestor stack ([path_p], [path_r]) bottom-up, attaching [child0] and rebalancing.
+local avl_rebalance_path(nodes0: [AvlNode], path_p: [int], path_r: [bool], child0: int) -> ([AvlNode], int) {
+    res = loop {
+        initial i = path_p.len - 1;
+        initial .ns = nodes0;
+        initial .ch = child0;
+        while i >= 0;
+        par = path_p[i];
+        went_right = path_r[i] else #outOfBounds -> @sentinel false;
+        pnd = avl_get(ns, par);
+        upd = if went_right { pnd with { right = ch } } else { pnd with { left = ch } };
+        (ns2, new_ch) = avl_rebalance_node(avl_set(ns, par, upd), par);
+        ns' = ns2;
+        ch' = new_ch;
+        i' = i - 1;
+    };
+    (res.ns, res.ch)
+}
+
+/// Descends iteratively from [root] searching for [sym], returning `(hit_idx_or_none, parents, dirs)`.
+local avl_find_path(arena: AvlArena, it: StringInterner, root: int, sym: SymIdx) -> (int, [int], [bool]) {
+    res = loop {
+        initial .cur = root;
+        initial .pp: [int] = [];
+        initial .pr: [bool] = [];
+        initial found = false;
+        while cur != AVL_NONE && !found;
+        nd = avl_get(arena.nodes, cur);
+        ord = avl_cmp_sym(it, sym, nd.sym);
+        if ord == 0 {
+            found' = true;
+        } else if ord < 0 {
+            pp' = pp.push(cur);
+            pr' = pr.push(false);
+            cur' = nd.left;
+        } else {
+            pp' = pp.push(cur);
+            pr' = pr.push(true);
+            cur' = nd.right;
+        };
+    };
+    (res.cur, res.pp, res.pr)
+}
+
+/// Inserts [sym] into the AVL tree rooted at [root] in `O(log k)` time without recursion.
+avl_insert(arena: AvlArena, it: StringInterner, root: int, sym: SymIdx) -> (AvlArena, int, bool) {
+    (hit, pp, pr) = avl_find_path(arena, it, root, sym);
+    if hit != AVL_NONE { (arena, root, false) } else {
+        (a1, alloc_res) = avl_alloc_node(arena, sym);
+        match alloc_res {
+            #none -> (a1, root, false),
+            new_idx -> {
+                (ns2, new_root) = avl_rebalance_path(a1.nodes, pp, pr, new_idx);
+                (a1 with { nodes = ns2 }, new_root, true)
+            },
+        }
+    }
+}
+
+/// Removes [sym] from the AVL tree rooted at [root] in `O(log k)`, reclaiming its node slot.
+avl_remove(arena: AvlArena, it: StringInterner, root: int, sym: SymIdx) -> (AvlArena, int, bool) {
+    (target, pp, pr) = avl_find_path(arena, it, root, sym);
+    if target == AVL_NONE { (arena, root, false) } else {
+        tnd = avl_get(arena.nodes, target);
+        if tnd.left == AVL_NONE || tnd.right == AVL_NONE {
+            child = if tnd.left != AVL_NONE then tnd.left else tnd.right;
+            a1 = avl_free_node(arena, target);
+            (ns2, new_root) = avl_rebalance_path(a1.nodes, pp, pr, child);
+            (a1 with { nodes = ns2 }, new_root, true)
+        } else {
+            sw = loop {
+                initial .succ = tnd.right;
+                initial .sp = pp.push(target);
+                initial .sr = pr.push(true);
+                while avl_get(arena.nodes, succ).left != AVL_NONE;
+                sp' = sp.push(succ);
+                sr' = sr.push(false);
+                succ' = avl_get(arena.nodes, succ).left;
+            };
+            snd = avl_get(arena.nodes, sw.succ);
+            a0 = arena with { nodes = avl_set(arena.nodes, target, tnd with { sym = snd.sym }) };
+            a1 = avl_free_node(a0, sw.succ);
+            (ns2, new_root) = avl_rebalance_path(a1.nodes, sw.sp, sw.sr, snd.right);
+            (a1 with { nodes = ns2 }, new_root, true)
+        }
+    }
+}
+
+/// Collects every `SymIdx` stored in the AVL tree rooted at [root] in strictly sorted in-order traversal.
+avl_in_order(arena: AvlArena, root: int) -> [SymIdx] = loop {
+    initial cur = root;
+    initial stk: [int] = [];
+    initial .out: [SymIdx] = [];
+    while cur != AVL_NONE || stk.len > 0;
+    if cur != AVL_NONE {
+        stk' = stk.push(cur);
+        cur' = avl_get(arena.nodes, cur).left;
+    } else {
+        match stk.pop() {
+            #empty -> {
+                cur' = AVL_NONE;
+            },
+            (rest, node_idx) -> {
+                nd = avl_get(arena.nodes, node_idx);
+                stk' = rest;
+                out' = out.push(nd.sym);
+                cur' = nd.right;
+            },
+        };
+    };
+}.out;

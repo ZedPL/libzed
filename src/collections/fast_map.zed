@@ -1,0 +1,296 @@
+//! Deterministic lookup-only open-addressing [FastHashMap] (`Utf8String -> int`) and [FastHashSet] (`int`)
+//! backed by 64-bit `FxHasher` (`libzed::collections::fast_map`, `PortCaps = []`).
+//!
+//! Pushed down from `zed/selfhost/hash/fast_map.zed` (per `w225_06`). Power-of-two linear probing with
+//! tombstone compaction at 70% load and Perceus `RC = 1` field-swap mutation. Never iterate raw bucket arrays
+//! in order-sensitive code without sorting by a canonical key first.
+
+PortCaps = [];
+
+import src.core.ds.arrays.{fill_ints_raw};
+import src.core.hash.fx.{fx_hash_str, fx_hash_u64};
+
+/// Open-addressing slot-state tag constants (`0=empty`, `1=occupied`, `2=tombstone`).
+local FM_SLOT = { #empty -> 0, #full -> 1, #tomb -> 2 };
+
+/// Open-addressing load-factor and growth ratio constants (`7/10` load cap, `2x` growth).
+local FM_K = { #grow -> 2, #loadNum -> 7, #loadDen -> 10 };
+
+/// Minimum power-of-two bucket capacity (`8`), kept as singleton for `int[1..]` proofs.
+local FM_MIN_CAP = 8;
+
+/// Default initial bucket capacity (`16`), kept as singleton for `int[1..]` proofs.
+local FM_DEF_CAP = 16;
+
+/// Safe integer read from [arr] returning `0` when out of bounds.
+local fm_get_i(arr: [int], idx: int[0..]) -> int = arr[idx] else #outOfBounds -> @sentinel 0;
+
+/// Safe string read from [arr] returning `""` when out of bounds.
+local fm_get_s(arr: [Utf8String], idx: int[0..]) -> Utf8String = arr[idx] else #outOfBounds -> @sentinel "";
+
+/// Bounds-checked in-place integer update preserving `RC = 1`.
+local fm_set_i(arr: [int], idx: int[0..], val: int) -> [int] = if idx < arr.len { arr.set(idx, val) } else {
+    arr
+};
+
+/// Bounds-checked in-place string update preserving `RC = 1`.
+local fm_set_s(arr: [Utf8String], idx: int[0..], val: Utf8String) -> [Utf8String] = if idx < arr.len {
+    arr.set(idx, val)
+} else { arr };
+
+/// Computes next power-of-two table capacity: doubles when `count * 2 >= cap`, else compacts tombstones.
+local fm_next_cap(count: int, cur_cap: int) -> int[1..] {
+    raw = if count * FM_K[#grow] >= cur_cap { cur_cap * FM_K[#grow] } else { cur_cap };
+    if raw < FM_MIN_CAP { FM_MIN_CAP } else { raw }
+}
+
+/// Returns `true` when table load `(used + 1) / cap` reaches the 70% rehash threshold.
+local fm_needs_rehash(used: int, cap: int) -> bool = cap == 0
+    || (used + 1) * FM_K[#loadDen] >= cap * FM_K[#loadNum];
+
+/// Deterministic open-addressing hash map from `Utf8String` keys to `int` values.
+struct FastHashMap {
+    local _tag: #fastHashMap = #fastHashMap,
+    states: [int],
+    keys: [Utf8String],
+    vals: [int],
+    count: int,
+    used: int,
+}
+
+/// Compatibility alias matching `rustc-hash` naming.
+type FxHashMap = FastHashMap;
+
+/// Allocates an empty [FastHashMap] with exact bucket capacity [cap] (`>= 1`).
+local fast_map_with_cap(cap: int[1..]) -> FastHashMap {
+    ks = loop i {
+        initial .out: [Utf8String] = [];
+        while i < cap;
+        out' = out.push("");
+    }.out;
+    FastHashMap(states: fill_ints_raw(cap, 0), keys: ks, vals: fill_ints_raw(cap, 0), count: 0, used: 0)
+}
+
+/// Creates an empty [FastHashMap] with default initial capacity (`16` buckets).
+fast_map_new() -> FastHashMap = fast_map_with_cap(FM_DEF_CAP);
+
+/// Returns the number of live entries stored in [m].
+fast_map_len(m: FastHashMap) -> int = m.count;
+
+/// Returns `true` when [m] holds zero live entries.
+fast_map_is_empty(m: FastHashMap) -> bool = m.count == 0;
+
+/// Advances one open-addressing linear probe step, returning `(next_slot, next_first_tomb, found, done)`.
+local fm_probe_step(st: int, idx: int[0..], matched: bool, slot: int[0..], first_tomb: int) -> (
+    int[0..],
+    int,
+    bool,
+    bool,
+) = if st == FM_SLOT[#empty] {
+    (if first_tomb >= 0 then first_tomb else idx, first_tomb, false, true)
+} else if st == FM_SLOT[#full] && matched { (idx, first_tomb, true, true) } else if st == FM_SLOT[#tomb]
+    && first_tomb < 0 { (slot, idx, false, false) } else { (slot, first_tomb, false, false) };
+
+/// Probes [m] for [key], returning `(slot_or_insert_pos, found)`.
+local fast_map_probe(m: FastHashMap, key: Utf8String, cap: int[1..]) -> (int[0..], bool) {
+    start = fx_hash_str(key) mod cap;
+    res = loop step {
+        initial .slot = start;
+        initial first_tomb = -1;
+        initial .found = false;
+        initial done = false;
+        while step < cap && !done;
+        idx = (start + step) mod cap;
+        st = fm_get_i(m.states, idx);
+        matched = st == FM_SLOT[#full] && fm_get_s(m.keys, idx) == key;
+        p = fm_probe_step(st, idx, matched, max(0, slot), first_tomb);
+        slot' = p[0];
+        first_tomb' = p[1];
+        found' = p[2];
+        done' = p[3];
+    };
+    (max(0, res.slot), res.found)
+}
+
+/// Inserts `(key, val)` into [m] without resizing (caller guarantees capacity).
+local fast_map_insert_no_grow(m: FastHashMap, key: Utf8String, val: int, cap: int[1..]) -> FastHashMap {
+    (target, found) = fast_map_probe(m, key, cap);
+    was_tomb = fm_get_i(m.states, target) == FM_SLOT[#tomb];
+    s0 = m.states;
+    k0 = m.keys;
+    v0 = m.vals;
+    ei: [int] = [];
+    es: [Utf8String] = [];
+    m1 = m with { states = ei, keys = es, vals = ei };
+    m1 with {
+        states = fm_set_i(s0, target, FM_SLOT[#full]),
+        keys = fm_set_s(k0, target, key),
+        vals = fm_set_i(v0, target, val),
+        count = if found then m1.count else m1.count + 1,
+        used = if found || was_tomb then m1.used else m1.used + 1,
+    }
+}
+
+/// Rehashes all live entries of [m] into a clean tombstone-free table.
+local fast_map_rehash(m: FastHashMap) -> (FastHashMap, int[1..]) {
+    next_cap = fm_next_cap(m.count, m.states.len);
+    rebuilt = loop i {
+        initial .acc = fast_map_with_cap(next_cap);
+        while i < m.states.len;
+        if m.states[i] == FM_SLOT[#full] {
+            acc' = fast_map_insert_no_grow(acc, fm_get_s(m.keys, i), fm_get_i(m.vals, i), next_cap);
+        };
+    }.acc;
+    (rebuilt, next_cap)
+}
+
+/// Inserts or updates `(key, val)` in [m], rehashing automatically at 70% load.
+fast_map_insert(m: FastHashMap, key: Utf8String, val: int) -> FastHashMap {
+    cap = m.states.len;
+    if cap == 0 || fm_needs_rehash(m.used, cap) {
+        (rehashed, next_cap) = fast_map_rehash(m);
+        fast_map_insert_no_grow(rehashed, key, val, next_cap)
+    } else { fast_map_insert_no_grow(m, key, val, cap) }
+}
+
+/// Looks up [key] in [m] in expected `O(1)` time, returning `#notFound` when absent.
+fast_map_get(m: FastHashMap, key: Utf8String) -> int | #notFound {
+    cap = m.states.len;
+    if cap == 0 { #notFound } else {
+        (slot, found) = fast_map_probe(m, key, cap);
+        if !found { #notFound } else { m.vals[slot] else #outOfBounds -> #notFound }
+    }
+}
+
+/// Returns `true` iff [key] is present in [m].
+fast_map_contains(m: FastHashMap, key: Utf8String) -> bool = match fast_map_get(m, key) {
+    #notFound -> false,
+    _ -> true,
+};
+
+/// Removes [key] from [m] using a tombstone marker, preserving probe chains.
+fast_map_remove(m: FastHashMap, key: Utf8String) -> FastHashMap {
+    cap = m.states.len;
+    if cap == 0 { m } else {
+        (hit, found) = fast_map_probe(m, key, cap);
+        if !found { m } else {
+            s0 = m.states;
+            ei: [int] = [];
+            m1 = m with { states = ei };
+            m1 with { states = fm_set_i(s0, hit, FM_SLOT[#tomb]), count = m1.count - 1 }
+        }
+    }
+}
+
+/// Deterministic membership-only open-addressing hash set of integers.
+struct FastHashSet {
+    local _tag: #fastHashSet = #fastHashSet,
+    states: [int],
+    keys: [int],
+    count: int,
+    used: int,
+}
+
+/// Compatibility alias matching `rustc-hash` naming.
+type FxHashSet = FastHashSet;
+
+/// Allocates an empty [FastHashSet] with power-of-two capacity [cap] (`>= 1`).
+local fast_set_with_cap(cap: int[1..]) -> FastHashSet = FastHashSet(
+    states: fill_ints_raw(cap, 0),
+    keys: fill_ints_raw(cap, 0),
+    count: 0,
+    used: 0,
+);
+
+/// Creates an empty [FastHashSet] with default initial capacity (`16` buckets).
+fast_set_new() -> FastHashSet = fast_set_with_cap(FM_DEF_CAP);
+
+/// Returns the number of live elements in [s].
+fast_set_len(s: FastHashSet) -> int = s.count;
+
+/// Returns `true` when [s] contains zero elements.
+fast_set_is_empty(s: FastHashSet) -> bool = s.count == 0;
+
+/// Probes [s] for integer [key], returning `(slot_or_insert_pos, found)`.
+local fast_set_probe(s: FastHashSet, key: int, cap: int[1..]) -> (int[0..], bool) {
+    start = fx_hash_u64(key) mod cap;
+    res = loop step {
+        initial .slot = start;
+        initial first_tomb = -1;
+        initial .found = false;
+        initial done = false;
+        while step < cap && !done;
+        idx = (start + step) mod cap;
+        st = fm_get_i(s.states, idx);
+        matched = st == FM_SLOT[#full] && fm_get_i(s.keys, idx) == key;
+        p = fm_probe_step(st, idx, matched, max(0, slot), first_tomb);
+        slot' = p[0];
+        first_tomb' = p[1];
+        found' = p[2];
+        done' = p[3];
+    };
+    (max(0, res.slot), res.found)
+}
+
+/// Inserts integer [key] into [s] without resizing (caller guarantees capacity).
+local fast_set_insert_no_grow(s: FastHashSet, key: int, cap: int[1..]) -> FastHashSet {
+    (target, found) = fast_set_probe(s, key, cap);
+    if found { s } else {
+        was_tomb = fm_get_i(s.states, target) == FM_SLOT[#tomb];
+        s0 = s.states;
+        k0 = s.keys;
+        ei: [int] = [];
+        s1 = s with { states = ei, keys = ei };
+        s1 with {
+            states = fm_set_i(s0, target, FM_SLOT[#full]),
+            keys = fm_set_i(k0, target, key),
+            count = s1.count + 1,
+            used = if was_tomb then s1.used else s1.used + 1,
+        }
+    }
+}
+
+/// Rehashes all live elements of [s] into a clean tombstone-free table.
+local fast_set_rehash(s: FastHashSet) -> (FastHashSet, int[1..]) {
+    next_cap = fm_next_cap(s.count, s.states.len);
+    rebuilt = loop i {
+        initial .acc = fast_set_with_cap(next_cap);
+        while i < s.states.len;
+        if s.states[i] == FM_SLOT[#full] {
+            acc' = fast_set_insert_no_grow(acc, fm_get_i(s.keys, i), next_cap);
+        };
+    }.acc;
+    (rebuilt, next_cap)
+}
+
+/// Inserts integer [key] into [s], rehashing automatically at 70% load.
+fast_set_insert(s: FastHashSet, key: int) -> FastHashSet {
+    cap = s.states.len;
+    if cap == 0 || fm_needs_rehash(s.used, cap) {
+        (rehashed, next_cap) = fast_set_rehash(s);
+        fast_set_insert_no_grow(rehashed, key, next_cap)
+    } else { fast_set_insert_no_grow(s, key, cap) }
+}
+
+/// Returns `true` iff integer [key] is a member of [s] in expected `O(1)` time.
+fast_set_contains(s: FastHashSet, key: int) -> bool {
+    cap = s.states.len;
+    if cap == 0 { false } else {
+        (_, found) = fast_set_probe(s, key, cap);
+        found
+    }
+}
+
+/// Removes integer [key] from [s] using a tombstone marker.
+fast_set_remove(s: FastHashSet, key: int) -> FastHashSet {
+    cap = s.states.len;
+    if cap == 0 { s } else {
+        (hit, found) = fast_set_probe(s, key, cap);
+        if !found { s } else {
+            s0 = s.states;
+            ei: [int] = [];
+            s1 = s with { states = ei };
+            s1 with { states = fm_set_i(s0, hit, FM_SLOT[#tomb]), count = s1.count - 1 }
+        }
+    }
+}

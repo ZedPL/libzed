@@ -167,6 +167,8 @@ example_ad_and_revolve() -> (f64, [f64], RevolvePlan, int) | #invalidTape | #not
 | `src.math.num.number_theory` | `floor_div_impl`, `ceil_div_impl`, `egcd_raw`, `rem_euclid_impl`, `mod_inv_impl`, `crt_raw`, `pow_mod_impl`, `rat_reduce_raw`, `int_to_f64_impl`, `revolve_max_steps_impl` |
 | `src.math.num.tensor_ops` | `shape_numel_raw`, `contiguous_strides_raw`, `broadcast_dims_raw`, `flat_index_raw` |
 | `src.math.tensor_ad.vjp` | `tad_get_i`, `tad_get_f`, `tad_set_i`, `tad_set_f`, `swizzle_valid_raw`, `swizzle_eval_raw`, `swizzle_verify_raw`, `layout_coalesce_raw`, `ad_tape_vjp_reverse_raw` |
+| `src.math.float_canon` | `FloatClass`, `CanonF16`, `CanonBf16`, `CanonF32`, single-step RNE conversions, `next_up`/`next_down`, `totalOrder`, and shared `ieee_*` bit kernels |
+| `src.math.f128` | `CanonF128` (`pos_zero`/`neg_zero`/`inf`/`nan`/`max`/`min`, lossless `f64`/`f32`/`i64` conversions, `totalOrder`, and exact software RNE `+`, `-`, `*`, `/`) |
 
 ---
 
@@ -181,10 +183,13 @@ All `9` `.zed` files inside `src/math/`:
 | `src/math/num/tensor_ops.zed` | Submodule Kernel | Zero-overhead `O(rank)` raw `[int]` shape numel, contiguous strides, NumPy broadcasting, and flat index kernels |
 | `src/math/tensor_ad.zed` | Layout & AD Facade | `SwizzleSpec`, `HierLayout`, `DualF64` JVP, `AdTape` reverse-mode VJP, and `RevolvePlan` scheduler |
 | `src/math/tensor_ad/vjp.zed` | Submodule Kernel | Reverse-mode VJP validation & cotangent sweep, `HierLayout` coalescing, and GF(2) swizzle verification kernels |
+| `src/math/float_canon.zed` | Soft-Float Core | Canonical IEEE-754 `CanonF16`, `CanonBf16`, and `CanonF32` with single-step RNE conversions and `totalOrder` (`PortCaps = []`) |
+| `src/math/f128.zed` | Quad-Precision Core | Canonical IEEE-754 binary128 `CanonF128` conversions, `totalOrder`, and exact software RNE arithmetic (`PortCaps = []`) |
 | `src/math/parity_driver.zed` | Parity Driver | 4-way differential parity driver covering `libzed.math` + `libzed.algo`, returning deterministic checksum `111111` |
 | `src/math/math_audit_test.zed` | Audit Tests | Regression & adversarial negative-control tests (swizzle involution, dead-branch `Inf`/`NaN` non-poisoning, `abs(-0.0)`, Revolve bounds, parity smoke) |
 | `src/math/tests/math_edge_branches_tests.zed` | Edge Tests | Edge-branch and parity-helper coverage tests |
 | `src/math/tests/math_full_coverage_tests.zed` | Full Test Suite | 5 comprehensive test suites covering `num`, `num/number_theory`, `num/tensor_ops`, `tensor_ad`, `tensor_ad/vjp`, and `parity_driver` |
+| `src/math/tests/math_float_canon_tests.zed` | Unit Tests | Unit tests for `CanonF16`, `CanonBf16`, `CanonF32`, and `CanonF128` conversions, `totalOrder`, and RNE arithmetic |
 
 ---
 

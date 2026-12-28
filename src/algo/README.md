@@ -206,7 +206,7 @@ example_peg_inc_patch() -> bool {
 | `topo_sort` | `(g: DiGraph) -> TopoResult` | Lexicographically smallest Kahn topological sort via min-heap |
 | `tarjan_scc` / `scc_nodes_of` | `(g: DiGraph) -> SccResult` / `(res: SccResult, cid: int) -> [int]` | Iterative `O(V + E)` Tarjan SCCs and component member lookup |
 | `bourdoncle_wto` | `(g: DiGraph, entry: int) -> [WtoElem]` | Iterative Bourdoncle Weak Topological Ordering from `entry` |
-| `compute_dominators` / `dominates` / `dom_frontier` | `(g: DiGraph, entry: int) -> DomResult` / `(dom, a, b) -> bool` / `(dom, v) -> [int]` | Cooper-Harvey-Kennedy dominators and Cytron dominance frontiers |
+| `compute_dominators` / `compute_dominators_lt` / `dominates` / `dom_frontier` | `(g: DiGraph, entry: int) -> DomResult` / `(g, entry) -> [int]` / `(dom, a, b) -> bool` / `(dom, v) -> [int]` | Cooper-Harvey-Kennedy dominators & dominance frontiers, plus near-linear `O((V + E) alpha(V, E))` balanced Lengauer-Tarjan dominators |
 | `shortest_cycle` | `(g: DiGraph) -> [int]` | Canonical `O(V + E)` BFS shortest directed cycle (`[]` if acyclic) |
 
 ### Abstract Interpretation & Fixpoints (`src/algo/fixpoint.zed`)
@@ -291,6 +291,7 @@ example_peg_inc_patch() -> bool {
 | `src/algo/graph/topo.zed` | Internal kernel | `PortCaps = []` | Deterministic lexicographically smallest Kahn topological sort with binary min-heap |
 | `src/algo/graph/scc.zed` | Internal kernel | `PortCaps = []` | Strictly iterative `O(V + E)` Tarjan SCC and Bourdoncle WTO kernels |
 | `src/algo/graph/dom.zed` | Internal kernel | `PortCaps = []` | Iterative Cooper-Harvey-Kennedy immediate dominators and Cytron dominance frontiers |
+| `src/algo/graph/dom_lt.zed` | Internal kernel | `PortCaps = []` | Balanced Lengauer-Tarjan Appendix B link-eval forest and `O((V + E) alpha(V, E))` immediate dominators |
 | `src/algo/graph/cycle.zed` | Internal kernel | `PortCaps = []` | Canonical `O(V + E)` BFS shortest directed cycle extraction |
 | `src/algo/fixpoint.zed` | Public facade | `PortCaps = []` | `ReducedScalar` Granger product, `UtvpiGraph`, and `wto_solve_fixpoint` / `wto_solve_edges` |
 | `src/algo/fixpoint/kernels.zed` | Internal kernel | `PortCaps = []` | Bellman-Ford DBM/UTVPI feasibility, Lahiri-Musuvathi integer tightening, and WTO interval sweep |
@@ -306,6 +307,7 @@ example_peg_inc_patch() -> bool {
 | `src/algo/bench_pmu.zed` | PMU scaling benchmarks | `PortCaps = []` | `1x -> 8x` scaling benchmark kernels (`bench_peg_run`, `bench_alloc_peg_star_memo`, `bench_o1_scalar_contains`) |
 | `src/algo/tests/graph_tests.zed` | Unit tests | `PortCaps = []` | Unit tests for `src.algo.graph`, `csr`, `topo`, and `cycle` |
 | `src/algo/tests/graph_dom_scc_tests.zed` | Unit tests | `PortCaps = []` | Unit tests for `src.algo.graph.dom` and `src.algo.graph.scc` |
+| `src/algo/tests/graph_dom_lt_tests.zed` | Unit tests | `PortCaps = []` | Differential parity & `LtForest` unit tests for `src.algo.graph.dom_lt` |
 | `src/algo/tests/fixpoint_tests.zed` | Unit tests | `PortCaps = []` | Unit tests for `src.algo.fixpoint` and `src.algo.fixpoint.kernels` |
 | `src/algo/tests/egraph_tests.zed` | Unit tests | `PortCaps = []` | Unit tests for `src.algo.egraph` and `src.algo.egraph.kernels` |
 | `src/algo/tests/incremental_tests.zed` | Unit tests | `PortCaps = []` | Unit tests for `src.algo.incremental` and `src.algo.incremental.wave` |

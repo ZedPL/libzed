@@ -1,0 +1,158 @@
+//! Fixed-seed, platform-width-independent 64-bit deterministic [DetHasher] and [DetBuildHasher]
+//! (`libzed::core::hash::det`, `PortCaps = []`).
+//!
+//! Pushed down from `zed/selfhost/hash/det.zed` (per `w225_06`). Every `write` frames its 64-bit byte length
+//! before absorbing 8-byte little-endian chunks so trailing zeros (`"a"` vs `"a\0"`) and boundary splits
+//! (`"ab"+"c"` vs `"a"+"bc"`) never collide.
+
+PortCaps = [];
+
+import src.core.bytes_util.{read_le_bytes, read_u64_le, str_to_bytes};
+import src.core.hash.blake3.{u64_mask, u64_mul};
+
+/// Deterministic 64-bit hasher seed, SplitMix64 finalizer multipliers, and masks.
+local DET_K = {
+    #defaultSeed -> 0x243f_6a88_85a3_08d3,
+    #u32Mask -> 0xFFFF_FFFF,
+    #u16Mask -> 0xFFFF,
+    #u8Mask -> 0xFF,
+    #i64Max -> 9223372036854775807,
+    #k1 -> 0x9e37_79b9_7f4a_7c15,
+    #k2 -> 0xbf58_476d_1ce4_e5b9,
+    #k3 -> 0x94d0_49bb_1331_11eb,
+    #wordBytes -> 8,
+    #rotlShift -> 27,
+    #rotlCompl -> 37,
+    #strTerm -> 0xFF,
+};
+
+/// Returns the canonical default 64-bit deterministic hash seed (`0x243f_6a88_85a3_08d3`).
+det_default_seed() -> int = DET_K[#defaultSeed];
+
+/// Computes 64-bit left rotation by 27 bits `ROTL_27(x)`.
+local det_rotl27(x: int) -> int {
+    u = bitAnd(x, u64_mask());
+    bitAnd(bitOr(shl(u, DET_K[#rotlShift]), shr(u, DET_K[#rotlCompl])), u64_mask())
+}
+
+/// Applies the SplitMix64 bijective 64-bit avalanche finalizer used by [DetHasher].
+local det_mix64(z: int) -> int {
+    m = u64_mask();
+    z0 = bitAnd(z, m);
+    z1 = u64_mul(bitXor(z0, shr(z0, 30)), DET_K[#k2]);
+    z2 = u64_mul(bitXor(z1, shr(z1, 27)), DET_K[#k3]);
+    bitAnd(bitXor(z2, shr(z2, 31)), m)
+}
+
+/// Fixed-seed, platform-width-independent 64-bit deterministic hasher.
+struct DetHasher { local _tag: #detHasher = #detHasher, state: int }
+
+/// Creates a [DetHasher] initialized with [det_default_seed].
+det_hasher_new() -> DetHasher = det_hasher_with_seed(det_default_seed());
+
+/// Creates a [DetHasher] initialized with explicit 64-bit [seed].
+det_hasher_with_seed(seed: int) -> DetHasher = DetHasher(
+    state: det_mix64(bitXor(bitAnd(seed, u64_mask()), DET_K[#k1])),
+);
+
+/// Absorbs one 64-bit unsigned word into [h]: `rotl64((state ^ word) * K1, 27)`.
+local det_absorb(h: DetHasher, word: int) -> DetHasher {
+    w = bitAnd(word, u64_mask());
+    DetHasher(state: det_rotl27(u64_mul(bitXor(h.state, w), DET_K[#k1])))
+}
+
+/// Checks exact internal-state equality of two [DetHasher] instances.
+det_hasher_eq(a: DetHasher, b: DetHasher) -> bool = a.state == b.state;
+
+/// Finalizes this [DetHasher] via `det_mix64(state)` without mutating it.
+DetHasher.finish -> int = det_mix64(this.state);
+
+/// Writes a length-framed byte slice [bytes] into this [DetHasher].
+DetHasher.write(bytes: [int]) -> DetHasher {
+    n = bytes.len;
+    step = DET_K[#wordBytes];
+    h0 = det_absorb(this, n);
+    st = loop {
+        initial .pos = 0;
+        initial .cur = h0;
+        while pos + step <= n;
+        cur' = det_absorb(cur, read_u64_le(bytes, pos));
+        pos' = pos + step;
+    };
+    rem = n - st.pos;
+    if rem > 0 { det_absorb(st.cur, read_le_bytes(bytes, st.pos, rem)) } else { st.cur }
+}
+
+/// Writes an unsigned 8-bit integer.
+DetHasher.write_u8(i: int) -> DetHasher = det_absorb(this, bitAnd(i, DET_K[#u8Mask]));
+
+/// Writes an unsigned 16-bit integer.
+DetHasher.write_u16(i: int) -> DetHasher = det_absorb(this, bitAnd(i, DET_K[#u16Mask]));
+
+/// Writes an unsigned 32-bit integer.
+DetHasher.write_u32(i: int) -> DetHasher = det_absorb(this, bitAnd(i, DET_K[#u32Mask]));
+
+/// Writes an unsigned 64-bit integer.
+DetHasher.write_u64(i: int) -> DetHasher = det_absorb(this, bitAnd(i, u64_mask()));
+
+/// Writes a signed 64-bit integer in canonical two's-complement representation.
+DetHasher.write_i64(i: int) -> DetHasher = det_absorb(this, bitAnd(i, u64_mask()));
+
+/// Writes an unsigned 128-bit integer as low 64 bits followed by high 64 bits.
+DetHasher.write_u128(i: int) -> DetHasher {
+    m = u64_mask();
+    lo = bitAnd(i, m);
+    hi = bitAnd(shr(i, 64), m);
+    det_absorb(det_absorb(this, lo), hi)
+}
+
+/// Writes a platform-width unsigned size clamped to `[0, u64::MAX]`.
+DetHasher.write_usize(i: int) -> DetHasher = det_absorb(this, clamp(i, 0, u64_mask()));
+
+/// Writes a platform-width signed offset canonically sign-extended to 64 bits.
+DetHasher.write_isize(i: int) -> DetHasher {
+    lim = DET_K[#i64Max];
+    signed = clamp(i, -lim - 1, lim);
+    det_absorb(this, bitAnd(signed, u64_mask()))
+}
+
+/// Writes a UTF-8 string using length-framed bytes followed by the `0xFF` sentinel byte.
+DetHasher.write_str(text: Utf8String) -> DetHasher = this.write(str_to_bytes(text)).write_u8(DET_K[#strTerm]);
+
+/// Hashes UTF-8 string [text] deterministically with [det_default_seed].
+det_hash_one_str(text: Utf8String) -> int = det_hash_one_seeded_str(det_default_seed(), text);
+
+/// Hashes UTF-8 string [text] deterministically with explicit 64-bit [seed].
+det_hash_one_seeded_str(seed: int, text: Utf8String) -> int = det_hasher_with_seed(seed).write_str(
+    text,
+).finish;
+
+/// Hashes 64-bit unsigned integer [val] with [det_default_seed].
+det_hash_one_u64(val: int) -> int = det_hash_one_seeded_u64(det_default_seed(), val);
+
+/// Hashes 64-bit unsigned integer [val] with explicit 64-bit [seed].
+det_hash_one_seeded_u64(seed: int, val: int) -> int = det_hasher_with_seed(seed).write_u64(val).finish;
+
+/// Hashes raw byte array [bs] with [det_default_seed].
+det_hash_one_bytes(bs: [int]) -> int = det_hasher_with_seed(det_default_seed()).write(bs).finish;
+
+/// Fixed-seed builder constructing seeded [DetHasher] instances.
+struct DetBuildHasher { local _tag: #detBuildHasher = #detBuildHasher, seed: int }
+
+/// Creates a [DetBuildHasher] using [det_default_seed].
+det_build_hasher_new() -> DetBuildHasher = DetBuildHasher(seed: det_default_seed());
+
+/// Creates a [DetBuildHasher] using explicit 64-bit [seed].
+det_build_hasher_with_seed(seed: int) -> DetBuildHasher = DetBuildHasher(seed: bitAnd(seed, u64_mask()));
+
+/// Returns the configured 64-bit seed of [bh].
+det_build_hasher_seed(bh: DetBuildHasher) -> int = bh.seed;
+
+/// Builds a fresh [DetHasher] seeded with `this.seed`.
+DetBuildHasher.build_hasher -> DetHasher = det_hasher_with_seed(this.seed);
+
+/// Hashes UTF-8 string [text] using this builder's configured seed.
+DetBuildHasher.hash_one_str(text: Utf8String) -> int = det_hash_one_seeded_str(this.seed, text);
+
+/// Hashes 64-bit integer [val] using this builder's configured seed.
+DetBuildHasher.hash_one_u64(val: int) -> int = det_hash_one_seeded_u64(this.seed, val);

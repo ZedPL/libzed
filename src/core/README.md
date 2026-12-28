@@ -264,18 +264,24 @@ example_core_intern() -> (Utf8String, int, int) {
 |---|---|
 | `src/core/brand.zed` | 12 zero-byte `#semantic brand(#tag)` index types, `BrandKind`, `BrandMeta`, wrap/unwrap/validate/compare helpers |
 | `src/core/ds.zed` | Public facade for `IntArena`, `StrArena`, `DenseIntMap`, `BitSet`, `UnionFind`, `UndoLog`, and radix sort |
-| `src/core/ds/arrays.zed` | Leaf `O(N)` array builders (`fill_ints_raw`, `fill_bools_raw`, `iota_ints_raw`) shared across `ds` submodules |
-| `src/core/ds/bitset.zed` | 60-bit word-packed bitset kernels with `O(1)` SWAR popcount and `O(W + popcount)` `bs_words_ones` |
+| `src/core/ds/arrays.zed` | Leaf `O(N)` array builders (`fill_ints_raw`, `fill_bools_raw`, `iota_ints_raw`, `fill_f64_raw`, `zeros_f64_raw`) shared across `ds` submodules |
+| `src/core/ds/bit_ops.zed` | 60-bit unboxed word primitives (`bs_word_bits`, `bs_word_mask`, `bs_word_not`, `bs_word_popcount`, `bs_word_ctz`) and `nonneg_bit_len` (`PortCaps = []`) |
+| `src/core/ds/bitset.zed` | 60-bit word-packed bitset kernels delegating `bs_word_mask` / `bs_word_popcount` to `bit_ops` and `O(W + popcount)` `bs_words_ones` |
 | `src/core/ds/radix.zed` | Stable 8-bit LSD radix sort kernels (`radix_sort_pairs_impl`, `radix_sort_keys_impl`) |
 | `src/core/ds/union_find.zed` | Iterative two-pass path-compressing union-by-rank kernels (`uf_find_root_raw`, `uf_compress_path`, `uf_find_raw`, `uf_union_raw`) |
 | `src/core/hash.zed` | `Digest256`, `HashDomain`, `"ZEDH" v1` `FramedHasher`, `blake3_u8`/`blake3_bytes`, 64-bit FNV-1a, `SplitMix64` PRNG |
 | `src/core/hash/blake3.zed` | Official 7-round BLAKE3-256 compression, Merkle-tree chunking (`> 1024 B`), and 32/64-bit modular helpers |
+| `src/core/hash/fx.zed` | Fast deterministic `rustc-hash` 64-bit `FxHasher` mixer (`fx_hasher_new`, `fx_hash_{u64,bytes,str}`, `PortCaps = []`) |
+| `src/core/hash/det.zed` | Fixed-seed, platform-width-independent length-framed 64-bit `DetHasher` & `DetBuildHasher` (`PortCaps = []`) |
+| `src/core/hash/xxh64.zed` | Official 64-bit `XXH64` non-cryptographic hash (`xxh64_u8`, `xxh64_bytes`, `xxh64_str`, `PortCaps = []`) |
 | `src/core/intern.zed` | `StringInterner`, `SymMap`, `SymSet`, `RollingHash`, `damerau_levenshtein`, and SymSpell `SpellingIndex` |
+| `src/core/intern/avl.zed` | Flat-arena iterative AVL symbol tree (`AvlArena`, `avl_insert`, `avl_remove`, `avl_in_order`) with free-list reuse (`PortCaps = []`) |
 | `src/core/intern/spelling.zed` | Mersenne-prime (`2^61 - 1`) rolling prefix/delete hash arrays and banded 3-row OSA edit distance kernel |
 | `src/core/bench_pmu.zed` | Hardware-PMU `1x -> 8x` scaling benchmarks and fail-closed negative controls for `libzed::core` |
 | `src/core/parity_driver.zed` | 4-way differential parity driver (`main() -> int`) exercising all `src/core/` modules |
 | `src/core/tests/core_brand_ds_tests.zed` | Unit & edge-case tests for `brand`, `ds`, `ds/arrays`, `ds/bitset`, `ds/radix`, `ds/union_find` |
 | `src/core/tests/core_hash_intern_tests.zed` | Unit & edge-case tests for `hash`, `hash/blake3`, `intern`, and `intern/spelling` |
+| `src/core/tests/core_pushdown_tests.zed` | Unit & vector tests for `ds/bit_ops`, `hash/{fx,det,xxh64}`, and `intern/avl` |
 | `src/core/tests/core_drivers_tests.zed` | Smoke & coverage tests for `bench_pmu.zed` and `parity_driver.zed` |
 
 ---

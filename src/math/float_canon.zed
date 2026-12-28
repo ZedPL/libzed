@@ -1,0 +1,418 @@
+//! Canonical IEEE-754 `f16` (`CanonF16`), `bf16` (`CanonBf16`), and `f32` (`CanonF32`) types with single-step
+//! round-to-nearest-ties-to-even conversions, `nextUp`/`nextDown`, and IEEE-754 `totalOrder`
+//! (`libzed::math::float_canon`, `PortCaps = []`).
+//!
+//! Pushed down from `zed/selfhost/num/{float16,bfloat16,float32}.zed` (per `w225_06`). Layers directly atop
+//! `src.core.ieee754_bits` and `src.core.ds.bit_ops` with shared parameterized bit kernels so `f16`, `bf16`,
+//! `f32`, and `f128` maintain zero code duplication.
+
+PortCaps = [];
+
+import src.core.ds.bit_ops.{nonneg_bit_len};
+import src.core.ieee754_bits.{bits_to_f32, f32_to_bits, f64_to_bits};
+
+/// Canonical IEEE-754 binary16 quiet NaN bit pattern (`0x7E00`).
+CANON_F16_NAN_BITS = 32256;
+
+/// Canonical bfloat16 quiet NaN bit pattern (`0x7FC0`).
+CANON_BF16_NAN_BITS = 32704;
+
+/// Canonical IEEE-754 binary32 quiet NaN bit pattern (`0x7FC0_0000`).
+CANON_F32_NAN_BITS = 2143289344;
+
+/// Shared bit-layout constants for IEEE-754 `f16`, `bf16`, `f32`, and `f64` narrowing.
+local FC_K = {
+    #u16Mask -> 65535,
+    #u16Sign -> 32768,
+    #u16Abs -> 32767,
+    #u16SignShift -> 15,
+    #u16NegSub -> 32769,
+    #u32Mask -> 4294967295,
+    #u32Sign -> 2147483648,
+    #u32Abs -> 2147483647,
+    #u32SignShift -> 31,
+    #f16PosInf -> 31744,
+    #f16NegInf -> 64512,
+    #f16ExpMask -> 31,
+    #f16FracBits -> 10,
+    #f16FracMask -> 1023,
+    #f16ExpBias -> 15,
+    #f16Emin -> -14,
+    #f16Emax -> 15,
+    #f16SubCut -> -25,
+    #f16SigBits -> 11,
+    #f32ToF16Shift -> 13,
+    #f16ToF32Delta -> 112,
+    #f64ToF16Shift -> 42,
+    #f64ToF16SubBase -> 28,
+    #bf16PosInf -> 32640,
+    #bf16NegInf -> 65408,
+    #bf16FracBits -> 7,
+    #bf16FracMask -> 127,
+    #bf16SubCut -> -134,
+    #f64ToBf16Shift -> 45,
+    #f64ToBf16SubBase -> -81,
+    #f32PosInf -> 2139095040,
+    #f32NegInf -> 4286578688,
+    #f32ExpMask -> 255,
+    #f32FracBits -> 23,
+    #f32FracMask -> 8388607,
+    #f32Hidden -> 8388608,
+    #f32ExpBias -> 127,
+    #f32Emin -> -126,
+    #f32Emax -> 127,
+    #f64PosInf -> 9218868437227405312,
+    #f64ExpBias -> 1023,
+    #f64FracBits -> 52,
+    #f64ToU16Sign -> 48,
+};
+
+/// Fine-grained IEEE-754 floating-point classification.
+type FloatClass = #nan | #negInf | #posInf | #negZero | #posZero | #subnormal | #normal;
+
+/// Three-way ordering compatible with prelude `Ordering`.
+local type FloatOrd = #lt | #eq | #gt;
+
+/// Three-way integer comparison returning `#lt | #eq | #gt`.
+ieee_cmp_int(a: int, b: int) -> FloatOrd = if a < b { #lt } else if a > b { #gt } else { #eq };
+
+/// Single-step round-to-nearest-ties-to-even right shift of non-negative [sig] by [shift] (`>= 1`).
+ieee_rne_shift_right(sig: int, shift: int) -> int {
+    s = max(shift, 1);
+    q = shr(sig, s);
+    rem = bitAnd(sig, shl(1, s) - 1);
+    half = shl(1, s - 1);
+    if rem > half || rem == half && bitAnd(q, 1) != 0 { q + 1 } else { q }
+}
+
+/// Canonicalizes raw IEEE float bits [bits], mapping any NaN payload to [nan_bits].
+ieee_canon_bits(bits: int, all_mask: int, abs_mask: int, pos_inf_bits: int, nan_bits: int) -> int {
+    raw = bitAnd(bits, all_mask);
+    if bitAnd(raw, abs_mask) > pos_inf_bits { nan_bits } else { raw }
+}
+
+/// Classifies an IEEE-754 bit pattern into its exact [FloatClass].
+ieee_classify_bits(bits: int, sign_shift: int, frac_bits: int, exp_mask: int, frac_mask: int) -> FloatClass {
+    exp = bitAnd(shr(bits, max(frac_bits, 0)), exp_mask);
+    frac = bitAnd(bits, frac_mask);
+    neg = shr(bits, max(sign_shift, 0)) != 0;
+    if exp == exp_mask { if frac != 0 { #nan } else if neg { #negInf } else { #posInf } } else if exp == 0 {
+        if frac == 0 { if neg { #negZero } else { #posZero } } else { #subnormal }
+    } else { #normal }
+}
+
+/// Computes IEEE-754 `nextUp` on canonical float bit pattern [bits].
+ieee_next_up_bits(bits: int, sign_bit: int, abs_mask: int, pos_inf_bits: int) -> int {
+    mag = bitAnd(bits, abs_mask);
+    if mag > pos_inf_bits || bits == pos_inf_bits { bits } else if mag == 0 { 1 } else if bitAnd(
+        bits,
+        sign_bit,
+    )
+        == 0 { bits + 1 } else { bits - 1 }
+}
+
+/// Computes IEEE-754 `nextDown` on canonical float bit pattern [bits].
+ieee_next_down_bits(bits: int, sign_bit: int, abs_mask: int, pos_inf_bits: int, neg_inf_bits: int) -> int {
+    mag = bitAnd(bits, abs_mask);
+    if mag > pos_inf_bits || bits == neg_inf_bits { bits } else if mag == 0 {
+        bitOr(sign_bit, 1)
+    } else if bitAnd(bits, sign_bit) == 0 { bits - 1 } else { bits + 1 }
+}
+
+/// Maps signed-magnitude IEEE bit pattern [bits] to a monotonic unsigned `totalOrder` key.
+ieee_total_order_key(bits: int, sign_shift: int, sign_bit: int, all_mask: int) -> int = if shr(
+    bits,
+    max(sign_shift, 0),
+)
+    != 0 { bitXor(bits, all_mask) } else { bitOr(bits, sign_bit) };
+
+/// Single-step RNE narrowing from IEEE-754 `f64` [value] into a 16-bit target format (`f16` or `bf16`)
+/// without double rounding.
+local ieee_narrow_f64_to_u16(
+    value: f64,
+    exp_bias: int,
+    emin: int,
+    emax: int,
+    sub_cutoff: int,
+    frac_bits: int,
+    frac_shift: int,
+    sub_base: int,
+    pos_inf_bits: int,
+    nan_bits: int,
+) -> int {
+    bits = f64_to_bits(value);
+    f64_abs_mask = shl(1, 63) - 1;
+    f64_frac_mask = shl(1, FC_K[#f64FracBits]) - 1;
+    sign = bitAnd(shr(bits, FC_K[#f64ToU16Sign]), FC_K[#u16Sign]);
+    abs_bits = bitAnd(bits, f64_abs_mask);
+    if abs_bits > FC_K[#f64PosInf] { nan_bits } else if abs_bits == FC_K[#f64PosInf] {
+        bitOr(sign, pos_inf_bits)
+    } else {
+        exp = shr(abs_bits, FC_K[#f64FracBits]) - FC_K[#f64ExpBias];
+        frac = bitAnd(abs_bits, f64_frac_mask);
+        if exp > emax { bitOr(sign, pos_inf_bits) } else if exp >= emin {
+            rounded_frac = ieee_rne_shift_right(frac, frac_shift);
+            bitOr(sign, shl(max(exp + exp_bias, 0), max(frac_bits, 0)) + rounded_frac)
+        } else if exp < sub_cutoff { sign } else {
+            sig = bitOr(frac, shl(1, FC_K[#f64FracBits]));
+            bitOr(sign, ieee_rne_shift_right(sig, sub_base - exp))
+        }
+    }
+}
+
+/// Maps a 16-bit IEEE float pattern (`f16` or `bf16`) to its monotonic unsigned 16-bit `totalOrder` key.
+total_order_key_u16(bits: int) -> int = ieee_total_order_key(
+    bits,
+    FC_K[#u16SignShift],
+    FC_K[#u16Sign],
+    FC_K[#u16Mask],
+);
+
+// --- Canonical IEEE-754 binary16 (`CanonF16`) ---
+
+/// Canonical IEEE-754 binary16 (`f16`) storing its normalized 16-bit pattern (`0..=65535`).
+struct CanonF16 { bits: int }
+
+/// Constructs a [CanonF16] from raw 16-bit pattern [bits], canonicalizing any NaN payload.
+canon_f16_from_bits(bits: int) -> CanonF16 = CanonF16(
+    bits: ieee_canon_bits(bits, FC_K[#u16Mask], FC_K[#u16Abs], FC_K[#f16PosInf], CANON_F16_NAN_BITS),
+);
+
+/// Returns the canonical 16-bit binary16 pattern of [x].
+canon_f16_to_bits(x: CanonF16) -> int = x.bits;
+
+/// Converts raw IEEE-754 `f32` bits [bits32] to [CanonF16] via single-step RNE rounding.
+canon_f16_from_f32_bits(bits32: int) -> CanonF16 {
+    raw = bitAnd(bits32, FC_K[#u32Mask]);
+    sign = bitAnd(shr(raw, 16), FC_K[#u16Sign]);
+    abs_bits = bitAnd(raw, FC_K[#u32Abs]);
+    if abs_bits > FC_K[#f32PosInf] { CanonF16(bits: CANON_F16_NAN_BITS) } else if abs_bits
+        == FC_K[#f32PosInf] { CanonF16(bits: bitOr(sign, FC_K[#f16PosInf])) } else {
+        exp = shr(abs_bits, FC_K[#f32FracBits]) - FC_K[#f32ExpBias];
+        frac = bitAnd(abs_bits, FC_K[#f32FracMask]);
+        if exp > FC_K[#f16Emax] { CanonF16(bits: bitOr(sign, FC_K[#f16PosInf])) } else if exp
+            >= FC_K[#f16Emin] {
+            h_frac = ieee_rne_shift_right(frac, FC_K[#f32ToF16Shift]);
+            CanonF16(bits: bitOr(sign, shl(max(exp + FC_K[#f16ExpBias], 0), FC_K[#f16FracBits]) + h_frac))
+        } else if exp < FC_K[#f16SubCut] { CanonF16(bits: sign) } else {
+            sig = bitOr(frac, FC_K[#f32Hidden]);
+            CanonF16(bits: bitOr(sign, ieee_rne_shift_right(sig, -1 - exp)))
+        }
+    }
+}
+
+/// Converts an `f64` directly to [CanonF16] in one RNE step with zero double rounding.
+canon_f16_from_f64(value: f64) -> CanonF16 = CanonF16(
+    bits: ieee_narrow_f64_to_u16(
+        value,
+        FC_K[#f16ExpBias],
+        FC_K[#f16Emin],
+        FC_K[#f16Emax],
+        FC_K[#f16SubCut],
+        FC_K[#f16FracBits],
+        FC_K[#f64ToF16Shift],
+        FC_K[#f64ToF16SubBase],
+        FC_K[#f16PosInf],
+        CANON_F16_NAN_BITS,
+    ),
+);
+
+/// Exact widening conversion from [CanonF16] to raw 32-bit IEEE `f32` bits.
+canon_f16_to_f32_bits(x: CanonF16) -> int {
+    sign = shl(shr(x.bits, FC_K[#u16SignShift]), FC_K[#u32SignShift]);
+    exp = bitAnd(shr(x.bits, FC_K[#f16FracBits]), FC_K[#f16ExpMask]);
+    frac = bitAnd(x.bits, FC_K[#f16FracMask]);
+    if exp == 0 {
+        if frac == 0 { sign } else {
+            shift = max(FC_K[#f16SigBits] - nonneg_bit_len(frac), 1);
+            norm_frac = bitAnd(shl(frac, shift), FC_K[#f16FracMask]);
+            f32_exp = shl(max(FC_K[#f32ExpBias] + FC_K[#f16Emin] - shift, 0), FC_K[#f32FracBits]);
+            bitOr(sign, bitOr(f32_exp, shl(norm_frac, FC_K[#f32ToF16Shift])))
+        }
+    } else if exp == FC_K[#f16ExpMask] {
+        if frac == 0 { bitOr(sign, FC_K[#f32PosInf]) } else { CANON_F32_NAN_BITS }
+    } else {
+        bitOr(
+            sign,
+            bitOr(shl(exp + FC_K[#f16ToF32Delta], FC_K[#f32FracBits]), shl(frac, FC_K[#f32ToF16Shift])),
+        )
+    }
+}
+
+/// Exact widening conversion from [CanonF16] to `f64`.
+canon_f16_to_f64(x: CanonF16) -> f64 = bits_to_f32(canon_f16_to_f32_bits(x));
+
+/// Returns the IEEE-754 [FloatClass] of [x].
+canon_f16_classify(x: CanonF16) -> FloatClass = ieee_classify_bits(
+    x.bits,
+    FC_K[#u16SignShift],
+    FC_K[#f16FracBits],
+    FC_K[#f16ExpMask],
+    FC_K[#f16FracMask],
+);
+
+/// Returns `true` iff [x] is canonical NaN.
+canon_f16_is_nan(x: CanonF16) -> bool = bitAnd(x.bits, FC_K[#u16Abs]) > FC_K[#f16PosInf];
+
+/// Returns `true` iff [x] is finite.
+canon_f16_is_finite(x: CanonF16) -> bool = bitAnd(x.bits, FC_K[#f16PosInf]) != FC_K[#f16PosInf];
+
+/// Returns the IEEE-754 `nextUp` successor of [x].
+canon_f16_next_up(x: CanonF16) -> CanonF16 = CanonF16(
+    bits: ieee_next_up_bits(x.bits, FC_K[#u16Sign], FC_K[#u16Abs], FC_K[#f16PosInf]),
+);
+
+/// Returns the IEEE-754 `nextDown` predecessor of [x].
+canon_f16_next_down(x: CanonF16) -> CanonF16 = CanonF16(
+    bits: ieee_next_down_bits(x.bits, FC_K[#u16Sign], FC_K[#u16Abs], FC_K[#f16PosInf], FC_K[#f16NegInf]),
+);
+
+/// Total IEEE-754 `totalOrder` comparison between [a] and [b].
+canon_f16_cmp(a: CanonF16, b: CanonF16) -> FloatOrd = ieee_cmp_int(
+    total_order_key_u16(a.bits),
+    total_order_key_u16(b.bits),
+);
+
+/// Bitwise equality on canonical [CanonF16] values.
+canon_f16_eq(a: CanonF16, b: CanonF16) -> bool = a.bits == b.bits;
+
+// --- Canonical bfloat16 (`CanonBf16`) ---
+
+/// Canonical IEEE bfloat16 (`bf16`) storing its normalized 16-bit pattern (`0..=65535`).
+struct CanonBf16 { bits: int }
+
+/// Constructs a [CanonBf16] from raw 16-bit pattern [bits], canonicalizing any NaN payload.
+canon_bf16_from_bits(bits: int) -> CanonBf16 = CanonBf16(
+    bits: ieee_canon_bits(bits, FC_K[#u16Mask], FC_K[#u16Abs], FC_K[#bf16PosInf], CANON_BF16_NAN_BITS),
+);
+
+/// Returns the canonical 16-bit bfloat16 pattern of [x].
+canon_bf16_to_bits(x: CanonBf16) -> int = x.bits;
+
+/// Converts raw IEEE-754 `f32` bits [bits32] to [CanonBf16] using RNE rounding.
+canon_bf16_from_f32_bits(bits32: int) -> CanonBf16 {
+    raw = bitAnd(bits32, FC_K[#u32Mask]);
+    abs_bits = bitAnd(raw, FC_K[#u32Abs]);
+    if abs_bits > FC_K[#f32PosInf] { CanonBf16(bits: CANON_BF16_NAN_BITS) } else if abs_bits
+        == FC_K[#f32PosInf] { CanonBf16(bits: shr(raw, 16)) } else {
+        lsb = bitAnd(shr(raw, 16), 1);
+        CanonBf16(bits: shr(bitAnd(raw + FC_K[#u16Abs] + lsb, FC_K[#u32Mask]), 16))
+    }
+}
+
+/// Converts an `f64` directly to [CanonBf16] in one RNE step with zero double rounding.
+canon_bf16_from_f64(value: f64) -> CanonBf16 = CanonBf16(
+    bits: ieee_narrow_f64_to_u16(
+        value,
+        FC_K[#f32ExpBias],
+        FC_K[#f32Emin],
+        FC_K[#f32Emax],
+        FC_K[#bf16SubCut],
+        FC_K[#bf16FracBits],
+        FC_K[#f64ToBf16Shift],
+        FC_K[#f64ToBf16SubBase],
+        FC_K[#bf16PosInf],
+        CANON_BF16_NAN_BITS,
+    ),
+);
+
+/// Exact widening conversion from [CanonBf16] to raw 32-bit IEEE `f32` bits (`x.bits << 16`).
+canon_bf16_to_f32_bits(x: CanonBf16) -> int = shl(x.bits, 16);
+
+/// Exact widening conversion from [CanonBf16] to `f64`.
+canon_bf16_to_f64(x: CanonBf16) -> f64 = bits_to_f32(canon_bf16_to_f32_bits(x));
+
+/// Returns the IEEE-754 [FloatClass] of [x].
+canon_bf16_classify(x: CanonBf16) -> FloatClass = ieee_classify_bits(
+    x.bits,
+    FC_K[#u16SignShift],
+    FC_K[#bf16FracBits],
+    FC_K[#f32ExpMask],
+    FC_K[#bf16FracMask],
+);
+
+/// Returns `true` iff [x] is canonical NaN.
+canon_bf16_is_nan(x: CanonBf16) -> bool = bitAnd(x.bits, FC_K[#u16Abs]) > FC_K[#bf16PosInf];
+
+/// Returns `true` iff [x] is finite.
+canon_bf16_is_finite(x: CanonBf16) -> bool = bitAnd(x.bits, FC_K[#bf16PosInf]) != FC_K[#bf16PosInf];
+
+/// Returns the IEEE-754 `nextUp` successor of [x].
+canon_bf16_next_up(x: CanonBf16) -> CanonBf16 = CanonBf16(
+    bits: ieee_next_up_bits(x.bits, FC_K[#u16Sign], FC_K[#u16Abs], FC_K[#bf16PosInf]),
+);
+
+/// Returns the IEEE-754 `nextDown` predecessor of [x].
+canon_bf16_next_down(x: CanonBf16) -> CanonBf16 = CanonBf16(
+    bits: ieee_next_down_bits(x.bits, FC_K[#u16Sign], FC_K[#u16Abs], FC_K[#bf16PosInf], FC_K[#bf16NegInf]),
+);
+
+/// Total IEEE-754 `totalOrder` comparison between [a] and [b].
+canon_bf16_cmp(a: CanonBf16, b: CanonBf16) -> FloatOrd = ieee_cmp_int(
+    total_order_key_u16(a.bits),
+    total_order_key_u16(b.bits),
+);
+
+/// Bitwise equality on canonical [CanonBf16] values.
+canon_bf16_eq(a: CanonBf16, b: CanonBf16) -> bool = a.bits == b.bits;
+
+// --- Canonical IEEE-754 binary32 (`CanonF32`) ---
+
+/// Canonical IEEE-754 binary32 (`f32`) storing its normalized 32-bit pattern (`0..=2^32 - 1`).
+struct CanonF32 { bits: int }
+
+/// Constructs a [CanonF32] from raw 32-bit IEEE bits, canonicalizing any NaN payload.
+canon_f32_from_bits(bits: int) -> CanonF32 = CanonF32(
+    bits: ieee_canon_bits(bits, FC_K[#u32Mask], FC_K[#u32Abs], FC_K[#f32PosInf], CANON_F32_NAN_BITS),
+);
+
+/// Converts an `f64` [value] to canonical [CanonF32] via `src.core.ieee754_bits.f32_to_bits`.
+canon_f32_from_f64(value: f64) -> CanonF32 = canon_f32_from_bits(f32_to_bits(value));
+
+/// Returns the canonical 32-bit IEEE bit pattern of [x].
+canon_f32_to_bits(x: CanonF32) -> int = x.bits;
+
+/// Exact widening conversion from [CanonF32] to `f64`.
+canon_f32_to_f64(x: CanonF32) -> f64 = bits_to_f32(x.bits);
+
+/// Returns the IEEE-754 [FloatClass] of [x].
+canon_f32_classify(x: CanonF32) -> FloatClass = ieee_classify_bits(
+    x.bits,
+    FC_K[#u32SignShift],
+    FC_K[#f32FracBits],
+    FC_K[#f32ExpMask],
+    FC_K[#f32FracMask],
+);
+
+/// Returns `true` iff [x] is canonical NaN.
+canon_f32_is_nan(x: CanonF32) -> bool = bitAnd(x.bits, FC_K[#u32Abs]) > FC_K[#f32PosInf];
+
+/// Returns `true` iff [x] is finite.
+canon_f32_is_finite(x: CanonF32) -> bool = bitAnd(x.bits, FC_K[#f32PosInf]) != FC_K[#f32PosInf];
+
+/// Returns the IEEE-754 `nextUp` successor of [x].
+canon_f32_next_up(x: CanonF32) -> CanonF32 = CanonF32(
+    bits: ieee_next_up_bits(x.bits, FC_K[#u32Sign], FC_K[#u32Abs], FC_K[#f32PosInf]),
+);
+
+/// Returns the IEEE-754 `nextDown` predecessor of [x].
+canon_f32_next_down(x: CanonF32) -> CanonF32 = CanonF32(
+    bits: ieee_next_down_bits(x.bits, FC_K[#u32Sign], FC_K[#u32Abs], FC_K[#f32PosInf], FC_K[#f32NegInf]),
+);
+
+/// Maps [x] to a monotonic 32-bit unsigned key matching IEEE-754 `totalOrder`.
+canon_f32_total_order_key(x: CanonF32) -> int = ieee_total_order_key(
+    x.bits,
+    FC_K[#u32SignShift],
+    FC_K[#u32Sign],
+    FC_K[#u32Mask],
+);
+
+/// Total IEEE-754 `totalOrder` comparison between [a] and [b].
+canon_f32_cmp(a: CanonF32, b: CanonF32) -> FloatOrd = ieee_cmp_int(
+    canon_f32_total_order_key(a),
+    canon_f32_total_order_key(b),
+);
+
+/// Bitwise equality on canonical [CanonF32] values.
+canon_f32_eq(a: CanonF32, b: CanonF32) -> bool = a.bits == b.bits;

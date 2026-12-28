@@ -1,0 +1,440 @@
+//! Pure-Zed IEEE-754 binary128 (`CanonF128`) canonical floating-point type with single-step
+//! round-to-nearest-ties-to-even conversions, `totalOrder`, and exact software arithmetic (`+`, `-`, `*`,
+//! `/`) (`libzed::math::f128`, `PortCaps = []`).
+//!
+//! Pushed down from `zed/selfhost/num/f128.zed` (per `w225_06`). Shares IEEE-754 bit kernels with
+//! `src.math.float_canon`, `src.core.ieee754_bits`, and `src.core.ds.bit_ops` for zero code duplication.
+
+PortCaps = [];
+
+import src.core.ds.bit_ops.{nonneg_bit_len};
+import src.core.ieee754_bits.{bits_to_f32, bits_to_f64, f64_to_bits};
+import src.math.float_canon.{
+    CANON_F32_NAN_BITS,
+    FloatClass,
+    ieee_canon_bits,
+    ieee_classify_bits,
+    ieee_cmp_int,
+    ieee_next_down_bits,
+    ieee_next_up_bits,
+    ieee_rne_shift_right,
+    ieee_total_order_key,
+};
+
+/// IEEE-754 binary128 (`f128`) bit patterns and exponent parameters.
+F128_BITS = {
+    #canonNan -> bitOr(shl(32767, 112), shl(1, 111)),
+    #signBit -> shl(1, 127),
+    #absMask -> shl(1, 127) - 1,
+    #expMask -> shl(32767, 112),
+    #fracMask -> shl(1, 112) - 1,
+    #implicitBit -> shl(1, 112),
+    #posInf -> shl(32767, 112),
+    #negInf -> bitOr(shl(1, 127), shl(32767, 112)),
+    #allMask -> shl(1, 128) - 1,
+    #maxFinite -> bitOr(shl(32766, 112), shl(1, 112) - 1),
+    #minFinite -> bitOr(shl(1, 127), bitOr(shl(32766, 112), shl(1, 112) - 1)),
+    #expBias -> 16383,
+    #emin -> -16382,
+    #emax -> 16383,
+    #expFieldMask -> 32767,
+    #fracBits -> 112,
+};
+
+/// Canonical quiet NaN bit pattern for IEEE-754 binary128.
+CANON_F128_NAN_BITS = F128_BITS[#canonNan];
+
+/// Internal shift, subnormal, and GRS rounding constants for binary128 conversions and arithmetic.
+local F128_K = {
+    #signShift -> 127,
+    #totalBits -> 128,
+    #u32SignShift -> 31,
+    #i64SignShift -> 63,
+    #f32PosInf -> 2139095040,
+    #f32ExpBias -> 127,
+    #f32Emin -> -126,
+    #f32Emax -> 127,
+    #f32FracBits -> 23,
+    #f32FracPad -> 89,
+    #f32SubUnder -> -150,
+    #f32SubBase -> -37,
+    #f64PosInf -> 9218868437227405312,
+    #f64CanonNan -> 9221120237041090560,
+    #f64ExpMask -> 2047,
+    #f64ExpBias -> 1023,
+    #f64Emin -> -1022,
+    #f64Emax -> 1023,
+    #f64FracBits -> 52,
+    #f64SigBits -> 53,
+    #f64FracPad -> 60,
+    #f64SubUnder -> -1075,
+    #f64SubBase -> -962,
+    #sigBits -> 113,
+    #grsBits -> 3,
+    #grsSigBits -> 116,
+    #mulHiBit -> 225,
+    #mulHiShift -> 110,
+    #mulLoShift -> 109,
+};
+
+/// Local ordering union alias matching prelude `Ordering`.
+local type F128Ord = #lt | #eq | #gt;
+
+/// Canonical IEEE-754 binary128 (`f128`) storing its exact normalized 128-bit pattern.
+struct CanonF128 { bits: int }
+
+/// Positive zero (`+0.0`).
+canon_f128_pos_zero() -> CanonF128 = CanonF128(bits: 0);
+
+/// Negative zero (`-0.0`).
+canon_f128_neg_zero() -> CanonF128 = CanonF128(bits: F128_BITS[#signBit]);
+
+/// Positive infinity (`+Inf`).
+canon_f128_pos_inf() -> CanonF128 = CanonF128(bits: F128_BITS[#posInf]);
+
+/// Negative infinity (`-Inf`).
+canon_f128_neg_inf() -> CanonF128 = CanonF128(bits: F128_BITS[#negInf]);
+
+/// Canonical quiet NaN.
+canon_f128_nan() -> CanonF128 = CanonF128(bits: CANON_F128_NAN_BITS);
+
+/// Maximum finite binary128 value.
+canon_f128_max() -> CanonF128 = CanonF128(bits: F128_BITS[#maxFinite]);
+
+/// Minimum finite binary128 value.
+canon_f128_min() -> CanonF128 = CanonF128(bits: F128_BITS[#minFinite]);
+
+/// Constructs a [CanonF128] from raw 128-bit pattern [bits], canonicalizing any NaN payload.
+canon_f128_from_bits(bits: int) -> CanonF128 = CanonF128(
+    bits: ieee_canon_bits(
+        bits,
+        F128_BITS[#allMask],
+        F128_BITS[#absMask],
+        F128_BITS[#posInf],
+        CANON_F128_NAN_BITS,
+    ),
+);
+
+/// Returns the canonical 128-bit IEEE-754 binary128 bit pattern of [x].
+canon_f128_to_bits(x: CanonF128) -> int = x.bits;
+
+/// Exact lossless widening conversion from IEEE-754 `f64` [value] to [CanonF128].
+canon_f128_from_f64(value: f64) -> CanonF128 {
+    bits = f64_to_bits(value);
+    f64_frac_mask = shl(1, F128_K[#f64FracBits]) - 1;
+    sign = shl(shr(bits, F128_K[#i64SignShift]), F128_K[#signShift]);
+    exp = bitAnd(shr(bits, F128_K[#f64FracBits]), F128_K[#f64ExpMask]);
+    frac = bitAnd(bits, f64_frac_mask);
+    if exp == F128_K[#f64ExpMask] {
+        if frac != 0 { canon_f128_nan() } else { CanonF128(bits: bitOr(sign, F128_BITS[#posInf])) }
+    } else if exp == 0 {
+        if frac == 0 { CanonF128(bits: sign) } else {
+            shift = max(F128_K[#f64SigBits] - nonneg_bit_len(frac), 0);
+            norm_frac = shl(bitAnd(shl(frac, shift), f64_frac_mask), F128_K[#f64FracPad]);
+            q_exp = F128_BITS[#expBias] + F128_K[#f64Emin] - shift;
+            CanonF128(bits: bitOr(sign, bitOr(shl(q_exp, F128_BITS[#fracBits]), norm_frac)))
+        }
+    } else {
+        q_exp = exp + (F128_BITS[#expBias] - F128_K[#f64ExpBias]);
+        CanonF128(bits: bitOr(sign, bitOr(shl(q_exp, F128_BITS[#fracBits]), shl(frac, F128_K[#f64FracPad]))))
+    }
+}
+
+/// Exact lossless widening conversion from raw 32-bit IEEE-754 `f32` [bits32] to [CanonF128].
+canon_f128_from_f32_bits(bits32: int) -> CanonF128 = canon_f128_from_f64(bits_to_f32(bits32));
+
+/// Exact lossless conversion from signed integer [value] (`|value| < 2^113`) to [CanonF128].
+canon_f128_from_i64(value: int) -> CanonF128 {
+    if value == 0 { canon_f128_pos_zero() } else {
+        sign = if value < 0 { F128_BITS[#signBit] } else { 0 };
+        mag = abs(value);
+        msb = nonneg_bit_len(mag) - 1;
+        q_exp = F128_BITS[#expBias] + msb;
+        frac = bitAnd(shl(mag, max(F128_BITS[#fracBits] - msb, 0)), F128_BITS[#fracMask]);
+        CanonF128(bits: bitOr(sign, bitOr(shl(q_exp, F128_BITS[#fracBits]), frac)))
+    }
+}
+
+/// Shared single-step RNE narrowing from [CanonF128] into `f64` or `f32` raw IEEE bits.
+local f128_narrow_bits(
+    x: CanonF128,
+    dst_sign_shift: int,
+    dst_exp_bias: int,
+    dst_emin: int,
+    dst_emax: int,
+    dst_frac_bits: int,
+    frac_pad: int,
+    sub_under: int,
+    sub_base: int,
+    dst_pos_inf: int,
+    dst_nan: int,
+) -> int {
+    sign = shl(shr(x.bits, F128_K[#signShift]), max(dst_sign_shift, 0));
+    exp_raw = bitAnd(shr(x.bits, F128_BITS[#fracBits]), F128_BITS[#expFieldMask]);
+    frac = bitAnd(x.bits, F128_BITS[#fracMask]);
+    if exp_raw == F128_BITS[#expFieldMask] {
+        if frac != 0 { dst_nan } else { bitOr(sign, dst_pos_inf) }
+    } else if exp_raw == 0 { sign } else {
+        unbiased = exp_raw - F128_BITS[#expBias];
+        if unbiased > dst_emax { bitOr(sign, dst_pos_inf) } else if unbiased >= dst_emin {
+            q = ieee_rne_shift_right(frac, frac_pad);
+            bitOr(sign, shl(max(unbiased + dst_exp_bias, 0), max(dst_frac_bits, 0)) + q)
+        } else if unbiased < sub_under { sign } else {
+            sig = bitOr(F128_BITS[#implicitBit], frac);
+            bitOr(sign, ieee_rne_shift_right(sig, sub_base - unbiased))
+        }
+    }
+}
+
+/// Single-step round-to-nearest-ties-to-even narrowing conversion from [CanonF128] to `f64`.
+canon_f128_to_f64(x: CanonF128) -> f64 = bits_to_f64(
+    f128_narrow_bits(
+        x,
+        F128_K[#i64SignShift],
+        F128_K[#f64ExpBias],
+        F128_K[#f64Emin],
+        F128_K[#f64Emax],
+        F128_K[#f64FracBits],
+        F128_K[#f64FracPad],
+        F128_K[#f64SubUnder],
+        F128_K[#f64SubBase],
+        F128_K[#f64PosInf],
+        F128_K[#f64CanonNan],
+    ),
+);
+
+/// Single-step RNE narrowing conversion from [CanonF128] to raw 32-bit IEEE `f32` bits.
+canon_f128_to_f32_bits(x: CanonF128) -> int = f128_narrow_bits(
+    x,
+    F128_K[#u32SignShift],
+    F128_K[#f32ExpBias],
+    F128_K[#f32Emin],
+    F128_K[#f32Emax],
+    F128_K[#f32FracBits],
+    F128_K[#f32FracPad],
+    F128_K[#f32SubUnder],
+    F128_K[#f32SubBase],
+    F128_K[#f32PosInf],
+    CANON_F32_NAN_BITS,
+);
+
+/// Returns the IEEE-754 [FloatClass] of [x].
+canon_f128_classify(x: CanonF128) -> FloatClass = ieee_classify_bits(
+    x.bits,
+    F128_K[#signShift],
+    F128_BITS[#fracBits],
+    F128_BITS[#expFieldMask],
+    F128_BITS[#fracMask],
+);
+
+/// Returns `true` iff [x] is canonical NaN.
+canon_f128_is_nan(x: CanonF128) -> bool = bitAnd(x.bits, F128_BITS[#absMask]) > F128_BITS[#posInf];
+
+/// Returns `true` iff [x] is `+Inf` or `-Inf`.
+canon_f128_is_infinite(x: CanonF128) -> bool = bitAnd(x.bits, F128_BITS[#absMask]) == F128_BITS[#posInf];
+
+/// Returns `true` iff [x] is finite.
+canon_f128_is_finite(x: CanonF128) -> bool = bitAnd(x.bits, F128_BITS[#expMask]) != F128_BITS[#expMask];
+
+/// Exact negation preserving signed zeros and infinities.
+canon_f128_neg(x: CanonF128) -> CanonF128 = if canon_f128_is_nan(x) { x } else {
+    CanonF128(bits: bitXor(x.bits, F128_BITS[#signBit]))
+};
+
+/// Exact absolute value (`|-0.0| = +0.0`).
+canon_f128_abs(x: CanonF128) -> CanonF128 = if canon_f128_is_nan(x) { x } else {
+    CanonF128(bits: bitAnd(x.bits, F128_BITS[#absMask]))
+};
+
+/// Returns the IEEE-754 `nextUp` successor of [x].
+canon_f128_next_up(x: CanonF128) -> CanonF128 = CanonF128(
+    bits: ieee_next_up_bits(x.bits, F128_BITS[#signBit], F128_BITS[#absMask], F128_BITS[#posInf]),
+);
+
+/// Returns the IEEE-754 `nextDown` predecessor of [x].
+canon_f128_next_down(x: CanonF128) -> CanonF128 = CanonF128(
+    bits: ieee_next_down_bits(
+        x.bits,
+        F128_BITS[#signBit],
+        F128_BITS[#absMask],
+        F128_BITS[#posInf],
+        F128_BITS[#negInf],
+    ),
+);
+
+/// Maps [x] to a monotonic 128-bit unsigned key matching IEEE-754 `totalOrder`.
+canon_f128_total_order_key(x: CanonF128) -> int = ieee_total_order_key(
+    x.bits,
+    F128_K[#signShift],
+    F128_BITS[#signBit],
+    F128_BITS[#allMask],
+);
+
+/// Total IEEE-754 `totalOrder` comparison between [a] and [b].
+canon_f128_cmp(a: CanonF128, b: CanonF128) -> F128Ord = ieee_cmp_int(
+    canon_f128_total_order_key(a),
+    canon_f128_total_order_key(b),
+);
+
+/// Bitwise equality on canonical [CanonF128] values.
+canon_f128_eq(a: CanonF128, b: CanonF128) -> bool = a.bits == b.bits;
+
+// --- Exact IEEE-754 binary128 RNE Software Arithmetic (`+`, `-`, `*`, `/`) ---
+
+/// Unpacks a finite `f128` bit pattern into `(unbiased_exp, 113_bit_significand)`.
+local f128_unpack_finite(bits: int) -> (int, int) {
+    exp_raw = bitAnd(shr(bits, F128_BITS[#fracBits]), F128_BITS[#expFieldMask]);
+    frac = bitAnd(bits, F128_BITS[#fracMask]);
+    if exp_raw != 0 { (exp_raw - F128_BITS[#expBias], bitOr(F128_BITS[#implicitBit], frac)) } else if frac
+        == 0 { (0, 0) } else {
+        shift = max(F128_K[#sigBits] - nonneg_bit_len(frac), 0);
+        (F128_BITS[#emin] - shift, shl(frac, shift))
+    }
+}
+
+/// Right-shifts non-negative [val] by [shift] bits, returning `(shifted, sticky)`.
+local f128_shr_sticky(val: int, shift: int) -> (int, bool) = if shift <= 0 { (val, false) } else if shift
+    >= F128_K[#totalBits] { (0, val != 0) } else { (shr(val, shift), bitAnd(val, shl(1, shift) - 1) != 0) };
+
+/// Packs final rounded `(sign, exp2, mant)` into a canonical [CanonF128].
+local f128_pack_final(sign: int, exp2: int, mant: int) -> CanonF128 = if mant == 0 {
+    canon_f128_from_bits(sign)
+} else if exp2 > F128_BITS[#emax] { canon_f128_from_bits(bitOr(sign, F128_BITS[#posInf])) } else if exp2
+    < F128_BITS[#emin] { canon_f128_from_bits(bitOr(sign, bitAnd(mant, F128_BITS[#fracMask]))) } else {
+    biased = exp2 + F128_BITS[#expBias];
+    canon_f128_from_bits(
+        bitOr(sign, bitOr(shl(biased, F128_BITS[#fracBits]), bitAnd(mant, F128_BITS[#fracMask]))),
+    )
+};
+
+/// Rounds a 116-bit GRS significand + sticky bit and packs into canonical [CanonF128].
+local f128_round_pack(sign: int, exp0: int, sig0: int, sticky0: bool) -> CanonF128 {
+    (exp1, sig1, sticky1) = if exp0 < F128_BITS[#emin] {
+        (sh, lost) = f128_shr_sticky(sig0, F128_BITS[#emin] - exp0);
+        (F128_BITS[#emin] - 1, sh, sticky0 || lost)
+    } else { (exp0, sig0, sticky0) };
+    guard = bitAnd(shr(sig1, 2), 1);
+    round = bitAnd(shr(sig1, 1), 1);
+    st = sticky1 || bitAnd(sig1, 1) != 0;
+    mant0 = shr(sig1, F128_K[#grsBits]);
+    if guard != 0 && (round != 0 || st || bitAnd(mant0, 1) != 0) {
+        m1 = mant0 + 1;
+        if exp1 == F128_BITS[#emin] - 1 {
+            exp2 = if bitAnd(m1, F128_BITS[#implicitBit]) != 0 { F128_BITS[#emin] } else { exp1 };
+            f128_pack_final(sign, exp2, m1)
+        } else if shr(m1, F128_K[#sigBits]) != 0 { f128_pack_final(sign, exp1 + 1, shr(m1, 1)) } else {
+            f128_pack_final(sign, exp1, m1)
+        }
+    } else { f128_pack_final(sign, exp1, mant0) }
+}
+
+/// Adds two ordered finite nonzero binary128 operands (`big >= sml`) with exact 3-bit GRS rounding.
+local f128_add_ordered(sign: int, exp: int, big: int, sml: int, same_sign: bool, diff: int) -> CanonF128 {
+    big_s = shl(big, F128_K[#grsBits]);
+    (sml_s, sticky) = f128_shr_sticky(shl(sml, F128_K[#grsBits]), diff);
+    if same_sign {
+        sum = big_s + sml_s;
+        if shr(sum, F128_K[#grsSigBits]) != 0 {
+            f128_round_pack(sign, exp + 1, shr(sum, 1), sticky || bitAnd(sum, 1) != 0)
+        } else { f128_round_pack(sign, exp, sum, sticky) }
+    } else {
+        res0 = if sticky { big_s - sml_s - 1 } else { big_s - sml_s };
+        if res0 == 0 && !sticky { canon_f128_pos_zero() } else {
+            bl = nonneg_bit_len(res0);
+            if bl < F128_K[#grsSigBits] {
+                sh = max(F128_K[#grsSigBits] - bl, 0);
+                f128_round_pack(sign, exp - sh, shl(res0, sh), sticky)
+            } else { f128_round_pack(sign, exp, res0, sticky) }
+        }
+    }
+}
+
+/// Exact IEEE-754 binary128 addition (round-to-nearest-ties-to-even).
+canon_f128_add_rne(a: CanonF128, b: CanonF128) -> CanonF128 {
+    if canon_f128_is_nan(a) || canon_f128_is_nan(b) { canon_f128_nan() } else {
+        sa = bitAnd(a.bits, F128_BITS[#signBit]);
+        sb = bitAnd(b.bits, F128_BITS[#signBit]);
+        if canon_f128_is_infinite(a) || canon_f128_is_infinite(b) {
+            if canon_f128_is_infinite(a) && canon_f128_is_infinite(b) && sa != sb {
+                canon_f128_nan()
+            } else if canon_f128_is_infinite(a) { a } else { b }
+        } else {
+            (ea, ma) = f128_unpack_finite(a.bits);
+            (eb, mb) = f128_unpack_finite(b.bits);
+            if ma == 0 && mb == 0 { canon_f128_from_bits(bitAnd(sa, sb)) } else if ma == 0 { b } else if mb
+                == 0 { a } else if ea > eb || ea == eb && ma >= mb {
+                f128_add_ordered(sa, ea, ma, mb, sa == sb, ea - eb)
+            } else { f128_add_ordered(sb, eb, mb, ma, sa == sb, eb - ea) }
+        }
+    }
+}
+
+/// Exact IEEE-754 binary128 subtraction (`a + (-b)`).
+canon_f128_sub_rne(a: CanonF128, b: CanonF128) -> CanonF128 = canon_f128_add_rne(a, canon_f128_neg(b));
+
+/// Exact IEEE-754 binary128 multiplication (round-to-nearest-ties-to-even).
+canon_f128_mul_rne(a: CanonF128, b: CanonF128) -> CanonF128 {
+    if canon_f128_is_nan(a) || canon_f128_is_nan(b) { canon_f128_nan() } else {
+        sign = bitAnd(bitXor(a.bits, b.bits), F128_BITS[#signBit]);
+        az = bitAnd(a.bits, F128_BITS[#absMask]) == 0;
+        bz = bitAnd(b.bits, F128_BITS[#absMask]) == 0;
+        if canon_f128_is_infinite(a) || canon_f128_is_infinite(b) {
+            if az || bz { canon_f128_nan() } else { canon_f128_from_bits(bitOr(sign, F128_BITS[#posInf])) }
+        } else if az || bz { canon_f128_from_bits(sign) } else {
+            (ea, ma) = f128_unpack_finite(a.bits);
+            (eb, mb) = f128_unpack_finite(b.bits);
+            prod = ma * mb;
+            if shr(prod, F128_K[#mulHiBit]) != 0 {
+                f128_round_pack(
+                    sign,
+                    ea + eb + 1,
+                    shr(prod, F128_K[#mulHiShift]),
+                    bitAnd(prod, shl(1, F128_K[#mulHiShift]) - 1) != 0,
+                )
+            } else {
+                f128_round_pack(
+                    sign,
+                    ea + eb,
+                    shr(prod, F128_K[#mulLoShift]),
+                    bitAnd(prod, shl(1, F128_K[#mulLoShift]) - 1) != 0,
+                )
+            }
+        }
+    }
+}
+
+/// Exact IEEE-754 binary128 division (round-to-nearest-ties-to-even).
+canon_f128_div_rne(a: CanonF128, b: CanonF128) -> CanonF128 {
+    if canon_f128_is_nan(a) || canon_f128_is_nan(b) { canon_f128_nan() } else {
+        sign = bitAnd(bitXor(a.bits, b.bits), F128_BITS[#signBit]);
+        az = bitAnd(a.bits, F128_BITS[#absMask]) == 0;
+        bz = bitAnd(b.bits, F128_BITS[#absMask]) == 0;
+        if canon_f128_is_infinite(a) {
+            if canon_f128_is_infinite(b) { canon_f128_nan() } else {
+                canon_f128_from_bits(bitOr(sign, F128_BITS[#posInf]))
+            }
+        } else if canon_f128_is_infinite(b) { canon_f128_from_bits(sign) } else if bz {
+            if az { canon_f128_nan() } else { canon_f128_from_bits(bitOr(sign, F128_BITS[#posInf])) }
+        } else if az { canon_f128_from_bits(sign) } else {
+            (ea, rem0) = f128_unpack_finite(a.bits);
+            (eb, denom) = f128_unpack_finite(b.bits);
+            lt = rem0 < denom;
+            rem1 = if lt { shl(rem0, 1) } else { rem0 };
+            exp = if lt { ea - eb - 1 } else { ea - eb };
+            res = loop i {
+                initial .q = 0;
+                initial .rem = rem1;
+                while i < F128_K[#grsSigBits];
+                qn = shl(q, 1);
+                if rem >= denom {
+                    rem' = shl(rem - denom, 1);
+                    q' = bitOr(qn, 1);
+                } else {
+                    rem' = shl(rem, 1);
+                    q' = qn;
+                };
+            };
+            f128_round_pack(sign, exp, res.q, res.rem != 0)
+        }
+    }
+}

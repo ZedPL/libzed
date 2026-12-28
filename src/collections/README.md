@@ -197,6 +197,7 @@ example_unique_arena() -> (bool, int, int) {
 | `src.collections.robin_hood` (`RobinHoodMap`) | `rh_hash(k)`, `rh_new()`, `rh_with_capacity(min_cap)`, `rh_len(m)`, `rh_capacity(m)`, `rh_get(m, k) -> int \| #notFound`, `rh_contains(m, k)`, `rh_insert(m, k, v)`, `rh_remove(m, k) -> (RobinHoodMap, int) \| #notFound`, `rh_keys(m)`, `rh_entries(m)`, `rh_max_psl(m)`, `rh_verify_invariants(m)` |
 | `src.collections.robin_hood_rc1` (`RhRc1Map`) | `rh1_hash(k)`, `rh1_new()`, `rh1_with_capacity(min_cap)`, `rh1_len(m)`, `rh1_capacity(m)`, `rh1_is_empty(m)`, `rh1_shift_count(m)`, `rh1_get(m, k) -> int \| #notFound`, `rh1_contains(m, k)`, `rh1_insert(m, k, v)`, `rh1_remove(m, k) -> RhRc1Map`, `rh1_tombstone_count(m)`, `rh1_max_psl(m)`, `rh1_verify_invariants(m)` |
 | `src.collections.robin_hood_unique` (`RobinHoodUnique`) | `rhu_hash(k)`, `rhu_new()`, `rhu_with_capacity(min_cap)`, `rhu_len(m)`, `rhu_capacity(m)`, `rhu_is_empty(m)`, `rhu_total_shifts(m)`, `rhu_load_permille(m)`, `rhu_max_psl(m)`, `rhu_get(m, k)`, `rhu_contains(m, k)`, `rhu_get_or(m, k, default_val)`, `rhu_insert(m, k, v)`, `rhu_upsert_add(m, k, delta, init_val)`, `rhu_remove(m, k) -> (RobinHoodUnique, int) \| #notFound`, `rhu_delete(m, k)`, `rhu_clear(m)`, `rhu_keys(m)`, `rhu_values(m)`, `rhu_fold_sum(m)`, `rhu_verify_invariants(m)` |
+| `src.collections.fast_map` (`FastHashMap` / `FxHashMap`, `FastHashSet` / `FxHashSet`) | `fast_map_{new,len,is_empty,insert,get,contains,remove}` (`Utf8String -> int`) and `fast_set_{new,len,is_empty,insert,contains,remove}` (`int`), FxHash-backed open-addressing with 70% tombstone compaction |
 
 ### Collection-Scoped Backlinks (`src/collections/keyed_graph_backlinks.zed`)
 
@@ -233,6 +234,7 @@ example_unique_arena() -> (bool, int, int) {
 | `src/collections/robin_hood.zed` | Standard `RobinHoodMap` with tombstone-free backward-shift deletion and invariant verifier |
 | `src/collections/robin_hood_rc1.zed` | Perceus `RC == 1` transient `RhRc1Map` with cumulative backward-shift telemetry |
 | `src/collections/robin_hood_unique.zed` | Extended `RobinHoodUnique` with `rhu_upsert_add`, `rhu_clear`, `rhu_fold_sum`, and `rhu_load_permille` |
+| `src/collections/fast_map.zed` | Deterministic `FxHash`-backed `FastHashMap` (`Utf8String -> int`) and `FastHashSet` (`int`) (`PortCaps = []`) |
 | `src/collections/keyed_graph_backlinks.zed` | `KeyedGraph` with dual intrusive `(OutSlot, BacklinkSlot)` backlinks and total `NodeView` cursors |
 | `src/collections/unique_arena.zed` | Generational `UniqueArena`, iterative `DisjointSet`, `CyclicGraph`, and iterative `tarjan_scc` |
 | `src/collections/bench_pmu.zed` | Hardware-PMU `1x -> 8x` scaling benchmarks for `robin_hood` and `signal_deadline` |
@@ -242,6 +244,7 @@ example_unique_arena() -> (bool, int, int) {
 | `src/collections/keyed_graph_backlinks_test.zed` | Backlink totality, COW snapshot, 1,500-op randomized churn, and negative-control tests |
 | `src/collections/tests/collections_cover_tests.zed` | Comprehensive coverage suite (`main() -> int`) across all Robin Hood variants, `KeyedGraph`, benches, and parity |
 | `src/collections/tests/unique_arena_tests.zed` | ABA protection, `#corruptFreelist`, 1,000-element DSU, and cyclic Tarjan SCC test suite (`main() -> int`) |
+| `src/collections/tests/fast_map_tests.zed` | Unit & growth/tombstone-compaction tests for `FastHashMap` and `FastHashSet` (`PortCaps = []`) |
 
 ---
 

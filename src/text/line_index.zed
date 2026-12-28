@@ -1,0 +1,292 @@
+//! 128-byte block-indexed worst-case `O(1)` line, UTF-8 scalar column, raw byte column, and LSP UTF-16 column
+//! index (`libzed::text::line_index`, `PortCaps = []`).
+//!
+//! Pushed down from `zed/selfhost/span/line_index.zed` (per `w225_06`). Builds `line_starts`, sparse UTF-8
+//! continuation offsets `cont_bytes`, and a 128-byte coarse block directory (`line_blocks`, plus
+//! `cont_blocks` when non-ASCII bytes exist) in one `O(n)` scan. Every query searches at most 129 entries
+//! (`<= 8` comparisons), giving worst-case `O(1)` lookups independent of file size.
+
+PortCaps = [];
+
+import src.core.brand.{ByteOff, byte_off, byte_off_raw};
+import src.text.text.{LineCol, utf8_is_cont};
+
+/// Coarse 128-byte block stride (singleton constant for positive `div` proofs).
+local LI_BLOCK_SIZE = 128;
+
+/// Line-index ASCII, UTF-8, and LSP UTF-16 constants.
+local LI_K = {
+    #maxSourceLen -> 2147483647,
+    #asciiLimit -> 128,
+    #linearWindow -> 8,
+    #asciiLf -> 10,
+    #asciiCr -> 13,
+    #utf84ByteLead -> 240,
+    #utf16Surrogate -> 2,
+};
+
+/// Returns the default maximum supported source byte length (`2^31 - 1`).
+fast_line_max_source_len() -> int = LI_K[#maxSourceLen];
+
+/// Reads `arr[i]` safely, returning `0` if out of bounds.
+local li_at(arr: [int], i: int[0..]) -> int = arr[i] else #outOfBounds -> @sentinel 0;
+
+/// Ensures [x] is non-negative (`int[0..]`).
+local li_nonneg(x: int) -> int[0..] = max(0, x);
+
+/// Clamps source length `<= limit` without splitting a multi-byte UTF-8 scalar.
+local li_clamp_source_bytes(bs: Bytes, limit: int) -> int[0..] {
+    cap = li_nonneg(min(bs.len, max(limit, 0)));
+    if cap >= bs.len { cap } else {
+        loop {
+            initial .pos: int[0..] = cap;
+            while pos > 0 && pos < bs.len && utf8_is_cont(bs[pos]);
+            pos' = max(0, pos - 1);
+        }.pos
+    }
+}
+
+/// Returns `true` iff [pos] is a valid UTF-8 character boundary within [bs].
+local li_is_char_boundary(bs: Bytes, pos: int) -> bool = if pos < 0 || pos > bs.len { false } else if pos == 0
+    || pos == bs.len { true } else { !utf8_is_cont(bs[pos] else #outOfBounds -> @sentinel 0) };
+
+/// Precomputed 128-byte block-indexed table for worst-case `O(1)` line and UTF-8 / UTF-16 column lookups.
+///
+/// Pure-ASCII sources keep `cont_bytes` and `cont_blocks` empty (zero extra allocation).
+struct FastLineIndex {
+    local _tag: #fastLineIndex = #fastLineIndex,
+    line_starts: [int],
+    line_blocks: [int],
+    cont_bytes: [int],
+    cont_blocks: [int],
+    text_len: int,
+}
+
+/// Builds the 128-byte coarse continuation-byte directory for non-ASCII inputs in `O(B + C)`.
+local build_cont_blocks(cont_bytes: [int], num_blocks: int) -> [int] = if cont_bytes.len == 0 { [] } else {
+    loop b {
+        initial ci = 0;
+        initial .cb: [int] = [];
+        while b < num_blocks;
+        start_off = b * LI_BLOCK_SIZE;
+        next_ci = loop {
+            initial .k = ci;
+            while k >= 0 && k < cont_bytes.len && cont_bytes[k] < start_off;
+            k' = k + 1;
+        }.k;
+        cb' = cb.push(next_ci);
+        ci' = next_ci;
+    }.cb
+};
+
+/// Builds a [FastLineIndex] from raw UTF-8 [bs] in a single `O(n)` scan.
+///
+/// Recognizes `\r\n`, bare `\r`, and `\n` each as a single line break while preserving exact byte offsets.
+fast_line_index_from_bytes(bs: Bytes) -> FastLineIndex {
+    clamped_len = min(li_clamp_source_bytes(bs, LI_K[#maxSourceLen]), bs.len);
+    num_blocks = li_nonneg(clamped_len) div LI_BLOCK_SIZE + 1;
+    scan = loop {
+        initial block_start = 0;
+        initial .line_starts: [int] = [0];
+        initial .line_blocks: [int] = [];
+        initial .cont_bytes: [int] = [];
+        while block_start < clamped_len;
+        block_end = li_nonneg(min(block_start + LI_BLOCK_SIZE, clamped_len));
+        lb_next = line_blocks.push(line_starts.len - 1);
+        inner = loop {
+            initial idx = block_start;
+            initial .ls = line_starts;
+            initial .cb = cont_bytes;
+            while idx >= 0 && idx < block_end && idx < bs.len;
+            byte = bs[idx];
+            if byte == LI_K[#asciiLf] {
+                ls' = ls.push(idx + 1);
+            } else if byte == LI_K[#asciiCr]
+                && (idx + 1 >= clamped_len || idx + 1 >= bs.len || bs[idx + 1] != LI_K[#asciiLf]) {
+                ls' = ls.push(idx + 1);
+            } else if byte >= LI_K[#asciiLimit] && utf8_is_cont(byte) {
+                cb' = cb.push(idx);
+            };
+            idx' = idx + 1;
+        };
+        line_starts' = inner.ls;
+        line_blocks' = lb_next;
+        cont_bytes' = inner.cb;
+        block_start' = block_end;
+    };
+    padded_lb = loop {
+        initial .lb = scan.line_blocks;
+        while lb.len < num_blocks;
+        lb' = lb.push(scan.line_starts.len - 1);
+    }.lb;
+    FastLineIndex(
+        line_starts: scan.line_starts,
+        line_blocks: padded_lb,
+        cont_bytes: scan.cont_bytes,
+        cont_blocks: build_cont_blocks(scan.cont_bytes, num_blocks),
+        text_len: clamped_len,
+    )
+}
+
+/// Builds a [FastLineIndex] for UTF-8 [source] in a single `O(n)` scan.
+fast_line_index_new(source: Utf8String) -> FastLineIndex = fast_line_index_from_bytes(source.bytes());
+
+/// Builds a [FastLineIndex] for [source], rejecting inputs exceeding `min(max_len, 2^31 - 1)` bytes.
+fast_line_index_try_new(source: Utf8String, max_len: int) -> FastLineIndex | #fileTooLarge(len: int) {
+    cap = min(max_len, LI_K[#maxSourceLen]);
+    if source.byte_len > cap { #fileTooLarge(len: source.byte_len) } else { fast_line_index_new(source) }
+}
+
+/// Returns the total number of indexed lines (`>= 1`, even for empty input).
+fast_line_count(idx: FastLineIndex) -> int[0..] = idx.line_starts.len;
+
+/// Returns the indexed byte length of the source text.
+fast_line_text_len(idx: FastLineIndex) -> int = idx.text_len;
+
+/// Returns the starting `ByteOff` of 1-based [line], or `#none` if out of range.
+fast_line_start(idx: FastLineIndex, line: int) -> ByteOff | #none = if line < 1
+    || line > idx.line_starts.len { #none } else { byte_off(idx.line_starts[line - 1]) };
+
+/// Binary-searches `arr[lo..hi]` for the first index violating `arr[m] < target` (if [strict_lt]) or
+/// `arr[m] <= target` (otherwise).
+local li_partition_point(arr: [int], lo: int[0..], hi: int[0..], target: int, strict_lt: bool) -> int[0..] {
+    limit = min(hi, arr.len);
+    loop {
+        initial .left: int[0..] = lo;
+        initial right: int[0..] = limit;
+        while left < right;
+        mid = li_nonneg(left + (right - left) div 2);
+        val = li_at(arr, mid);
+        keep = if strict_lt { val < target } else { val <= target };
+        if keep {
+            left' = mid + 1;
+        } else {
+            right' = mid;
+        };
+    }.left
+}
+
+/// Returns the 0-based line index containing clamped byte offset [clamped] in worst-case `O(1)` time.
+local li_line_of(idx: FastLineIndex, clamped: int[0..]) -> int[0..] {
+    block = clamped div LI_BLOCK_SIZE;
+    lo = li_nonneg(li_at(idx.line_blocks, block));
+    hi = if block >= 0 && block + 1 < idx.line_blocks.len {
+        li_nonneg(min(idx.line_blocks[block + 1] + 1, idx.line_starts.len))
+    } else { idx.line_starts.len };
+    if hi <= lo + 1 { lo } else if hi - lo <= LI_K[#linearWindow] {
+        pp = loop {
+            initial .k: int[0..] = lo + 1;
+            while k < hi && li_at(idx.line_starts, k) <= clamped;
+            k' = k + 1;
+        }.k;
+        li_nonneg(pp - 1)
+    } else { max(lo, li_partition_point(idx.line_starts, lo, hi, clamped, false) - 1) }
+}
+
+/// Returns the count of UTF-8 continuation bytes strictly before [pos] in worst-case `O(1)` time.
+local li_count_cont_below(idx: FastLineIndex, pos: int[0..]) -> int[0..] {
+    block = pos div LI_BLOCK_SIZE;
+    lo = li_nonneg(li_at(idx.cont_blocks, block));
+    hi = if block >= 0 && block + 1 < idx.cont_blocks.len { li_nonneg(idx.cont_blocks[block + 1]) } else {
+        idx.cont_bytes.len
+    };
+    li_partition_point(idx.cont_bytes, lo, hi, pos, true)
+}
+
+/// Snaps [clamped] backward to a UTF-8 lead byte and returns `(snapped_offset, cont_before_snapped)`.
+local li_snap_cont(idx: FastLineIndex, clamped: int[0..]) -> (int[0..], int[0..]) = if idx.cont_bytes.len
+    == 0 { (clamped, 0) } else {
+    pos_idx = li_count_cont_below(idx, clamped);
+    if pos_idx >= 0 && pos_idx < idx.cont_bytes.len && idx.cont_bytes[pos_idx] == clamped {
+        snapped = loop {
+            initial .cur: int[0..] = clamped;
+            initial k: int[0..] = pos_idx;
+            initial active = true;
+            while active && k >= 0 && k < idx.cont_bytes.len && idx.cont_bytes[k] == cur;
+            cur' = max(0, cur - 1);
+            if k == 0 {
+                active' = false;
+            } else {
+                k' = k - 1;
+            };
+        }.cur;
+        (snapped, li_count_cont_below(idx, snapped))
+    } else { (clamped, pos_idx) }
+};
+
+/// Resolves [offset] to 1-based UTF-8 scalar `LineCol` in worst-case `O(1)` time.
+fast_line_col(idx: FastLineIndex, offset: ByteOff) -> LineCol {
+    clamped = li_nonneg(clamp(byte_off_raw(offset), 0, idx.text_len));
+    (snapped, cont_before_clamped) = li_snap_cont(idx, clamped);
+    li = li_line_of(idx, snapped);
+    line_start = li_nonneg(li_at(idx.line_starts, li));
+    cont_on_line = if idx.cont_bytes.len == 0 { 0 } else {
+        max(0, cont_before_clamped - li_count_cont_below(idx, line_start))
+    };
+    LineCol(line: li + 1, col: max(0, max(0, snapped - line_start) - cont_on_line) + 1)
+}
+
+/// Resolves [offset] to 1-based line and raw byte column in worst-case `O(1)` time.
+fast_line_col_byte(idx: FastLineIndex, offset: ByteOff) -> LineCol {
+    clamped = li_nonneg(clamp(byte_off_raw(offset), 0, idx.text_len));
+    li = li_line_of(idx, clamped);
+    line_start = li_at(idx.line_starts, li);
+    LineCol(line: li + 1, col: max(0, clamped - line_start) + 1)
+}
+
+/// Resolves [offset] to 1-based line and LSP UTF-16 code-unit column using cached [raw_bytes].
+fast_line_col_utf16_bytes(idx: FastLineIndex, raw_bytes: Bytes, offset: ByteOff) -> LineCol {
+    limit = min(idx.text_len, raw_bytes.len);
+    clamped = li_nonneg(clamp(byte_off_raw(offset), 0, limit));
+    snapped = loop {
+        initial .pos: int[0..] = clamped;
+        while pos > 0 && pos < raw_bytes.len && utf8_is_cont(raw_bytes[pos]);
+        pos' = max(0, pos - 1);
+    }.pos;
+    li = li_line_of(idx, snapped);
+    line_start = li_nonneg(li_at(idx.line_starts, li));
+    units = loop {
+        initial i = line_start;
+        initial .acc = 0;
+        while i >= 0 && i < raw_bytes.len && i < snapped;
+        b = raw_bytes[i];
+        step = if utf8_is_cont(b) { 0 } else if b >= LI_K[#utf84ByteLead] { LI_K[#utf16Surrogate] } else {
+            1
+        };
+        acc' = acc + step;
+        i' = i + 1;
+    }.acc;
+    LineCol(line: li + 1, col: units + 1)
+}
+
+/// Resolves [offset] to 1-based line and LSP UTF-16 code-unit column over [source].
+fast_line_col_utf16(
+    idx: FastLineIndex,
+    source: Utf8String,
+    offset: ByteOff,
+) -> LineCol = fast_line_col_utf16_bytes(idx, source.bytes(), offset);
+
+/// Returns half-open byte range `(start, end)` excluding trailing `\r\n`, `\r`, or `\n` for 1-based [line],
+/// or `#none` if out of range or if endpoints split a UTF-8 scalar in [source].
+fast_line_byte_range(idx: FastLineIndex, source: Utf8String, line: int) -> (int, int) | #none = if line < 1
+    || line > idx.line_starts.len { #none } else {
+    li = line - 1;
+    start = idx.line_starts[li];
+    raw_end = idx.line_starts[li + 1] else #outOfBounds -> @sentinel min(idx.text_len, source.byte_len);
+    bs = source.bytes();
+    if raw_end < start || !li_is_char_boundary(bs, start) || !li_is_char_boundary(bs, raw_end) {
+        #none
+    } else {
+        no_lf = if raw_end > start
+            && raw_end - 1 < bs.len
+            && (bs[raw_end - 1] else #outOfBounds -> @sentinel 0) == LI_K[#asciiLf] { raw_end - 1 } else {
+            raw_end
+        };
+        trimmed = if no_lf > start
+            && no_lf - 1 < bs.len
+            && (bs[no_lf - 1] else #outOfBounds -> @sentinel 0) == LI_K[#asciiCr] { no_lf - 1 } else {
+            no_lf
+        };
+        (start, trimmed)
+    }
+};

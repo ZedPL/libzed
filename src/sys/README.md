@@ -486,6 +486,7 @@ Complete inventory of all `123` `.zed` files under `src/sys/`:
 | `src/sys/cache/evict_ops.zed` | Doubly-linked index-array LRU wiring and zero-refcount sweep for `src.sys.cache` |
 | `src/sys/cli.zed` | Pure deterministic CLI subcommand, flag, and option parser (`parse_cli`) |
 | `src/sys/cli/helpers.zed` | `--flag=value` splitting, SymSpell typo suggestions, and `--help` usage renderer |
+| `src/sys/cli/validators.zed` | Declarative typed CLI flag parsers (`uint`/`pos_int`/`range`/`bool`/`enum`), positional checks, and conflict/requires validators (`PortCaps = []`) |
 | `src/sys/fs.zed` | Capability-safe filesystem (`grants: fs`), `FsCap`, `VirtualFs`, `AtomicStage`, and OS FS entrypoints |
 | `src/sys/fs/paths.zed` | Pure lexical POSIX byte-path normalization, `#pathTraversal` rejection, and prefix checks |
 | `src/sys/proc.zed` | Capability-safe process specs (`grants: proc, env`), `EnvFilter`, `ProcCap`, `MockProcRunner`, OS proc |
@@ -516,6 +517,7 @@ Complete inventory of all `123` `.zed` files under `src/sys/`:
 | `src/sys/tests/arch_os_windows_sys_tests.zed` | Windows `pmu`, `proc`, `time_sync`, and `vm` adapters |
 | `src/sys/tests/cache_tests.zed` | `FlatCache`, `LruCache`, `RcCache`, `flat_ops`, `evict_ops` |
 | `src/sys/tests/cli_tests.zed` | `cli` parser, repeated flags, `--`, SymSpell hints, usage rendering |
+| `src/sys/tests/cli_validators_tests.zed` | Declarative typed CLI flag extractors, range/enum/bool parsers, and conflict/dependency constraints |
 | `src/sys/tests/eop_cache_resilience_tests.zed` | `RateLimiter`, `Bulkhead`, `CircuitBreaker`, `SingleflightCache` |
 | `src/sys/tests/eop_clock_sched_tests.zed` | `Schedule` combinators, `TestClock`, `TestRandom`, `TestAspect` |
 | `src/sys/tests/eop_facade_tests.zed` | End-to-end `src.sys.eop` public facade integration |
