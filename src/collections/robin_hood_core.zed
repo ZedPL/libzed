@@ -1,0 +1,309 @@
+//! Canonical Perceus `RC == 1` Robin Hood open-addressing hash table engine
+//! (`libzed::collections::robin_hood_core`, `PortCaps = []`).
+//!
+//! Single zero-duplication implementation backing `robin_hood`, `robin_hood_rc1`, and `robin_hood_unique`:
+//! flat SoA arrays (`keys`, `vals`, `psl`), `emptyPsl = -1` (zero tombstones), `0.75` load-factor doubling,
+//! early-exit Robin Hood lookup, and tombstone-free backward-shift deletion.
+
+PortCaps = [];
+
+import src.core.ds.arrays.{fill_ints_raw, next_pow2_clamped};
+
+/// Shared configuration and overflow-free 64-bit hash constants.
+RH_CORE_CFG = {
+    #emptyPsl -> -1,
+    #minCap -> 8,
+    #maxCap -> 1073741824,
+    #loadNum -> 3,
+    #loadDen -> 4,
+    #low30Mask -> 1073741823,
+    #top4Mask -> 15,
+    #goldenPrime -> 2654435761,
+    #hiPrime -> 2246822519,
+    #topPrime -> 3266489917,
+    #shiftHi -> 30,
+    #shiftTop -> 60,
+    #shiftLo -> 16,
+};
+
+/// Total constant map converting boolean checks to `0`/`1` scores.
+local BOOL_SCORE = { true -> 1, false -> 0 };
+
+/// Flat SoA Robin Hood table state shared across public map wrappers.
+struct RhCore { keys: [int], vals: [int], psl: [int], cap: int, len: int, mask: int, shifts: int }
+
+/// Safe dense slot integer read with `@sentinel` fallback.
+rh_core_slot(arr: [int], idx: int, def: int) -> int = arr[idx] else #outOfBounds -> @sentinel def;
+
+/// Safe dense slot integer write preserving Perceus `RC == 1` in-place reuse.
+rh_core_set(arr: [int], idx: int, val: int) -> [int] = arr.set(idx, val) else #outOfBounds -> @sentinel arr;
+
+/// Overflow-free 64-bit integer hash mixer folding low, mid, and top lanes with independent odd primes.
+rh_core_hash(key: int) -> int {
+    lo = bitAnd(key, RH_CORE_CFG[#low30Mask]);
+    hi = bitAnd(shr(key, RH_CORE_CFG[#shiftHi]), RH_CORE_CFG[#low30Mask]);
+    top = bitAnd(shr(key, RH_CORE_CFG[#shiftTop]), RH_CORE_CFG[#top4Mask]);
+    hi_mix = bitAnd(hi * RH_CORE_CFG[#hiPrime], RH_CORE_CFG[#low30Mask]);
+    top_mix = bitAnd(top * RH_CORE_CFG[#topPrime], RH_CORE_CFG[#low30Mask]);
+    folded = bitXor(bitXor(lo, hi_mix), top_mix);
+    mixed = folded * RH_CORE_CFG[#goldenPrime];
+    bitXor(mixed, shr(mixed, RH_CORE_CFG[#shiftLo]))
+}
+
+/// Rounds [requested] up to the smallest power of two in `[8..=1073741824]`.
+rh_core_next_pow2(requested: int) -> int[8..=1073741824] {
+    raw = next_pow2_clamped(requested, RH_CORE_CFG[#minCap], RH_CORE_CFG[#maxCap]);
+    min(max(RH_CORE_CFG[#minCap], raw), RH_CORE_CFG[#maxCap])
+}
+
+/// Allocates an empty [RhCore] with power-of-2 capacity `>= max(8, min_cap)`.
+rh_core_with_capacity(min_cap: int) -> RhCore {
+    cap = rh_core_next_pow2(min_cap);
+    RhCore(
+        keys: fill_ints_raw(cap, 0),
+        vals: fill_ints_raw(cap, 0),
+        psl: fill_ints_raw(cap, RH_CORE_CFG[#emptyPsl]),
+        cap:,
+        len: 0,
+        mask: max(0, cap - 1),
+        shifts: 0,
+    )
+}
+
+/// Probes for [key] with Robin Hood early exit (`dist > slot_psl`), returning slot index or `-1`.
+rh_core_find_slot(keys: [int], psl: [int], mask: int, key: int) -> int {
+    empty = RH_CORE_CFG[#emptyPsl];
+    loop {
+        initial .idx = bitAnd(rh_core_hash(key), mask);
+        initial .dist = 0;
+        initial .found = empty;
+        initial .done = false;
+        while !done;
+        sp = rh_core_slot(psl, idx, empty);
+        if sp == empty || dist > sp {
+            done' = true;
+        } else if rh_core_slot(keys, idx, 0) == key {
+            found' = idx;
+            done' = true;
+        } else {
+            idx' = bitAnd(idx + 1, mask);
+            dist' = dist + 1;
+        };
+    }.found
+}
+
+/// Looks up [key] in raw table arrays, returning its value or `#notFound`.
+rh_core_get(keys: [int], vals: [int], psl: [int], mask: int, key: int) -> int | #notFound {
+    hit = rh_core_find_slot(keys, psl, mask, key);
+    if hit == RH_CORE_CFG[#emptyPsl] { #notFound } else { rh_core_slot(vals, hit, 0) }
+}
+
+/// Inserts or updates `(key, val)` in [m] without resizing (`RC == 1` in-place updates).
+rh_core_insert_no_grow(m: RhCore, key: int, val: int) -> RhCore {
+    empty = RH_CORE_CFG[#emptyPsl];
+    mask = m.mask;
+    res = loop {
+        initial .ks = m.keys;
+        initial .vs = m.vals;
+        initial .ps = m.psl;
+        initial .idx = bitAnd(rh_core_hash(key), mask);
+        initial .ck = key;
+        initial .cv = val;
+        initial .cd = 0;
+        initial .added: int[0..] = 0;
+        initial .done = false;
+        while !done;
+        sp = rh_core_slot(ps, idx, empty);
+        if sp == empty {
+            ks' = rh_core_set(ks, idx, ck);
+            vs' = rh_core_set(vs, idx, cv);
+            ps' = rh_core_set(ps, idx, cd);
+            added' = 1;
+            done' = true;
+        } else {
+            sk = rh_core_slot(ks, idx, 0);
+            if sk == ck {
+                vs' = rh_core_set(vs, idx, cv);
+                done' = true;
+            } else if cd > sp {
+                sv = rh_core_slot(vs, idx, 0);
+                ks' = rh_core_set(ks, idx, ck);
+                vs' = rh_core_set(vs, idx, cv);
+                ps' = rh_core_set(ps, idx, cd);
+                ck' = sk;
+                cv' = sv;
+                cd' = sp + 1;
+                idx' = bitAnd(idx + 1, mask);
+            } else {
+                idx' = bitAnd(idx + 1, mask);
+                cd' = cd + 1;
+            };
+        };
+    };
+    RhCore(
+        keys: res.ks,
+        vals: res.vs,
+        psl: res.ps,
+        cap: m.cap,
+        len: m.len + res.added,
+        mask: m.mask,
+        shifts: m.shifts,
+    )
+}
+
+/// Rehashes all live entries of [m] into a fresh table of capacity [new_cap], preserving `shifts`.
+rh_core_rehash(m: RhCore, new_cap: int) -> RhCore {
+    empty = RH_CORE_CFG[#emptyPsl];
+    rebuilt = loop i {
+        initial .dst = rh_core_with_capacity(new_cap);
+        while i < m.cap;
+        sp = rh_core_slot(m.psl, i, empty);
+        dst' = if sp >= 0 {
+            rh_core_insert_no_grow(dst, rh_core_slot(m.keys, i, 0), rh_core_slot(m.vals, i, 0))
+        } else { dst };
+    }.dst;
+    RhCore(
+        keys: rebuilt.keys,
+        vals: rebuilt.vals,
+        psl: rebuilt.psl,
+        cap: rebuilt.cap,
+        len: rebuilt.len,
+        mask: rebuilt.mask,
+        shifts: m.shifts,
+    )
+}
+
+/// Inserts or updates `(key, val)` in [m], doubling capacity at `0.75` load factor on new keys.
+rh_core_insert(m: RhCore, key: int, val: int) -> RhCore {
+    needs_grow = (m.len + 1) * RH_CORE_CFG[#loadDen] > m.cap * RH_CORE_CFG[#loadNum]
+        && m.cap < RH_CORE_CFG[#maxCap]
+        && rh_core_find_slot(m.keys, m.psl, m.mask, key) == RH_CORE_CFG[#emptyPsl];
+    grown = if needs_grow { rh_core_rehash(m, m.cap * 2) } else { m };
+    rh_core_insert_no_grow(grown, key, val)
+}
+
+/// Removes [key] via tombstone-free backward-shift deletion, returning `(updated, old_val)` or `#notFound`.
+rh_core_remove(m: RhCore, key: int) -> (RhCore, int) | #notFound {
+    empty = RH_CORE_CFG[#emptyPsl];
+    mask = m.mask;
+    hit = rh_core_find_slot(m.keys, m.psl, mask, key);
+    if hit == empty { #notFound } else {
+        old_val = rh_core_slot(m.vals, hit, 0);
+        shifted = loop {
+            initial .ks = m.keys;
+            initial .vs = m.vals;
+            initial .ps = m.psl;
+            initial .cur = hit;
+            initial .sc: int[0..] = 0;
+            initial .done = false;
+            while !done;
+            nxt = bitAnd(cur + 1, mask);
+            nxt_psl = rh_core_slot(ps, nxt, empty);
+            if nxt_psl > 0 {
+                nk = rh_core_slot(ks, nxt, 0);
+                nv = rh_core_slot(vs, nxt, 0);
+                ks' = rh_core_set(ks, cur, nk);
+                vs' = rh_core_set(vs, cur, nv);
+                ps' = rh_core_set(ps, cur, nxt_psl - 1);
+                cur' = nxt;
+                sc' = sc + 1;
+            } else {
+                ks' = rh_core_set(ks, cur, 0);
+                vs' = rh_core_set(vs, cur, 0);
+                ps' = rh_core_set(ps, cur, empty);
+                done' = true;
+            };
+        };
+        updated = RhCore(
+            keys: shifted.ks,
+            vals: shifted.vs,
+            psl: shifted.ps,
+            cap: m.cap,
+            len: max(0, m.len - 1),
+            mask:,
+            shifts: m.shifts + shifted.sc,
+        );
+        (updated, old_val)
+    }
+}
+
+/// Returns the maximum probe-sequence length across all occupied slots (`0` when empty).
+rh_core_max_psl(psl: [int], cap: int) -> int[0..] {
+    empty = RH_CORE_CFG[#emptyPsl];
+    loop i {
+        initial .best: int[0..] = 0;
+        while i < cap;
+        sp = rh_core_slot(psl, i, empty);
+        best' = if sp > best then max(0, sp) else best;
+    }.best
+}
+
+/// Collects all live keys in slot order.
+rh_core_keys(keys: [int], psl: [int], cap: int) -> [int] {
+    empty = RH_CORE_CFG[#emptyPsl];
+    loop i {
+        initial .out: [int] = [];
+        while i < cap;
+        out' = if rh_core_slot(psl, i, empty) >= 0 { out.push(rh_core_slot(keys, i, 0)) } else { out };
+    }.out
+}
+
+/// Collects all live values in slot order.
+rh_core_values(vals: [int], psl: [int], cap: int) -> [int] {
+    empty = RH_CORE_CFG[#emptyPsl];
+    loop i {
+        initial .out: [int] = [];
+        while i < cap;
+        out' = if rh_core_slot(psl, i, empty) >= 0 { out.push(rh_core_slot(vals, i, 0)) } else { out };
+    }.out
+}
+
+/// Collects all live `(key, val)` pairs in slot order.
+rh_core_entries(keys: [int], vals: [int], psl: [int], cap: int) -> [(int, int)] {
+    empty = RH_CORE_CFG[#emptyPsl];
+    loop i {
+        initial .out: [(int, int)] = [];
+        while i < cap;
+        out' = if rh_core_slot(psl, i, empty) >= 0 {
+            out.push((rh_core_slot(keys, i, 0), rh_core_slot(vals, i, 0)))
+        } else { out };
+    }.out
+}
+
+/// Counts any invalid tombstone sentinels (`psl < -1`).
+rh_core_tombstone_count(psl: [int], cap: int) -> int = loop i {
+    initial .bad = 0;
+    while i < cap;
+    bad' = bad + BOOL_SCORE[rh_core_slot(psl, i, RH_CORE_CFG[#emptyPsl]) < RH_CORE_CFG[#emptyPsl]];
+}.bad;
+
+/// Audits all Robin Hood invariants: power-of-2 capacity, mask, zero tombstones, exact PSLs, and order.
+rh_core_verify_invariants(keys: [int], vals: [int], psl: [int], cap: int, len: int, mask: int) -> bool {
+    empty = RH_CORE_CFG[#emptyPsl];
+    hdr_score = BOOL_SCORE[cap >= RH_CORE_CFG[#minCap]]
+        + BOOL_SCORE[bitAnd(cap, cap - 1) == 0]
+        + BOOL_SCORE[mask == cap - 1]
+        + BOOL_SCORE[keys.len == cap]
+        + BOOL_SCORE[vals.len == cap]
+        + BOOL_SCORE[psl.len == cap];
+    scan = loop i {
+        initial .live = 0;
+        initial .bad = 0;
+        while i < cap;
+        sp = rh_core_slot(psl, i, empty);
+        if sp >= 0 {
+            live' = live + 1;
+            k = rh_core_slot(keys, i, 0);
+            expected_psl = bitAnd(i - bitAnd(rh_core_hash(k), mask), mask);
+            prev_ok = if sp > 0 { rh_core_slot(psl, bitAnd(i - 1, mask), empty) >= sp - 1 } else { true };
+            slot_score = BOOL_SCORE[sp < cap]
+                + BOOL_SCORE[sp == expected_psl]
+                + BOOL_SCORE[prev_ok]
+                + BOOL_SCORE[rh_core_find_slot(keys, psl, mask, k) == i];
+            bad' = bad + (4 - slot_score);
+        } else {
+            bad' = bad + BOOL_SCORE[sp != empty];
+        };
+    };
+    hdr_score + BOOL_SCORE[scan.bad == 0] + BOOL_SCORE[scan.live == len] + BOOL_SCORE[scan.live < cap] == 9
+}

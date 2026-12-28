@@ -1,0 +1,288 @@
+//! Canonical `RC = 1` iterative binary min-heaps (`libzed::collections::binary_heap`, `PortCaps = []`).
+//!
+//! Consolidates the three platform-core binary heap layouts into one zero-duplication module:
+//! 1. Single-array `[int]` min-heap (`int_heap_*`) for Kahn topological sort and e-graph extraction.
+//! 2. Parallel `(key, val)` min-heap (`PairMinHeap`, `pair_heap_*`) for Dijkstra, Prim MST, incremental wave
+//!    queues, and deterministic `(prio desc, id asc)` scheduling.
+//! 3. Indexed external-priority min-heap (`indexed_heap_sift_*`) for VFS LRU cache eviction.
+
+PortCaps = [];
+
+/// Bounds-checked integer read returning [def] when [i] is out of range.
+local bh_get(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> @sentinel def;
+
+/// Bounds-checked in-place integer update preserving Perceus `RC = 1` reuse.
+local bh_set(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len { xs.set(i, v) } else { xs };
+
+/// Pops trailing element from [xs], returning `([], 0)` when empty.
+local bh_pop(xs: [int]) -> ([int], int) = match xs.pop() { #empty -> ([], 0), p -> p };
+
+// --- 1. Single-Array `[int]` Binary Min-Heap (`O(log n)`) ---
+
+/// Inserts [val] into single-array min-heap [h] and sifts upward (`RC = 1`).
+int_heap_push(h: [int], val: int) -> [int] {
+    h0 = h.push(val);
+    loop {
+        initial .arr = h0;
+        initial i = h0.len - 1;
+        while i > 0;
+        p = (i - 1) div 2;
+        pv = bh_get(arr, p, 0);
+        if val < pv {
+            arr' = bh_set(arr, i, pv);
+            i' = p;
+        } else {
+            arr' = bh_set(arr, i, val);
+            i' = 0;
+        };
+    }.arr
+}
+
+/// Restores single-array min-heap invariant downward from index [start] in [h0].
+int_heap_sift_down(h0: [int], start: int) -> [int] {
+    n = h0.len;
+    val = bh_get(h0, start, 0);
+    st = loop {
+        initial .arr = h0;
+        initial .i = start;
+        initial done = false;
+        while !done;
+        l = 2 * i + 1;
+        if l >= n {
+            done' = true;
+        } else {
+            r = l + 1;
+            lv = bh_get(arr, l, val);
+            rv = if r < n then bh_get(arr, r, lv) else lv;
+            best = if r < n && rv < lv then r else l;
+            bv = if r < n && rv < lv then rv else lv;
+            if bv < val {
+                arr' = bh_set(arr, i, bv);
+                i' = best;
+            } else {
+                done' = true;
+            };
+        };
+    };
+    bh_set(st.arr, st.i, val)
+}
+
+/// Pops minimum element from single-array min-heap [h], returning `(next_heap, min_val)` (`([], -1)` empty).
+int_heap_pop(h: [int]) -> ([int], int) = if h.len == 0 { ([], -1) } else if h.len == 1 { ([], h[0]) } else {
+    top = bh_get(h, 0, -1);
+    popped = bh_pop(h);
+    h0 = bh_set(popped[0], 0, popped[1]);
+    (int_heap_sift_down(h0, 0), top)
+};
+
+// --- 2. Parallel `(key, val)` Binary Min-Heap (`O(log n)`, deterministic tie-breaking by `val`) ---
+
+/// Binary min-heap storing parallel `keys` and `vals` ordered lexicographically by `(key, val)`.
+struct PairMinHeap { local _tag: #pairMinHeap = #pairMinHeap, keys: [int], vals: [int] }
+
+/// Creates an empty [PairMinHeap].
+pair_heap_new() -> PairMinHeap = PairMinHeap(keys: [], vals: []);
+
+/// Returns the number of entries in [h].
+pair_heap_len(h: PairMinHeap) -> int[0..] = h.keys.len;
+
+/// Returns `true` iff [h] is empty.
+pair_heap_is_empty(h: PairMinHeap) -> bool = h.keys.len == 0;
+
+/// Returns `true` iff `(ka, va) < (kb, vb)` under lexicographical min-order (`desc_key` reverses key order).
+local pair_lt(ka: int, va: int, kb: int, vb: int, desc_key: bool) -> bool = if desc_key {
+    ka > kb || ka == kb && va < vb
+} else { ka < kb || ka == kb && va < vb };
+
+/// Pushes `(key, val)` onto raw parallel arrays `(ks_in, vs_in)` ordered by `pair_lt(..., desc_key)`.
+local pair_push_dir(ks_in: [int], vs_in: [int], key: int, val: int, desc_key: bool) -> ([int], [int]) {
+    ks0 = ks_in.push(key);
+    vs0 = vs_in.push(val);
+    st = loop {
+        initial .ks = ks0;
+        initial .vs = vs0;
+        initial i = ks0.len - 1;
+        while i > 0;
+        p = (i - 1) div 2;
+        kp = bh_get(ks, p, 0);
+        vp = bh_get(vs, p, 0);
+        if pair_lt(key, val, kp, vp, desc_key) {
+            ks' = bh_set(bh_set(ks, i, kp), p, key);
+            vs' = bh_set(bh_set(vs, i, vp), p, val);
+            i' = p;
+        } else {
+            i' = 0;
+        };
+    };
+    (st.ks, st.vs)
+}
+
+/// Restores parallel `(key, val)` heap invariant downward from root `0`.
+local pair_sift_down_dir(ks0: [int], vs0: [int], root_k: int, root_v: int, desc_key: bool) -> ([int], [int]) {
+    n = ks0.len;
+    st = loop {
+        initial .ks = ks0;
+        initial .vs = vs0;
+        initial i = 0;
+        initial done = false;
+        while !done;
+        l = 2 * i + 1;
+        r = l + 1;
+        if l >= n {
+            done' = true;
+        } else {
+            kl = bh_get(ks, l, root_k);
+            vl = bh_get(vs, l, root_v);
+            kr = if r < n then bh_get(ks, r, kl) else kl;
+            vr = if r < n then bh_get(vs, r, vl) else vl;
+            use_r = r < n && pair_lt(kr, vr, kl, vl, desc_key);
+            c = if use_r then r else l;
+            kc = if use_r then kr else kl;
+            vc = if use_r then vr else vl;
+            if pair_lt(kc, vc, root_k, root_v, desc_key) {
+                ks' = bh_set(bh_set(ks, i, kc), c, root_k);
+                vs' = bh_set(bh_set(vs, i, vc), c, root_v);
+                i' = c;
+            } else {
+                done' = true;
+            };
+        };
+    };
+    (st.ks, st.vs)
+}
+
+/// Pops top `(key, val)` from raw parallel heap `(hk, hv)` ordered by `pair_lt(..., desc_key)`.
+local pair_pop_dir(hk: [int], hv: [int], desc_key: bool) -> ([int], [int], int, int) | #empty {
+    n = hk.len;
+    if n == 0 { #empty } else if n == 1 { ([], [], bh_get(hk, 0, 0), bh_get(hv, 0, 0)) } else {
+        top_k = bh_get(hk, 0, 0);
+        top_v = bh_get(hv, 0, 0);
+        kp = bh_pop(hk);
+        vp = bh_pop(hv);
+        last_k = kp[1];
+        last_v = vp[1];
+        ks0 = bh_set(kp[0], 0, last_k);
+        vs0 = bh_set(vp[0], 0, last_v);
+        (nks, nvs) = pair_sift_down_dir(ks0, vs0, last_k, last_v, desc_key);
+        (nks, nvs, top_k, top_v)
+    }
+}
+
+/// Pushes `(key, val)` onto raw parallel arrays `(keys, vals)` ordered by ascending `(key, val)`.
+pair_heap_push_raw(keys: [int], vals: [int], key: int, val: int) -> ([int], [int]) = pair_push_dir(
+    keys,
+    vals,
+    key,
+    val,
+    false,
+);
+
+/// Pops minimum `(key, val)` from raw parallel arrays `(keys, vals)`, or `#empty`.
+pair_heap_pop_raw(keys: [int], vals: [int]) -> ([int], [int], int, int) | #empty = pair_pop_dir(
+    keys,
+    vals,
+    false,
+);
+
+/// Inserts `(key, val)` into [h] in `O(log n)` time.
+pair_heap_push(h: PairMinHeap, key: int, val: int) -> PairMinHeap {
+    (nks, nvs) = pair_push_dir(h.keys, h.vals, key, val, false);
+    PairMinHeap(keys: nks, vals: nvs)
+}
+
+/// Removes and returns `(remaining_heap, min_key, min_val)` from [h], or `#empty`.
+pair_heap_pop(h: PairMinHeap) -> (PairMinHeap, int, int) | #empty = match pair_pop_dir(
+    h.keys,
+    h.vals,
+    false,
+) {
+    #empty -> #empty,
+    res -> (PairMinHeap(keys: res[0], vals: res[1]), res[2], res[3]),
+};
+
+/// Returns [vals] sorted by `(keys[i] desc, vals[i] asc)` in `O(n log n)` worst-case time.
+pair_heap_sort_desc_key_asc_val(keys: [int], vals: [int]) -> [int] {
+    n = vals.len;
+    if n <= 1 { vals } else {
+        built = loop i {
+            initial .ks: [int] = [];
+            initial .vs: [int] = [];
+            while i < n;
+            (nks, nvs) = pair_push_dir(ks, vs, bh_get(keys, i, 0), bh_get(vals, i, 0), true);
+            ks' = nks;
+            vs' = nvs;
+        };
+        loop step {
+            initial .ks = built.ks;
+            initial .vs = built.vs;
+            initial .out: [int] = [];
+            while step < n;
+            match pair_pop_dir(ks, vs, true) {
+                #empty -> {},
+                res -> {
+                    ks' = res[0];
+                    vs' = res[1];
+                    out' = out.push(res[3]);
+                },
+            };
+        }.out
+    }
+}
+
+// --- 3. Indexed External-Priority Binary Min-Heap (`O(log K)`, lockstep `hpos`) ---
+
+/// Restores indexed min-heap order upward from [idx] keyed by `priorities[node]`, updating [hpos].
+indexed_heap_sift_up(heap: [int], hpos: [int], priorities: [int], idx: int) -> ([int], [int]) {
+    st = loop {
+        initial .h = heap;
+        initial .hp = hpos;
+        initial i = idx;
+        initial done = false;
+        while i > 0 && !done;
+        par = (i - 1) div 2;
+        ci = bh_get(h, i, 0);
+        pi = bh_get(h, par, 0);
+        if bh_get(priorities, ci, 0) < bh_get(priorities, pi, 0) {
+            h' = bh_set(bh_set(h, i, pi), par, ci);
+            hp' = bh_set(bh_set(hp, pi, i), ci, par);
+            i' = par;
+        } else {
+            done' = true;
+        };
+    };
+    (st.h, st.hp)
+}
+
+/// Restores indexed min-heap order downward from [idx] within `heap[0..hlen]`, updating [hpos].
+indexed_heap_sift_down(heap: [int], hpos: [int], priorities: [int], hlen: int, idx: int) -> ([int], [int]) {
+    st = loop {
+        initial .h = heap;
+        initial .hp = hpos;
+        initial i = idx;
+        initial done = false;
+        while !done;
+        l = i * 2 + 1;
+        r = l + 1;
+        if l >= hlen {
+            done' = true;
+        } else {
+            ci = bh_get(h, i, 0);
+            li = bh_get(h, l, 0);
+            best0 = if bh_get(priorities, li, 0) < bh_get(priorities, ci, 0) { l } else { i };
+            bi0 = bh_get(h, best0, 0);
+            best = if r < hlen {
+                ri = bh_get(h, r, 0);
+                if bh_get(priorities, ri, 0) < bh_get(priorities, bi0, 0) { r } else { best0 }
+            } else { best0 };
+            if best == i {
+                done' = true;
+            } else {
+                bi = bh_get(h, best, 0);
+                h' = bh_set(bh_set(h, i, bi), best, ci);
+                hp' = bh_set(bh_set(hp, bi, i), ci, best);
+                i' = best;
+            };
+        };
+    };
+    (st.h, st.hp)
+}

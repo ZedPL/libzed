@@ -1,11 +1,11 @@
 //! Perceus-unique (`rc == 1`) transient Robin Hood open-addressing hash map with tombstone-free
 //! backward-shift deletion (`libzed.collections.robin_hood_unique`, `docs/TODO.md` §10.2, `PortCaps = []`).
 //!
-//! - Flat Structure-of-Arrays layout (`keys`, `vals`, `psl`) with `emptyPsl = -1` and `0` tombstones.
-//! - Uses statically bounds-guarded `.set(...)` so Perceus certifies `RC == 1` in-place mutation with zero
-//!   copy-on-write clones under `ZED_RT_ASSERT_UNIQUE=1`.
-//! - Balances probe-sequence lengths (PSL) on insert ("steal from the rich"), exits early on lookup when
-//!   `dist > psl[idx]`, and compacts probe clusters in-place on delete via backward-shift deletion.
+//! Thin typed facade delegating all table mechanics to canonical `src.collections.robin_hood_core`.
+
+PortCaps = [];
+
+import src.collections.robin_hood_core as rhc;
 
 /// Grouped configuration and overflow-free hash constants for `robin_hood_unique`.
 RHU_CFG = {
@@ -25,9 +25,6 @@ RHU_CFG = {
     #shiftLo -> 16,
 };
 
-/// Total constant map converting boolean checks to `0`/`1` scores.
-local BOOL_SCORE = { true -> 1, false -> 0 };
-
 /// Pure value-typed Perceus-unique (`rc == 1`) transient Robin Hood integer hash map.
 struct RobinHoodUnique {
     local _tag: #robinHoodUnique = #robinHoodUnique,
@@ -40,61 +37,33 @@ struct RobinHoodUnique {
     shifts: int[0..],
 }
 
+/// Projects [RobinHoodUnique] into canonical [RhCore] state (`RC == 1` ownership transfer).
+local to_core(m: RobinHoodUnique) -> rhc.RhCore = rhc.RhCore(
+    keys: m.keys,
+    vals: m.vals,
+    psl: m.psl,
+    cap: m.cap,
+    len: m.len,
+    mask: m.mask,
+    shifts: m.shifts,
+);
+
+/// Wraps canonical [RhCore] state back into [RobinHoodUnique].
+local from_core(c: rhc.RhCore) -> RobinHoodUnique = RobinHoodUnique(
+    keys: c.keys,
+    vals: c.vals,
+    psl: c.psl,
+    cap: min(max(RHU_CFG[#minCap], c.cap), RHU_CFG[#maxCap]),
+    len: max(0, c.len),
+    mask: max(0, c.mask),
+    shifts: max(0, c.shifts),
+);
+
 /// Overflow-free 64-bit integer hash mixer folding low, mid, and top bit lanes with independent odd primes.
-rhu_hash(key: int) -> int {
-    lo = bitAnd(key, RHU_CFG[#low30Mask]);
-    hi = bitAnd(shr(key, RHU_CFG[#shiftHi]), RHU_CFG[#low30Mask]);
-    top = bitAnd(shr(key, RHU_CFG[#shiftTop]), RHU_CFG[#top4Mask]);
-    hi_mix = bitAnd(hi * RHU_CFG[#hiPrime], RHU_CFG[#low30Mask]);
-    top_mix = bitAnd(top * RHU_CFG[#topPrime], RHU_CFG[#low30Mask]);
-    folded = bitXor(bitXor(lo, hi_mix), top_mix);
-    mixed = folded * RHU_CFG[#goldenPrime];
-    bitXor(mixed, shr(mixed, RHU_CFG[#shiftLo]))
-}
-
-/// Safe dense slot integer read with explicit `@sentinel` fallback on `#outOfBounds`.
-local slot_i(arr: [int], idx: int, default_val: int) -> int = arr[idx]
-    else #outOfBounds -> @sentinel default_val;
-
-/// Safe dense slot integer write with explicit `@sentinel` passthrough on `#outOfBounds`.
-local set_i(arr: [int], idx: int, val: int) -> [int] = arr.set(idx, val) else #outOfBounds -> @sentinel arr;
-
-/// Rounds [requested] up to the smallest power of two in `[8..=1073741824]`.
-local next_pow2(requested: int) -> int[8..=1073741824] {
-    raw = loop {
-        initial .c = RHU_CFG[#minCap];
-        while c < requested && c < RHU_CFG[#maxCap];
-        c' = c * 2;
-    }.c;
-    min(max(RHU_CFG[#minCap], raw), RHU_CFG[#maxCap])
-}
-
-/// Computes the ideal bucket slot for [key] under power-of-2 bitmask [mask].
-local ideal_bucket(key: int, mask: int) -> int = bitAnd(rhu_hash(key), mask);
+rhu_hash(key: int) -> int = rhc.rh_core_hash(key);
 
 /// Constructs an empty [RobinHoodUnique] with power-of-2 capacity `>= max(8, min_cap)`.
-rhu_with_capacity(min_cap: int) -> RobinHoodUnique {
-    cap = next_pow2(min_cap);
-    empty = RHU_CFG[#emptyPsl];
-    init = loop i {
-        initial .ks: [int] = [];
-        initial .vs: [int] = [];
-        initial .ps: [int] = [];
-        while i < cap;
-        ks' = ks.push(0);
-        vs' = vs.push(0);
-        ps' = ps.push(empty);
-    };
-    RobinHoodUnique(
-        keys: init.ks,
-        vals: init.vs,
-        psl: init.ps,
-        cap:,
-        len: 0,
-        mask: max(0, cap - 1),
-        shifts: 0,
-    )
-}
+rhu_with_capacity(min_cap: int) -> RobinHoodUnique = from_core(rhc.rh_core_with_capacity(min_cap));
 
 /// Constructs an empty [RobinHoodUnique] with default initial capacity (`8`).
 rhu_new() -> RobinHoodUnique = rhu_with_capacity(RHU_CFG[#minCap]);
@@ -115,136 +84,36 @@ rhu_total_shifts(m: RobinHoodUnique) -> int[0..] = m.shifts;
 rhu_load_permille(m: RobinHoodUnique) -> int[0..] = max(0, m.len * RHU_CFG[#permille] div m.cap);
 
 /// Returns the maximum probe-sequence length (PSL) across all live entries in [m] (`0` when empty).
-rhu_max_psl(m: RobinHoodUnique) -> int[0..] {
-    empty = RHU_CFG[#emptyPsl];
-    loop i {
-        initial .best: int[0..] = 0;
-        while i < m.cap;
-        sp = slot_i(m.psl, i, empty);
-        best' = if sp > best { max(0, sp) } else { best };
-    }.best
-}
-
-/// Probes for [key] with Robin Hood early termination (`dist > slot_psl`), returning slot index or `-1`.
-local probe_slot(m: RobinHoodUnique, key: int) -> int {
-    empty = RHU_CFG[#emptyPsl];
-    loop {
-        initial .idx = ideal_bucket(key, m.mask);
-        initial .dist = 0;
-        initial .found = empty;
-        initial .done = false;
-        while !done;
-        sp = slot_i(m.psl, idx, empty);
-        if sp == empty || dist > sp {
-            done' = true;
-        } else if slot_i(m.keys, idx, 0) == key {
-            found' = idx;
-            done' = true;
-        } else {
-            idx' = bitAnd(idx + 1, m.mask);
-            dist' = dist + 1;
-        };
-    }.found
-}
+rhu_max_psl(m: RobinHoodUnique) -> int[0..] = rhc.rh_core_max_psl(m.psl, m.cap);
 
 /// Looks up [key] in [m] in `O(1)` amortized time with Robin Hood early termination.
-rhu_get(m: RobinHoodUnique, key: int) -> int | #notFound {
-    hit = probe_slot(m, key);
-    if hit == RHU_CFG[#emptyPsl] { #notFound } else { slot_i(m.vals, hit, 0) }
-}
+rhu_get(m: RobinHoodUnique, key: int) -> int | #notFound = rhc.rh_core_get(
+    m.keys,
+    m.vals,
+    m.psl,
+    m.mask,
+    key,
+);
 
 /// Returns `true` iff [key] is present in [m].
-rhu_contains(m: RobinHoodUnique, key: int) -> bool = probe_slot(m, key) != RHU_CFG[#emptyPsl];
+rhu_contains(m: RobinHoodUnique, key: int) -> bool = rhc.rh_core_find_slot(m.keys, m.psl, m.mask, key)
+    != RHU_CFG[#emptyPsl];
 
 /// Looks up [key] in [m], returning [default_val] if absent.
 rhu_get_or(m: RobinHoodUnique, key: int, default_val: int) -> int = rhu_get(m, key)
     else #notFound -> @sentinel default_val;
 
-/// Internal Robin Hood insert without resizing; exploits Perceus `RC == 1` in-place slot updates.
-local insert_no_grow(m: RobinHoodUnique, key: int, val: int) -> RobinHoodUnique {
-    empty = RHU_CFG[#emptyPsl];
-    res = loop {
-        initial .ks = m.keys;
-        initial .vs = m.vals;
-        initial .ps = m.psl;
-        initial .idx = ideal_bucket(key, m.mask);
-        initial .ck = key;
-        initial .cv = val;
-        initial .cd = 0;
-        initial .added: int[0..] = 0;
-        initial .done = false;
-        while !done;
-        sp = slot_i(ps, idx, empty);
-        if sp == empty {
-            ks' = set_i(ks, idx, ck);
-            vs' = set_i(vs, idx, cv);
-            ps' = set_i(ps, idx, cd);
-            added' = 1;
-            done' = true;
-        } else {
-            sk = slot_i(ks, idx, 0);
-            if sk == ck {
-                vs' = set_i(vs, idx, cv);
-                done' = true;
-            } else if cd > sp {
-                sv = slot_i(vs, idx, 0);
-                ks' = set_i(ks, idx, ck);
-                vs' = set_i(vs, idx, cv);
-                ps' = set_i(ps, idx, cd);
-                ck' = sk;
-                cv' = sv;
-                cd' = sp + 1;
-                idx' = bitAnd(idx + 1, m.mask);
-            } else {
-                idx' = bitAnd(idx + 1, m.mask);
-                cd' = cd + 1;
-            };
-        };
-    };
-    RobinHoodUnique(
-        keys: res.ks,
-        vals: res.vs,
-        psl: res.ps,
-        cap: m.cap,
-        len: m.len + res.added,
-        mask: m.mask,
-        shifts: m.shifts,
-    )
-}
-
-/// Rehashes all live entries of [m] into a fresh table of capacity [new_cap].
-local rehash_table(m: RobinHoodUnique, new_cap: int) -> RobinHoodUnique {
-    empty = RHU_CFG[#emptyPsl];
-    rebuilt = loop i {
-        initial .dst = rhu_with_capacity(new_cap);
-        while i < m.cap;
-        sp = slot_i(m.psl, i, empty);
-        dst' = if sp >= 0 { insert_no_grow(dst, slot_i(m.keys, i, 0), slot_i(m.vals, i, 0)) } else { dst };
-    }.dst;
-    RobinHoodUnique(
-        keys: rebuilt.keys,
-        vals: rebuilt.vals,
-        psl: rebuilt.psl,
-        cap: rebuilt.cap,
-        len: rebuilt.len,
-        mask: rebuilt.mask,
-        shifts: m.shifts,
-    )
-}
-
 /// Inserts or overwrites `[key] -> [val]`, doubling capacity at `0.75` load factor only on new keys.
-rhu_insert(m: RobinHoodUnique, key: int, val: int) -> RobinHoodUnique {
-    at_limit = (m.len + 1) * RHU_CFG[#loadDen] > m.cap * RHU_CFG[#loadNum];
-    grown = if at_limit && !rhu_contains(m, key) { rehash_table(m, m.cap * 2) } else { m };
-    insert_no_grow(grown, key, val)
-}
+rhu_insert(m: RobinHoodUnique, key: int, val: int) -> RobinHoodUnique = from_core(
+    rhc.rh_core_insert(to_core(m), key, val),
+);
 
 /// Adds [delta] to the existing value for [key], or inserts [init_val] when [key] is absent.
 rhu_upsert_add(m: RobinHoodUnique, key: int, delta: int, init_val: int) -> RobinHoodUnique {
-    hit = probe_slot(m, key);
+    hit = rhc.rh_core_find_slot(m.keys, m.psl, m.mask, key);
     if hit != RHU_CFG[#emptyPsl] {
-        cur_v = slot_i(m.vals, hit, 0);
-        nvs = set_i(m.vals, hit, cur_v + delta);
+        cur_v = rhc.rh_core_slot(m.vals, hit, 0);
+        nvs = rhc.rh_core_set(m.vals, hit, cur_v + delta);
         RobinHoodUnique(
             keys: m.keys,
             vals: nvs,
@@ -259,51 +128,15 @@ rhu_upsert_add(m: RobinHoodUnique, key: int, delta: int, init_val: int) -> Robin
 
 /// Removes [key] using tombstone-free backward-shift deletion (`RC == 1` in-place), returning
 /// `(updated, old_val)`.
-rhu_remove(m: RobinHoodUnique, key: int) -> (RobinHoodUnique, int) | #notFound {
-    empty = RHU_CFG[#emptyPsl];
-    hit = probe_slot(m, key);
-    if hit == empty { #notFound } else {
-        removed_val = slot_i(m.vals, hit, 0);
-        shifted = loop {
-            initial .ks = m.keys;
-            initial .vs = m.vals;
-            initial .ps = m.psl;
-            initial .cur = hit;
-            initial .sc: int[0..] = 0;
-            initial .done = false;
-            while !done;
-            nxt = bitAnd(cur + 1, m.mask);
-            nxt_psl = slot_i(ps, nxt, empty);
-            if nxt_psl > 0 {
-                nk = slot_i(ks, nxt, 0);
-                nv = slot_i(vs, nxt, 0);
-                ks' = set_i(ks, cur, nk);
-                vs' = set_i(vs, cur, nv);
-                ps' = set_i(ps, cur, nxt_psl - 1);
-                cur' = nxt;
-                sc' = sc + 1;
-            } else {
-                ks' = set_i(ks, cur, 0);
-                vs' = set_i(vs, cur, 0);
-                ps' = set_i(ps, cur, empty);
-                done' = true;
-            };
-        };
-        updated = RobinHoodUnique(
-            keys: shifted.ks,
-            vals: shifted.vs,
-            psl: shifted.ps,
-            cap: m.cap,
-            len: max(0, m.len - 1),
-            mask: m.mask,
-            shifts: m.shifts + shifted.sc,
-        );
-        (updated, removed_val)
-    }
-}
+rhu_remove(m: RobinHoodUnique, key: int) -> (RobinHoodUnique, int) | #notFound = match rhc.rh_core_remove(
+    to_core(m),
+    key,
+) {
+    #notFound -> #notFound,
+    res -> (from_core(res[0]), res[1]),
+};
 
-/// Deletes [key] if present, returning the updated [RobinHoodUnique] without requiring caller match
-/// boilerplate.
+/// Deletes [key] if present, returning the updated [RobinHoodUnique].
 rhu_delete(m: RobinHoodUnique, key: int) -> RobinHoodUnique = match rhu_remove(m, key) {
     #notFound -> m,
     p -> p[0],
@@ -317,9 +150,9 @@ rhu_clear(m: RobinHoodUnique) -> RobinHoodUnique {
         initial .vs = m.vals;
         initial .ps = m.psl;
         while i < m.cap;
-        ks' = set_i(ks, i, 0);
-        vs' = set_i(vs, i, 0);
-        ps' = set_i(ps, i, empty);
+        ks' = rhc.rh_core_set(ks, i, 0);
+        vs' = rhc.rh_core_set(vs, i, 0);
+        ps' = rhc.rh_core_set(ps, i, empty);
     };
     RobinHoodUnique(
         keys: cleared.ks,
@@ -333,24 +166,10 @@ rhu_clear(m: RobinHoodUnique) -> RobinHoodUnique {
 }
 
 /// Collects all live keys of [m] in table scan order.
-rhu_keys(m: RobinHoodUnique) -> [int] {
-    empty = RHU_CFG[#emptyPsl];
-    loop i {
-        initial .out: [int] = [];
-        while i < m.cap;
-        out' = if slot_i(m.psl, i, empty) >= 0 { out.push(slot_i(m.keys, i, 0)) } else { out };
-    }.out
-}
+rhu_keys(m: RobinHoodUnique) -> [int] = rhc.rh_core_keys(m.keys, m.psl, m.cap);
 
 /// Collects all live values of [m] in table scan order.
-rhu_values(m: RobinHoodUnique) -> [int] {
-    empty = RHU_CFG[#emptyPsl];
-    loop i {
-        initial .out: [int] = [];
-        while i < m.cap;
-        out' = if slot_i(m.psl, i, empty) >= 0 { out.push(slot_i(m.vals, i, 0)) } else { out };
-    }.out
-}
+rhu_values(m: RobinHoodUnique) -> [int] = rhc.rh_core_values(m.vals, m.psl, m.cap);
 
 /// Sums all live values in [m] with zero intermediate allocation.
 rhu_fold_sum(m: RobinHoodUnique) -> int {
@@ -358,40 +177,18 @@ rhu_fold_sum(m: RobinHoodUnique) -> int {
     loop i {
         initial .acc = 0;
         while i < m.cap;
-        acc' = if slot_i(m.psl, i, empty) >= 0 { acc + slot_i(m.vals, i, 0) } else { acc };
+        acc' = if rhc.rh_core_slot(m.psl, i, empty) >= 0 { acc + rhc.rh_core_slot(m.vals, i, 0) } else {
+            acc
+        };
     }.acc
 }
 
-/// Verifies all Robin Hood structural invariants: power-of-2 capacity, exact live count, zero tombstones,
-/// exact per-slot PSL distance, Robin Hood ordering across wraparound, and duplicate-free keys.
-rhu_verify_invariants(m: RobinHoodUnique) -> bool {
-    empty = RHU_CFG[#emptyPsl];
-    hdr_score = BOOL_SCORE[m.cap >= RHU_CFG[#minCap]]
-        + BOOL_SCORE[bitAnd(m.cap, m.cap - 1) == 0]
-        + BOOL_SCORE[m.mask == m.cap - 1]
-        + BOOL_SCORE[m.keys.len == m.cap]
-        + BOOL_SCORE[m.vals.len == m.cap]
-        + BOOL_SCORE[m.psl.len == m.cap];
-    scan = loop i {
-        initial .bad = 0;
-        initial .live = 0;
-        while i < m.cap;
-        sp = slot_i(m.psl, i, empty);
-        if sp >= 0 {
-            k = slot_i(m.keys, i, 0);
-            expected_psl = bitAnd(i - ideal_bucket(k, m.mask), m.mask);
-            nxt = bitAnd(i + 1, m.mask);
-            nxt_psl = slot_i(m.psl, nxt, empty);
-            order_ok = BOOL_SCORE[nxt_psl <= 0] + BOOL_SCORE[nxt_psl <= sp + 1] > 0;
-            slot_score = BOOL_SCORE[sp < m.cap]
-                + BOOL_SCORE[expected_psl == sp]
-                + BOOL_SCORE[order_ok]
-                + BOOL_SCORE[probe_slot(m, k) == i];
-            bad' = bad + (4 - slot_score);
-            live' = live + 1;
-        } else {
-            bad' = bad + BOOL_SCORE[sp != empty];
-        };
-    };
-    hdr_score + BOOL_SCORE[scan.bad == 0] + BOOL_SCORE[scan.live == m.len] == 8
-}
+/// Verifies all Robin Hood structural invariants.
+rhu_verify_invariants(m: RobinHoodUnique) -> bool = rhc.rh_core_verify_invariants(
+    m.keys,
+    m.vals,
+    m.psl,
+    m.cap,
+    m.len,
+    m.mask,
+);
