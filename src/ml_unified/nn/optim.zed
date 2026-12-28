@@ -136,6 +136,72 @@ local at_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> @sentinel 0.0;
 /// Total row read for smooth AD kernels (no `if` kink).
 local at_r(xs: [[f64]], i: int) -> [f64] = xs[i] else #outOfBounds -> @sentinel [];
 
+/// Forward SiLU hidden activations `(hs, ds)` for a single input sample `xi`.
+local mlp_hidden_fwd(w1: [f64], b1: [f64], xi: [f64], in_d: int, hid_d: int) -> ([f64], [f64]) {
+    hid = loop k {
+        initial .hs: [f64] = [];
+        initial .ds: [f64] = [];
+        while k < hid_d;
+        base = k * in_d;
+        z = loop j {
+            initial a = at_f(b1, k);
+            while j < in_d;
+            a' = a + at_f(w1, base + j) * at_f(xi, j);
+            a'
+        };
+        sig = if z >= 0.0 { 1.0 / (1.0 + exp(-z)) } else {
+            ez = exp(z);
+            ez / (1.0 + ez)
+        };
+        hs' = hs.push(z * sig);
+        ds' = ds.push(sig * (1.0 + z * (1.0 - sig)));
+    };
+    (hid.hs, hid.ds)
+}
+
+/// Output-layer MSE loss and reverse pullback `(loss, gw2, gb2, dh)` for one sample.
+local mlp_out_pullback(
+    w2: [f64],
+    b2: [f64],
+    hs: [f64],
+    tgt: [f64],
+    hid_d: int,
+    out_d: int,
+    inv_cnt: f64,
+    gw2: [f64],
+    gb2: [f64],
+) -> (f64, [f64], [f64], [f64]) {
+    outs = loop o {
+        initial .ls = 0.0;
+        initial .c_gw2 = gw2;
+        initial .c_gb2 = gb2;
+        initial .dh = zeros_f(hid_d);
+        while o < out_d;
+        base = o * hid_d;
+        pred_o = loop k {
+            initial p = at_f(b2, o);
+            while k < hid_d;
+            p' = p + at_f(w2, base + k) * at_f(hs, k);
+            p'
+        };
+        d = pred_o - at_f(tgt, o);
+        dp = 2.0 * inv_cnt * d;
+        ls' = ls + d * d * inv_cnt;
+        c_gb2' = set_f(c_gb2, o, at_f(c_gb2, o) + dp);
+        st2 = loop k {
+            initial .w2g = c_gw2;
+            initial .dhc = dh;
+            while k < hid_d;
+            idx = base + k;
+            w2g' = set_f(w2g, idx, at_f(w2g, idx) + dp * at_f(hs, k));
+            dhc' = set_f(dhc, k, at_f(dhc, k) + dp * at_f(w2, idx));
+        };
+        c_gw2' = st2.w2g;
+        dh' = st2.dhc;
+    };
+    (outs.ls, outs.c_gw2, outs.c_gb2, outs.dh)
+}
+
 /// Computes `(loss, gw1, gb1, gw2, gb2)` for `MlpNet` via exact analytical SiLU-MSE reverse-mode pullback.
 local mlp_vjp_grad(net: MlpNet, xs: [[f64]], ys: [[f64]]) -> (f64, [f64], [f64], [f64], [f64]) {
     n = min(xs.len, ys.len);
@@ -165,58 +231,23 @@ local mlp_vjp_grad(net: MlpNet, xs: [[f64]], ys: [[f64]]) -> (f64, [f64], [f64],
             initial .gb2 = zeros_f(b2.len);
             while i < n;
             xi = at_r(xs, i);
-            tgt = at_r(ys, i);
-            hid = loop k {
-                initial .hs: [f64] = [];
-                initial .ds: [f64] = [];
-                while k < hid_d;
-                base = k * in_d;
-                z = loop j {
-                    initial a = at_f(b1, k);
-                    while j < in_d;
-                    a' = a + at_f(w1, base + j) * at_f(xi, j);
-                    a'
-                };
-                sig = if z >= 0.0 { 1.0 / (1.0 + exp(-z)) } else {
-                    ez = exp(z);
-                    ez / (1.0 + ez)
-                };
-                hs' = hs.push(z * sig);
-                ds' = ds.push(sig * (1.0 + z * (1.0 - sig)));
-            };
-            outs = loop o {
-                initial .ls = 0.0;
-                initial .c_gw2 = gw2;
-                initial .c_gb2 = gb2;
-                initial .dh = zeros_f(hid_d);
-                while o < out_d;
-                base = o * hid_d;
-                pred_o = loop k {
-                    initial p = at_f(b2, o);
-                    while k < hid_d;
-                    p' = p + at_f(w2, base + k) * at_f(hid.hs, k);
-                    p'
-                };
-                d = pred_o - at_f(tgt, o);
-                dp = 2.0 * inv_cnt * d;
-                ls' = ls + d * d * inv_cnt;
-                c_gb2' = set_f(c_gb2, o, at_f(c_gb2, o) + dp);
-                st2 = loop k {
-                    initial .w2g = c_gw2;
-                    initial .dhc = dh;
-                    while k < hid_d;
-                    idx = base + k;
-                    w2g' = set_f(w2g, idx, at_f(w2g, idx) + dp * at_f(hid.hs, k));
-                    dhc' = set_f(dhc, k, at_f(dhc, k) + dp * at_f(w2, idx));
-                };
-                c_gw2' = st2.w2g;
-                dh' = st2.dhc;
-            };
+            (hs, ds) = mlp_hidden_fwd(w1, b1, xi, in_d, hid_d);
+            (ls, c_gw2, c_gb2, dh) = mlp_out_pullback(
+                w2,
+                b2,
+                hs,
+                at_r(ys, i),
+                hid_d,
+                out_d,
+                inv_cnt,
+                gw2,
+                gb2,
+            );
             st1 = loop k {
                 initial .w1g = gw1;
                 initial .b1g = gb1;
                 while k < hid_d;
-                dz = at_f(outs.dh, k) * at_f(hid.ds, k);
+                dz = at_f(dh, k) * at_f(ds, k);
                 b1g' = set_f(b1g, k, at_f(b1g, k) + dz);
                 base = k * in_d;
                 w1g' = loop j {
@@ -226,11 +257,11 @@ local mlp_vjp_grad(net: MlpNet, xs: [[f64]], ys: [[f64]]) -> (f64, [f64], [f64],
                     cur' = set_f(cur, idx, at_f(cur, idx) + dz * at_f(xi, j));
                 }.cur;
             };
-            loss' = loss + outs.ls;
+            loss' = loss + ls;
             gw1' = st1.w1g;
             gb1' = st1.b1g;
-            gw2' = outs.c_gw2;
-            gb2' = outs.c_gb2;
+            gw2' = c_gw2;
+            gb2' = c_gb2;
         };
         (st.loss, st.gw1, st.gb1, st.gw2, st.gb2)
     }

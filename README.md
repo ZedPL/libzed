@@ -8,7 +8,7 @@ capabilities by default.
 
 ## Domain Directory Layout (`src/`)
 
-All `761` `.zed` files under `src/` (including internal submodules and package
+All `762` `.zed` files under `src/` (including internal submodules and package
 tests) are organized across **44** domain package directories (zero flat
 `src/*.zed` files). Every pure package carries zero ambient capabilities
 (`PortCaps = []`); only capability-safe I/O packages receive explicit
