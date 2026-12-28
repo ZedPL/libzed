@@ -3,7 +3,9 @@
 
 PortCaps = [];
 
-import src.zedqlite.value_fmt.{get_i, safe_trunc, set_i};
+import src.core.bytes_util.{push_u32_be};
+import src.core.ieee754_bits as core_ieee;
+import src.zedqlite.value_fmt.{get_i, set_i};
 
 /// SQLite 3 magic header bytes: `"SQLite format 3\0"`.
 SQLITE_MAGIC = [83, 81, 76, 105, 116, 101, 32, 102, 111, 114, 109, 97, 116, 32, 51, 0];
@@ -23,8 +25,6 @@ FMT_CFG = {
     #mantUnit52 -> 4503599627370496,
     #i64SignBit56 -> 128,
 };
-
-local F64_BITS_CFG = { #f64MantUnit -> 4503599627370496.0, #half -> 0.5 };
 
 /// Parsed 100-byte SQLite 3 database file header.
 struct DbHeader {
@@ -91,11 +91,7 @@ write_be32(buf: [int], pos: int, v: int) -> [int] {
 }
 
 /// Appends an unsigned 32-bit big-endian integer [v] onto [buf].
-push_be32(buf: [int], v: int) -> [int] = buf
-    .push(bitAnd(shr(v, 24), 255))
-    .push(bitAnd(shr(v, 16), 255))
-    .push(bitAnd(shr(v, 8), 255))
-    .push(bitAnd(v, 255));
+push_be32(buf: [int], v: int) -> [int] = push_u32_be(buf, v);
 
 /// Appends a big-endian two's-complement signed integer of [nbytes] (`1, 2, 3, 4, 6, 8`) onto [buf].
 push_signed_be(buf: [int], v: int, nbytes: int) -> [int] = loop i {
@@ -117,85 +113,8 @@ read_signed_be(buf: [int], pos: int, nbytes: int) -> int {
     }.acc
 }
 
-/// Computes `2.0 ^ e` for integer exponent [e].
-local pow2_f64(e: int) -> f64 {
-    if e == 0 { 1.0 } else {
-        neg = e < 0;
-        n = if neg then -e else e;
-        val = loop {
-            initial .rem = n;
-            initial .base = 2.0;
-            initial .acc = 1.0;
-            while rem > 0;
-            if bitAnd(rem, 1) == 1 {
-                acc' = acc * base;
-            };
-            base' = base * base;
-            rem' = shr(rem, 1);
-        }.acc;
-        if neg then 1.0 / val else val
-    }
-}
-
-/// Normalizes positive finite `ax` into `(exp, sig)` with `1.0 <= sig < 2.0`.
-local frexp_pos(ax: f64) -> (int, f64) {
-    up = loop {
-        initial .e = 0;
-        initial .s = ax;
-        while s >= 2.0;
-        s' = s * F64_BITS_CFG[#half];
-        e' = e + 1;
-    };
-    down = loop {
-        initial .e = up.e;
-        initial .s = up.s;
-        while s < 1.0;
-        s' = s * 2.0;
-        e' = e - 1;
-    };
-    (down.e, down.s)
-}
-
-/// Rounds non-negative finite `x` to nearest integer in `0..=hi` (ties to even).
-local round_even_u(x: f64, hi: int) -> int {
-    if x <= 0.0 { 0 } else if x >= f64(hi) { hi } else {
-        fl = safe_trunc(x);
-        frac = x - f64(fl);
-        if frac > F64_BITS_CFG[#half] { fl + 1 } else if frac < F64_BITS_CFG[#half] { fl } else if bitAnd(
-            fl,
-            1,
-        )
-            == 1 { fl + 1 } else { fl }
-    }
-}
-
 /// Encodes IEEE-754 `f64` [x] into unsigned 32-bit halves `(hi32, lo32)` with zero BigInt allocations.
-f64_to_hi_lo(x: f64) -> (int, int) {
-    if x != x { (0x7FF80000, 0) } else if x == 0.0 {
-        if 1.0 / x < 0.0 then (0x80000000, 0) else (0, 0)
-    } else {
-        sign = if x < 0.0 then 0x80000000 else 0;
-        ax = fabs(x);
-        if ax == 1.0 / 0.0 { (bitOr(sign, 0x7FF00000), 0) } else {
-            (exp, sig) = frexp_pos(ax);
-            biased = exp + 1023;
-            if biased <= 0 {
-                sub = round_even_u(ax * pow2_f64(1022) * F64_BITS_CFG[#f64MantUnit], FMT_CFG[#mantUnit52]);
-                hi20 = shr(sub, 32);
-                lo32 = bitAnd(sub, FMT_CFG[#u32Mask]);
-                (bitOr(sign, hi20), lo32)
-            } else {
-                mant = round_even_u((sig - 1.0) * F64_BITS_CFG[#f64MantUnit], FMT_CFG[#mantUnit52]);
-                (b2, m2) = if mant >= FMT_CFG[#mantUnit52] then (biased + 1, 0) else (biased, mant);
-                if b2 >= 2047 { (bitOr(sign, 0x7FF00000), 0) } else {
-                    hi20 = shr(m2, 32);
-                    lo32 = bitAnd(m2, FMT_CFG[#u32Mask]);
-                    (bitOr(sign, bitOr(shl(b2, 20), hi20)), lo32)
-                }
-            }
-        }
-    }
-}
+f64_to_hi_lo(x: f64) -> (int, int) = core_ieee.f64_to_hi_lo(x);
 
 /// Appends the 8 big-endian IEEE-754 binary64 bytes of [x] onto [buf].
 push_f64_be(buf: [int], x: f64) -> [int] {
@@ -204,16 +123,10 @@ push_f64_be(buf: [int], x: f64) -> [int] {
 }
 
 /// Decodes 8 big-endian IEEE-754 binary64 bytes from [buf] at [pos] into an `f64`.
-read_f64_be(buf: [int], pos: int) -> f64 {
-    hi = read_be32(buf, pos);
-    lo = read_be32(buf, pos + 4);
-    sign = if bitAnd(shr(hi, 31), 1) == 1 then -1.0 else 1.0;
-    exp = bitAnd(shr(hi, 20), 2047);
-    mant = shl(bitAnd(hi, FMT_CFG[#mantMask20]), 32) + bitAnd(lo, FMT_CFG[#u32Mask]);
-    if exp == 2047 { if mant == 0 then sign * (1.0 / 0.0) else 0.0 / 0.0 } else if exp == 0 {
-        if mant == 0 then sign * 0.0 else sign * (f64(mant) / F64_BITS_CFG[#f64MantUnit]) * pow2_f64(-1022)
-    } else { sign * (1.0 + f64(mant) / F64_BITS_CFG[#f64MantUnit]) * pow2_f64(exp - 1023) }
-}
+read_f64_be(buf: [int], pos: int) -> f64 = core_ieee.hi_lo_to_f64(
+    read_be32(buf, pos),
+    read_be32(buf, pos + 4),
+);
 
 /// Writes the 100-byte SQLite 3 database header [hdr] into the start of [page1].
 write_db_header(page1: [int], hdr: DbHeader) -> [int] {
