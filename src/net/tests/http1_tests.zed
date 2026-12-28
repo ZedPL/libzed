@@ -1,0 +1,253 @@
+//! Comprehensive unit tests for `src.net.http1` (`PortCaps = []`): HTTP/1.1 request/response parsing &
+//! encoding, Content-Length, chunked Transfer-Encoding with extensions & trailers, case-insensitive headers,
+//! keep-alive/pipelining, and smuggling/malformed rejection.
+
+import src.net.http1.{
+    Http1ChunkedDecode,
+    Http1Header,
+    Http1Request,
+    Http1RequestDecode,
+    Http1Response,
+    Http1ResponseDecode,
+    http1_decode_chunked,
+    http1_encode_chunked,
+    http1_encode_request,
+    http1_encode_request_chunked,
+    http1_encode_response,
+    http1_encode_response_chunked,
+    http1_header_add,
+    http1_header_get,
+    http1_header_get_all,
+    http1_header_has,
+    http1_header_remove,
+    http1_header_set,
+    http1_is_keep_alive,
+    http1_parse_request,
+    http1_parse_requests_pipeline,
+    http1_parse_response,
+    http1_parse_response_eof,
+    http1_parse_responses_pipeline,
+    http1_status_reason,
+};
+
+/// Tests case-insensitive header operations, keep-alive negotiation, and standard status reason phrases.
+@test
+test_http1_headers_and_keep_alive() -> bool {
+    h0 = [
+        Http1Header(name: "Host", value: "example.com"),
+        Http1Header(name: "X-Custom", value: "one"),
+        Http1Header(name: "x-custom", value: "two"),
+    ];
+    ok_get = (http1_header_get(h0, "host") else #notFound -> @sentinel "") == "example.com"
+        && http1_header_has(h0, "HOST")
+        && !http1_header_has(h0, "Missing")
+        && http1_header_get_all(h0, "X-CUSTOM").len == 2;
+    h1 = http1_header_set(h0, "HOST", "new.example.com");
+    h2 = http1_header_add(h1, "Connection", "keep-alive, Upgrade");
+    h3 = http1_header_remove(h2, "x-custom");
+    ok_mut = (http1_header_get(h1, "host") else #notFound -> @sentinel "") == "new.example.com"
+        && h3.len == 2
+        && !http1_header_has(h3, "X-Custom");
+    ok_ka = http1_is_keep_alive("HTTP/1.1", h0)
+        && !http1_is_keep_alive("HTTP/1.1", [Http1Header(name: "Connection", value: "foo, CLOSE")])
+        && !http1_is_keep_alive("HTTP/1.0", h0)
+        && http1_is_keep_alive("HTTP/1.0", h2);
+    ok_rs = http1_status_reason(200) == "OK"
+        && http1_status_reason(101) == "Switching Protocols"
+        && http1_status_reason(404) == "Not Found"
+        && http1_status_reason(500) == "Internal Server Error";
+    ok_get && ok_mut && ok_ka && ok_rs
+}
+
+/// Tests HTTP/1.1 request & response encoding and round-trip parsing with Content-Length and no-body codes.
+@test
+test_http1_request_response_roundtrip() -> bool {
+    req = Http1Request(
+        method: "POST",
+        target: "/api/submit?v=1",
+        version: "HTTP/1.1",
+        headers: [
+            Http1Header(name: "Host", value: "api.example.com"),
+            Http1Header(name: "Content-Type", value: "application/json"),
+        ],
+        body: "{\"ok\":true}",
+    );
+    ok_req = match http1_encode_request(req) {
+        (wire is Utf8String) -> match http1_parse_request(wire) {
+            (dec is Http1RequestDecode) -> dec.consumed == wire.byte_len
+                && dec.request.method == "POST"
+                && dec.request.target == "/api/submit?v=1"
+                && dec.request.version == "HTTP/1.1"
+                && dec.request.body == "{\"ok\":true}"
+                && (http1_header_get(dec.request.headers, "content-length") else #notFound -> @sentinel "")
+                    == "11",
+            _ -> false,
+        },
+        _ -> false,
+    };
+    resp = Http1Response(
+        version: "HTTP/1.1",
+        status: 201,
+        reason: "Created",
+        headers: [Http1Header(name: "X-Id", value: "42")],
+        body: "created-body",
+    );
+    ok_resp = match http1_encode_response(resp) {
+        (wire is Utf8String) -> match http1_parse_response(wire) {
+            (dec is Http1ResponseDecode) -> dec.consumed == wire.byte_len
+                && dec.response.status == 201
+                && dec.response.reason == "Created"
+                && dec.response.body == "created-body"
+                && (http1_header_get(dec.response.headers, "x-id") else #notFound -> @sentinel "") == "42",
+            _ -> false,
+        },
+        _ -> false,
+    };
+    // 204 No Content and 304 Not Modified carry no body; HTTP/1.0 EOF-delimited fallback.
+    ok_204 = match http1_parse_response("HTTP/1.1 204 No Content\r\nServer: zed\r\n\r\n") {
+        (dec is Http1ResponseDecode) -> dec.response.status == 204 && dec.response.body == "",
+        _ -> false,
+    };
+    eof_wire = "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nhello eof";
+    ok_eof = http1_parse_response_eof(eof_wire, false) is #incomplete
+        && match http1_parse_response_eof(eof_wire, true) {
+            (dec is Http1ResponseDecode) -> dec.response.body == "hello eof"
+                && dec.consumed == eof_wire.byte_len,
+            _ -> false,
+        };
+    ok_req && ok_resp && ok_204 && ok_eof
+}
+
+local req_at(xs: [Http1Request], i: int) -> Http1Request = if i >= 0 && i < xs.len { xs[i] } else {
+    Http1Request(method: "", target: "", version: "", headers: [], body: "")
+};
+
+local resp_at(xs: [Http1Response], i: int) -> Http1Response = if i >= 0 && i < xs.len { xs[i] } else {
+    Http1Response(version: "", status: 0, reason: "", headers: [], body: "")
+};
+
+/// Tests RFC 9112 chunked Transfer-Encoding encode/decode, chunk extensions, trailers, and persistent
+/// pipelining.
+@test
+test_http1_chunked_and_pipelining() -> bool {
+    enc = http1_encode_chunked("Hello, Zed HTTP/1.1!", 5);
+    ok_chk = match http1_decode_chunked(enc, 0, 1024) {
+        (d is Http1ChunkedDecode) -> d.body == "Hello, Zed HTTP/1.1!"
+            && d.consumed == enc.byte_len
+            && d.trailers.len == 0,
+        _ -> false,
+    };
+    raw_ext = "4;ext=val\r\nWiki\r\n5\r\npedia\r\n0;last=1\r\nX-Checksum: abc\r\n\r\n";
+    ok_ext = match http1_decode_chunked(raw_ext, 0, 1024) {
+        (d is Http1ChunkedDecode) -> d.body == "Wikipedia"
+            && d.consumed == raw_ext.byte_len
+            && d.trailers.len == 1
+            && (http1_header_get(d.trailers, "x-checksum") else #notFound -> @sentinel "") == "abc",
+        _ -> false,
+    };
+    ok_chk_req = match http1_encode_request_chunked(
+        Http1Request(
+            method: "PUT",
+            target: "/upload",
+            version: "HTTP/1.1",
+            headers: [Http1Header(name: "Host", value: "up.test")],
+            body: "abcdefghij",
+        ),
+        4,
+    ) {
+        (wire is Utf8String) -> match http1_parse_request(wire) {
+            (dec is Http1RequestDecode) -> dec.request.body == "abcdefghij" && dec.consumed == wire.byte_len,
+            _ -> false,
+        },
+        _ -> false,
+    };
+    ok_chk_resp = match http1_encode_response_chunked(
+        Http1Response(version: "HTTP/1.1", status: 200, reason: "OK", headers: [], body: "streaming-data"),
+        6,
+    ) {
+        (wire is Utf8String) -> match http1_parse_response(wire) {
+            (dec is Http1ResponseDecode) -> dec.response.body == "streaming-data"
+                && dec.consumed == wire.byte_len,
+            _ -> false,
+        },
+        _ -> false,
+    };
+    // Persistent connection pipeline with 2 complete requests + 1 incomplete trailing fragment.
+    pipe_req = "GET /a HTTP/1.1\r\nHost: x\r\n\r\n"
+        ++ "POST /b HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nxyzGET /c";
+    ok_pr = match http1_parse_requests_pipeline(pipe_req) {
+        (reqs, rem) -> reqs.len == 2
+            && req_at(reqs, 0).target == "/a"
+            && req_at(reqs, 1).target == "/b"
+            && req_at(reqs, 1).body == "xyz"
+            && rem == "GET /c",
+        _ -> false,
+    };
+    pipe_resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+        ++ "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nbye\r\n0\r\n\r\n";
+    ok_ps = match http1_parse_responses_pipeline(pipe_resp) {
+        (resps, rem) -> resps.len == 2
+            && resp_at(resps, 0).body == "hi"
+            && resp_at(resps, 1).body == "bye"
+            && rem == "",
+        _ -> false,
+    };
+    ok_chk && ok_ext && ok_chk_req && ok_chk_resp && ok_pr && ok_ps
+}
+
+/// Tests fail-closed rejection of HTTP smuggling, malformed chunked framing, CRLF injection, and incomplete
+/// inputs.
+@test
+test_http1_malformed_and_smuggling_guards() -> bool {
+    // CL + TE smuggling rejected!
+    smug_cl_te = http1_parse_request(
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    ) is #conflictingFraming;
+    // Conflicting duplicate Content-Length rejected!
+    smug_dup_cl = http1_parse_request(
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\n12345",
+    ) is #conflictingFraming;
+    // Bad header name with space before colon rejected!
+    bad_hdr = http1_parse_request("GET / HTTP/1.1\r\nBad Name: v\r\n\r\n") is #malformedHeader;
+    bad_ver = http1_parse_request("GET / HTTP/2.0\r\nHost: x\r\n\r\n") is #invalidVersion;
+    bad_cl = http1_parse_request(
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: -5\r\n\r\n",
+    ) is #invalidContentLength;
+    inc_req = http1_parse_request("GET / HTTP/1.1\r\nHost: x\r\n") is #incomplete;
+    inc_body = http1_parse_request(
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc",
+    ) is #incomplete;
+    bad_status = http1_parse_response("HTTP/1.1 999 Weird\r\n\r\n") is #invalidStatus;
+    bad_chk = http1_decode_chunked("zz\r\nabc\r\n", 0, 1024) is #malformedChunk
+        && http1_decode_chunked("4\r\nabcdXX", 0, 1024) is #malformedChunk
+        && http1_decode_chunked("5\r\nabc", 0, 1024) is #incomplete
+        && http1_decode_chunked("10\r\n0123456789abcdef\r\n0\r\n\r\n", 0, 8) is #bodyTooLarge;
+    crlf_inj = http1_encode_request(
+        Http1Request(
+            method: "GET",
+            target: "/a\r\nInjected: yes",
+            version: "HTTP/1.1",
+            headers: [],
+            body: "",
+        ),
+    ) is #crlfInjection
+        && http1_encode_response(
+            Http1Response(
+                version: "HTTP/1.1",
+                status: 200,
+                reason: "OK",
+                headers: [Http1Header(name: "X-A", value: "ok\r\nSet-Cookie: evil")],
+                body: "",
+            ),
+        ) is #crlfInjection;
+    smug_cl_te
+        && smug_dup_cl
+        && bad_hdr
+        && bad_ver
+        && bad_cl
+        && inc_req
+        && inc_body
+        && bad_status
+        && bad_chk
+        && crlf_inj
+}

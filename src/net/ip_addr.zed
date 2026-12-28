@@ -1,0 +1,470 @@
+//! Pure-Zed IPv4/IPv6, SocketAddr, HostPort, and CIDR parsing, RFC-5952 formatting, and predicates
+//! (`libzed::net::ip_addr`, `PortCaps = []`).
+
+import src.net.ip_wire.{
+    IP_MASK_C,
+    ip_byte_or,
+    ip_find_b,
+    ip_find_dd,
+    ip_format_hex_u16,
+    ip_int_at,
+    ip_parse_hex_u16,
+    ip_parse_uint_cap,
+    ip_v4_mask,
+    ip_v6_seg_mask,
+    ip_valid_host_chars,
+};
+import src.text.text.ascii.{ascii_int_to_dec};
+
+/// Fail-closed IP, port, socket address, and CIDR parsing error atoms.
+type NetAddrErr = #empty
+    | #invalidIpv4
+    | #invalidIpv6
+    | #invalidPort
+    | #invalidSocketAddr
+    | #invalidCidr
+    | #prefixOutOfRange;
+
+/// 32-bit IPv4 address stored as four octets (`0..=255`).
+struct Ipv4Addr { a: int, b: int, c: int, d: int }
+
+/// 128-bit IPv6 address stored as eight 16-bit hextets (`0..=65535`).
+struct Ipv6Addr { segs: [int] }
+
+/// Tagged union of an IPv4 or IPv6 address.
+type IpAddr = #v4(Ipv4Addr) | #v6(Ipv6Addr);
+
+/// Socket address combining an `IpAddr` and a TCP/UDP port (`0..=65535`).
+struct SocketAddr { ip: IpAddr, port: int }
+
+/// Parsed `host:port` or `[ipv6]:port` endpoint accepting DNS hostnames or IP literals.
+struct HostPort { host: Utf8String, port: int, is_ipv6: bool }
+
+/// CIDR network block (`ip/prefix_len`).
+struct Cidr { ip: IpAddr, prefix_len: int }
+
+local in_u8(x: int) -> bool = x >= 0 && x <= 255;
+
+/// Constructs a validated [Ipv4Addr] (`0..=255` per octet).
+ipv4_new(a: int, b: int, c: int, d: int) -> Ipv4Addr | NetAddrErr = if in_u8(a)
+    && in_u8(b)
+    && in_u8(c)
+    && in_u8(d) { Ipv4Addr(a:, b:, c:, d:) } else { #invalidIpv4 };
+
+ipv4_localhost() -> Ipv4Addr = Ipv4Addr(a: 127, b: 0, c: 0, d: 1);
+
+ipv4_unspecified() -> Ipv4Addr = Ipv4Addr(a: 0, b: 0, c: 0, d: 0);
+
+ipv4_broadcast() -> Ipv4Addr = Ipv4Addr(a: 255, b: 255, c: 255, d: 255);
+
+ipv4_to_u32(ip: Ipv4Addr) -> int = bitOr(
+    bitOr(shl(bitAnd(ip.a, 255), 24), shl(bitAnd(ip.b, 255), 16)),
+    bitOr(shl(bitAnd(ip.c, 255), 8), bitAnd(ip.d, 255)),
+);
+
+ipv4_from_u32(v: int) -> Ipv4Addr = Ipv4Addr(
+    a: bitAnd(shr(v, 24), 255),
+    b: bitAnd(shr(v, 16), 255),
+    c: bitAnd(shr(v, 8), 255),
+    d: bitAnd(v, 255),
+);
+
+ipv4_eq(x: Ipv4Addr, y: Ipv4Addr) -> bool = x.a == y.a && x.b == y.b && x.c == y.c && x.d == y.d;
+
+/// Constructs a validated [Ipv6Addr] from 8 16-bit hextets (`0..=65535`).
+ipv6_new(segs: [int]) -> Ipv6Addr | NetAddrErr = if segs.len != 8 { #invalidIpv6 } else {
+    ok = loop i {
+        initial .good = true;
+        while i < 8 && good;
+        v = ip_int_at(segs, i);
+        if v < 0 || v > IP_MASK_C[#u16Max] {
+            good' = false;
+        };
+    }.good;
+    if ok { Ipv6Addr(segs:) } else { #invalidIpv6 }
+};
+
+ipv6_from_hextets(s0: int, s1: int, s2: int, s3: int, s4: int, s5: int, s6: int, s7: int) -> Ipv6Addr
+    | NetAddrErr = ipv6_new([s0, s1, s2, s3, s4, s5, s6, s7]);
+
+ipv6_localhost() -> Ipv6Addr = Ipv6Addr(segs: [0, 0, 0, 0, 0, 0, 0, 1]);
+
+ipv6_unspecified() -> Ipv6Addr = Ipv6Addr(segs: [0, 0, 0, 0, 0, 0, 0, 0]);
+
+ipv6_seg(ip: Ipv6Addr, idx: int) -> int = ip_int_at(ip.segs, idx);
+
+ipv6_eq(x: Ipv6Addr, y: Ipv6Addr) -> bool = loop i {
+    initial .eq = true;
+    while i < 8 && eq;
+    if ipv6_seg(x, i) != ipv6_seg(y, i) {
+        eq' = false;
+    };
+}.eq;
+
+ip_eq(x: IpAddr, y: IpAddr) -> bool = match (x, y) {
+    (#v4(a), #v4(b)) -> ipv4_eq(a, b),
+    (#v6(a), #v6(b)) -> ipv6_eq(a, b),
+    _ -> false,
+};
+
+socket_addr_new(ip: IpAddr, port: int) -> SocketAddr | NetAddrErr = if port < 0 || port > IP_MASK_C[#u16Max] {
+    #invalidPort
+} else { SocketAddr(ip:, port:) };
+
+cidr_new(ip: IpAddr, prefix_len: int) -> Cidr | NetAddrErr {
+    max_p = match ip { #v4(_) -> 32, #v6(_) -> 128 };
+    if prefix_len < 0 || prefix_len > max_p { #prefixOutOfRange } else { Cidr(ip:, prefix_len:) }
+}
+
+/// Strictly parses dotted-quad IPv4 (rejects leading zeros, signs, trailing garbage).
+parse_ipv4(s: Utf8String) -> Ipv4Addr | NetAddrErr {
+    n = s.byte_len;
+    if n == 0 { #empty } else {
+        st = loop {
+            initial pos = 0;
+            initial .parts: [int] = [];
+            initial .ok = true;
+            initial .done = false;
+            while !done && ok;
+            dot = ip_find_b(s, pos, 46);
+            oct = ip_parse_uint_cap(s.slice(pos, if dot < 0 { n } else { dot }), 255, true);
+            if oct < 0 || parts.len >= 4 {
+                ok' = false;
+            } else {
+                parts' = parts.push(oct);
+                done' = dot < 0;
+                pos' = if dot < 0 { n } else { dot + 1 };
+            };
+        };
+        if !st.ok || st.parts.len != 4 { #invalidIpv4 } else {
+            Ipv4Addr(
+                a: ip_int_at(st.parts, 0),
+                b: ip_int_at(st.parts, 1),
+                c: ip_int_at(st.parts, 2),
+                d: ip_int_at(st.parts, 3),
+            )
+        }
+    }
+}
+
+local parse_v6_half(part: Utf8String, allow_v4: bool) -> [int] | NetAddrErr {
+    n = part.byte_len;
+    if n == 0 { [] } else {
+        st = loop {
+            initial pos = 0;
+            initial .out: [int] = [];
+            initial .ok = true;
+            initial .done = false;
+            while !done && ok;
+            col = ip_find_b(part, pos, 58);
+            seg = part.slice(pos, if col < 0 { n } else { col });
+            if seg.byte_len == 0 {
+                ok' = false;
+            } else if col < 0 && allow_v4 && ip_find_b(seg, 0, 46) >= 0 {
+                match parse_ipv4(seg) {
+                    (v4 is Ipv4Addr) -> {
+                        out' = out.push(bitOr(shl(v4.a, 8), v4.b)).push(bitOr(shl(v4.c, 8), v4.d));
+                        done' = true;
+                    },
+                    _ -> {
+                        ok' = false;
+                    },
+                };
+            } else {
+                h = ip_parse_hex_u16(seg);
+                if h < 0 || out.len >= 8 {
+                    ok' = false;
+                } else {
+                    out' = out.push(h);
+                    done' = col < 0;
+                    pos' = if col < 0 { n } else { col + 1 };
+                };
+            };
+        };
+        if st.ok { st.out } else { #invalidIpv6 }
+    }
+}
+
+/// Strictly parses RFC 4291 / RFC 5952 IPv6 (with `::` compression and IPv4-embedded suffix).
+parse_ipv6(s: Utf8String) -> Ipv6Addr | NetAddrErr {
+    n = s.byte_len;
+    if n == 0 { #empty } else {
+        dd = ip_find_dd(s, 0);
+        if dd < 0 {
+            match parse_v6_half(s, true) {
+                (hs is [int]) -> if hs.len == 8 { Ipv6Addr(segs: hs) } else { #invalidIpv6 },
+                e -> e,
+            }
+        } else if ip_find_dd(s, dd + 1) >= 0 { #invalidIpv6 } else {
+            match (parse_v6_half(s.slice(0, dd), false), parse_v6_half(s.slice(dd + 2, n), true)) {
+                ((lhs is [int]), (rhs is [int])) -> if lhs.len + rhs.len >= 8 { #invalidIpv6 } else {
+                    mid = loop z {
+                        initial .acc = lhs;
+                        while z < 8 - lhs.len - rhs.len;
+                        acc' = acc.push(0);
+                    }.acc;
+                    full = loop r {
+                        initial .acc = mid;
+                        while r < rhs.len;
+                        acc' = acc.push(ip_int_at(rhs, r));
+                    }.acc;
+                    Ipv6Addr(segs: full)
+                },
+                _ -> #invalidIpv6,
+            }
+        }
+    }
+}
+
+/// Parses an IPv4 or IPv6 literal into [IpAddr].
+parse_ip(s: Utf8String) -> IpAddr | NetAddrErr = if s.byte_len == 0 { #empty } else if ip_find_b(s, 0, 58)
+    >= 0 { match parse_ipv6(s) { (v6 is Ipv6Addr) -> #v6(v6), e -> e } } else {
+    match parse_ipv4(s) { (v4 is Ipv4Addr) -> #v4(v4), e -> e }
+};
+
+/// Parses a TCP/UDP decimal port (`0..=65535`).
+parse_port(s: Utf8String) -> int | NetAddrErr {
+    p = ip_parse_uint_cap(s, IP_MASK_C[#u16Max], false);
+    if p < 0 { #invalidPort } else { p }
+}
+
+local parse_bracket_v6_port(s: Utf8String) -> (Ipv6Addr, int) | NetAddrErr {
+    n = s.byte_len;
+    rb = ip_find_b(s, 1, 93);
+    if rb < 0 || rb + 1 >= n || ip_byte_or(s, rb + 1, 0) != 58 { #invalidSocketAddr } else {
+        match (parse_ipv6(s.slice(1, rb)), parse_port(s.slice(rb + 2, n))) {
+            ((v6 is Ipv6Addr), (p is int)) -> (v6, p),
+            _ -> #invalidSocketAddr,
+        }
+    }
+}
+
+local split_single_colon(s: Utf8String) -> (Utf8String, int) | NetAddrErr {
+    col = ip_find_b(s, 0, 58);
+    if col <= 0 || ip_find_b(s, col + 1, 58) >= 0 { #invalidSocketAddr } else {
+        match parse_port(s.slice(col + 1, s.byte_len)) {
+            (p is int) -> (s.slice(0, col), p),
+            _ -> #invalidPort,
+        }
+    }
+}
+
+/// Strictly parses `ipv4:port` or `[ipv6]:port` into [SocketAddr].
+parse_socket_addr(s: Utf8String) -> SocketAddr | NetAddrErr = if s.byte_len == 0 {
+    #empty
+} else if ip_byte_or(s, 0, 0) == 91 {
+    match parse_bracket_v6_port(s) { (v6, p) -> SocketAddr(ip: #v6(v6), port: p), (e is NetAddrErr) -> e }
+} else {
+    match split_single_colon(s) {
+        (h, p) -> match parse_ipv4(h) {
+            (v4 is Ipv4Addr) -> SocketAddr(ip: #v4(v4), port: p),
+            _ -> #invalidSocketAddr,
+        },
+        _ -> #invalidSocketAddr,
+    }
+};
+
+/// Parses `host:port` (DNS hostname or IPv4) or `[ipv6]:port` into [HostPort].
+parse_host_port(s: Utf8String) -> HostPort | NetAddrErr = if s.byte_len == 0 { #empty } else if ip_byte_or(
+    s,
+    0,
+    0,
+)
+    == 91 {
+    match parse_bracket_v6_port(s) {
+        (v6, p) -> HostPort(host: ipv6_format(v6), port: p, is_ipv6: true),
+        (e is NetAddrErr) -> e,
+    }
+} else {
+    match split_single_colon(s) {
+        (h, p) -> if ip_valid_host_chars(h) { HostPort(host: h, port: p, is_ipv6: false) } else {
+            #invalidSocketAddr
+        },
+        (e is NetAddrErr) -> e,
+    }
+};
+
+/// Parses an IPv4 or IPv6 CIDR string (`<ip>/<prefix_len>`).
+parse_cidr(s: Utf8String) -> Cidr | NetAddrErr {
+    sl = ip_find_b(s, 0, 47);
+    if sl <= 0 || ip_find_b(s, sl + 1, 47) >= 0 { #invalidCidr } else {
+        match parse_ip(s.slice(0, sl)) {
+            (ip is IpAddr) -> {
+                max_p = match ip { #v4(_) -> 32, #v6(_) -> 128 };
+                p = ip_parse_uint_cap(s.slice(sl + 1, s.byte_len), max_p, true);
+                if p < 0 { #prefixOutOfRange } else { Cidr(ip:, prefix_len: p) }
+            },
+            _ -> #invalidCidr,
+        }
+    }
+}
+
+/// Formats [ip] as dotted-quad decimal `"a.b.c.d"`.
+ipv4_format(ip: Ipv4Addr) -> Utf8String = [
+    ascii_int_to_dec(ip.a),
+    ascii_int_to_dec(ip.b),
+    ascii_int_to_dec(ip.c),
+    ascii_int_to_dec(ip.d),
+].concat(".");
+
+local join_v6(ip: Ipv6Addr, lo: int, hi: int) -> Utf8String = loop i {
+    initial .out: [Utf8String] = [];
+    while i < hi;
+    if i >= lo {
+        out' = out.push(ip_format_hex_u16(ipv6_seg(ip, i)));
+    };
+}.out.concat(":");
+
+/// Formats [ip] in canonical RFC 5952 form (lowercase, leftmost longest `>=2` zero run, IPv4-mapped).
+ipv6_format(ip: Ipv6Addr) -> Utf8String = match ipv6_to_ipv4_mapped(ip) {
+    (v4 is Ipv4Addr) -> "::ffff:" ++ ipv4_format(v4),
+    #none -> {
+        r = loop i {
+            initial .bs = -1;
+            initial .bl = 0;
+            initial .cs = -1;
+            initial .cl = 0;
+            while i < 8;
+            if ipv6_seg(ip, i) == 0 {
+                ns = if cl == 0 { i } else { cs };
+                nl = cl + 1;
+                cs' = ns;
+                cl' = nl;
+                if nl > bl {
+                    bs' = ns;
+                    bl' = nl;
+                };
+            } else {
+                cs' = -1;
+                cl' = 0;
+            };
+        };
+        if r.bl < 2 { join_v6(ip, 0, 8) } else if r.bl == 8 { "::" } else if r.bs == 0 {
+            "::" ++ join_v6(ip, r.bl, 8)
+        } else if r.bs + r.bl == 8 { join_v6(ip, 0, r.bs) ++ "::" } else {
+            join_v6(ip, 0, r.bs) ++ "::" ++ join_v6(ip, r.bs + r.bl, 8)
+        }
+    },
+};
+
+ip_format(ip: IpAddr) -> Utf8String = match ip { #v4(v4) -> ipv4_format(v4), #v6(v6) -> ipv6_format(v6) };
+
+socket_addr_format(sa: SocketAddr) -> Utf8String = match sa.ip {
+    #v4(v4) -> ipv4_format(v4) ++ ":" ++ ascii_int_to_dec(sa.port),
+    #v6(v6) -> "[" ++ ipv6_format(v6) ++ "]:" ++ ascii_int_to_dec(sa.port),
+};
+
+host_port_format(hp: HostPort) -> Utf8String = if hp.is_ipv6 {
+    "[" ++ hp.host ++ "]:" ++ ascii_int_to_dec(hp.port)
+} else { hp.host ++ ":" ++ ascii_int_to_dec(hp.port) };
+
+cidr_format(c: Cidr) -> Utf8String = ip_format(c.ip) ++ "/" ++ ascii_int_to_dec(c.prefix_len);
+
+ipv4_is_loopback(ip: Ipv4Addr) -> bool = ip.a == 127;
+
+ipv4_is_private(ip: Ipv4Addr) -> bool = ip.a == 10
+    || ip.a == 172 && ip.b >= 16 && ip.b <= 31
+    || ip.a == 192 && ip.b == 168;
+
+ipv4_is_link_local(ip: Ipv4Addr) -> bool = ip.a == 169 && ip.b == 254;
+
+ipv4_is_multicast(ip: Ipv4Addr) -> bool = ip.a >= 224 && ip.a <= 239;
+
+ipv4_is_unspecified(ip: Ipv4Addr) -> bool = ipv4_to_u32(ip) == 0;
+
+ipv4_is_broadcast(ip: Ipv4Addr) -> bool = ipv4_to_u32(ip) == IP_MASK_C[#u32Mask];
+
+ipv4_is_cgnat(ip: Ipv4Addr) -> bool = ip.a == 100 && ip.b >= 64 && ip.b <= 127;
+
+ipv4_is_documentation(ip: Ipv4Addr) -> bool = ip.a == 192 && ip.b == 0 && ip.c == 2
+    || ip.a == 198 && ip.b == 51 && ip.c == 100
+    || ip.a == 203 && ip.b == 0 && ip.c == 113;
+
+ipv6_is_loopback(ip: Ipv6Addr) -> bool = ipv6_eq(ip, ipv6_localhost());
+
+ipv6_is_unspecified(ip: Ipv6Addr) -> bool = ipv6_eq(ip, ipv6_unspecified());
+
+ipv6_is_multicast(ip: Ipv6Addr) -> bool = bitAnd(ipv6_seg(ip, 0), 0xff00) == 0xff00;
+
+ipv6_is_unique_local(ip: Ipv6Addr) -> bool = bitAnd(ipv6_seg(ip, 0), 0xfe00) == 0xfc00;
+
+ipv6_is_link_local(ip: Ipv6Addr) -> bool = bitAnd(ipv6_seg(ip, 0), 0xffc0) == 0xfe80;
+
+ipv6_is_ipv4_mapped(ip: Ipv6Addr) -> bool = bitOr(
+    bitOr(bitOr(ipv6_seg(ip, 0), ipv6_seg(ip, 1)), bitOr(ipv6_seg(ip, 2), ipv6_seg(ip, 3))),
+    ipv6_seg(ip, 4),
+)
+    == 0
+    && ipv6_seg(ip, 5) == IP_MASK_C[#u16Max];
+
+ipv6_to_ipv4_mapped(ip: Ipv6Addr) -> Ipv4Addr | #none = if !ipv6_is_ipv4_mapped(ip) { #none } else {
+    s6 = ipv6_seg(ip, 6);
+    s7 = ipv6_seg(ip, 7);
+    Ipv4Addr(a: shr(s6, 8), b: bitAnd(s6, 255), c: shr(s7, 8), d: bitAnd(s7, 255))
+};
+
+ipv6_is_private(ip: Ipv6Addr) -> bool = ipv6_is_unique_local(ip)
+    || match ipv6_to_ipv4_mapped(ip) { (v4 is Ipv4Addr) -> ipv4_is_private(v4), #none -> false };
+
+local ip_pred(ip: IpAddr, k: int) -> bool = match ip {
+    #v4(v) -> if k == 0 { ipv4_is_loopback(v) } else if k == 1 { ipv4_is_private(v) } else if k == 2 {
+        ipv4_is_multicast(v)
+    } else if k == 3 { ipv4_is_unspecified(v) } else { ipv4_is_link_local(v) },
+    #v6(v) -> if k == 0 { ipv6_is_loopback(v) } else if k == 1 { ipv6_is_private(v) } else if k == 2 {
+        ipv6_is_multicast(v)
+    } else if k == 3 { ipv6_is_unspecified(v) } else { ipv6_is_link_local(v) },
+};
+
+ip_is_loopback(ip: IpAddr) -> bool = ip_pred(ip, 0);
+
+ip_is_private(ip: IpAddr) -> bool = ip_pred(ip, 1);
+
+ip_is_multicast(ip: IpAddr) -> bool = ip_pred(ip, 2);
+
+ip_is_unspecified(ip: IpAddr) -> bool = ip_pred(ip, 3);
+
+ip_is_link_local(ip: IpAddr) -> bool = ip_pred(ip, 4);
+
+/// Computes the canonical network address of [c] (host bits zeroed).
+cidr_network(c: Cidr) -> IpAddr = match c.ip {
+    #v4(v4) -> #v4(ipv4_from_u32(bitAnd(ipv4_to_u32(v4), ip_v4_mask(c.prefix_len)))),
+    #v6(v6) -> #v6(
+        Ipv6Addr(
+            segs: loop i {
+                initial .out: [int] = [];
+                while i < 8;
+                out' = out.push(bitAnd(ipv6_seg(v6, i), ip_v6_seg_mask(c.prefix_len, i)));
+            }.out,
+        ),
+    ),
+};
+
+/// Computes the IPv4 broadcast address of [c] (`#invalidCidr` for IPv6).
+cidr_broadcast_v4(c: Cidr) -> Ipv4Addr | NetAddrErr = match c.ip {
+    #v4(v4) -> {
+        m = ip_v4_mask(c.prefix_len);
+        ipv4_from_u32(bitOr(bitAnd(ipv4_to_u32(v4), m), bitXor(IP_MASK_C[#u32Mask], m)))
+    },
+    #v6(_) -> #invalidCidr,
+};
+
+/// Returns `true` iff [ip] belongs to CIDR block [c].
+cidr_contains(c: Cidr, ip: IpAddr) -> bool = match (c.ip, ip) {
+    (#v4(a), #v4(b)) -> bitAnd(ipv4_to_u32(a), ip_v4_mask(c.prefix_len))
+        == bitAnd(ipv4_to_u32(b), ip_v4_mask(c.prefix_len)),
+    (#v6(a), #v6(b)) -> loop i {
+        initial .ok = true;
+        while i < 8 && ok;
+        m = ip_v6_seg_mask(c.prefix_len, i);
+        if bitAnd(ipv6_seg(a, i), m) != bitAnd(ipv6_seg(b, i), m) {
+            ok' = false;
+        };
+    }.ok,
+    _ -> false,
+};
+
+/// Returns `true` iff CIDR blocks [a] and [b] overlap.
+cidr_overlaps(a: Cidr, b: Cidr) -> bool {
+    min_p = if a.prefix_len <= b.prefix_len { a.prefix_len } else { b.prefix_len };
+    cidr_contains(Cidr(ip: a.ip, prefix_len: min_p), b.ip)
+}

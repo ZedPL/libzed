@@ -1,0 +1,160 @@
+//! Comprehensive pure unit tests for `src.net.dns` (`PortCaps = []`): RFC 1035 hostname validation,
+//! normalization, deterministic `DnsResolver`, DNS query encoding, compressed response decoding, and
+//! pointer-loop / truncation rejection.
+
+import src.net.dns.{
+    DNS_TYPE,
+    DnsAnswer,
+    DnsResponse,
+    dns_decode_response,
+    dns_encode_query,
+    dns_is_valid_hostname,
+    dns_normalize_name,
+    dns_resolver_add,
+    dns_resolver_lookup,
+    dns_resolver_new,
+};
+import src.net.ip_addr.{IpAddr, ip_format, ipv4_localhost, parse_ip};
+
+local must_ip(s: Utf8String) -> IpAddr = match parse_ip(s) {
+    (ip is IpAddr) -> ip,
+    _ -> #v4(ipv4_localhost()),
+};
+
+local u8_at(xs: [int], i: int) -> int = if i >= 0 && i < xs.len { xs[i] } else { -1 };
+
+local ip_at(xs: [IpAddr], i: int) -> IpAddr = if i >= 0 && i < xs.len { xs[i] } else {
+    #v4(ipv4_localhost())
+};
+
+local ans_at(xs: [DnsAnswer], i: int) -> DnsAnswer = if i >= 0 && i < xs.len { xs[i] } else {
+    DnsAnswer(name: "", rtype: 0, ttl: 0, ip: #v4(ipv4_localhost()))
+};
+
+/// Tests RFC 1035 hostname validation, normalization, hosts-table resolver, and DNS A/AAAA wire codec.
+@test
+test_dns_codec_and_resolver() -> bool {
+    ok_valid = dns_is_valid_hostname("example.com")
+        && dns_is_valid_hostname("sub-1.api.example.com.")
+        && dns_is_valid_hostname("localhost")
+        && !dns_is_valid_hostname("")
+        && !dns_is_valid_hostname("-bad.com")
+        && !dns_is_valid_hostname("bad-.com")
+        && !dns_is_valid_hostname("a..b.com")
+        && !dns_is_valid_hostname("bad_char.com")
+        && dns_normalize_name("API.Example.COM.") == "api.example.com";
+    r0 = dns_resolver_add(dns_resolver_new(), "svc.internal", [must_ip("10.0.0.10"), must_ip("fd00::10")]);
+    ok_res = match dns_resolver_lookup(r0, "SVC.INTERNAL.") {
+        (ips is [IpAddr]) -> ips.len == 2
+            && ip_format(ip_at(ips, 0)) == "10.0.0.10"
+            && ip_format(ip_at(ips, 1)) == "fd00::10",
+        _ -> false,
+    }
+        && match dns_resolver_lookup(r0, "localhost") {
+            (ips is [IpAddr]) -> ips.len == 2
+                && ip_format(ip_at(ips, 0)) == "127.0.0.1"
+                && ip_format(ip_at(ips, 1)) == "::1",
+            _ -> false,
+        }
+        && match dns_resolver_lookup(r0, "192.0.2.5") {
+            (ips is [IpAddr]) -> ips.len == 1 && ip_format(ip_at(ips, 0)) == "192.0.2.5",
+            _ -> false,
+        }
+        && dns_resolver_lookup(r0, "unknown.invalid") is #notFound;
+    // RFC 1035 DNS query for "a.com" type A (id=0x1234).
+    ok_q = match dns_encode_query(0x1234, "a.com", DNS_TYPE[#a]) {
+        (q is [int]) -> q.len == 12 + 1 + 1 + 1 + 3 + 1 + 4
+            && u8_at(q, 0) == 0x12
+            && u8_at(q, 1) == 0x34
+            && u8_at(q, 5) == 1
+            && u8_at(q, 12) == 1
+            && u8_at(q, 13) == 97
+            && u8_at(q, 14) == 3,
+        _ -> false,
+    }
+        && dns_encode_query(1, "-bad.com", DNS_TYPE[#a]) is #invalidName;
+    // Hand-crafted RFC 1035 response for "a.com" with compression pointer 0xC0 0x0C -> A + AAAA.
+    pkt = [
+        0x12,
+        0x34,
+        0x81,
+        0x80,
+        0x00,
+        0x01,
+        0x00,
+        0x02,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x61,
+        0x03,
+        0x63,
+        0x6f,
+        0x6d,
+        0x00,
+        0x00,
+        0x01,
+        0x00,
+        0x01,
+        0xc0,
+        0x0c,
+        0x00,
+        0x01,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x01,
+        0x2c,
+        0x00,
+        0x04,
+        93,
+        184,
+        216,
+        34,
+        0xc0,
+        0x0c,
+        0x00,
+        0x1c,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x00,
+        0x3c,
+        0x00,
+        0x10,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+    ];
+    ok_dec = match dns_decode_response(pkt) {
+        (resp is DnsResponse) -> resp.id == 0x1234
+            && resp.rcode == 0
+            && resp.answers.len == 2
+            && ans_at(resp.answers, 0).name == "a.com"
+            && ans_at(resp.answers, 0).ttl == 300
+            && ip_format(ans_at(resp.answers, 0).ip) == "93.184.216.34"
+            && ans_at(resp.answers, 1).rtype == DNS_TYPE[#aaaa]
+            && ip_format(ans_at(resp.answers, 1).ip) == "::1",
+        _ -> false,
+    };
+    bad_loop = [0, 1, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0x0c, 0, 1, 0, 1];
+    bad_dns = dns_decode_response([1, 2, 3]) is #truncated && dns_decode_response(bad_loop) is #pointerLoop;
+    ok_valid && ok_res && ok_q && ok_dec && bad_dns
+}

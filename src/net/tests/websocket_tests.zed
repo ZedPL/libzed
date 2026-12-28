@@ -1,0 +1,211 @@
+//! Comprehensive unit tests for `src.net.websocket` (`PortCaps = []`): RFC 6455 frame codec across all 3
+//! payload length tiers, masking/unmasking, control frame constraints, close payloads, SHA-1
+//! `Sec-WebSocket-Accept`, and malformed frame rejection.
+
+import src.net.websocket.{
+    WS_CLOSE,
+    WS_OP,
+    WsClosePayload,
+    WsFrame,
+    WsFrameDecode,
+    ws_accept_key,
+    ws_apply_mask,
+    ws_binary_frame,
+    ws_close_frame,
+    ws_decode_close_payload,
+    ws_decode_frame,
+    ws_decode_frame_checked,
+    ws_encode_frame,
+    ws_ping_frame,
+    ws_pong_frame,
+    ws_sha1,
+    ws_text_frame,
+    ws_upgrade_request,
+    ws_upgrade_response,
+};
+
+local bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+    loop i {
+        initial .ok = true;
+        while i < a.len && i < b.len && ok;
+        if a[i] != b[i] {
+            ok' = false;
+        };
+    }.ok
+};
+
+local u8_at(xs: [int], i: int) -> int = if i >= 0 && i < xs.len { xs[i] } else { -1 };
+
+local rep_pattern(n: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(bitAnd(i * 37 + 13, 255));
+}.out;
+
+/// Tests RFC 6455 §5.7 exact wire vectors (unmasked & masked "Hello"), masking involution, and 16-bit /
+/// 64-bit extended lengths.
+@test
+test_ws_wire_vectors_and_masking() -> bool {
+    // RFC 6455 §5.7: Unmasked text frame "Hello": 0x81 0x05 0x48 0x65 0x6c 0x6c 0x6f
+    f_unm = ws_text_frame("Hello", false, []);
+    ok_unm = match ws_encode_frame(f_unm) {
+        (w is [int]) -> bytes_eq(w, [0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f])
+            && match ws_decode_frame_checked(w, 0, 1024, false) {
+                (d is WsFrameDecode) -> d.consumed == 7
+                    && d.frame.fin
+                    && d.frame.opcode == WS_OP[#text]
+                    && !d.frame.masked
+                    && bytes_eq(d.frame.payload, [0x48, 0x65, 0x6c, 0x6c, 0x6f]),
+                _ -> false,
+            },
+        _ -> false,
+    };
+    // RFC 6455 §5.7: Masked text frame "Hello" with key [0x37, 0xfa, 0x21, 0x3d]: 0x81 0x85 0x37 0xfa 0x21
+    // 0x3d 0x7f 0x9f 0x4d 0x51 0x58
+    mask = [0x37, 0xfa, 0x21, 0x3d];
+    f_msk = ws_text_frame("Hello", true, mask);
+    ok_msk = match ws_encode_frame(f_msk) {
+        (w is [int]) -> bytes_eq(w, [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58])
+            && match ws_decode_frame_checked(w, 0, 1024, true) {
+                (d is WsFrameDecode) -> d.consumed == 11
+                    && d.frame.masked
+                    && bytes_eq(d.frame.mask_key, mask)
+                    && bytes_eq(d.frame.payload, [0x48, 0x65, 0x6c, 0x6c, 0x6f]),
+                _ -> false,
+            },
+        _ -> false,
+    };
+    // Masking is involutive: mask(mask(data, key), key) == data.
+    orig = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    ok_inv = match ws_apply_mask(orig, mask) {
+        (m1 is [int]) -> !bytes_eq(m1, orig)
+            && match ws_apply_mask(m1, mask) { (m2 is [int]) -> bytes_eq(m2, orig), _ -> false },
+        _ -> false,
+    }
+        && ws_apply_mask(orig, [1, 2, 3]) is #invalidMaskKey;
+    // 16-bit extended length (200 bytes) masked round-trip.
+    p200 = rep_pattern(200);
+    ok_16 = match ws_encode_frame(ws_binary_frame(p200, true, [0xaa, 0xbb, 0xcc, 0xdd])) {
+        (w is [int]) -> w.len == 2 + 2 + 4 + 200
+            && u8_at(w, 1) == bitOr(128, 126)
+            && match ws_decode_frame(w, 0, 4096) {
+                (d is WsFrameDecode) -> d.consumed == w.len
+                    && d.frame.opcode == WS_OP[#binary]
+                    && bytes_eq(d.frame.payload, p200),
+                _ -> false,
+            },
+        _ -> false,
+    };
+    // 64-bit extended length (66000 bytes) unmasked round-trip.
+    p66k = rep_pattern(66000);
+    ok_64 = match ws_encode_frame(ws_binary_frame(p66k, false, [])) {
+        (w is [int]) -> w.len == 2 + 8 + 66000
+            && u8_at(w, 1) == 127
+            && match ws_decode_frame(w, 0, 131072) {
+                (d is WsFrameDecode) -> d.consumed == w.len && bytes_eq(d.frame.payload, p66k),
+                _ -> false,
+            },
+        _ -> false,
+    };
+    ok_unm && ok_msk && ok_inv && ok_16 && ok_64
+}
+
+/// Tests control frames (ping/pong/close), close payload codec, and RFC 6455 §1.3 handshake key.
+@test
+test_ws_control_frames_and_handshake() -> bool {
+    ok_ping = match ws_encode_frame(ws_ping_frame([1, 2, 3], true, [9, 8, 7, 6])) {
+        (w is [int]) -> match ws_decode_frame(w, 0, 1024) {
+            (d is WsFrameDecode) -> d.frame.opcode == WS_OP[#ping] && bytes_eq(d.frame.payload, [1, 2, 3]),
+            _ -> false,
+        },
+        _ -> false,
+    };
+    ok_pong = match ws_encode_frame(ws_pong_frame([1, 2, 3], false, [])) {
+        (w is [int]) -> match ws_decode_frame(w, 0, 1024) {
+            (d is WsFrameDecode) -> d.frame.opcode == WS_OP[#pong] && bytes_eq(d.frame.payload, [1, 2, 3]),
+            _ -> false,
+        },
+        _ -> false,
+    };
+    ok_close = match ws_encode_frame(ws_close_frame(WS_CLOSE[#normal], "bye", true, [1, 2, 3, 4])) {
+        (w is [int]) -> match ws_decode_frame(w, 0, 1024) {
+            (d is WsFrameDecode) -> d.frame.opcode == WS_OP[#close]
+                && match ws_decode_close_payload(d.frame.payload) {
+                    (cp is WsClosePayload) -> cp.code == 1000 && cp.reason == "bye",
+                    _ -> false,
+                },
+            _ -> false,
+        },
+        _ -> false,
+    };
+    bad_close = ws_decode_close_payload([3]) is #invalidCloseFrame
+        && ws_decode_close_payload([0x03, 0xed]) is #invalidCloseFrame
+        && ws_decode_close_payload([0x03, 0xe8, 0xff, 0xfe]) is #invalidUtf8;
+    // RFC 6455 §1.3 canonical test vector!
+    accept = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==");
+    ok_hs = accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        && ws_sha1([]).len == 20
+        && ws_upgrade_request("server.example.com", "/chat", "dGhlIHNhbXBsZSBub25jZQ==").contains(
+            "Upgrade: websocket\r\n",
+        )
+        && ws_upgrade_response("dGhlIHNhbXBsZSBub25jZQ==").contains(
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n",
+        );
+    ok_ping && ok_pong && ok_close && bad_close && ok_hs
+}
+
+/// Tests fail-closed rejection of reserved bits, invalid opcodes, fragmented/oversized controls,
+/// non-canonical lengths, mask-policy violations, and truncated buffers.
+@test
+test_ws_malformed_frame_guards() -> bool {
+    rsv_bad = ws_decode_frame([0xc1, 0x00], 0, 1024) is #reservedBitsSet;
+    op_bad = ws_decode_frame([0x83, 0x00], 0, 1024) is #invalidOpcode
+        && ws_decode_frame([0x8b, 0x00], 0, 1024) is #invalidOpcode;
+    frag_ctrl = ws_decode_frame([0x09, 0x00], 0, 1024) is #fragmentedControl;
+    big_ctrl = ws_decode_frame([0x89, 126, 0, 126], 0, 1024) is #controlPayloadTooLarge;
+    noncan_16 = ws_decode_frame([0x82, 126, 0, 100], 0, 1024) is #nonCanonicalLength;
+    noncan_64 = ws_decode_frame([0x82, 127, 0, 0, 0, 0, 0, 0, 0, 200], 0, 1024) is #nonCanonicalLength;
+    msb_64 = ws_decode_frame([0x82, 127, 0x80, 0, 0, 0, 0, 1, 0, 0], 0, 1024) is #nonCanonicalLength;
+    too_big = ws_decode_frame([0x82, 10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 0, 5) is #payloadTooLarge;
+    inc = ws_decode_frame([], 0, 1024) is #incomplete
+        && ws_decode_frame([0x81], 0, 1024) is #incomplete
+        && ws_decode_frame([0x81, 0x05, 1, 2], 0, 1024) is #incomplete
+        && ws_decode_frame([0x81, 0x85, 1, 2], 0, 1024) is #incomplete;
+    mask_pol = ws_decode_frame_checked([0x81, 0x00], 0, 1024, true) is #unmaskedClientFrame
+        && ws_decode_frame_checked([0x81, 0x80, 1, 2, 3, 4], 0, 1024, false) is #maskedServerFrame;
+    enc_bad = ws_encode_frame(
+        WsFrame(
+            fin: false,
+            rsv1: false,
+            rsv2: false,
+            rsv3: false,
+            opcode: WS_OP[#ping],
+            masked: false,
+            mask_key: [],
+            payload: [],
+        ),
+    ) is #fragmentedControl
+        && ws_encode_frame(
+            WsFrame(
+                fin: true,
+                rsv1: false,
+                rsv2: false,
+                rsv3: false,
+                opcode: WS_OP[#text],
+                masked: true,
+                mask_key: [1, 2],
+                payload: [],
+            ),
+        ) is #invalidMaskKey;
+    rsv_bad
+        && op_bad
+        && frag_ctrl
+        && big_ctrl
+        && noncan_16
+        && noncan_64
+        && msb_64
+        && too_big
+        && inc
+        && mask_pol
+        && enc_bad
+}

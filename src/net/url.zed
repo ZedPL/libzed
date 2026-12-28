@@ -1,0 +1,485 @@
+//! Pure-Zed RFC 3986 URL parser, builder, percent-codec, dot-segment normalizer, and query-string map parser
+//! (`libzed::net::url`, `PortCaps = []`).
+
+import src.net.ip_addr.{Ipv6Addr, ipv6_format, parse_ipv6, parse_port};
+import src.sys.arch.os.text16.{utf8_bytes_to_str};
+import src.text.text.ascii.{
+    ascii_decode_hex_val,
+    ascii_fold_lower,
+    ascii_int_to_dec,
+    ascii_is_alnum,
+    ascii_is_alpha,
+};
+
+/// Fail-closed RFC 3986 URL and percent-decoding error atoms.
+type UrlErr = #empty
+    | #invalidScheme
+    | #invalidAuthority
+    | #invalidHost
+    | #invalidPort
+    | #invalidPercentEncoding
+    | #invalidUtf8
+    | #controlChar
+    | #relativeUrl
+    | #limitExceeded;
+
+/// Parsed RFC 3986 URL components with explicit presence flags for empty-vs-absent distinction.
+struct Url {
+    scheme: Utf8String,
+    userinfo: Utf8String,
+    has_userinfo: bool,
+    host: Utf8String,
+    has_authority: bool,
+    port: int,
+    has_port: bool,
+    path: Utf8String,
+    query: Utf8String,
+    has_query: bool,
+    fragment: Utf8String,
+    has_fragment: bool,
+}
+
+/// Single decoded `(key, value)` query parameter.
+struct QueryParam { key: Utf8String, value: Utf8String }
+
+local URL_MAX_PARAMS = 512;
+
+local byte_or(s: Utf8String, i: int, d: int) -> int = s.byte_at(i) else #outOfBounds -> @sentinel d;
+
+local hex_upper(nib: int) -> Utf8String {
+    n = bitAnd(nib, 15);
+    from_codepoint(if n < 10 { 48 + n } else { 55 + n })
+}
+
+local pct_byte(b: int) -> Utf8String = "%" ++ hex_upper(shr(b, 4)) ++ hex_upper(bitAnd(b, 15));
+
+local is_unreserved(b: int) -> bool = ascii_is_alnum(b) || b == 45 || b == 46 || b == 95 || b == 126;
+
+local is_path_safe(b: int) -> bool = is_unreserved(b)
+    || b == 47
+    || b == 58
+    || b == 64
+    || b == 33
+    || b == 36
+    || b == 38
+    || b == 39
+    || b == 40
+    || b == 41
+    || b == 42
+    || b == 43
+    || b == 44
+    || b == 59
+    || b == 61;
+
+/// Percent-encodes every byte outside RFC 3986 §2.3 unreserved chars using uppercase `%XX`.
+percent_encode(s: Utf8String) -> Utf8String {
+    bs = s.bytes();
+    loop i {
+        initial .out: [Utf8String] = [];
+        while i < bs.len;
+        b = bs[i];
+        out' = out.push(if is_unreserved(b) { from_codepoint(b) } else { pct_byte(b) });
+    }.out.concat("")
+}
+
+/// Percent-encodes a URL path preserving `/` and RFC 3986 `pchar` literals.
+percent_encode_path(s: Utf8String) -> Utf8String {
+    bs = s.bytes();
+    loop i {
+        initial .out: [Utf8String] = [];
+        while i < bs.len;
+        b = bs[i];
+        out' = out.push(if is_path_safe(b) { from_codepoint(b) } else { pct_byte(b) });
+    }.out.concat("")
+}
+
+local pct_decode_raw(s: Utf8String, plus_sp: bool) -> [int] | UrlErr {
+    n = s.byte_len;
+    st = loop {
+        initial i = 0;
+        initial .out: [int] = [];
+        initial .ok = true;
+        while i < n && ok;
+        b = byte_or(s, i, 0);
+        if b == 37 {
+            if i + 2 >= n {
+                ok' = false;
+            } else {
+                match (
+                    ascii_decode_hex_val(byte_or(s, i + 1, 0)),
+                    ascii_decode_hex_val(byte_or(s, i + 2, 0)),
+                ) {
+                    (#invalidHex, _) -> {
+                        ok' = false;
+                    },
+                    (_, #invalidHex) -> {
+                        ok' = false;
+                    },
+                    (h0, h1) -> {
+                        out' = out.push(bitOr(shl(h0, 4), h1));
+                        i' = i + 3;
+                    },
+                };
+            };
+        } else {
+            out' = out.push(if plus_sp && b == 43 { 32 } else { b });
+            i' = i + 1;
+        };
+    };
+    if st.ok { st.out } else { #invalidPercentEncoding }
+}
+
+/// Strictly decodes `%XX` sequences into raw bytes.
+percent_decode_bytes(s: Utf8String) -> [int] | UrlErr = pct_decode_raw(s, false);
+
+/// Strictly decodes `%XX` sequences and validates RFC 3629 UTF-8 output.
+percent_decode(s: Utf8String) -> Utf8String | UrlErr = match pct_decode_raw(s, false) {
+    (bs is [int]) -> match utf8_bytes_to_str(bs) { #badEncoding -> #invalidUtf8, txt -> txt },
+    e -> e,
+};
+
+/// Decodes `application/x-www-form-urlencoded` text (`'+'` -> space, `%XX` -> UTF-8).
+percent_decode_form(s: Utf8String) -> Utf8String | UrlErr = match pct_decode_raw(s, true) {
+    (bs is [int]) -> match utf8_bytes_to_str(bs) { #badEncoding -> #invalidUtf8, txt -> txt },
+    e -> e,
+};
+
+local find_b(s: Utf8String, lo: int, hi: int, target: int) -> int = loop {
+    initial i = lo;
+    initial .hit = -1;
+    while i < hi && hit < 0;
+    if byte_or(s, i, -1) == target {
+        hit' = i;
+    };
+    i' = i + 1;
+}.hit;
+
+/// Parses a URL query string (`k=v&k2=v2`) into ordered decoded [QueryParam] entries.
+parse_query_list(q: Utf8String) -> [QueryParam] | UrlErr {
+    n = q.byte_len;
+    if n == 0 { [] } else {
+        st = loop {
+            initial pos = 0;
+            initial .out: [QueryParam] = [];
+            initial .err: UrlErr | #ok = #ok;
+            while pos < n && err is #ok;
+            amp = find_b(q, pos, n, 38);
+            end = if amp < 0 { n } else { amp };
+            if out.len >= URL_MAX_PARAMS {
+                err' = #limitExceeded;
+            } else if end > pos {
+                eq = find_b(q, pos, end, 61);
+                rk = if eq < 0 { q.slice(pos, end) } else { q.slice(pos, eq) };
+                rv = if eq < 0 { "" } else { q.slice(eq + 1, end) };
+                match (percent_decode_form(rk), percent_decode_form(rv)) {
+                    ((dk is Utf8String), (dv is Utf8String)) -> {
+                        out' = out.push(QueryParam(key: dk, value: dv));
+                    },
+                    (e, _) -> {
+                        err' = match e { (ue is UrlErr) -> ue, _ -> #invalidPercentEncoding };
+                    },
+                };
+            };
+            pos' = if amp < 0 { n } else { amp + 1 };
+        };
+        match st.err { #ok -> st.out, e -> e }
+    }
+}
+
+/// Parses a URL query string into a key-value map (`last value wins` on duplicate keys).
+parse_query_map(q: Utf8String) -> (Utf8String ->? Utf8String) | UrlErr = match parse_query_list(q) {
+    (ps is [QueryParam]) -> loop i {
+        initial .m: Utf8String ->? Utf8String = Map();
+        while i < ps.len;
+        p = ps[i];
+        m' = m.set(p.key, p.value);
+    }.m,
+    e -> e,
+};
+
+/// Encodes ordered [QueryParam] entries into `k=v&...` using RFC 3986 percent-encoding.
+format_query_list(params: [QueryParam]) -> Utf8String = loop i {
+    initial .out: [Utf8String] = [];
+    while i < params.len;
+    p = params[i];
+    out' = out.push(percent_encode(p.key) ++ "=" ++ percent_encode(p.value));
+}.out.concat("&");
+
+local lower_ascii(s: Utf8String) -> Utf8String = loop i {
+    initial .out: [Utf8String] = [];
+    while i < s.byte_len;
+    out' = out.push(from_codepoint(ascii_fold_lower(byte_or(s, i, 0))));
+}.out.concat("");
+
+local has_ctl(s: Utf8String) -> bool = loop i {
+    initial .bad = false;
+    while i < s.byte_len && !bad;
+    b = byte_or(s, i, 0);
+    if b < 32 || b == 127 {
+        bad' = true;
+    };
+}.bad;
+
+local valid_pct(s: Utf8String) -> bool = loop {
+    initial i = 0;
+    initial .ok = true;
+    while i < s.byte_len && ok;
+    if byte_or(s, i, 0) == 37 {
+        if i + 2 >= s.byte_len
+            || ascii_decode_hex_val(byte_or(s, i + 1, 0)) is #invalidHex
+            || ascii_decode_hex_val(byte_or(s, i + 2, 0)) is #invalidHex {
+            ok' = false;
+        } else {
+            i' = i + 3;
+        };
+    } else {
+        i' = i + 1;
+    };
+}.ok;
+
+local valid_scheme(s: Utf8String) -> bool = if s.byte_len == 0 || !ascii_is_alpha(byte_or(s, 0, 0)) {
+    false
+} else {
+    loop i {
+        initial .ok = true;
+        while i < s.byte_len && ok;
+        b = byte_or(s, i, 0);
+        if !ascii_is_alnum(b) && b != 43 && b != 45 && b != 46 {
+            ok' = false;
+        };
+    }.ok
+};
+
+local valid_reg_host(h: Utf8String) -> bool = loop i {
+    initial .ok = true;
+    while i < h.byte_len && ok;
+    b = byte_or(h, i, 0);
+    if b <= 32 || b >= 127 || b == 91 || b == 93 || b == 64 || b == 47 || b == 63 || b == 35 {
+        ok' = false;
+    };
+}.ok
+    && valid_pct(h);
+
+local struct AuthParts { ui: Utf8String, has_ui: bool, host: Utf8String, port: int, has_port: bool }
+
+local parse_authority(auth: Utf8String) -> AuthParts | UrlErr {
+    at = find_b(auth, 0, auth.byte_len, 64);
+    if at >= 0 && find_b(auth, at + 1, auth.byte_len, 64) >= 0 { #invalidAuthority } else {
+        has_ui = at >= 0;
+        ui = if has_ui { auth.slice(0, at) } else { "" };
+        hp = if has_ui { auth.slice(at + 1, auth.byte_len) } else { auth };
+        if has_ui && !valid_pct(ui) { #invalidPercentEncoding } else if hp.byte_len > 0
+            && byte_or(hp, 0, 0) == 91 {
+            rb = find_b(hp, 1, hp.byte_len, 93);
+            if rb < 0 { #invalidHost } else {
+                match parse_ipv6(hp.slice(1, rb)) {
+                    (v6 is Ipv6Addr) -> {
+                        canon = "[" ++ ipv6_format(v6) ++ "]";
+                        rest = hp.slice(rb + 1, hp.byte_len);
+                        if rest.byte_len == 0 {
+                            AuthParts(ui:, has_ui:, host: canon, port: 0, has_port: false)
+                        } else if byte_or(rest, 0, 0) != 58 { #invalidAuthority } else if rest.byte_len == 1 {
+                            AuthParts(ui:, has_ui:, host: canon, port: 0, has_port: false)
+                        } else {
+                            match parse_port(rest.slice(1, rest.byte_len)) {
+                                (p is int) -> AuthParts(ui:, has_ui:, host: canon, port: p, has_port: true),
+                                _ -> #invalidPort,
+                            }
+                        }
+                    },
+                    _ -> #invalidHost,
+                }
+            }
+        } else {
+            col = find_b(hp, 0, hp.byte_len, 58);
+            if col >= 0 && find_b(hp, col + 1, hp.byte_len, 58) >= 0 { #invalidHost } else {
+                hraw = if col < 0 { hp } else { hp.slice(0, col) };
+                if !valid_reg_host(hraw) { #invalidHost } else {
+                    hlow = lower_ascii(hraw);
+                    if col < 0 || col + 1 == hp.byte_len {
+                        AuthParts(ui:, has_ui:, host: hlow, port: 0, has_port: false)
+                    } else {
+                        match parse_port(hp.slice(col + 1, hp.byte_len)) {
+                            (p is int) -> AuthParts(ui:, has_ui:, host: hlow, port: p, has_port: true),
+                            _ -> #invalidPort,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Strictly parses an absolute RFC 3986 URL into structured components.
+url_parse(raw: Utf8String) -> Url | UrlErr {
+    n = raw.byte_len;
+    if n == 0 { #empty } else if has_ctl(raw) { #controlChar } else {
+        col = find_b(raw, 0, n, 58);
+        sl0 = find_b(raw, 0, n, 47);
+        qm0 = find_b(raw, 0, n, 63);
+        hs0 = find_b(raw, 0, n, 35);
+        if col <= 0 || sl0 >= 0 && sl0 < col || qm0 >= 0 && qm0 < col || hs0 >= 0 && hs0 < col {
+            #relativeUrl
+        } else if !valid_scheme(raw.slice(0, col)) { #invalidScheme } else {
+            scheme = lower_ascii(raw.slice(0, col));
+            after_sch = raw.slice(col + 1, n);
+            hpos = find_b(after_sch, 0, after_sch.byte_len, 35);
+            has_fragment = hpos >= 0;
+            fragment = if has_fragment { after_sch.slice(hpos + 1, after_sch.byte_len) } else { "" };
+            pre_frag = if has_fragment { after_sch.slice(0, hpos) } else { after_sch };
+            qpos = find_b(pre_frag, 0, pre_frag.byte_len, 63);
+            has_query = qpos >= 0;
+            query = if has_query { pre_frag.slice(qpos + 1, pre_frag.byte_len) } else { "" };
+            hier = if has_query { pre_frag.slice(0, qpos) } else { pre_frag };
+            if !valid_pct(query) || !valid_pct(fragment) { #invalidPercentEncoding } else if hier.byte_len
+                >= 2
+                && byte_or(hier, 0, 0) == 47
+                && byte_or(hier, 1, 0) == 47 {
+                after_sl = hier.slice(2, hier.byte_len);
+                pstart = find_b(after_sl, 0, after_sl.byte_len, 47);
+                auth_s = if pstart < 0 { after_sl } else { after_sl.slice(0, pstart) };
+                path = if pstart < 0 { "" } else { after_sl.slice(pstart, after_sl.byte_len) };
+                if !valid_pct(path) { #invalidPercentEncoding } else {
+                    match parse_authority(auth_s) {
+                        (a is AuthParts) -> Url(
+                            scheme:,
+                            userinfo: a.ui,
+                            has_userinfo: a.has_ui,
+                            host: a.host,
+                            has_authority: true,
+                            port: a.port,
+                            has_port: a.has_port,
+                            path:,
+                            query:,
+                            has_query:,
+                            fragment:,
+                            has_fragment:,
+                        ),
+                        (e is UrlErr) -> e,
+                    }
+                }
+            } else if !valid_pct(hier) { #invalidPercentEncoding } else {
+                Url(
+                    scheme:,
+                    userinfo: "",
+                    has_userinfo: false,
+                    host: "",
+                    has_authority: false,
+                    port: 0,
+                    has_port: false,
+                    path: hier,
+                    query:,
+                    has_query:,
+                    fragment:,
+                    has_fragment:,
+                )
+            }
+        }
+    }
+}
+
+/// Serializes [u] back into canonical RFC 3986 string form.
+url_format(u: Url) -> Utf8String {
+    auth = if u.has_authority {
+        ui = if u.has_userinfo { u.userinfo ++ "@" } else { "" };
+        pt = if u.has_port { ":" ++ ascii_int_to_dec(u.port) } else { "" };
+        "//" ++ ui ++ u.host ++ pt
+    } else { "" };
+    qs = if u.has_query { "?" ++ u.query } else { "" };
+    fr = if u.has_fragment { "#" ++ u.fragment } else { "" };
+    u.scheme ++ ":" ++ auth ++ u.path ++ qs ++ fr
+}
+
+/// Removes `.` and `..` dot-segments per RFC 3986 §5.2.4, preserving leading and trailing slashes.
+url_normalize_path(path: Utf8String) -> Utf8String {
+    n = path.byte_len;
+    if n == 0 { "" } else {
+        leading = byte_or(path, 0, 0) == 47;
+        st = loop {
+            initial pos = if leading { 1 } else { 0 };
+            initial .segs: [Utf8String] = [];
+            initial .trail = leading && n == 1;
+            while pos < n;
+            sl = find_b(path, pos, n, 47);
+            end = if sl < 0 { n } else { sl };
+            seg = path.slice(pos, end);
+            is_last = sl < 0;
+            if seg == "." {
+                trail' = true;
+            } else if seg == ".." {
+                if segs.len > 0 {
+                    segs' = segs.slice(0, segs.len - 1);
+                };
+                trail' = true;
+            } else if seg.byte_len > 0 {
+                segs' = segs.push(seg);
+                trail' = !is_last;
+            } else {
+                trail' = true;
+            };
+            pos' = if is_last { n } else { sl + 1 };
+        };
+        body = st.segs.concat("/");
+        if leading { "/" } else { "" } ++ body ++ if st.trail && st.segs.len > 0 { "/" } else { "" }
+    }
+}
+
+url_default_port(scheme: Utf8String) -> int = match scheme {
+    "http" -> 80,
+    "https" -> 443,
+    "ws" -> 80,
+    "wss" -> 443,
+    "ftp" -> 21,
+    "ssh" -> 22,
+    "dns" -> 53,
+    _ -> -1,
+};
+
+url_effective_port(u: Url) -> int = if u.has_port { u.port } else { url_default_port(u.scheme) };
+
+url_host_port(u: Url) -> Utf8String {
+    p = url_effective_port(u);
+    if p >= 0 { u.host ++ ":" ++ ascii_int_to_dec(p) } else { u.host }
+}
+
+url_request_target(u: Url) -> Utf8String {
+    p = if u.path.byte_len == 0 { "/" } else { u.path };
+    if u.has_query { p ++ "?" ++ u.query } else { p }
+}
+
+url_query_params(u: Url) -> [QueryParam] | UrlErr = if !u.has_query { [] } else { parse_query_list(u.query) };
+
+url_query_map(u: Url) -> (Utf8String ->? Utf8String) | UrlErr = if !u.has_query { Map() } else {
+    parse_query_map(u.query)
+};
+
+url_builder(scheme: Utf8String, host: Utf8String) -> Url = Url(
+    scheme: lower_ascii(scheme),
+    userinfo: "",
+    has_userinfo: false,
+    host: lower_ascii(host),
+    has_authority: true,
+    port: 0,
+    has_port: false,
+    path: "",
+    query: "",
+    has_query: false,
+    fragment: "",
+    has_fragment: false,
+);
+
+url_with_userinfo(u: Url, userinfo: Utf8String) -> Url = u with { userinfo = userinfo, has_userinfo = true };
+
+url_with_port(u: Url, port: int) -> Url = u with { port = port, has_port = true };
+
+url_with_path(u: Url, path: Utf8String) -> Url = u with { path = path };
+
+url_with_query(u: Url, query: Utf8String) -> Url = u with { query = query, has_query = true };
+
+url_with_query_param(u: Url, key: Utf8String, value: Utf8String) -> Url {
+    pair = percent_encode(key) ++ "=" ++ percent_encode(value);
+    nq = if u.has_query && u.query.byte_len > 0 { u.query ++ "&" ++ pair } else { pair };
+    u with { query = nq, has_query = true }
+}
+
+url_with_fragment(u: Url, fragment: Utf8String) -> Url = u with { fragment = fragment, has_fragment = true };

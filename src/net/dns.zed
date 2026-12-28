@@ -1,0 +1,290 @@
+//! Pure-Zed RFC 1035 DNS wire query/response codec and deterministic hosts resolver (`libzed::net::dns`,
+//! `PortCaps = []`).
+
+import src.net.ip_addr.{IpAddr, Ipv4Addr, Ipv6Addr, ipv4_broadcast, ipv4_localhost, ipv6_localhost, parse_ip};
+import src.text.text.ascii.{ascii_fold_lower, ascii_is_alnum};
+
+/// Standard DNS record type codes (`A`, `CNAME`, `AAAA`).
+DNS_TYPE = { #a -> 1, #cname -> 5, #aaaa -> 28 };
+
+/// Fail-closed DNS validation, wire codec, and resolution error atoms.
+type DnsErr = #invalidName
+    | #truncated
+    | #formatError
+    | #notFound
+    | #serverFailure
+    | #pointerLoop
+    | #limitExceeded;
+
+/// Single decoded DNS A/AAAA answer resource record.
+struct DnsAnswer { name: Utf8String, rtype: int, ttl: int, ip: IpAddr }
+
+/// Decoded DNS response header summary and IP answers.
+struct DnsResponse { id: int, rcode: int, answers: [DnsAnswer] }
+
+/// Deterministic hosts-table resolver mapping normalized hostnames to `[IpAddr]`.
+struct DnsResolver { hosts: Utf8String ->? [IpAddr] }
+
+local DNS_LIM = { #maxName -> 253, #maxLabel -> 63, #maxJumps -> 16, #maxQd -> 16, #maxAn -> 64 };
+
+local byte_or(s: Utf8String, i: int, d: int) -> int = s.byte_at(i) else #outOfBounds -> @sentinel d;
+
+local u8_at(xs: [int], i: int) -> int = if i >= 0 && i < xs.len { bitAnd(xs[i], 255) } else { 0 };
+
+local u16_be(xs: [int], pos: int) -> int = bitOr(shl(u8_at(xs, pos), 8), u8_at(xs, pos + 1));
+
+local u32_be(xs: [int], pos: int) -> int = bitOr(
+    bitOr(shl(u8_at(xs, pos), 24), shl(u8_at(xs, pos + 1), 16)),
+    bitOr(shl(u8_at(xs, pos + 2), 8), u8_at(xs, pos + 3)),
+);
+
+local strip_trailing_dot(s: Utf8String) -> Utf8String = if s.byte_len > 0
+    && byte_or(s, s.byte_len - 1, 0) == 46 { s.slice(0, s.byte_len - 1) } else { s };
+
+/// Validates RFC 1035 / RFC 1123 hostname syntax (`1..=253` bytes, `1..=63` char `[A-Za-z0-9-]` labels).
+dns_is_valid_hostname(name: Utf8String) -> bool {
+    s = strip_trailing_dot(name);
+    n = s.byte_len;
+    if n <= 0 || n > DNS_LIM[#maxName] { false } else {
+        st = loop i {
+            initial .ok = true;
+            initial .lbl_len = 0;
+            initial .prev = 0;
+            while i < n && ok;
+            b = byte_or(s, i, 0);
+            if b == 46 {
+                if lbl_len == 0 || prev == 45 {
+                    ok' = false;
+                } else {
+                    lbl_len' = 0;
+                    prev' = b;
+                };
+            } else if lbl_len >= DNS_LIM[#maxLabel] {
+                ok' = false;
+            } else if lbl_len == 0 && b == 45 {
+                ok' = false;
+            } else if !ascii_is_alnum(b) && b != 45 {
+                ok' = false;
+            } else {
+                lbl_len' = lbl_len + 1;
+                prev' = b;
+            };
+        };
+        st.ok && st.lbl_len > 0 && st.prev != 45
+    }
+}
+
+/// Normalizes a DNS hostname to lowercase ASCII without any trailing root dot.
+dns_normalize_name(name: Utf8String) -> Utf8String {
+    s = strip_trailing_dot(name);
+    loop i {
+        initial .out: [Utf8String] = [];
+        while i < s.byte_len;
+        out' = out.push(from_codepoint(ascii_fold_lower(byte_or(s, i, 0))));
+    }.out.concat("")
+}
+
+/// Creates an empty deterministic [DnsResolver].
+dns_resolver_new() -> DnsResolver = DnsResolver(hosts: Map());
+
+/// Registers [ips] under normalized hostname [host] in [r].
+dns_resolver_add(r: DnsResolver, host: Utf8String, ips: [IpAddr]) -> DnsResolver = DnsResolver(
+    hosts: r.hosts.set(dns_normalize_name(host), ips),
+);
+
+/// Resolves [host] against IP literals, custom hosts map [r], and built-in loopback names.
+dns_resolver_lookup(r: DnsResolver, host: Utf8String) -> [IpAddr] | DnsErr {
+    unb = if host.byte_len >= 2 && byte_or(host, 0, 0) == 91 && byte_or(host, host.byte_len - 1, 0) == 93 {
+        host.slice(1, host.byte_len - 1)
+    } else { host };
+    match parse_ip(unb) {
+        (ip is IpAddr) -> [ip],
+        _ -> if !dns_is_valid_hostname(host) { #invalidName } else {
+            norm = dns_normalize_name(host);
+            if r.hosts.contains(norm) { r.hosts.get(norm) else #notFound -> @sentinel [] } else if norm
+                == "localhost"
+                || norm == "ip6-localhost" { [#v4(ipv4_localhost()), #v6(ipv6_localhost())] } else if norm
+                == "broadcasthost" { [#v4(ipv4_broadcast())] } else { #notFound }
+        },
+    }
+}
+
+/// Encodes a standard RFC 1035 recursive DNS query packet (`RD=1`, `QDCOUNT=1`, `QCLASS=IN`).
+dns_encode_query(id: int, host: Utf8String, qtype: int) -> [int] | DnsErr {
+    if !dns_is_valid_hostname(host) { #invalidName } else {
+        norm = dns_normalize_name(host);
+        n = norm.byte_len;
+        hdr: [int] = [bitAnd(shr(id, 8), 255), bitAnd(id, 255), 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        with_q = loop {
+            initial pos = 0;
+            initial .out = hdr;
+            while pos < n;
+            dot = loop {
+                initial i = pos;
+                initial .hit = -1;
+                while i < n && hit < 0;
+                if byte_or(norm, i, 0) == 46 {
+                    hit' = i;
+                };
+                i' = i + 1;
+            }.hit;
+            end = if dot < 0 { n } else { dot };
+            lbl_len = end - pos;
+            o1 = loop k {
+                initial .acc = out.push(lbl_len);
+                while k < lbl_len;
+                acc' = acc.push(byte_or(norm, pos + k, 0));
+            }.acc;
+            out' = o1;
+            pos' = if dot < 0 { n } else { dot + 1 };
+        }.out;
+        with_q.push(0).push(bitAnd(shr(qtype, 8), 255)).push(bitAnd(qtype, 255)).push(0).push(1)
+    }
+}
+
+local struct NameDec { name: Utf8String, next_pos: int }
+
+local contains_int(xs: [int], v: int) -> bool = loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    if xs[i] == v {
+        hit' = true;
+    };
+}.hit;
+
+/// Decodes a compressed or uncompressed RFC 1035 domain name with cycle detection (`#pointerLoop`).
+local decode_dns_name(pkt: [int], start: int) -> NameDec | DnsErr {
+    st = loop {
+        initial .pos = start;
+        initial .end_pos = -1;
+        initial .jumps = 0;
+        initial .seen: [int] = [];
+        initial .labels: [Utf8String] = [];
+        initial .done = false;
+        initial .err: DnsErr | #ok = #ok;
+        while !done && err is #ok;
+        if pos < 0 || pos >= pkt.len {
+            err' = #truncated;
+        } else {
+            b = u8_at(pkt, pos);
+            top = bitAnd(b, 192);
+            if b == 0 {
+                if end_pos < 0 {
+                    end_pos' = pos + 1;
+                };
+                done' = true;
+            } else if top == 192 {
+                if pos + 1 >= pkt.len {
+                    err' = #truncated;
+                } else {
+                    ptr = bitOr(shl(bitAnd(b, 63), 8), u8_at(pkt, pos + 1));
+                    if jumps >= DNS_LIM[#maxJumps] || ptr == pos || contains_int(seen, ptr) {
+                        err' = #pointerLoop;
+                    } else if ptr >= pkt.len {
+                        err' = #truncated;
+                    } else {
+                        if end_pos < 0 {
+                            end_pos' = pos + 2;
+                        };
+                        seen' = seen.push(pos);
+                        pos' = ptr;
+                        jumps' = jumps + 1;
+                    };
+                };
+            } else if top != 0 {
+                err' = #formatError;
+            } else if pos + 1 + b > pkt.len {
+                err' = #truncated;
+            } else {
+                lbl = loop k {
+                    initial .cs: [Utf8String] = [];
+                    while k < b;
+                    ch = u8_at(pkt, pos + 1 + k);
+                    cs' = cs.push(
+                        from_codepoint(if ch >= 32 && ch <= 126 { ascii_fold_lower(ch) } else { 63 }),
+                    );
+                }.cs.concat("");
+                labels' = labels.push(lbl);
+                pos' = pos + 1 + b;
+            };
+        };
+    };
+    match st.err { #ok -> NameDec(name: st.labels.concat("."), next_pos: st.end_pos), (e is DnsErr) -> e }
+}
+
+/// Decodes an RFC 1035 DNS response packet, extracting all `A` and `AAAA` answer records.
+dns_decode_response(pkt: [int]) -> DnsResponse | DnsErr {
+    if pkt.len < 12 { #truncated } else {
+        id = u16_be(pkt, 0);
+        rcode = bitAnd(u16_be(pkt, 2), 15);
+        qdcount = u16_be(pkt, 4);
+        ancount = u16_be(pkt, 6);
+        if qdcount > DNS_LIM[#maxQd] || ancount > DNS_LIM[#maxAn] { #limitExceeded } else {
+            qst = loop q {
+                initial .pos = 12;
+                initial .err: DnsErr | #ok = #ok;
+                while q < qdcount && err is #ok;
+                match decode_dns_name(pkt, pos) {
+                    (nd is NameDec) -> if nd.next_pos + 4 > pkt.len {
+                        err' = #truncated;
+                    } else {
+                        pos' = nd.next_pos + 4;
+                    },
+                    (e is DnsErr) -> {
+                        err' = e;
+                    },
+                };
+            };
+            match qst.err {
+                (e is DnsErr) -> e,
+                #ok -> {
+                    ast = loop a {
+                        initial .pos = qst.pos;
+                        initial .ans: [DnsAnswer] = [];
+                        initial .err: DnsErr | #ok = #ok;
+                        while a < ancount && err is #ok;
+                        match decode_dns_name(pkt, pos) {
+                            (nd is NameDec) -> if nd.next_pos + 10 > pkt.len {
+                                err' = #truncated;
+                            } else {
+                                rtype = u16_be(pkt, nd.next_pos);
+                                ttl = u32_be(pkt, nd.next_pos + 4);
+                                rdlen = u16_be(pkt, nd.next_pos + 8);
+                                rpos = nd.next_pos + 10;
+                                if rpos + rdlen > pkt.len {
+                                    err' = #truncated;
+                                } else {
+                                    if rtype == DNS_TYPE[#a] && rdlen == 4 {
+                                        ip = #v4(
+                                            Ipv4Addr(
+                                                a: u8_at(pkt, rpos),
+                                                b: u8_at(pkt, rpos + 1),
+                                                c: u8_at(pkt, rpos + 2),
+                                                d: u8_at(pkt, rpos + 3),
+                                            ),
+                                        );
+                                        ans' = ans.push(DnsAnswer(name: nd.name, rtype:, ttl:, ip:));
+                                    } else if rtype == DNS_TYPE[#aaaa] && rdlen == 16 {
+                                        segs = loop s {
+                                            initial .out: [int] = [];
+                                            while s < 8;
+                                            out' = out.push(u16_be(pkt, rpos + s * 2));
+                                        }.out;
+                                        ans' = ans.push(
+                                            DnsAnswer(name: nd.name, rtype:, ttl:, ip: #v6(Ipv6Addr(segs:))),
+                                        );
+                                    };
+                                    pos' = rpos + rdlen;
+                                };
+                            },
+                            (e is DnsErr) -> {
+                                err' = e;
+                            },
+                        };
+                    };
+                    match ast.err { #ok -> DnsResponse(id:, rcode:, answers: ast.ans), (e is DnsErr) -> e }
+                },
+            }
+        }
+    }
+}

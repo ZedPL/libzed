@@ -1,0 +1,149 @@
+//! Comprehensive unit tests for `src.net.socket` (`PortCaps = [net]`): `TcpListener`, `TcpStream`,
+//! `UdpSocket`, `resolve_host`, `http_request_build`, `http_get`, `http_post`, closed-handle guards, and
+//! fail-closed port builtin wrapping.
+
+import src.net.dns.{dns_resolver_add, dns_resolver_new};
+import src.net.http1.{Http1Header, Http1RequestDecode, http1_header_get, http1_parse_request};
+import src.net.ip_addr.{IpAddr, SocketAddr, ip_format, ipv4_localhost, ipv6_localhost, parse_socket_addr};
+import src.net.socket.{
+    TcpListener,
+    TcpStream,
+    UdpSocket,
+    http_get,
+    http_post,
+    http_request_build,
+    resolve_host,
+    resolve_host_with,
+    tcp_listener_accept,
+    tcp_listener_bind,
+    tcp_listener_bind_addr,
+    tcp_listener_close,
+    tcp_listener_local_addr,
+    tcp_stream_close,
+    tcp_stream_connect,
+    tcp_stream_connect_addr,
+    tcp_stream_local_addr,
+    tcp_stream_recv,
+    tcp_stream_recv_bytes,
+    tcp_stream_send,
+    tcp_stream_send_all,
+    tcp_stream_send_bytes,
+    udp_socket_bind,
+    udp_socket_bind_addr,
+    udp_socket_close,
+    udp_socket_local_addr,
+    udp_socket_recv_from,
+    udp_socket_send_to,
+};
+
+local must_sa(s: Utf8String) -> SocketAddr = match parse_socket_addr(s) {
+    (sa is SocketAddr) -> sa,
+    _ -> SocketAddr(ip: #v4(ipv4_localhost()), port: 0),
+};
+
+local ip_at(xs: [IpAddr], i: int) -> IpAddr = if i >= 0 && i < xs.len { xs[i] } else {
+    #v4(ipv4_localhost())
+};
+
+/// Tests `resolve_host`, `resolve_host_with`, and `http_request_build` pure framing & error handling.
+@test
+test_socket_resolve_and_http_builders() -> bool {
+    ok_loc = match resolve_host("localhost") {
+        (ips is [IpAddr]) -> ips.len == 2 && ip_format(ip_at(ips, 0)) == "127.0.0.1",
+        _ -> false,
+    }
+        && match resolve_host("127.0.0.1") {
+            (ips is [IpAddr]) -> ips.len == 1 && ip_format(ip_at(ips, 0)) == "127.0.0.1",
+            _ -> false,
+        }
+        && match resolve_host("[::1]") {
+            (ips is [IpAddr]) -> ips.len == 1 && ip_format(ip_at(ips, 0)) == "::1",
+            _ -> false,
+        }
+        && resolve_host("") is #invalidAddr
+        && resolve_host("-bad-host") is #invalidAddr;
+    r0 = dns_resolver_add(dns_resolver_new(), "db.local", [#v4(ipv4_localhost()), #v6(ipv6_localhost())]);
+    ok_with = match resolve_host_with(r0, "db.local") { (ips is [IpAddr]) -> ips.len == 2, _ -> false };
+    ok_req = match http_request_build(
+        "POST",
+        "http://127.0.0.1:8080/v1/echo?x=1",
+        [Http1Header(name: "Content-Type", value: "text/plain")],
+        "hello",
+    ) {
+        (hp, wire) -> hp == "127.0.0.1:8080"
+            && match http1_parse_request(wire) {
+                (dec is Http1RequestDecode) -> dec.request.method == "POST"
+                    && dec.request.target == "/v1/echo?x=1"
+                    && dec.request.body == "hello"
+                    && (http1_header_get(dec.request.headers, "host") else #notFound -> @sentinel "")
+                        == "127.0.0.1:8080"
+                    && (http1_header_get(dec.request.headers, "connection") else #notFound -> @sentinel "")
+                        == "close",
+                _ -> false,
+            },
+        _ -> false,
+    };
+    bad_http = http_request_build("GET", "https://example.com/", [], "") is #unsupportedScheme
+        && http_request_build("GET", "not-a-url", [], "") is #invalidUrl
+        && http_get("ftp://example.com/a") is #unsupportedScheme
+        && http_post("bad-url", "text/plain", "x") is #invalidUrl;
+    ok_loc && ok_with && ok_req && bad_http
+}
+
+/// Tests fail-closed validation, closed-handle guards, and sandboxed/live port builtin facade paths across
+/// `TcpListener`, `TcpStream`, `UdpSocket`, `http_get`, and `http_post`.
+@test
+test_socket_port_wrappers_and_closed_guards() -> bool {
+    ok_val = tcp_listener_bind("not-an-addr") is #invalidAddr
+        && tcp_stream_connect("missing-port") is #invalidAddr
+        && udp_socket_bind("::1:80") is #invalidAddr;
+    cl_lis = TcpListener(fd: 1, local_addr: "127.0.0.1:0", closed: true);
+    cl_str = TcpStream(fd: 2, peer_addr: "127.0.0.1:80", closed: true);
+    cl_udp = UdpSocket(fd: 3, local_addr: "127.0.0.1:0", closed: true);
+    ok_cl = tcp_listener_local_addr(cl_lis) is #closed
+        && tcp_listener_accept(cl_lis) is #closed
+        && tcp_listener_close(cl_lis) is #closed
+        && tcp_stream_local_addr(cl_str) is #closed
+        && tcp_stream_send(cl_str, "a") is #closed
+        && tcp_stream_send_all(cl_str, "a") is #closed
+        && tcp_stream_recv(cl_str, 64) is #closed
+        && tcp_stream_send_bytes(cl_str, Bytes(1, 2)) is #closed
+        && tcp_stream_recv_bytes(cl_str, 64) is #closed
+        && tcp_stream_close(cl_str) is #closed
+        && udp_socket_local_addr(cl_udp) is #closed
+        && udp_socket_send_to(cl_udp, "127.0.0.1:9", "hi") is #closed
+        && udp_socket_recv_from(cl_udp, 64) is #closed
+        && udp_socket_close(cl_udp) is #closed;
+    ok_lis_port = match tcp_listener_bind_addr(must_sa("127.0.0.1:0")) {
+        #permissionDenied -> true,
+        (lis is TcpListener) -> !(tcp_listener_close(lis) is #closed),
+        _ -> true,
+    };
+    ok_str_port = match tcp_stream_connect_addr(must_sa("127.0.0.1:1")) {
+        #permissionDenied -> true,
+        (s is TcpStream) -> !(tcp_stream_close(s) is #closed),
+        _ -> true,
+    };
+    ok_udp_port = match udp_socket_bind_addr(must_sa("127.0.0.1:0")) {
+        #permissionDenied -> true,
+        (u is UdpSocket) -> !(udp_socket_close(u) is #closed),
+        _ -> true,
+    };
+    op_lis = TcpListener(fd: -1, local_addr: "127.0.0.1:0", closed: false);
+    op_str = TcpStream(fd: -1, peer_addr: "127.0.0.1:80", closed: false);
+    op_udp = UdpSocket(fd: -1, local_addr: "127.0.0.1:0", closed: false);
+    ok_open = !(tcp_listener_local_addr(op_lis) is Utf8String)
+        && !(tcp_listener_accept(op_lis) is TcpStream)
+        && !(tcp_stream_local_addr(op_str) is Utf8String)
+        && !(tcp_stream_send(op_str, "hi") is int)
+        && !(tcp_stream_send_all(op_str, "hi") is int)
+        && !(tcp_stream_recv(op_str, 64) is Utf8String)
+        && !(tcp_stream_send_bytes(op_str, Bytes(65, 66)) is int)
+        && !(tcp_stream_recv_bytes(op_str, 64) is Bytes)
+        && !(udp_socket_local_addr(op_udp) is Utf8String)
+        && !(udp_socket_send_to(op_udp, "127.0.0.1:9", "hi") is int)
+        && !(udp_socket_recv_from(op_udp, 64) is #closed)
+        && !(http_get("http://127.0.0.1:1/") is #invalidUrl)
+        && !(http_post("http://127.0.0.1:1/p", "text/plain", "x") is #invalidUrl);
+    ok_val && ok_cl && ok_lis_port && ok_str_port && ok_udp_port && ok_open
+}

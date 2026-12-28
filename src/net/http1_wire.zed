@@ -1,0 +1,210 @@
+//! Pure-Zed low-level HTTP/1.1 wire scanning, ASCII case-folding, radix parsing, and status reason table
+//! (`libzed::net::http1_wire`, `PortCaps = []`).
+
+import src.text.text.ascii.{ascii_decode_hex_val, ascii_fold_lower, ascii_is_digit};
+
+/// HTTP/1.1 framing and DoS protection limits.
+H1_LIM = { #maxLine -> 8192, #maxHeaders -> 128, #maxBody -> 16777216, #maxInt -> 1000000000 };
+
+/// Safe byte read returning sentinel [d] on out-of-bounds.
+h1_byte_or(s: Utf8String, i: int, d: int) -> int = s.byte_at(i) else #outOfBounds -> @sentinel d;
+
+/// Case-insensitive ASCII string equality (RFC 9110 §5.1).
+h1_eq_ci(a: Utf8String, b: Utf8String) -> bool = a.byte_len == b.byte_len
+    && loop i {
+        initial .eq = true;
+        while i < a.byte_len && eq;
+        if ascii_fold_lower(h1_byte_or(a, i, -1)) != ascii_fold_lower(h1_byte_or(b, i, -2)) {
+            eq' = false;
+        };
+    }.eq;
+
+/// Returns `true` iff [b] is HTTP optional whitespace (SP or HTAB).
+h1_is_ows(b: int) -> bool = b == 32 || b == 9;
+
+/// Trims leading and trailing HTTP OWS (SP / HTAB) from [s].
+h1_trim_ows(s: Utf8String) -> Utf8String {
+    n = s.byte_len;
+    lo = loop {
+        initial .i = 0;
+        while i < n && h1_is_ows(h1_byte_or(s, i, 0));
+        i' = i + 1;
+    }.i;
+    hi = loop {
+        initial .j = n;
+        while j > lo && h1_is_ows(h1_byte_or(s, j - 1, 0));
+        j' = j - 1;
+    }.j;
+    s.slice(lo, hi)
+}
+
+/// Returns `true` iff [s] has `\r\n` at byte offset [pos].
+h1_is_crlf_at(s: Utf8String, pos: int) -> bool = pos >= 0
+    && pos + 1 < s.byte_len
+    && h1_byte_or(s, pos, 0) == 13
+    && h1_byte_or(s, pos + 1, 0) == 10;
+
+/// Finds the first index of `\r\n` in [s] starting at [from], or `-1`.
+h1_find_crlf(s: Utf8String, from: int) -> int = loop {
+    initial i = from;
+    initial .hit = -1;
+    while i + 1 < s.byte_len && hit < 0;
+    if h1_is_crlf_at(s, i) {
+        hit' = i;
+    };
+    i' = i + 1;
+}.hit;
+
+/// Finds the first index of byte [target] in [s] within `[lo..hi)`, or `-1`.
+h1_find_b(s: Utf8String, lo: int, hi: int, target: int) -> int = loop {
+    initial i = lo;
+    initial .hit = -1;
+    while i < hi && hit < 0;
+    if h1_byte_or(s, i, -1) == target {
+        hit' = i;
+    };
+    i' = i + 1;
+}.hit;
+
+/// Returns `true` iff [s] contains CR, LF, or NUL (header injection guard).
+h1_has_crlf(s: Utf8String) -> bool = loop i {
+    initial .bad = false;
+    while i < s.byte_len && !bad;
+    b = h1_byte_or(s, i, 0);
+    if b == 13 || b == 10 || b == 0 {
+        bad' = true;
+    };
+}.bad;
+
+/// Validates an HTTP header field-name token (non-empty, visible ASCII without `:` or whitespace).
+h1_valid_hdr_name(s: Utf8String) -> bool = s.byte_len > 0
+    && loop i {
+        initial .ok = true;
+        while i < s.byte_len && ok;
+        b = h1_byte_or(s, i, 0);
+        if b <= 32 || b >= 127 || b == 58 {
+            ok' = false;
+        };
+    }.ok;
+
+/// Parses a non-negative ASCII base-10 integer capped at `H1_LIM[#maxInt]`, or `-1`.
+h1_parse_dec(s: Utf8String) -> int {
+    n = s.byte_len;
+    if n <= 0 || n > 12 { -1 } else {
+        st = loop i {
+            initial .acc = 0;
+            initial .ok = true;
+            while i < n && ok;
+            b = h1_byte_or(s, i, 0);
+            if !ascii_is_digit(b) || acc * 10 + (b - 48) > H1_LIM[#maxInt] {
+                ok' = false;
+            } else {
+                acc' = acc * 10 + (b - 48);
+            };
+        };
+        if st.ok { st.acc } else { -1 }
+    }
+}
+
+/// Parses a non-negative ASCII hexadecimal integer capped at `H1_LIM[#maxInt]`, or `-1`.
+h1_parse_hex(s: Utf8String) -> int {
+    n = s.byte_len;
+    if n <= 0 || n > 10 { -1 } else {
+        st = loop i {
+            initial .acc = 0;
+            initial .ok = true;
+            while i < n && ok;
+            match ascii_decode_hex_val(h1_byte_or(s, i, 0)) {
+                #invalidHex -> {
+                    ok' = false;
+                },
+                nib -> if acc * 16 + nib > H1_LIM[#maxInt] {
+                    ok' = false;
+                } else {
+                    acc' = acc * 16 + nib;
+                },
+            };
+        };
+        if st.ok { st.acc } else { -1 }
+    }
+}
+
+/// Formats a non-negative integer as lowercase hexadecimal ASCII.
+h1_format_hex_lo(v: int) -> Utf8String = if v <= 0 { "0" } else {
+    rev = loop {
+        initial rem = v;
+        initial .out: [Utf8String] = [];
+        while rem > 0;
+        n = bitAnd(rem, 15);
+        out' = out.push(from_codepoint(if n < 10 { 48 + n } else { 87 + n }));
+        rem' = shr(rem, 4);
+    }.out;
+    loop {
+        initial i = rev.len - 1;
+        initial .ord: [Utf8String] = [];
+        while i >= 0 && i < rev.len;
+        ord' = ord.push(rev[i]);
+        i' = i - 1;
+    }.ord.concat("")
+};
+
+/// Encodes [body] in RFC 9112 §7.1 chunked framing using chunks of at most [chunk_size] bytes.
+h1_encode_chunked(body: Utf8String, chunk_size: int) -> Utf8String {
+    cs = if chunk_size <= 0 { 4096 } else { chunk_size };
+    n = body.byte_len;
+    parts = loop {
+        initial pos = 0;
+        initial .out: [Utf8String] = [];
+        while pos < n;
+        end = if pos + cs < n { pos + cs } else { n };
+        out' = out.push(h1_format_hex_lo(end - pos) ++ "\r\n" ++ body.slice(pos, end) ++ "\r\n");
+        pos' = end;
+    }.out;
+    parts.push("0\r\n\r\n").concat("")
+}
+
+/// Checks whether comma-separated token list [val] contains [token] case-insensitively.
+h1_list_has_token(val: Utf8String, token: Utf8String) -> bool = loop {
+    initial pos = 0;
+    initial .ok = false;
+    while pos < val.byte_len && !ok;
+    cm = h1_find_b(val, pos, val.byte_len, 44);
+    end = if cm < 0 { val.byte_len } else { cm };
+    if h1_eq_ci(h1_trim_ows(val.slice(pos, end)), token) {
+        ok' = true;
+    };
+    pos' = if cm < 0 { val.byte_len } else { cm + 1 };
+}.ok;
+
+/// Returns the standard RFC 9110 reason phrase for [status].
+h1_status_reason(status: int) -> Utf8String = match status {
+    100 -> "Continue",
+    101 -> "Switching Protocols",
+    200 -> "OK",
+    201 -> "Created",
+    202 -> "Accepted",
+    204 -> "No Content",
+    206 -> "Partial Content",
+    301 -> "Moved Permanently",
+    302 -> "Found",
+    304 -> "Not Modified",
+    307 -> "Temporary Redirect",
+    308 -> "Permanent Redirect",
+    400 -> "Bad Request",
+    401 -> "Unauthorized",
+    403 -> "Forbidden",
+    404 -> "Not Found",
+    405 -> "Method Not Allowed",
+    408 -> "Request Timeout",
+    409 -> "Conflict",
+    413 -> "Payload Too Large",
+    426 -> "Upgrade Required",
+    429 -> "Too Many Requests",
+    431 -> "Request Header Fields Too Large",
+    500 -> "Internal Server Error",
+    501 -> "Not Implemented",
+    502 -> "Bad Gateway",
+    503 -> "Service Unavailable",
+    504 -> "Gateway Timeout",
+    _ -> "",
+};

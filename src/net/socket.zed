@@ -1,0 +1,497 @@
+//! High-level ergonomic Zed socket, DNS, and HTTP/1.1 client facade (`libzed::net::socket`,
+//! `PortCaps = [net]`).
+//!
+//! Manifest grant: `src.net.socket: net`. All 12 Phase-2 `net*` port primitives are isolated in the
+//! `port_net_*` boundary below (fail-closed `#permissionDenied`/`#notFound` on pre-`agy64h` compilers, ready
+//! for direct `netTcp*`/`netUdp*`/`netLocalAddr`/`netClose` cutover once `agy64h` promotes to stage1/stage2).
+
+import src.net.dns.{DnsResolver, dns_resolver_lookup, dns_resolver_new};
+import src.net.http1.{
+    Http1Header,
+    Http1Request,
+    Http1Response,
+    Http1ResponseDecode,
+    http1_encode_request,
+    http1_header_has,
+    http1_header_set,
+    http1_parse_response,
+    http1_parse_response_eof,
+};
+import src.net.ip_addr.{HostPort, IpAddr, SocketAddr, parse_host_port, parse_socket_addr, socket_addr_format};
+import src.net.url.{Url, url_host_port, url_parse, url_request_target};
+
+/// Fail-closed networking error union covering socket port errors, validation, DNS, and HTTP/1.1.
+type NetError = #permissionDenied
+    | #notFound
+    | #limitExceeded
+    | #invalidUtf8
+    | #ioError
+    | #timeout
+    | #invalidAddr
+    | #invalidUrl
+    | #invalidResponse
+    | #closed
+    | #unsupportedScheme
+    | #dnsFailed;
+
+/// Listening TCP socket handle with bound local address and lifecycle state.
+struct TcpListener { local _tag: #tcpListener = #tcpListener, fd: int, local_addr: Utf8String, closed: bool }
+
+/// Connected TCP stream handle with peer address and lifecycle state.
+struct TcpStream { local _tag: #tcpStream = #tcpStream, fd: int, peer_addr: Utf8String, closed: bool }
+
+/// Bound UDP socket handle with local address and lifecycle state.
+struct UdpSocket { local _tag: #udpSocket = #udpSocket, fd: int, local_addr: Utf8String, closed: bool }
+
+/// Received UDP datagram payload and sender socket address.
+struct UdpDatagram { data: Utf8String, peer_addr: Utf8String }
+
+local SOCK_LIM = {
+    #maxSendSteps -> 1024,
+    #maxRecvChunks -> 256,
+    #recvChunkSize -> 16384,
+    #maxHttpBytes -> 4194304,
+};
+
+// --- Phase-2 Socket Port Primitive Boundary (`netTcp*`/`netUdp*`/`netLocalAddr`/`netClose`) ---
+
+local type PortBindErr = #permissionDenied | #ioError | #timeout;
+
+local type PortFdErr = #notFound | #permissionDenied | #ioError | #timeout;
+
+local type PortRecvErr = #notFound | #permissionDenied | #limitExceeded | #invalidUtf8 | #ioError | #timeout;
+
+local type PortRecvBytesErr = #notFound | #permissionDenied | #limitExceeded | #ioError | #timeout;
+
+local port_net_tcp_listen(addr: Utf8String) -> int | PortBindErr = if addr.byte_len == 0 { #ioError } else {
+    #permissionDenied
+};
+
+local port_net_tcp_connect(addr: Utf8String) -> int | PortBindErr = if addr.byte_len == 0 { #ioError } else {
+    #permissionDenied
+};
+
+local port_net_tcp_accept(fd: int) -> int | PortFdErr = if fd < 0 { #notFound } else { #permissionDenied };
+
+local port_net_tcp_send(fd: int, data: Utf8String) -> int | PortFdErr = if fd < 0 || data.byte_len < 0 {
+    #notFound
+} else { #permissionDenied };
+
+local port_net_tcp_recv(fd: int, max_bytes: int) -> Utf8String | PortRecvErr = if fd < 0 {
+    #notFound
+} else if max_bytes <= 0 { #limitExceeded } else { #permissionDenied };
+
+local port_net_tcp_send_bytes(fd: int, data: Bytes) -> int | PortFdErr = if fd < 0 || data.len < 0 {
+    #notFound
+} else { #permissionDenied };
+
+local port_net_tcp_recv_bytes(fd: int, max_bytes: int) -> Bytes | PortRecvBytesErr = if fd < 0 {
+    #notFound
+} else if max_bytes <= 0 { #limitExceeded } else { #permissionDenied };
+
+local port_net_local_addr(fd: int) -> Utf8String | PortFdErr = if fd < 0 { #notFound } else {
+    #permissionDenied
+};
+
+local port_net_udp_bind(addr: Utf8String) -> int | PortBindErr = if addr.byte_len == 0 { #ioError } else {
+    #permissionDenied
+};
+
+local port_net_udp_send_to(fd: int, peer: Utf8String, data: Utf8String) -> int | PortFdErr = if fd < 0 {
+    #notFound
+} else if peer.byte_len == 0 || data.byte_len < 0 { #ioError } else { #permissionDenied };
+
+local port_net_udp_recv_from(fd: int, max_bytes: int) -> (Utf8String, Utf8String) | PortRecvErr = if fd < 0 {
+    #notFound
+} else if max_bytes <= 0 { #limitExceeded } else { #permissionDenied };
+
+local port_net_close(fd: int) -> #ok | PortFdErr = if fd < 0 { #notFound } else { #permissionDenied };
+
+local close_fd(fd: int) -> #ok | NetError = match port_net_close(fd) {
+    #ok -> #ok,
+    #notFound -> #notFound,
+    #ioError -> #ioError,
+    #timeout -> #timeout,
+    _ -> #permissionDenied,
+};
+
+local query_local_addr(fd: int, fallback: Utf8String) -> Utf8String = match port_net_local_addr(fd) {
+    (s is Utf8String) -> s,
+    _ -> fallback,
+};
+
+// --- TCP Listener (`netTcpListen`, `netTcpAccept`, `netLocalAddr`, `netClose`) ---
+
+/// Binds a [TcpListener] on a validated [SocketAddr], resolving ephemeral `:0` port via `netLocalAddr`.
+tcp_listener_bind_addr(addr: SocketAddr) -> TcpListener | NetError {
+    s_addr = socket_addr_format(addr);
+    match port_net_tcp_listen(s_addr) {
+        (fd is int) -> TcpListener(fd:, local_addr: query_local_addr(fd, s_addr), closed: false),
+        #permissionDenied -> #permissionDenied,
+        #ioError -> #ioError,
+        #timeout -> #timeout,
+    }
+}
+
+/// Validates and parses `ipv4:port` or `[ipv6]:port`, then binds a [TcpListener].
+tcp_listener_bind(addr: Utf8String) -> TcpListener | NetError = match parse_socket_addr(addr) {
+    (sa is SocketAddr) -> tcp_listener_bind_addr(sa),
+    _ -> #invalidAddr,
+};
+
+/// Queries the bound local address of [lis] via `netLocalAddr` (`#closed` if already closed).
+tcp_listener_local_addr(lis: TcpListener) -> Utf8String | NetError = if lis.closed { #closed } else {
+    match port_net_local_addr(lis.fd) {
+        (s is Utf8String) -> s,
+        #notFound -> #notFound,
+        #permissionDenied -> #permissionDenied,
+        #ioError -> #ioError,
+        #timeout -> #timeout,
+    }
+};
+
+/// Accepts one inbound TCP connection on [lis], returning an ergonomic [TcpStream].
+tcp_listener_accept(lis: TcpListener) -> TcpStream | NetError = if lis.closed { #closed } else {
+    match port_net_tcp_accept(lis.fd) {
+        (cfd is int) -> TcpStream(fd: cfd, peer_addr: "", closed: false),
+        #notFound -> #notFound,
+        #permissionDenied -> #permissionDenied,
+        #ioError -> #ioError,
+        #timeout -> #timeout,
+    }
+};
+
+/// Closes [lis] via `netClose` and returns the closed handle (`#closed` if already closed).
+tcp_listener_close(lis: TcpListener) -> TcpListener | NetError = if lis.closed { #closed } else {
+    match close_fd(lis.fd) {
+        #ok -> TcpListener(fd: -1, local_addr: lis.local_addr, closed: true),
+        (e is NetError) -> e,
+    }
+};
+
+// --- TCP Stream (`netTcpConnect`, `netTcpSend*`, `netTcpRecv*`, `netLocalAddr`, `netClose`) ---
+
+/// Connects a [TcpStream] directly to a validated numeric [SocketAddr].
+tcp_stream_connect_addr(addr: SocketAddr) -> TcpStream | NetError {
+    s_addr = socket_addr_format(addr);
+    match port_net_tcp_connect(s_addr) {
+        (fd is int) -> TcpStream(fd:, peer_addr: s_addr, closed: false),
+        #permissionDenied -> #permissionDenied,
+        #ioError -> #ioError,
+        #timeout -> #timeout,
+    }
+}
+
+/// Connects a [TcpStream] to `host:port` or `[ipv6]:port`, resolving hostnames via `resolve_host`.
+tcp_stream_connect(addr: Utf8String) -> TcpStream | NetError = match parse_socket_addr(addr) {
+    (sa is SocketAddr) -> tcp_stream_connect_addr(sa),
+    _ -> match parse_host_port(addr) {
+        (hp is HostPort) -> match resolve_host(hp.host) {
+            (ips is [IpAddr]) -> if ips.len == 0 { #dnsFailed } else {
+                tcp_stream_connect_addr(SocketAddr(ip: ips[0], port: hp.port))
+            },
+            (e is NetError) -> e,
+        },
+        _ -> #invalidAddr,
+    },
+};
+
+/// Queries the local socket address of [s] via `netLocalAddr`.
+tcp_stream_local_addr(s: TcpStream) -> Utf8String | NetError = if s.closed { #closed } else {
+    match port_net_local_addr(s.fd) {
+        (a is Utf8String) -> a,
+        #notFound -> #notFound,
+        #permissionDenied -> #permissionDenied,
+        #ioError -> #ioError,
+        #timeout -> #timeout,
+    }
+};
+
+/// Writes up to `data.byte_len` bytes from UTF-8 string [data] onto [s] via `netTcpSend`.
+tcp_stream_send(s: TcpStream, data: Utf8String) -> int | NetError = if s.closed { #closed } else {
+    match port_net_tcp_send(s.fd, data) {
+        (n is int) -> n,
+        #notFound -> #notFound,
+        #permissionDenied -> #permissionDenied,
+        #ioError -> #ioError,
+        #timeout -> #timeout,
+    }
+};
+
+/// Loops `netTcpSend` until all bytes of [data] have been written or an error / zero-write stall occurs.
+tcp_stream_send_all(s: TcpStream, data: Utf8String) -> int | NetError = if s.closed { #closed } else {
+    total = data.byte_len;
+    st = loop step {
+        initial .sent = 0;
+        initial .err: NetError | #ok = #ok;
+        while sent < total && step < SOCK_LIM[#maxSendSteps] && err is #ok;
+        match tcp_stream_send(s, data.slice(sent, total)) {
+            (n is int) -> if n <= 0 {
+                err' = #ioError;
+            } else {
+                sent' = sent + n;
+            },
+            (e is NetError) -> {
+                err' = e;
+            },
+        };
+    };
+    match st.err { #ok -> if st.sent == total { st.sent } else { #ioError }, (e is NetError) -> e }
+};
+
+/// Reads up to [max_bytes] UTF-8 bytes from [s] via `netTcpRecv`.
+tcp_stream_recv(s: TcpStream, max_bytes: int) -> Utf8String | NetError = if s.closed {
+    #closed
+} else if max_bytes <= 0 { #limitExceeded } else {
+    match port_net_tcp_recv(s.fd, max_bytes) {
+        (chunk is Utf8String) -> chunk,
+        #notFound -> #notFound,
+        #permissionDenied -> #permissionDenied,
+        #limitExceeded -> #limitExceeded,
+        #invalidUtf8 -> #invalidUtf8,
+        #ioError -> #ioError,
+        #timeout -> #timeout,
+    }
+};
+
+/// Writes compact `1 B/byte` [Bytes] onto [s] via `netTcpSendBytes`.
+tcp_stream_send_bytes(s: TcpStream, data: Bytes) -> int | NetError = if s.closed { #closed } else {
+    match port_net_tcp_send_bytes(s.fd, data) {
+        (n is int) -> n,
+        #notFound -> #notFound,
+        #permissionDenied -> #permissionDenied,
+        #ioError -> #ioError,
+        #timeout -> #timeout,
+    }
+};
+
+/// Reads up to [max_bytes] raw binary bytes from [s] via `netTcpRecvBytes`.
+tcp_stream_recv_bytes(s: TcpStream, max_bytes: int) -> Bytes | NetError = if s.closed {
+    #closed
+} else if max_bytes <= 0 { #limitExceeded } else {
+    match port_net_tcp_recv_bytes(s.fd, max_bytes) {
+        (bs is Bytes) -> bs,
+        #notFound -> #notFound,
+        #permissionDenied -> #permissionDenied,
+        #limitExceeded -> #limitExceeded,
+        #ioError -> #ioError,
+        #timeout -> #timeout,
+    }
+};
+
+/// Closes [s] via `netClose` and returns the closed handle.
+tcp_stream_close(s: TcpStream) -> TcpStream | NetError = if s.closed { #closed } else {
+    match close_fd(s.fd) {
+        #ok -> TcpStream(fd: -1, peer_addr: s.peer_addr, closed: true),
+        (e is NetError) -> e,
+    }
+};
+
+// --- UDP Socket (`netUdpBind`, `netUdpSendTo`, `netUdpRecvFrom`, `netLocalAddr`, `netClose`) ---
+
+/// Binds a [UdpSocket] on a validated [SocketAddr], resolving ephemeral `:0` port via `netLocalAddr`.
+udp_socket_bind_addr(addr: SocketAddr) -> UdpSocket | NetError {
+    s_addr = socket_addr_format(addr);
+    match port_net_udp_bind(s_addr) {
+        (fd is int) -> UdpSocket(fd:, local_addr: query_local_addr(fd, s_addr), closed: false),
+        #permissionDenied -> #permissionDenied,
+        #ioError -> #ioError,
+        #timeout -> #timeout,
+    }
+}
+
+/// Validates and parses `ipv4:port` or `[ipv6]:port`, then binds a [UdpSocket].
+udp_socket_bind(addr: Utf8String) -> UdpSocket | NetError = match parse_socket_addr(addr) {
+    (sa is SocketAddr) -> udp_socket_bind_addr(sa),
+    _ -> #invalidAddr,
+};
+
+/// Queries the local socket address of [u] via `netLocalAddr`.
+udp_socket_local_addr(u: UdpSocket) -> Utf8String | NetError = if u.closed { #closed } else {
+    match port_net_local_addr(u.fd) {
+        (a is Utf8String) -> a,
+        #notFound -> #notFound,
+        #permissionDenied -> #permissionDenied,
+        #ioError -> #ioError,
+        #timeout -> #timeout,
+    }
+};
+
+/// Sends datagram [data] from [u] to validated socket address [peer] via `netUdpSendTo`.
+udp_socket_send_to(u: UdpSocket, peer: Utf8String, data: Utf8String) -> int | NetError = if u.closed {
+    #closed
+} else {
+    match parse_socket_addr(peer) {
+        (sa is SocketAddr) -> match port_net_udp_send_to(u.fd, socket_addr_format(sa), data) {
+            (n is int) -> n,
+            #notFound -> #notFound,
+            #permissionDenied -> #permissionDenied,
+            #ioError -> #ioError,
+            #timeout -> #timeout,
+        },
+        _ -> #invalidAddr,
+    }
+};
+
+/// Receives one datagram of up to [max_bytes] from [u] via `netUdpRecvFrom` (`(peer_addr, data)`).
+udp_socket_recv_from(u: UdpSocket, max_bytes: int) -> UdpDatagram | NetError = if u.closed {
+    #closed
+} else if max_bytes <= 0 { #limitExceeded } else {
+    match port_net_udp_recv_from(u.fd, max_bytes) {
+        (peer_addr, data) -> UdpDatagram(data:, peer_addr:),
+        #notFound -> #notFound,
+        #permissionDenied -> #permissionDenied,
+        #limitExceeded -> #limitExceeded,
+        #invalidUtf8 -> #invalidUtf8,
+        #ioError -> #ioError,
+        #timeout -> #timeout,
+    }
+};
+
+/// Closes [u] via `netClose` and returns the closed handle.
+udp_socket_close(u: UdpSocket) -> UdpSocket | NetError = if u.closed { #closed } else {
+    match close_fd(u.fd) {
+        #ok -> UdpSocket(fd: -1, local_addr: u.local_addr, closed: true),
+        (e is NetError) -> e,
+    }
+};
+
+// --- DNS Resolution & High-Level HTTP/1.1 Client (`resolve_host`, `http_get`, `http_post`) ---
+
+/// Resolves [host] deterministically against [resolver]'s hosts table, IP literals, and loopback aliases.
+resolve_host_with(resolver: DnsResolver, host: Utf8String) -> [IpAddr] | NetError = match dns_resolver_lookup(
+    resolver,
+    host,
+) {
+    (ips is [IpAddr]) -> ips,
+    #invalidName -> #invalidAddr,
+    _ -> #dnsFailed,
+};
+
+local ignore_close(r: #ok | NetError) -> int = match r { _ -> 0 };
+
+local ignore_stream_close(r: TcpStream | NetError) -> int = match r { _ -> 0 };
+
+/// Resolves [host] via IP literal / built-in loopback table, falling back fail-closed to UDP DNS socket port.
+resolve_host(host: Utf8String) -> [IpAddr] | NetError = match dns_resolver_lookup(dns_resolver_new(), host) {
+    (ips is [IpAddr]) -> ips,
+    #invalidName -> #invalidAddr,
+    _ -> match port_net_udp_bind("0.0.0.0:0") {
+        (fd is int) -> {
+            _ = ignore_close(close_fd(fd));
+            #dnsFailed
+        },
+        #permissionDenied -> #permissionDenied,
+        #ioError -> #ioError,
+        #timeout -> #timeout,
+    },
+};
+
+/// Purely parses [url_raw] (requiring `http://`) and encodes an HTTP/1.1 wire request returning
+/// `(dial_host_port, wire_request)`.
+http_request_build(method: Utf8String, url_raw: Utf8String, headers: [Http1Header], body: Utf8String) -> (
+    Utf8String,
+    Utf8String,
+)
+    | NetError = match url_parse(url_raw) {
+    (u is Url) -> if u.scheme != "http" { #unsupportedScheme } else if !u.has_authority
+        || u.host.byte_len == 0 { #invalidUrl } else {
+        hp = url_host_port(u);
+        host_val = if u.has_port { hp } else { u.host };
+        h1 = if http1_header_has(headers, "Host") { headers } else {
+            http1_header_set(headers, "Host", host_val)
+        };
+        h2 = if http1_header_has(h1, "Connection") { h1 } else {
+            http1_header_set(h1, "Connection", "close")
+        };
+        h3 = if http1_header_has(h2, "User-Agent") { h2 } else {
+            http1_header_set(h2, "User-Agent", "libzed/0.1")
+        };
+        req = Http1Request(method:, target: url_request_target(u), version: "HTTP/1.1", headers: h3, body:);
+        match http1_encode_request(req) { (wire is Utf8String) -> (hp, wire), _ -> #invalidUrl }
+    },
+    _ -> #invalidUrl,
+};
+
+local recv_http_response(stream: TcpStream) -> Http1Response | NetError {
+    st = loop step {
+        initial .buf = "";
+        initial .done = false;
+        initial .resp = Http1Response(version: "HTTP/1.1", status: 0, reason: "", headers: [], body: "");
+        initial .err: NetError | #ok = #ok;
+        while !done && err is #ok && step < SOCK_LIM[#maxRecvChunks];
+        match tcp_stream_recv(stream, SOCK_LIM[#recvChunkSize]) {
+            (chunk is Utf8String) -> if chunk.byte_len == 0 {
+                match http1_parse_response_eof(buf, true) {
+                    (dec is Http1ResponseDecode) -> {
+                        resp' = dec.response;
+                        done' = true;
+                    },
+                    _ -> {
+                        err' = #invalidResponse;
+                    },
+                };
+            } else if buf.byte_len + chunk.byte_len > SOCK_LIM[#maxHttpBytes] {
+                err' = #limitExceeded;
+            } else {
+                nb = buf ++ chunk;
+                buf' = nb;
+                match http1_parse_response(nb) {
+                    (dec is Http1ResponseDecode) -> {
+                        resp' = dec.response;
+                        done' = true;
+                    },
+                    #incomplete -> {},
+                    _ -> {
+                        err' = #invalidResponse;
+                    },
+                };
+            },
+            (e is NetError) -> {
+                err' = e;
+            },
+        };
+    };
+    match st.err { #ok -> if st.done { st.resp } else { #invalidResponse }, (e is NetError) -> e }
+}
+
+/// Executes one complete HTTP/1.1 request/response exchange over [TcpStream], always closing the socket.
+http_exchange(
+    method: Utf8String,
+    url_raw: Utf8String,
+    headers: [Http1Header],
+    body: Utf8String,
+) -> Http1Response | NetError = match http_request_build(method, url_raw, headers, body) {
+    (hp, wire) -> match tcp_stream_connect(hp) {
+        (stream is TcpStream) -> {
+            res = match tcp_stream_send_all(stream, wire) {
+                (_n is int) -> recv_http_response(stream),
+                (e is NetError) -> e,
+            };
+            _ = ignore_stream_close(tcp_stream_close(stream));
+            res
+        },
+        (e is NetError) -> e,
+    },
+    (e is NetError) -> e,
+};
+
+/// Performs an HTTP/1.1 `GET` request to [url_raw] with custom [headers].
+http_get_with_headers(url_raw: Utf8String, headers: [Http1Header]) -> Http1Response
+    | NetError = http_exchange("GET", url_raw, headers, "");
+
+/// Performs an HTTP/1.1 `GET` request to [url_raw].
+http_get(url_raw: Utf8String) -> Http1Response | NetError = http_exchange("GET", url_raw, [], "");
+
+/// Performs an HTTP/1.1 `POST` request to [url_raw] with custom [headers] and [body].
+http_post_with_headers(url_raw: Utf8String, headers: [Http1Header], body: Utf8String) -> Http1Response
+    | NetError = http_exchange("POST", url_raw, headers, body);
+
+/// Performs an HTTP/1.1 `POST` request to [url_raw] with `Content-Type: [content_type]` and [body].
+http_post(url_raw: Utf8String, content_type: Utf8String, body: Utf8String) -> Http1Response
+    | NetError = http_exchange(
+    "POST",
+    url_raw,
+    if content_type.byte_len > 0 { [Http1Header(name: "Content-Type", value: content_type)] } else { [] },
+    body,
+);

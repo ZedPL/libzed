@@ -1,0 +1,499 @@
+//! Pure-Zed RFC 9110 / RFC 9112 HTTP/1.1 request/response parser, encoder, chunked transfer-encoding,
+//! case-insensitive headers, and persistent connection framing (`libzed::net::http1`, `PortCaps = []`).
+
+import src.net.http1_wire.{
+    H1_LIM,
+    h1_encode_chunked,
+    h1_eq_ci,
+    h1_find_b,
+    h1_find_crlf,
+    h1_has_crlf,
+    h1_is_crlf_at,
+    h1_list_has_token,
+    h1_parse_dec,
+    h1_parse_hex,
+    h1_status_reason,
+    h1_trim_ows,
+    h1_valid_hdr_name,
+};
+import src.text.text.ascii.{ascii_int_to_dec};
+
+/// Fail-closed HTTP/1.1 framing, parsing, and encoding error atoms.
+type Http1Err = #incomplete
+    | #malformedStartLine
+    | #malformedHeader
+    | #malformedChunk
+    | #headerTooLarge
+    | #tooManyHeaders
+    | #bodyTooLarge
+    | #invalidContentLength
+    | #conflictingFraming
+    | #invalidVersion
+    | #invalidStatus
+    | #crlfInjection
+    | #unsupportedTransferEncoding;
+
+/// Single HTTP/1.1 header `(name, value)` pair.
+struct Http1Header { name: Utf8String, value: Utf8String }
+
+/// Parsed or outbound HTTP/1.1 request message.
+struct Http1Request {
+    method: Utf8String,
+    target: Utf8String,
+    version: Utf8String,
+    headers: [Http1Header],
+    body: Utf8String,
+}
+
+/// Parsed or outbound HTTP/1.1 response message.
+struct Http1Response {
+    version: Utf8String,
+    status: int,
+    reason: Utf8String,
+    headers: [Http1Header],
+    body: Utf8String,
+}
+
+/// Decoded HTTP/1.1 request along with exact consumed byte length for persistent pipelining.
+struct Http1RequestDecode { request: Http1Request, consumed: int }
+
+/// Decoded HTTP/1.1 response along with exact consumed byte length for persistent pipelining.
+struct Http1ResponseDecode { response: Http1Response, consumed: int }
+
+/// Decoded chunked Transfer-Encoding payload, optional trailers, and next byte offset.
+struct Http1ChunkedDecode { body: Utf8String, trailers: [Http1Header], consumed: int }
+
+/// Returns the standard RFC 9110 reason phrase for [status].
+http1_status_reason(status: int) -> Utf8String = h1_status_reason(status);
+
+/// Returns the first header value matching [name] case-insensitively, or `#notFound`.
+http1_header_get(headers: [Http1Header], name: Utf8String) -> Utf8String | #notFound {
+    st = loop i {
+        initial .found = false;
+        initial .val = "";
+        while i < headers.len && !found;
+        h = headers[i];
+        if h1_eq_ci(h.name, name) {
+            found' = true;
+            val' = h.value;
+        };
+    };
+    if st.found { st.val } else { #notFound }
+}
+
+/// Returns all header values matching [name] case-insensitively in wire order.
+http1_header_get_all(headers: [Http1Header], name: Utf8String) -> [Utf8String] = loop i {
+    initial .out: [Utf8String] = [];
+    while i < headers.len;
+    h = headers[i];
+    if h1_eq_ci(h.name, name) {
+        out' = out.push(h.value);
+    };
+}.out;
+
+/// Returns `true` iff at least one header matches [name] case-insensitively.
+http1_header_has(headers: [Http1Header], name: Utf8String) -> bool = !(http1_header_get(
+    headers,
+    name,
+) is #notFound);
+
+/// Replaces all headers matching [name] case-insensitively with a single `(name, value)` header.
+http1_header_set(headers: [Http1Header], name: Utf8String, value: Utf8String) -> [Http1Header] {
+    st = loop i {
+        initial .out: [Http1Header] = [];
+        initial .placed = false;
+        while i < headers.len;
+        h = headers[i];
+        if h1_eq_ci(h.name, name) {
+            if !placed {
+                out' = out.push(Http1Header(name:, value:));
+                placed' = true;
+            };
+        } else {
+            out' = out.push(h);
+        };
+    };
+    if st.placed { st.out } else { st.out.push(Http1Header(name:, value:)) }
+}
+
+/// Appends header `(name, value)` preserving any existing duplicates.
+http1_header_add(headers: [Http1Header], name: Utf8String, value: Utf8String) -> [Http1Header] = headers.push(
+    Http1Header(name:, value:),
+);
+
+/// Removes every header matching [name] case-insensitively.
+http1_header_remove(headers: [Http1Header], name: Utf8String) -> [Http1Header] = loop i {
+    initial .out: [Http1Header] = [];
+    while i < headers.len;
+    h = headers[i];
+    if !h1_eq_ci(h.name, name) {
+        out' = out.push(h);
+    };
+}.out;
+
+local conn_has_token(headers: [Http1Header], token: Utf8String) -> bool {
+    vals = http1_header_get_all(headers, "Connection");
+    loop i {
+        initial .hit = false;
+        while i < vals.len && !hit;
+        hit' = h1_list_has_token(vals[i], token);
+    }.hit
+}
+
+/// Computes RFC 9112 §9.3 persistent connection semantics from HTTP version and `Connection` headers.
+http1_is_keep_alive(version: Utf8String, headers: [Http1Header]) -> bool = if version == "HTTP/1.1" {
+    !conn_has_token(headers, "close")
+} else if version == "HTTP/1.0" { conn_has_token(headers, "keep-alive") } else { false };
+
+/// Encodes [body] in RFC 9112 §7.1 chunked framing using chunks of at most [chunk_size] bytes.
+http1_encode_chunked(body: Utf8String, chunk_size: int) -> Utf8String = h1_encode_chunked(body, chunk_size);
+
+local struct HdrBlock { hdrs: [Http1Header], next_pos: int }
+
+local parse_hdrs_block(raw: Utf8String, pos0: int) -> HdrBlock | Http1Err {
+    st = loop {
+        initial .pos = pos0;
+        initial .hdrs: [Http1Header] = [];
+        initial .done = false;
+        initial .err: Http1Err | #ok = #ok;
+        while !done && err is #ok;
+        eol = h1_find_crlf(raw, pos);
+        if eol < 0 {
+            err' = if raw.byte_len - pos > H1_LIM[#maxLine] { #headerTooLarge } else { #incomplete };
+        } else if eol == pos {
+            pos' = eol + 2;
+            done' = true;
+        } else if eol - pos > H1_LIM[#maxLine] {
+            err' = #headerTooLarge;
+        } else if hdrs.len >= H1_LIM[#maxHeaders] {
+            err' = #tooManyHeaders;
+        } else {
+            col = h1_find_b(raw, pos, eol, 58);
+            nm = if col > pos { raw.slice(pos, col) } else { "" };
+            if col <= pos || !h1_valid_hdr_name(nm) {
+                err' = #malformedHeader;
+            } else {
+                hdrs' = hdrs.push(Http1Header(name: nm, value: h1_trim_ows(raw.slice(col + 1, eol))));
+                pos' = eol + 2;
+            };
+        };
+    };
+    match st.err { #ok -> HdrBlock(hdrs: st.hdrs, next_pos: st.pos), (e is Http1Err) -> e }
+}
+
+/// Decodes RFC 9112 §7.1 chunked body starting at [start], supporting extensions and optional trailers.
+http1_decode_chunked(raw: Utf8String, start: int, max_body: int) -> Http1ChunkedDecode | Http1Err {
+    st = loop {
+        initial .pos = start;
+        initial .parts: [Utf8String] = [];
+        initial .total = 0;
+        initial .trailers: [Http1Header] = [];
+        initial .done = false;
+        initial .err: Http1Err | #ok = #ok;
+        while !done && err is #ok;
+        eol = h1_find_crlf(raw, pos);
+        if eol < 0 {
+            err' = #incomplete;
+        } else {
+            semi = h1_find_b(raw, pos, eol, 59);
+            sz = h1_parse_hex(h1_trim_ows(raw.slice(pos, if semi < 0 { eol } else { semi })));
+            if sz < 0 {
+                err' = #malformedChunk;
+            } else if sz == 0 {
+                match parse_hdrs_block(raw, eol + 2) {
+                    (hb is HdrBlock) -> {
+                        trailers' = hb.hdrs;
+                        pos' = hb.next_pos;
+                        done' = true;
+                    },
+                    #incomplete -> {
+                        err' = #incomplete;
+                    },
+                    _ -> {
+                        err' = #malformedChunk;
+                    },
+                };
+            } else if sz > max_body - total {
+                err' = #bodyTooLarge;
+            } else {
+                d_end = eol + 2 + sz;
+                if d_end + 2 > raw.byte_len {
+                    err' = #incomplete;
+                } else if !h1_is_crlf_at(raw, d_end) {
+                    err' = #malformedChunk;
+                } else {
+                    parts' = parts.push(raw.slice(eol + 2, d_end));
+                    total' = total + sz;
+                    pos' = d_end + 2;
+                };
+            };
+        };
+    };
+    match st.err {
+        #ok -> Http1ChunkedDecode(body: st.parts.concat(""), trailers: st.trailers, consumed: st.pos),
+        (e is Http1Err) -> e,
+    }
+}
+
+local struct BodyRes { body: Utf8String, end_pos: int }
+
+local parse_msg_body(
+    raw: Utf8String,
+    body_start: int,
+    headers: [Http1Header],
+    no_body: bool,
+    is_resp: bool,
+    eof: bool,
+) -> BodyRes | Http1Err {
+    cls = http1_header_get_all(headers, "Content-Length");
+    tes = http1_header_get_all(headers, "Transfer-Encoding");
+    if cls.len > 0 && tes.len > 0 { #conflictingFraming } else if no_body {
+        BodyRes(body: "", end_pos: body_start)
+    } else if tes.len > 0 {
+        if tes.len != 1 || !h1_eq_ci(tes[0], "chunked") { #unsupportedTransferEncoding } else {
+            match http1_decode_chunked(raw, body_start, H1_LIM[#maxBody]) {
+                (cd is Http1ChunkedDecode) -> BodyRes(body: cd.body, end_pos: cd.consumed),
+                (e is Http1Err) -> e,
+            }
+        }
+    } else if cls.len > 0 {
+        first_cl = h1_parse_dec(cls[0]);
+        if first_cl < 0 { #invalidContentLength } else {
+            same = loop i {
+                initial .ok = true;
+                while i < cls.len && ok;
+                if h1_parse_dec(cls[i]) != first_cl {
+                    ok' = false;
+                };
+            }.ok;
+            if !same { #conflictingFraming } else if first_cl > H1_LIM[#maxBody] {
+                #bodyTooLarge
+            } else if body_start + first_cl > raw.byte_len { #incomplete } else {
+                BodyRes(body: raw.slice(body_start, body_start + first_cl), end_pos: body_start + first_cl)
+            }
+        }
+    } else if !is_resp { BodyRes(body: "", end_pos: body_start) } else if eof {
+        BodyRes(body: raw.slice(body_start, raw.byte_len), end_pos: raw.byte_len)
+    } else { #incomplete }
+}
+
+/// Parses one complete HTTP/1.1 (or HTTP/1.0) request from [raw], rejecting CL+TE smuggling.
+http1_parse_request(raw: Utf8String) -> Http1RequestDecode | Http1Err {
+    eol = h1_find_crlf(raw, 0);
+    if eol < 0 { if raw.byte_len > H1_LIM[#maxLine] { #headerTooLarge } else { #incomplete } } else if eol
+        > H1_LIM[#maxLine] { #headerTooLarge } else {
+        sp1 = h1_find_b(raw, 0, eol, 32);
+        sp2 = if sp1 >= 0 { h1_find_b(raw, sp1 + 1, eol, 32) } else { -1 };
+        if sp1 <= 0 || sp2 <= sp1 + 1 || sp2 + 1 >= eol || h1_find_b(raw, sp2 + 1, eol, 32) >= 0 {
+            #malformedStartLine
+        } else {
+            method = raw.slice(0, sp1);
+            target = raw.slice(sp1 + 1, sp2);
+            version = raw.slice(sp2 + 1, eol);
+            if version != "HTTP/1.1" && version != "HTTP/1.0" { #invalidVersion } else {
+                match parse_hdrs_block(raw, eol + 2) {
+                    (hb is HdrBlock) -> match parse_msg_body(raw, hb.next_pos, hb.hdrs, false, false, false) {
+                        (br is BodyRes) -> Http1RequestDecode(
+                            request: Http1Request(
+                                method:,
+                                target:,
+                                version:,
+                                headers: hb.hdrs,
+                                body: br.body,
+                            ),
+                            consumed: br.end_pos,
+                        ),
+                        (e is Http1Err) -> e,
+                    },
+                    (e is Http1Err) -> e,
+                }
+            }
+        }
+    }
+}
+
+/// Parses one HTTP/1.1 response from [raw]; when [eof] is true, accepts EOF-delimited bodies without CL/TE.
+http1_parse_response_eof(raw: Utf8String, eof: bool) -> Http1ResponseDecode | Http1Err {
+    eol = h1_find_crlf(raw, 0);
+    if eol < 0 { if raw.byte_len > H1_LIM[#maxLine] { #headerTooLarge } else { #incomplete } } else if eol
+        > H1_LIM[#maxLine] { #headerTooLarge } else {
+        sp1 = h1_find_b(raw, 0, eol, 32);
+        if sp1 <= 0 || sp1 + 4 > eol { #malformedStartLine } else {
+            version = raw.slice(0, sp1);
+            sp2 = h1_find_b(raw, sp1 + 1, eol, 32);
+            st_str = raw.slice(sp1 + 1, if sp2 < 0 { eol } else { sp2 });
+            reason = if sp2 < 0 { "" } else { raw.slice(sp2 + 1, eol) };
+            status = if st_str.byte_len == 3 { h1_parse_dec(st_str) } else { -1 };
+            if version != "HTTP/1.1" && version != "HTTP/1.0" { #invalidVersion } else if status < 100
+                || status > 599 { #invalidStatus } else {
+                no_body = status < 200 || status == 204 || status == 304;
+                match parse_hdrs_block(raw, eol + 2) {
+                    (hb is HdrBlock) -> match parse_msg_body(raw, hb.next_pos, hb.hdrs, no_body, true, eof) {
+                        (br is BodyRes) -> Http1ResponseDecode(
+                            response: Http1Response(
+                                version:,
+                                status:,
+                                reason:,
+                                headers: hb.hdrs,
+                                body: br.body,
+                            ),
+                            consumed: br.end_pos,
+                        ),
+                        (e is Http1Err) -> e,
+                    },
+                    (e is Http1Err) -> e,
+                }
+            }
+        }
+    }
+}
+
+/// Parses one HTTP/1.1 response with explicit framing or no-body status (`1xx`/`204`/`304`).
+http1_parse_response(raw: Utf8String) -> Http1ResponseDecode | Http1Err = http1_parse_response_eof(
+    raw,
+    false,
+);
+
+local encode_headers(headers: [Http1Header]) -> Utf8String | Http1Err {
+    st = loop i {
+        initial .out: [Utf8String] = [];
+        initial .err: Http1Err | #ok = #ok;
+        while i < headers.len && err is #ok;
+        h = headers[i];
+        if h1_has_crlf(h.name) || h1_has_crlf(h.value) {
+            err' = #crlfInjection;
+        } else if !h1_valid_hdr_name(h.name) {
+            err' = #malformedHeader;
+        } else {
+            out' = out.push(h.name ++ ": " ++ h.value ++ "\r\n");
+        };
+    };
+    match st.err { #ok -> st.out.concat(""), (e is Http1Err) -> e }
+}
+
+/// Encodes an HTTP/1.1 request, auto-adding `Content-Length` when body is non-empty and framing is unset.
+http1_encode_request(req: Http1Request) -> Utf8String | Http1Err {
+    ver = if req.version.byte_len == 0 { "HTTP/1.1" } else { req.version };
+    if h1_has_crlf(req.method) || h1_has_crlf(req.target) || h1_has_crlf(ver) {
+        #crlfInjection
+    } else if req.method.byte_len == 0 || req.target.byte_len == 0 { #malformedStartLine } else {
+        hdrs = if req.body.byte_len > 0
+            && !http1_header_has(req.headers, "Content-Length")
+            && !http1_header_has(req.headers, "Transfer-Encoding") {
+            http1_header_set(req.headers, "Content-Length", ascii_int_to_dec(req.body.byte_len))
+        } else { req.headers };
+        match encode_headers(hdrs) {
+            (hs is Utf8String) -> req.method
+                ++ " "
+                ++ req.target
+                ++ " "
+                ++ ver
+                ++ "\r\n"
+                ++ hs
+                ++ "\r\n"
+                ++ req.body,
+            (e is Http1Err) -> e,
+        }
+    }
+}
+
+/// Encodes an HTTP/1.1 response, auto-adding `Content-Length` unless no-body status or framing already set.
+http1_encode_response(resp: Http1Response) -> Utf8String | Http1Err {
+    ver = if resp.version.byte_len == 0 { "HTTP/1.1" } else { resp.version };
+    rsn = if resp.reason.byte_len == 0 { h1_status_reason(resp.status) } else { resp.reason };
+    if resp.status < 100 || resp.status > 599 { #invalidStatus } else if h1_has_crlf(ver)
+        || h1_has_crlf(rsn) { #crlfInjection } else {
+        no_body = resp.status < 200 || resp.status == 204 || resp.status == 304;
+        hdrs = if !no_body
+            && !http1_header_has(resp.headers, "Content-Length")
+            && !http1_header_has(resp.headers, "Transfer-Encoding") {
+            http1_header_set(resp.headers, "Content-Length", ascii_int_to_dec(resp.body.byte_len))
+        } else { resp.headers };
+        match encode_headers(hdrs) {
+            (hs is Utf8String) -> ver
+                ++ " "
+                ++ ascii_int_to_dec(resp.status)
+                ++ " "
+                ++ rsn
+                ++ "\r\n"
+                ++ hs
+                ++ "\r\n"
+                ++ if no_body { "" } else { resp.body },
+            (e is Http1Err) -> e,
+        }
+    }
+}
+
+/// Encodes an HTTP/1.1 request using `Transfer-Encoding: chunked`.
+http1_encode_request_chunked(req: Http1Request, chunk_size: int) -> Utf8String
+    | Http1Err = http1_encode_request(
+    req with {
+        headers = http1_header_set(
+            http1_header_remove(req.headers, "Content-Length"),
+            "Transfer-Encoding",
+            "chunked",
+        ),
+        body = http1_encode_chunked(req.body, chunk_size),
+    },
+);
+
+/// Encodes an HTTP/1.1 response using `Transfer-Encoding: chunked`.
+http1_encode_response_chunked(resp: Http1Response, chunk_size: int) -> Utf8String
+    | Http1Err = http1_encode_response(
+    resp with {
+        headers = http1_header_set(
+            http1_header_remove(resp.headers, "Content-Length"),
+            "Transfer-Encoding",
+            "chunked",
+        ),
+        body = http1_encode_chunked(resp.body, chunk_size),
+    },
+);
+
+/// Drains all complete pipelined HTTP/1.1 requests from [buf], returning `(requests, trailing_remainder)`.
+http1_parse_requests_pipeline(buf: Utf8String) -> ([Http1Request], Utf8String) | Http1Err {
+    st = loop {
+        initial .pos = 0;
+        initial .out: [Http1Request] = [];
+        initial .done = false;
+        initial .err: Http1Err | #ok = #ok;
+        while pos < buf.byte_len && !done && err is #ok;
+        match http1_parse_request(buf.slice(pos, buf.byte_len)) {
+            (d is Http1RequestDecode) -> {
+                out' = out.push(d.request);
+                pos' = pos + d.consumed;
+            },
+            #incomplete -> {
+                done' = true;
+            },
+            (e is Http1Err) -> {
+                err' = e;
+            },
+        };
+    };
+    match st.err { #ok -> (st.out, buf.slice(st.pos, buf.byte_len)), (e is Http1Err) -> e }
+}
+
+/// Drains all complete pipelined HTTP/1.1 responses from [buf], returning `(responses, trailing_remainder)`.
+http1_parse_responses_pipeline(buf: Utf8String) -> ([Http1Response], Utf8String) | Http1Err {
+    st = loop {
+        initial .pos = 0;
+        initial .out: [Http1Response] = [];
+        initial .done = false;
+        initial .err: Http1Err | #ok = #ok;
+        while pos < buf.byte_len && !done && err is #ok;
+        match http1_parse_response(buf.slice(pos, buf.byte_len)) {
+            (d is Http1ResponseDecode) -> {
+                out' = out.push(d.response);
+                pos' = pos + d.consumed;
+            },
+            #incomplete -> {
+                done' = true;
+            },
+            (e is Http1Err) -> {
+                err' = e;
+            },
+        };
+    };
+    match st.err { #ok -> (st.out, buf.slice(st.pos, buf.byte_len)), (e is Http1Err) -> e }
+}
