@@ -1,11 +1,17 @@
-# `libzed::tensor` — N-D Tensors, Dense Linear Algebra, Native Compiler AD, Quantization & DLPack v1.0
+# `libzed::tensor` — Core Strided N-D Tensors & Dense Linear Algebra
 
-`libzed::tensor` (`src/tensor/`) is a pure-Zed numerical computing and tensor library providing
-strided N-D tensors, zero-copy views, NumPy-style broadcasting, contractions & Einstein summation,
-dense linear algebra (`LU`, `QR`, `Cholesky`, Jacobi `eigh`/`SVD`), 100% built-in compiler
-Automatic Differentiation (`jvp`, `vjp`, `grad`, `hvp`), physical-unit-checked mechanics
-(`with units(...)`), low-bit floating-point & GGUF/OCP-MX quantization (`f16`, `bf16`, `FP8`,
-`FP6`, `FP4`, `i4`, `Q8_0`, `Q4_0`, `Q4_K`), and read-only DLPack v1.0 descriptors.
+> **Platform vs Framework Split:** This `ZedPL/libzed/src/tensor/` package owns the **10**
+> canonical platform-core dense tensor & linear algebra `.zed` files (`core`, `ops`, `contract`,
+> `linalg`, `qr`, `eigen`, and their 4 unit test suites) shipped with `libzed`. The **19**
+> framework-tier ML/AD/quantization/DLPack modules (`ad`, `decomp_ad`, `float_lowbit`, `quant`,
+> `quant_k`, `low_bit_quant`, `low_bit_wire`, `dlpack_v1`, benches, parity driver, and ML/quant
+> test suites) live in **`ZedPL/libzed-framework/src/tensor/`** and import these core modules
+> strictly downward (`libzed.tensor.{core,ops,contract,linalg,qr,eigen}`).
+
+`libzed::tensor` (`src/tensor/`) is a pure-Zed platform numerical core providing strided N-D
+tensors, zero-copy views, NumPy-style broadcasting, contractions & Einstein summation, dense
+linear algebra (`LU`, `QR`, `Cholesky`, Jacobi `eigh`/`SVD`), and compile-time dimensional-unit
+checked mechanics (`with units(...)`).
 
 Every module in `src/tensor/` has **zero C dependencies** and **zero ambient capabilities
 (`PortCaps = []`)** (verified in [`zed.manifest`](../../zed.manifest)).
@@ -20,14 +26,9 @@ Every module in `src/tensor/` has **zero C dependencies** and **zero ambient cap
    `tensor_softmax`, overflow-safe norms (`norm_l1`, `norm_l2`, `norm_inf`, `norm_frobenius`), and
    closed failure unions (`#shapeMismatch`, `#outOfBounds`, `#invalidAxis`, `#singularMatrix`,
    `#notPositiveDefinite`, `#notSymmetric`, `#nonFinite`, `#invalidPattern`, `#notDifferentiable`).
-3. **100% Built-In Compiler AD (`ad.zed`, `decomp_ad.zed`):** Wires every derivative directly
-   through Zed's native compiler AD (`jvp`, `vjp`, `grad`, `hvp`) with zero manual Wengert tape
-   and zero runtime finite-difference fallbacks, including differentiable dense decompositions
-   (`LU`, `QR`, `Cholesky`, `SVD`) verified by exact adjoint identities.
-4. **Standards-Faithful Low-Bit & DLPack v1.0 Codecs:** Bit-exact `f16`/`bf16`/OCP `FP8 E4M3` &
-   `E5M2`/OCP `FP6 E2M3`/OCP `FP4 E2M1`/`i4` codecs, GGUF-compatible `Q8_0` (34-byte), `Q4_0`,
-   and `Q4_K` (144-byte) block quantization + fused dot/GEMV kernels, and strict read-only DLPack
-   v1.0 alignment/stride validation (`dlpack_v1.zed`).
+3. **Dense Factorizations & Physical Units:** Partial-pivoting LU, SPD Cholesky, Householder QR,
+   cyclic Jacobi symmetric eigendecomposition (`eigh_jacobi`), one-sided Jacobi `svd_jacobi`, and
+   compile-time `with units(...)` 2D mechanics helpers.
 
 ---
 
@@ -75,89 +76,7 @@ example_tensor_ops() -> (Tensor, Tensor) | #shapeMismatch | #nonFinite | #invali
 
 ---
 
-## 2. Quick Start — Dense Linear Algebra & Differentiable Decompositions
-
-```zed
-PortCaps = [];
-
-import src.tensor.core.{Tensor, tensor_from_data};
-import src.tensor.decomp_ad.{
-    DecompAdResult,
-    ad_decomp_vjp,
-    decomp_solve,
-};
-import src.tensor.eigen.{EigResult, eigh_jacobi};
-
-example_linalg_and_ad() -> (Tensor, EigResult, DecompAdResult) | #shapeMismatch | #singularMatrix | #notPositiveDefinite | #notSymmetric {
-    match tensor_from_data([2, 2], [4.0, 1.0, 1.0, 3.0]) {
-        #shapeMismatch -> #shapeMismatch,
-        spd -> match tensor_from_data([2], [1.0, 2.0]) {
-            #shapeMismatch -> #shapeMismatch,
-            rhs -> match decomp_solve(spd, rhs, #cholesky) {
-                #shapeMismatch -> #shapeMismatch,
-                #singularMatrix -> #singularMatrix,
-                #notPositiveDefinite -> #notPositiveDefinite,
-                sol -> match eigh_jacobi(spd) {
-                    #shapeMismatch -> #shapeMismatch,
-                    #notSymmetric -> #notSymmetric,
-                    eig -> match ad_decomp_vjp(spd, #cholesky, 1.0) {
-                        #shapeMismatch -> #shapeMismatch,
-                        grad_logdet -> (sol, eig, grad_logdet),
-                    },
-                },
-            },
-        },
-    }
-}
-```
-
----
-
-## 3. Quick Start — Low-Bit Packing & Read-Only DLPack v1.0 Interop
-
-```zed
-PortCaps = [];
-
-import src.tensor.dlpack_v1.{
-    DLDevice,
-    DLManagedTensorVersioned,
-    DLPackError,
-    decode_dlpack_v1_desc,
-    dlpack_from_packed,
-    encode_dlpack_v1_desc,
-    validate_dlpack_ro,
-};
-import src.tensor.low_bit_quant.{
-    PackedTensor,
-    QuantError,
-    pack_tensor,
-    unpack_tensor,
-};
-
-example_lowbit_dlpack() -> ([f64], bool) | QuantError | DLPackError {
-    xs = [1.0, -2.5, 0.25, 4.0];
-    dev = DLDevice(device_type: #kDLCPU, device_id: 0);
-    pt_r = pack_tensor(#bf16, [2, 2], xs);
-    if pt_r is PackedTensor {
-        mt_r = dlpack_from_packed(pt_r, 4096, dev);
-        if mt_r is DLManagedTensorVersioned {
-            wire_r = encode_dlpack_v1_desc(mt_r);
-            if wire_r is [int] {
-                mt2_r = decode_dlpack_v1_desc(wire_r);
-                if mt2_r is DLManagedTensorVersioned {
-                    valid = validate_dlpack_ro(mt2_r) is #ok;
-                    dec_r = unpack_tensor(pt_r);
-                    if dec_r is [f64] { (dec_r, valid) } else { dec_r }
-                } else { mt2_r }
-            } else { wire_r }
-        } else { mt_r }
-    } else { pt_r }
-}
-```
-
----
-
-## 4. Public API Reference
+## 2. Public API Reference
 
 ### Core Container & Zero-Copy Views (`src.tensor.core`)
 
@@ -192,31 +111,11 @@ example_lowbit_dlpack() -> ([f64], bool) | QuantError | DLPackError {
 | `src.tensor.eigen` | `EigResult { values, vectors }`, `SvdResult { u, s, vt }`, `eigh_jacobi(a)`, `svd_jacobi(a)` | Cyclic Jacobi symmetric eigendecomposition (`\| #notSymmetric`) and one-sided Jacobi SVD |
 | `src.tensor.eigen` | `Vec2Meters`, `Vec2Newtons`, `Mat2Rot`, `vec2_add_meters`, `mat2_rotate_meters`, `vec2_work_joules`, `vec2_speed_mps` | Compile-time dimensional-unit checked mechanics using Zed `with units("m" \| "N" \| "J" \| "s" \| "m/s")` |
 
-### Built-In Compiler AD & Differentiable Decompositions (`src.tensor.ad`, `src.tensor.decomp_ad`)
-
-| Module | Types & Functions | Purpose |
-|---|---|---|
-| `src.tensor.ad` | `ad_scalar_energy`, `ad_bivar_energy`, `ad_logsumexp2`, `ad_linear_sq_loss`, `ad_l1_kink`, `ad_minmax_kink`, `ad_state_recurrence` | Smooth, kinked, and iterative-recurrence primal targets |
-| `src.tensor.ad` | `ad_{jvp,vjp,grad,hvp}_scalar`, `ad_{jvp,vjp,grad,hvp}_bivar`, `ad_grad_logsumexp2`, `ad_{grad,hvp}_linear_sq`, `ad_{jvp,vjp,grad}_l1_strict`, `ad_grad_l1_zero_kink`, `ad_jvp_minmax_strict`, `ad_{grad,hvp}_recurrence_{linear,revolve,online}` | Native compiler `jvp`/`vjp`/`grad`/`hvp` wrappers with strict `#notDifferentiable` vs `kinks: #zero` and Revolve/online checkpointing |
-| `src.tensor.decomp_ad` | `DecompKind = #lu \| #qr \| #cholesky \| #svd`, `SolveKind = #lu \| #qr \| #cholesky`, `DecompAdResult { value, grad }`, `AdjointCheckResult` | Unified decomposition/AD result carriers |
-| `src.tensor.decomp_ad` | `decomp_{lu,qr,cholesky,svd,solve}`, `{lu,qr}_logabsdet_inplace`, `cholesky_logdet_inplace`, `svd_nuclear_inplace`, `ad_{lu,qr}_logabsdet_vjp`, `ad_cholesky_logdet_vjp`, `ad_svd_nuclear_vjp`, `ad_decomp_vjp`, `ad_{lu2,qr2,chol2,svd2}_adjoint_check` | `RC == 1` in-place decompositions, native compiler-AD VJP for arbitrary `m x n` matrices, and 2x2 `<vjp(f,x,u), dx> == <u, jvp(f,x,dx)>` adjoint verifiers |
-
-### Low-Bit Floats, GGUF Quantization & DLPack v1.0 (`float_lowbit`, `quant`, `quant_k`, `low_bit_quant`, `low_bit_wire`, `dlpack_v1`)
-
-| Module | Types & Functions | Purpose |
-|---|---|---|
-| `src.tensor.float_lowbit` | `f16_{encode,decode}`, `bf16_{encode,decode}`, `fp8_e4m3_{encode,decode}`, `fp8_e5m2_{encode,decode}`, `fp4_e2m1_{encode,decode}` | Bit-exact IEEE-754 / OCP low-bit floating-point scalar codecs |
-| `src.tensor.quant` | `Q8_0Block`, `Q4_0Block`, `quant_round_clamp`, `q8_0_{quantize,dequantize,dot,gemv}`, `q4_0_{quantize,dequantize,dot,gemv}` | GGUF-compatible 32-element `Q8_0` and nibble-packed `Q4_0` block quantization + fused dot/GEMV |
-| `src.tensor.quant_k` | `Q4KBlock`, `q4_k_{quantize,dequantize,dot,gemv}` | GGUF 256-element `Q4_K` super-block quantization + fused dot/GEMV |
-| `src.tensor.low_bit_quant` | `LowBitDtype = #f4e2m1 \| #f6e2m3 \| #f8e4m3 \| #bf16 \| #i4 \| #q4K \| #q8_0`, `QuantError`, `PackedTensor`, `fp6_e2m3_{encode,decode}`, `i4_{encode,decode,quantize_f64}`, `packed_byte_len`, `validate_packed_tensor`, `pack_tensor`, `unpack_tensor` | Unified packed low-bit tensor codec across all 7 wire dtypes |
-| `src.tensor.low_bit_wire` | `pack_q8_0_bytes`, `unpack_q8_0_bytes`, `pack_q4_k_bytes`, `unpack_q4_k_bytes` | Exact 34-byte `Q8_0` and 144-byte `Q4_K` GGUF wire-block serializers/deserializers |
-| `src.tensor.dlpack_v1` | `DLDeviceType`, `DLDataTypeCode`, `DLPackError`, `DLPackVersion`, `DLDevice`, `DLDataType`, `DLTensor`, `DLManagedTensorVersioned`, `dlpack_v1_version`, `is_valid_dl_dtype`, `dl_elem_alignment`, `is_c_contiguous`, `dl_required_span_bytes`, `validate_dlpack_ro`, `validate_dlpack_ro_with_backing`, `dlpack_from_packed`, `encode_dlpack_v1_desc`, `decode_dlpack_v1_desc` | Read-only DLPack v1.0 descriptor codec, alignment/stride validator, and `PackedTensor` bridge |
-
 ---
 
-## 5. Submodule & Contents Map (`src/tensor/`)
+## 3. Submodule & Contents Map (`src/tensor/`)
 
-All `29` `.zed` files inside `src/tensor/`:
+All `10` core `.zed` files inside `src/tensor/`:
 
 | File | Role | Contents & Responsibilities |
 |---|---|---|
@@ -226,65 +125,27 @@ All `29` `.zed` files inside `src/tensor/`:
 | `src/tensor/linalg.zed` | Linear Algebra | `LuResult`, norms (`L1`/`L2`/`Linf`/`Frobenius`), triangular solves, partial-pivoting LU, and SPD Cholesky |
 | `src/tensor/qr.zed` | QR Factorization | `QrResult`, Householder QR (`qr_householder`), and QR linear solver (`qr_solve`) |
 | `src/tensor/eigen.zed` | Eigen/SVD & Units | Cyclic Jacobi `eigh_jacobi`, one-sided Jacobi `svd_jacobi`, and `with units(...)` 2D mechanics helpers |
-| `src/tensor/ad.zed` | Built-In AD | Native compiler `jvp`, `vjp`, `grad`, `hvp`, Revolve/online checkpointing, and `#notDifferentiable` kink policies |
-| `src/tensor/decomp_ad.zed` | Differentiable Decomp | Unified `LU`/`QR`/`Cholesky`/`SVD` dispatch, `RC == 1` in-place kernels, compiler-AD VJPs, and adjoint checks |
-| `src/tensor/float_lowbit.zed` | Low-Bit Floats | Bit-exact `f16`, `bf16`, OCP `FP8 E4M3`/`E5M2`, and OCP `FP4 E2M1` scalar codecs |
-| `src/tensor/quant.zed` | Q8_0 & Q4_0 Quant | 32-element `Q8_0Block` & `Q4_0Block` quantization, dequantization, and fused dot/GEMV |
-| `src/tensor/quant_k.zed` | Q4_K Quant | 256-element `Q4KBlock` super-block quantization, dequantization, and fused dot/GEMV |
-| `src/tensor/low_bit_quant.zed` | Packed Low-Bit | `PackedTensor`, `LowBitDtype`, `FP6 E2M3`, `i4`, and unified `pack_tensor`/`unpack_tensor` |
-| `src/tensor/low_bit_wire.zed` | GGUF Wire Codec | Exact 34-byte `Q8_0` and 144-byte `Q4_K` wire-block packers and unpackers |
-| `src/tensor/dlpack_v1.zed` | DLPack v1.0 | Read-only DLPack v1.0 descriptor binary codec, alignment/stride validator, and `PackedTensor` bridge |
-| `src/tensor/parity_driver.zed` | Parity Driver | End-to-end 4-way differential parity driver returning checksum `1111111` |
-| `src/tensor/bench_pmu.zed` | PMU Benchmarks | Hardware-PMU `1x -> 8x` scaling benchmarks (elemwise, `Q8_0`/`Q4_0` GEMV, `O(1)` view offset) & negative controls |
-| `src/tensor/decomp_ad_bench.zed` | Decomp PMU Bench | Core-0 hardware-PMU `1x -> 8x` scaling benchmarks for batched LU/Cholesky/QR/SVD VJP & `O(1)` 2x2 decompositions |
 | `src/tensor/core_ops_test.zed` | Unit Tests | Views, zero-copy invariants, broadcasting, reductions, softmax, contractions, `einsum`, `NaN`/`Inf` & negative controls |
 | `src/tensor/linalg_test.zed` | Unit Tests | LU, Cholesky, triangular solves, Householder QR, Jacobi `eigh`/`SVD`, norms, physical units, and stability tests |
-| `src/tensor/ad_quant_test.zed` | AD Oracle Tests | Differential AD-vs-FD oracles (`< 1e-6`), Revolve/online checkpointing, kink policies, and `logsumexp` edge cases |
-| `src/tensor/decomp_ad_test.zed` | Decomp AD Tests | Unified `LU`/`QR`/`Cholesky`/`SVD`, `RC == 1` reuse, `m x n` VJP vs analytic/FD oracles, and adjoint identities |
-| `src/tensor/tests.zed` | Quant/DLPack Tests | Exhaustive 64-code `FP6`, `i4`, all 7 `PackedTensor` round-trips, DLPack v1.0 codec/bridge, and negative controls |
-| `src/tensor/tests/bench_pmu_tests.zed` | Bench Tests | Smoke and negative-control tests for `src.tensor.bench_pmu` |
 | `src/tensor/tests/core_ops_extra_tests.zed` | Edge Tests | Edge-case and error-path branch coverage for `core`, `ops`, and `contract` |
-| `src/tensor/tests/decomp_ad_bench_tests.zed` | Bench/AD Tests | Smoke and edge-branch tests for `decomp_ad_bench` and `decomp_ad` |
 | `src/tensor/tests/linalg_qr_eigen_extra_tests.zed` | Edge Tests | Edge-case, numerical-stability, and error-path coverage for `linalg`, `qr`, and `eigen` |
-| `src/tensor/tests/lowbit_dlpack_extra_tests.zed` | Edge Tests | Additional wire, `low_bit_quant`, and `dlpack_v1` branch coverage tests |
-| `src/tensor/tests/quant_float_tests.zed` | Quant/Float Tests | Isolated low-bit float (`f16`, `bf16`, `FP8`, `FP4`) and `Q8_0`/`Q4_0`/`Q4_K` kernel tests |
-| `src/tensor/tests/tensor_ast_cov_tests.zed` | AST Parity Tests | AST-mode parity and coverage-sealing suite for `parity_driver` and shared tensor modules |
 
 ---
 
-## 6. Running Tests & Benchmarks
+## 4. Running Tests
 
 From the `libzed` repository root:
 
 ```bash
-# Type-check core test suites and drivers
+# Type-check core test suites
 zedc check src/tensor/core_ops_test.zed
 zedc check src/tensor/linalg_test.zed
-zedc check src/tensor/ad_quant_test.zed
-zedc check src/tensor/decomp_ad_test.zed
-zedc check src/tensor/tests.zed
-zedc check src/tensor/parity_driver.zed
+zedc check src/tensor/tests/core_ops_extra_tests.zed
+zedc check src/tensor/tests/linalg_qr_eigen_extra_tests.zed
 
-# Run top-level test suites
+# Run core linear algebra test suites
 zedc test --dot-assign src/tensor/core_ops_test.zed
 zedc test --dot-assign src/tensor/linalg_test.zed
-zedc test --dot-assign src/tensor/ad_quant_test.zed
-zedc test --dot-assign src/tensor/decomp_ad_test.zed
-zedc test --dot-assign src/tensor/tests.zed
-
-# Run extended coverage test suites under src/tensor/tests/
 zedc test --dot-assign src/tensor/tests/core_ops_extra_tests.zed
 zedc test --dot-assign src/tensor/tests/linalg_qr_eigen_extra_tests.zed
-zedc test --dot-assign src/tensor/tests/quant_float_tests.zed
-zedc test --dot-assign src/tensor/tests/lowbit_dlpack_extra_tests.zed
-zedc test --dot-assign src/tensor/tests/bench_pmu_tests.zed
-zedc test --dot-assign src/tensor/tests/decomp_ad_bench_tests.zed
-zedc test --dot-assign src/tensor/tests/tensor_ast_cov_tests.zed
-
-# Run 4-way parity driver (returns 1111111)
-zedc run src/tensor/parity_driver.zed
-
-# Run hardware-PMU 1x -> 8x scaling benchmarks (Linux perf)
-ZED_BENCH_REQUIRE_PMU=1 zedc bench --dot-assign --require-pmu src/tensor/bench_pmu.zed
-ZED_BENCH_REQUIRE_PMU=1 zedc bench --dot-assign --require-pmu src/tensor/decomp_ad_bench.zed
 ```

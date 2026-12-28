@@ -1,6 +1,6 @@
 # `libzed::sys` — OS & ISA Substrate, Timers, Event Loop, EOP Resilience, Caches, CLI, Parallelism, QSBR & Capability-Safe I/O
 
-`libzed::sys` (`src/sys/`, `124` `.zed` files) is the systems-programming layer of `libzed` for the
+`libzed::sys` (`src/sys/`, `123` `.zed` files) is the systems-programming layer of `libzed` for the
 ZedPL (`zedpl`) programming language. It provides the stratum-`S0` OS/ISA target model, nanosecond
 monotonic timers, a deterministic multiplexed event loop with bounded channels and structured loop
 groups, an Effect-Oriented Programming (EOP) workflow and resilience SDK, deterministic caches, a
@@ -16,7 +16,7 @@ default**:
 
 | Module(s) | Capability Grant (`zed.manifest`) | Notes |
 |---|---|---|
-| `arch`, `timer`, `cache`, `cli`, `eop`, `event_loop`, `ffi_handle_kit`, `parallel`, `qsbr_epoch`, `qsbr_epoch_tla`, `signal_deadline`, `sys_audit_bench` | `PortCaps = []` | 100% pure, deterministic, host-independent; testable without OS I/O |
+| `arch`, `timer`, `cache`, `cli`, `eop`, `event_loop`, `ffi_handle_kit`, `parallel`, `qsbr_epoch`, `signal_deadline`, `sys_audit_bench` | `PortCaps = []` | 100% pure, deterministic, host-independent; testable without OS I/O |
 | `src.sys.fs` (`src/sys/fs.zed`, `src/sys/fs/paths.zed`) | `grants: fs` | Lexical path normalization + `FsCap` allowlist before any OS port call; pure `VirtualFs` & `AtomicStage` |
 | `src.sys.proc` (`src/sys/proc.zed`) | `grants: proc, env` | Hermetic `EnvFilter` (`PATH=/nonexistent`, `LC_ALL=C`, `TZ=UTC`) + `ProcCap` allowlist; deterministic `MockProcRunner` |
 | `src.sys.pmu` (`src/sys/pmu.zed`, `src/sys/pmu/scaling.zed`) | `grants: pmu` | Excluded from `@pure` and `@cryptosafe` scopes; fail-closed multiplexing rejection |
@@ -409,7 +409,7 @@ Re-exports `src.sys.arch.spec`, `src.sys.arch.os`, `src.sys.arch.os.contract`, `
 | Module | Key Types & Functions |
 |---|---|
 | `src.sys.parallel` | `ForkMode` (`#inline \| #guarded(threshold) \| #always`), `ChunkSpan`, `WorkBudget`, `BudgetError`, `WorkQueue`, `DagWaves`; `choose_fork_mode`, `partition_chunks`, `budget_{new,charge,remaining_work,remaining_mem}`, `wq_{len,is_empty,push,pop}`, `schedule_dag_waves`, `reduce_tree_{add,max,f64_add}`, `par_{and,or,all_pair,any_pair,all_guarded,any_guarded,all_quad,any_quad,all_slice,any_slice,chunk_reduce_add}`. |
-| `src.sys.qsbr_epoch` & `qsbr_epoch_tla` | `WorkerStatus`, `EpochQuiesce`, `RetiredBlock`, `RetireQueue`, `QsbrDomain`, `DrainStats`, `DrainResult`; `qsbr_{new,min_active_epoch,can_reclaim,worker_epoch,worker_status,active_worker_count,worker_enter,worker_quiesce,worker_park,advance_wave,grace_barrier,retire,drain_quantum,drain_quantum_ids,try_advance_and_drain}`. TLA+ BFS model: `QsbrBug`, `QsbrAct`, `QsbrTlaState`, `verify_qsbr_safety(bug)`, `verify_qsbr_deadlock_free(bug)`. |
+| `src.sys.qsbr_epoch` | `WorkerStatus`, `EpochQuiesce`, `RetiredBlock`, `RetireQueue`, `QsbrDomain`, `DrainStats`, `DrainResult`; `qsbr_{new,min_active_epoch,can_reclaim,worker_epoch,worker_status,active_worker_count,worker_enter,worker_quiesce,worker_park,advance_wave,grace_barrier,retire,drain_quantum,drain_quantum_ids,try_advance_and_drain}`. *(The TLA+ BFS model `qsbr_epoch_tla.zed` moved to `ZedPL/libzed-framework/src/tla_model/`.)* |
 | `src.sys.ffi_handle_kit` | `HandleErr`, `HandleSlot`, `HandleTable`, `AllocResult`, `FreeResult`, `LookupResult`; `ht_{new,next_gen,pack,slot,gen,live_count,capacity,stale_rejects,alloc,lookup,lookup_typed,update,free,verify_invariants}`. |
 | `src.sys.signal_deadline.deadline` | `MonotonicClock`, `Deadline`, `WaitStepOutcome`, `WaitStatus`, `WaitResult`; `sat_{add,sub,mul}_ns`, `dur_{ns,us,ms,s}`, `ns_to_seconds`, `seconds_to_ns`, `ms_to_ns_unit`, `us_to_ns_unit`, `clock_{new,now_ns,advance}`, `deadline_{after,remaining_o1,remaining_ns,is_expired}`, `wait_retry_eintr`, `wait_naive_relative_reset`. |
 | `src.sys.signal_deadline.signal_port` | `SignalKind`, `SignalDisposition`, `SignalTraceKind`, `SignalTraceEvent`, `SignalScopeGuard`, `MockSignalPort`; `signal_{index,bit,port_new,disposition,is_blocked,pending_count,trace_len,block,unblock,raise,install_scoped,restore_scoped,poll_next,drain_unblocked}`. |
@@ -418,7 +418,7 @@ Re-exports `src.sys.arch.spec`, `src.sys.arch.os`, `src.sys.arch.os.contract`, `
 
 ## 3. Submodule & Contents Map (`src/sys/`)
 
-Complete inventory of all `124` `.zed` files under `src/sys/`:
+Complete inventory of all `123` `.zed` files under `src/sys/`:
 
 ### 3.1 OS & ISA Substrate (`src/sys/arch.zed` & `src/sys/arch/` — 49 files)
 
@@ -476,7 +476,7 @@ Complete inventory of all `124` `.zed` files under `src/sys/`:
 | `src/sys/eop/virtual_clock.zed` | Programmable deterministic `TestClock`, `TestRandom`, and `TestAspect` runner |
 | `src/sys/eop/test_clock.zed` | Backwards-compatible re-export facade for `src.sys.eop.virtual_clock` |
 
-### 3.4 Core Systems, Capability-Safe I/O, Concurrency & Audits (20 files)
+### 3.4 Core Systems, Capability-Safe I/O, Concurrency & Audits (19 files)
 
 | File | Role |
 |---|---|
@@ -494,7 +494,6 @@ Complete inventory of all `124` `.zed` files under `src/sys/`:
 | `src/sys/parallel.zed` | Cost-guarded `ForkMode`, `ChunkSpan`, `WorkBudget`, `WorkQueue`, balanced-tree reductions, `&&&`/`|||` |
 | `src/sys/parallel/dag.zed` | Deterministic Kahn level-synchronized `O(V + E)` DAG wave scheduler |
 | `src/sys/qsbr_epoch.zed` | Wave-scoped QSBR `EpochQuiesce`, intrusive `RetireQueue`, grace-period barrier, `O(1)` quantum drain |
-| `src/sys/qsbr_epoch_tla.zed` | Pure-Zed TLA+ explicit-state BFS safety & deadlock-freedom verifier with 4 negative bug controls |
 | `src/sys/ffi_handle_kit.zed` | Generation-tagged 64-bit C-ABI `HandleTable` preventing ABA, UAF, double-free, and tag confusion |
 | `src/sys/signal_deadline/deadline.zed` | `EINTR`-safe absolute `CLOCK_MONOTONIC` deadline engine (`wait_retry_eintr`) and unit conversions |
 | `src/sys/signal_deadline/signal_port.zed` | Deterministic scoped `MockSignalPort` with FIFO queueing, bitmask blocking, and RAII scope guards |
