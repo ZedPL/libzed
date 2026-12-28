@@ -1,0 +1,344 @@
+//! Compile-time taint noninterference & `@sanitizer` SQL-injection defense RTG test suite for `zedqlite`
+//! (`libzed::zedqlite::tests::zedqlite_taint_sqli_rtg_tests`, `PortCaps = []`).
+
+PortCaps = [];
+
+import src.zedqlite.value.{SqlValue, get_val, val_display};
+import src.zedqlite.zedqlite.{
+    ZedqliteDb,
+    zedqlite_bind_int,
+    zedqlite_bind_named,
+    zedqlite_bind_text,
+    zedqlite_bind_value,
+    zedqlite_close,
+    zedqlite_column_text,
+    zedqlite_exec,
+    zedqlite_finalize,
+    zedqlite_open_memory,
+    zedqlite_prepare,
+    zedqlite_step,
+};
+import src.zedqlite.zedqlite_sanitize.{
+    zedqlite_quote_ident,
+    zedqlite_sanitize_ident,
+    zedqlite_sanitize_savepoint,
+    zedqlite_sanitize_sql_literal,
+};
+import src.zedqlite.zedqlite_store.{
+    zedqlite,
+    zedqlite_store_begin_txn,
+    zedqlite_store_close,
+    zedqlite_store_commit,
+    zedqlite_store_contains,
+    zedqlite_store_get,
+    zedqlite_store_integrity_ok,
+    zedqlite_store_open_table,
+    zedqlite_store_remove,
+    zedqlite_store_set,
+    zedqlite_store_txn_contains,
+    zedqlite_store_txn_get,
+    zedqlite_store_txn_remove,
+    zedqlite_store_txn_set,
+};
+import src.zedqlite.zedqlite_txn.{
+    commit,
+    rollback,
+    zedqlite_begin_txn,
+    zedqlite_txn_query,
+    zedqlite_txn_release,
+    zedqlite_txn_rollback_to,
+    zedqlite_txn_savepoint,
+};
+
+/// Returns `true` iff [r] is `#err(_)`.
+local is_err_str(r: (Utf8String with taint(#clean)) | #err(Utf8String)) -> bool = match r {
+    #err(_) -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff [v] is present and equals [want].
+local opt_eq(v: Utf8String | #notFound, want: Utf8String) -> bool = match v {
+    #notFound -> false,
+    s -> s == want,
+};
+
+/// Returns display string at `(r, c)` of [rows].
+local cell_str(rows: [[SqlValue]], r: int, c: int) -> Utf8String {
+    row = rows.get(r) else #outOfBounds -> @sentinel [];
+    val_display(get_val(row, c))
+}
+
+/// Inserts a row using `#clean` SQL and `#untrusted` bound parameters via `zedqlite_prepare`.
+local insert_untrusted_prepared(
+    db: ZedqliteDb,
+    id: int,
+    name: Utf8String with taint(#untrusted),
+    bio: Utf8String with taint(#untrusted),
+) -> (ZedqliteDb, bool) = match zedqlite_prepare(db, "INSERT INTO users (id, name, bio) VALUES (?, ?, ?);") {
+    #err(_) -> (db, false),
+    st0 -> {
+        st1 = zedqlite_bind_text(zedqlite_bind_text(zedqlite_bind_int(st0, 1, id), 2, name), 3, bio);
+        match zedqlite_step(db, st1) {
+            #stepDone(db2, st2) -> {
+                _ = zedqlite_finalize(st2);
+                (db2, true)
+            },
+            #stepRow(db2, st2) -> {
+                _ = zedqlite_finalize(st2);
+                (db2, true)
+            },
+            #stepErr(_) -> {
+                _ = zedqlite_finalize(st1);
+                (db, false)
+            },
+        }
+    },
+};
+
+/// Queries a user's bio using `#clean` SQL and an `#untrusted` named parameter binding.
+local select_bio_untrusted_named(db: ZedqliteDb, name: Utf8String with taint(#untrusted)) -> (
+    ZedqliteDb,
+    Utf8String,
+    bool,
+) = match zedqlite_prepare(db, "SELECT bio FROM users WHERE name = :uname;") {
+    #err(_) -> (db, "", false),
+    st0 -> {
+        st1 = zedqlite_bind_named(st0, ":uname", #sqlText(name));
+        match zedqlite_step(db, st1) {
+            #stepRow(db2, st2) -> {
+                bio = zedqlite_column_text(st2, 0);
+                _ = zedqlite_finalize(st2);
+                (db2, bio, true)
+            },
+            #stepDone(db2, st2) -> {
+                _ = zedqlite_finalize(st2);
+                (db2, "", false)
+            },
+            #stepErr(_) -> {
+                _ = zedqlite_finalize(st1);
+                (db, "", false)
+            },
+        }
+    },
+};
+
+/// Verifies `#clean` SQL + `#untrusted` bound parameters in `zedqlite_prepare`, `zedqlite_bind_*`, and
+/// `zedqlite_txn_query` store and retrieve SQLi payloads intact without dropping tables.
+test_untrusted_bound_params_prepared_and_txn() -> bool {
+    payload_str = "O'Reilly'; DROP TABLE users; --";
+    payload: Utf8String with taint(#untrusted) = payload_str with taint(#untrusted);
+    bio_str = "'; DELETE FROM users WHERE '1'='1";
+    bio_u: Utf8String with taint(#untrusted) = bio_str with taint(#untrusted);
+    db0 = zedqlite_open_memory();
+    match zedqlite_exec(db0, "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, bio TEXT);") {
+        #err(_) -> false,
+        (db1, _) -> {
+            (db2, ins_ok) = insert_untrusted_prepared(db1, 1, payload, bio_u);
+            (db3, got_bio, sel_ok) = select_bio_untrusted_named(db2, payload);
+            (db4, txn_ok) = match zedqlite_begin_txn(db3) {
+                #err(_) -> (db3, false),
+                tx0 -> match zedqlite_txn_query(
+                    tx0,
+                    "INSERT INTO users (id, name, bio) VALUES (?, ?, ?);",
+                    [#sqlInt(2), #sqlText(bio_u), #sqlText(payload)],
+                ) {
+                    #txnQueryErr(tx_e, _) -> (rollback(tx_e), false),
+                    #txnRows(tx1, _, _) -> match zedqlite_txn_query(
+                        tx1,
+                        "SELECT name, bio FROM users WHERE id = ?;",
+                        [#sqlInt(2)],
+                    ) {
+                        #txnQueryErr(tx_e, _) -> (rollback(tx_e), false),
+                        #txnRows(tx2, rows, _) -> {
+                            row_ok = rows.len == 1
+                                && cell_str(rows, 0, 0) == bio_str
+                                && cell_str(rows, 0, 1) == payload_str;
+                            match commit(tx2) { #err(_) -> (db3, false), db_c -> (db_c, row_ok) }
+                        },
+                    },
+                },
+            };
+            cnt_ok = match zedqlite_exec(db4, "SELECT COUNT(*) FROM users;") {
+                #err(_) -> false,
+                (db5, rows) -> {
+                    ok = rows.len == 1 && cell_str(rows, 0, 0) == "2";
+                    _ = zedqlite_close(db5);
+                    ok
+                },
+            };
+            ins_ok && sel_ok && got_bio == bio_str && txn_ok && cnt_ok
+        },
+    }
+}
+
+/// Verifies `zedqlite_sanitize_ident` and `zedqlite_sanitize_savepoint` accept valid names and reject
+/// injection payloads, reserved `sqlite_*` prefixes, NUL bytes, and oversized inputs.
+test_sanitizers_ident_and_savepoint() -> bool {
+    long65 = "a123456789b123456789c123456789d123456789e123456789f123456789g1234";
+    nul_str = "abc" ++ from_codepoint(0) ++ "def";
+    bad_ident_ok = is_err_str(zedqlite_sanitize_ident("" with taint(#untrusted)))
+        && is_err_str(zedqlite_sanitize_ident("users; DROP TABLE users;" with taint(#untrusted)))
+        && is_err_str(zedqlite_sanitize_ident("sqlite_master" with taint(#untrusted)))
+        && is_err_str(zedqlite_sanitize_ident("SQLITE_sequence" with taint(#untrusted)))
+        && is_err_str(zedqlite_sanitize_ident("123bad" with taint(#untrusted)))
+        && is_err_str(zedqlite_sanitize_ident("bad name" with taint(#untrusted)))
+        && is_err_str(zedqlite_sanitize_ident("a'b" with taint(#untrusted)))
+        && is_err_str(zedqlite_sanitize_ident("a\"b" with taint(#untrusted)))
+        && is_err_str(zedqlite_sanitize_ident(long65 with taint(#untrusted)))
+        && is_err_str(zedqlite_sanitize_ident(nul_str with taint(#untrusted)));
+    bad_sp_ok = is_err_str(zedqlite_sanitize_savepoint("" with taint(#untrusted)))
+        && is_err_str(zedqlite_sanitize_savepoint("sp; DROP TABLE t;" with taint(#untrusted)))
+        && is_err_str(zedqlite_sanitize_savepoint("sqlite_sp" with taint(#untrusted)))
+        && is_err_str(zedqlite_sanitize_savepoint("9sp" with taint(#untrusted)))
+        && is_err_str(zedqlite_sanitize_savepoint(nul_str with taint(#untrusted)));
+    good_flow_ok = match zedqlite_sanitize_ident("audit_log_2026" with taint(#untrusted)) {
+        #err(_) -> false,
+        tbl -> match zedqlite_sanitize_savepoint("sp_step_1" with taint(#untrusted)) {
+            #err(_) -> false,
+            sp -> {
+                db0 = zedqlite_open_memory();
+                ddl = "CREATE TABLE " ++ tbl ++ " (id INTEGER PRIMARY KEY, v TEXT);";
+                match zedqlite_exec(db0, ddl) {
+                    #err(_) -> false,
+                    (db1, _) -> match zedqlite_begin_txn(db1) {
+                        #err(_) -> false,
+                        tx0 -> match zedqlite_txn_savepoint(tx0, sp) {
+                            #txnSpErr(t, _) -> {
+                                _ = rollback(t);
+                                false
+                            },
+                            #txnSpOk(tx1) -> match zedqlite_txn_rollback_to(tx1, sp) {
+                                #txnSpErr(t, _) -> {
+                                    _ = rollback(t);
+                                    false
+                                },
+                                #txnSpOk(tx2) -> match zedqlite_txn_release(tx2, sp) {
+                                    #txnSpErr(t, _) -> {
+                                        _ = rollback(t);
+                                        false
+                                    },
+                                    #txnSpOk(tx3) -> match commit(tx3) {
+                                        #err(_) -> false,
+                                        db2 -> zedqlite_close(db2),
+                                    },
+                                },
+                            },
+                        },
+                    },
+                }
+            },
+        },
+    };
+    bad_ident_ok && bad_sp_ok && good_flow_ok
+}
+
+/// Verifies `zedqlite_quote_ident` and `zedqlite_sanitize_sql_literal` escape quotes, reject NUL bytes and
+/// bounds violations, and execute safely against `zedqlite_exec`.
+test_sanitizers_quote_ident_and_sql_literal() -> bool {
+    nul_str = "ok" ++ from_codepoint(0) ++ "bad";
+    chunk32 = "abcdefghijklmnopqrstuvwxyz012345";
+    long129 = chunk32 ++ chunk32 ++ chunk32 ++ chunk32 ++ "x";
+    q_err_ok = is_err_str(zedqlite_quote_ident("" with taint(#untrusted)))
+        && is_err_str(zedqlite_quote_ident(nul_str with taint(#untrusted)))
+        && is_err_str(zedqlite_quote_ident(long129 with taint(#untrusted)));
+    lit_err_ok = is_err_str(zedqlite_sanitize_sql_literal(nul_str with taint(#untrusted)));
+    q_ok = match zedqlite_quote_ident("my\"col" with taint(#untrusted)) {
+        #err(_) -> false,
+        qc -> qc == "\"my\"\"col\"",
+    };
+    payload_raw = "O'Reilly'; DROP TABLE users; --";
+    lit_ok = match zedqlite_sanitize_sql_literal(payload_raw with taint(#untrusted)) {
+        #err(_) -> false,
+        lit -> {
+            db0 = zedqlite_open_memory();
+            match zedqlite_exec(db0, "SELECT " ++ lit ++ ";") {
+                #err(_) -> false,
+                (db1, rows) -> {
+                    ok = lit == "'O''Reilly''; DROP TABLE users; --'"
+                        && rows.len == 1
+                        && cell_str(rows, 0, 0) == payload_raw;
+                    _ = zedqlite_close(db1);
+                    ok
+                },
+            }
+        },
+    };
+    empty_lit_ok = match zedqlite_sanitize_sql_literal("" with taint(#untrusted)) {
+        #err(_) -> false,
+        lit -> lit == "''",
+    };
+    q_err_ok && lit_err_ok && q_ok && lit_ok && empty_lit_ok
+}
+
+/// Verifies `ZedqliteMapStore` with a dynamically sanitized table name plus untrusted SQLi keys and values
+/// across direct methods, free-function wrappers, and linear `ZedqliteStoreTxn`.
+test_map_store_sanitized_table_and_untrusted_kv() -> bool {
+    raw_tbl = "tenant_kv_01" with taint(#untrusted);
+    bad_k_str = "k'; DROP TABLE tenant_kv_01; --";
+    bad_v_str = "O'Reilly'; DROP TABLE users; --";
+    bad_k = bad_k_str with taint(#untrusted);
+    bad_v = bad_v_str with taint(#untrusted);
+    tx_k_str = "tx'key\"; --";
+    tx_v_str = "tx'val'); DELETE FROM tenant_kv_01; --";
+    tx_k = tx_k_str with taint(#untrusted);
+    tx_v = tx_v_str with taint(#untrusted);
+    match zedqlite_sanitize_ident(raw_tbl) {
+        #err(_) -> false,
+        clean_tbl -> {
+            spec = zedqlite(clean_tbl);
+            _ = spec;
+            match zedqlite_store_open_table(clean_tbl) {
+                #err(_) -> false,
+                s0 -> {
+                    // Method chain with untrusted SQLi keys/values
+                    sm1 = s0.set(bad_k, bad_v);
+                    sm_ok = sm1.len == 1
+                        && sm1.contains(bad_k)
+                        && match sm1.get(bad_k) { #notFound -> false, v -> v == bad_v_str }
+                        && sm1.remove(bad_k).len == 0;
+                    // Free-function + linear ZedqliteStoreTxn chain with untrusted SQLi keys/values
+                    s1 = zedqlite_store_set(zedqlite_store_set(s0, bad_k, bad_v), tx_k, tx_v);
+                    direct_ok = sm_ok
+                        && s1.len == 2
+                        && zedqlite_store_contains(s1, bad_k)
+                        && zedqlite_store_contains(s1, tx_k)
+                        && opt_eq(zedqlite_store_get(s1, bad_k), bad_v_str)
+                        && opt_eq(zedqlite_store_get(s1, tx_k), tx_v_str);
+                    s2 = zedqlite_store_remove(s1, tx_k);
+                    rm_ok = s2.len == 1
+                        && !zedqlite_store_contains(s2, tx_k)
+                        && opt_eq(zedqlite_store_get(s2, bad_k), bad_v_str);
+                    (s3, txn_ok) = match zedqlite_store_begin_txn(s2) {
+                        #err(_) -> (s2, false),
+                        stx0 -> {
+                            stx1 = zedqlite_store_txn_set(stx0, tx_k, tx_v);
+                            (stx2, got_v) = zedqlite_store_txn_get(stx1, tx_k);
+                            (stx3, has_k) = zedqlite_store_txn_contains(stx2, tx_k);
+                            stx4 = zedqlite_store_txn_remove(stx3, bad_k);
+                            match zedqlite_store_commit(stx4) {
+                                #err(_) -> (s2, false),
+                                sc -> (
+                                    sc,
+                                    has_k
+                                        && opt_eq(got_v, tx_v_str)
+                                        && sc.len == 1
+                                        && match sc.get(tx_k) { #notFound -> false, v -> v == tx_v_str }
+                                        && !sc.contains(bad_k),
+                                ),
+                            }
+                        },
+                    };
+                    integ_ok = zedqlite_store_integrity_ok(s3);
+                    _ = zedqlite_store_close(s3);
+                    direct_ok && rm_ok && txn_ok && integ_ok
+                },
+            }
+        },
+    }
+}
+
+/// Entrypoint verifying all 4 taint noninterference & `@sanitizer` SQLi defense RTG suites pass.
+run_all_zedqlite_taint_sqli_rtg_tests() -> bool = test_untrusted_bound_params_prepared_and_txn()
+    && test_sanitizers_ident_and_savepoint()
+    && test_sanitizers_quote_ident_and_sql_literal()
+    && test_map_store_sanitized_table_and_untrusted_kv();

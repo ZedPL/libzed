@@ -6,11 +6,12 @@ the authentic SQLite 3 binary `.sqlite` file format (B-tree pages, varints, seri
 rollback journals, and WAL frames) with **100% SHA-256 bit-identical query output** verified
 against system `libsqlite3 3.54.1`.
 
-Beyond the standard SQL / prepared-statement interface, `zedqlite` integrates natively with two
+Beyond the standard SQL / prepared-statement interface, `zedqlite` integrates natively with three
 Zed language features:
 
 1. **Enforced-outcome linear transactions (`ZedqliteTxn`)** via `with mustConsume(by: [commit, rollback], else: "rollback")` and `with onAbort(onAbort)` — ensuring every transaction is explicitly committed or rolled back (and automatically rolled back on abnormal abort).
 2. **DB-backed `Map` collections (`ZedqliteMapStore`)** via `with store(zedqlite("table"))` — backing Map-style key lookups and updates directly with a real SQLite 3 table and unique B-tree index.
+3. **Compile-time SQL injection defense (`taint(#clean)` + `@sanitizer`)** — enforcing Zed's `#clean < #untrusted` taint lattice across every SQL sink, accepting `#untrusted` bound parameters safely without `@sanitizer`, and isolating dynamic identifier/literal lowering in audited `@sanitizer` helpers (`src/zedqlite/zedqlite_sanitize.zed`).
 
 ---
 
@@ -361,22 +362,122 @@ atomic_store_update(store: ZedqliteMapStore) -> ZedqliteMapStore | #err(Utf8Stri
 
 ---
 
-## 6. Running Tests & Benchmarks
+## 6. SQL Injection & Taint Safety (`with taint(#clean)` & `@sanitizer`)
+
+`zedqlite` enforces Zed's compile-time taint noninterference model (`#clean < #untrusted`) so
+SQL injection via string concatenation is rejected at compile time with `E_TAINT_PARAM_VIOLATION`:
+
+- **SQL sinks require `with taint(#clean)`:** `zedqlite_exec`, `zedqlite_prepare`,
+  `zedqlite_txn_exec`, `zedqlite_txn_query`, `zedqlite_txn_savepoint`/`release`/`rollback_to`,
+  `zedqlite(table)`, `zedqlite_store_open_table(table)`, and the `table` fields of
+  `ZedqliteStoreSpec`, `ZedqliteMapStore`, and `ZedqliteStoreTxnState` all require
+  `Utf8String with taint(#clean)`. Concatenating `#untrusted` input into SQL command text fails
+  compile-time checking with `E_TAINT_PARAM_VIOLATION`.
+- **Bound parameter slots accept `#untrusted` safely without `@sanitizer`:**
+  `zedqlite_bind_value`, `zedqlite_bind_text`, `zedqlite_bind_int`, `zedqlite_bind_real`,
+  `zedqlite_bind_blob`, `zedqlite_bind_named`, `zedqlite_txn_query`'s `params` list, and
+  `ZedqliteMapStore`'s `get`/`set`/`remove`/`contains` (plus `zedqlite_store_*` and
+  `zedqlite_store_txn_*` wrappers) accept `#untrusted` values directly and route them exclusively
+  into compiled VDBE parameter registers—never into SQL text.
+- **Audited `@sanitizer` boundary (`src/zedqlite/zedqlite_sanitize.zed`):** When dynamic
+  identifiers, savepoint names, or SQL literals must come from `#untrusted` input, only the
+  audited `@sanitizer` functions below may lower `#untrusted` to `#clean`:
+
+| `@sanitizer` Helper | Rules & Behavior |
+|---|---|
+| `zedqlite_sanitize_ident(raw)` | Validates `[A-Za-z_][A-Za-z0-9_]*` (`1..=64` B), rejects `sqlite_*` prefix, spaces, quotes, `;`, and NUL bytes |
+| `zedqlite_quote_ident(raw)` | Rejects empty, `>128` B, or NUL bytes; wraps in `"..."` with embedded `"` escaped as `""` |
+| `zedqlite_sanitize_savepoint(raw)` | Validates strict savepoint names (`[A-Za-z_][A-Za-z0-9_]*`, `1..=64` B, non-`sqlite_*`) |
+| `zedqlite_sanitize_sql_literal(raw)` | Rejects NUL bytes; wraps in `'...'` with embedded `'` doubled to `''` |
+
+```zed
+import src.zedqlite.zedqlite.{
+    ZedqliteDb,
+    zedqlite_bind_text,
+    zedqlite_column_text,
+    zedqlite_finalize,
+    zedqlite_prepare,
+    zedqlite_step,
+};
+import src.zedqlite.zedqlite_sanitize.{zedqlite_sanitize_ident};
+import src.zedqlite.zedqlite_store.{
+    zedqlite_store_close,
+    zedqlite_store_get,
+    zedqlite_store_open_table,
+    zedqlite_store_set,
+};
+
+lookup_user_bio(
+    db: ZedqliteDb,
+    user_name: Utf8String with taint(#untrusted),
+) -> (ZedqliteDb, Utf8String) | #err(Utf8String) {
+    // Clean SQL template + untrusted bound parameter (safe without @sanitizer)
+    match zedqlite_prepare(db, "SELECT bio FROM users WHERE name = ?;") {
+        #err(e) -> #err(e),
+        st0 -> {
+            st1 = zedqlite_bind_text(st0, 1, user_name);
+            match zedqlite_step(db, st1) {
+                #stepErr(e) -> {
+                    _ = zedqlite_finalize(st1);
+                    #err(e)
+                },
+                #stepRow(db2, st2) -> {
+                    bio = zedqlite_column_text(st2, 0);
+                    _ = zedqlite_finalize(st2);
+                    (db2, bio)
+                },
+                #stepDone(db2, st2) -> {
+                    _ = zedqlite_finalize(st2);
+                    (db2, "")
+                },
+            }
+        },
+    }
+}
+
+store_tenant_note(
+    raw_table: Utf8String with taint(#untrusted),
+    raw_key: Utf8String with taint(#untrusted),
+    raw_val: Utf8String with taint(#untrusted),
+) -> Utf8String | #err(Utf8String) {
+    // Dynamic table name MUST cross @sanitizer; keys & values stay untrusted
+    match zedqlite_sanitize_ident(raw_table) {
+        #err(e) -> #err(e),
+        clean_tbl -> match zedqlite_store_open_table(clean_tbl) {
+            #err(e) -> #err(e),
+            s0 -> {
+                s1 = zedqlite_store_set(s0, raw_key, raw_val);
+                out = match zedqlite_store_get(s1, raw_key) { #notFound -> "", v -> v };
+                _ = zedqlite_store_close(s1);
+                out
+            },
+        },
+    }
+}
+```
+
+---
+
+## 7. Running Tests & Benchmarks
 
 ### Type-check & Run RTG Test Suites
 
 From the `libzed` repository root:
 
 ```bash
-# Type-check both RTG test suites
+# Type-check all three RTG test suites
 zedc check src/zedqlite/tests/zedqlite_rtg_tests.zed
 zedc check src/zedqlite/tests/zedqlite_txn_store_rtg_tests.zed
+zedc check src/zedqlite/tests/zedqlite_taint_sqli_rtg_tests.zed
 
 # Run core SQLite engine tests (6 suites: DDL/DML, B-trees, joins, aggregates, WAL/journal, .sqlite bytes)
 zedc run src/zedqlite/tests/zedqlite_rtg_tests.zed
 
 # Run ZedqliteTxn (mustConsume + onAbort) & ZedqliteMapStore (with store) tests (4 suites)
 zedc run src/zedqlite/tests/zedqlite_txn_store_rtg_tests.zed
+
+# Run taint noninterference & @sanitizer SQLi defense tests (4 suites)
+zedc run src/zedqlite/tests/zedqlite_taint_sqli_rtg_tests.zed
 ```
 
 ### Benchmark vs. System C `libsqlite3`
@@ -409,14 +510,14 @@ errors and `0` leaks across all 10 RTG test suites:
 
 ---
 
-## 7. Architecture & Module Layout (`src/zedqlite/`)
+## 8. Architecture & Module Layout (`src/zedqlite/`)
 
 | Layer | Modules | Responsibilities |
 |---|---|---|
-| **Public APIs** | `zedqlite.zed`, `zedqlite_txn.zed`, `zedqlite_store.zed` | SQLite 3 facade, linear `mustConsume`/`onAbort` `ZedqliteTxn`, `with store(zedqlite(...))` `ZedqliteMapStore` |
+| **Public APIs** | `zedqlite.zed`, `zedqlite_txn.zed`, `zedqlite_store.zed`, `zedqlite_sanitize.zed` | SQLite 3 facade, linear `mustConsume`/`onAbort` `ZedqliteTxn`, `with store(zedqlite(...))` `ZedqliteMapStore`, audited `@sanitizer` helpers |
 | **SQL Frontend** | `lexer.zed`, `ast.zed`, `parser.zed`, `parser_ddl.zed`, `parser_expr.zed`, `parser_select.zed` | SQLite 3 SQL tokenizer and recursive-descent AST parser (DDL, DML, `SELECT`, joins, CTE/subqueries, expressions) |
 | **Planner & Codegen** | `schema.zed`, `planner.zed`, `codegen.zed`, `vdbe.zed` | `sqlite_master` catalog loader, index-aware query planner, VDBE bytecode compiler & `EXPLAIN` |
 | **VDBE Execution** | `vdbe_exec.zed`, `vdbe_ddl.zed`, `vdbe_dml.zed`, `vdbe_query.zed`, `vdbe_join.zed`, `vdbe_sort_agg.zed`, `vdbe_cursor.zed`, `vdbe_funcs.zed` | Register-based SQLite virtual machine, joins, sorting, `GROUP BY`/`HAVING`, scalar & aggregate SQL functions |
 | **Values & Records** | `value.zed`, `value_fmt.zed`, `varint.zed`, `record.zed` | 5 storage classes, Section 3.1 type affinities, 3-valued logic, SQLite Huffman varints & serial-type record codecs |
 | **Storage Engine** | `format.zed`, `pager.zed`, `wal.zed`, `btree.zed`, `btree_page.zed`, `btree_cursor.zed`, `btree_index.zed` | Authentic `.sqlite` header/page format, copy-on-write rollback journal & savepoints, WAL frames, table & index B-trees |
-| **Test Suites** | `tests/zedqlite_rtg_tests.zed`, `tests/zedqlite_txn_store_rtg_tests.zed` | 10 end-to-end pure-RT Valgrind-clean test suites covering SQL, B-trees, `.sqlite` interop, `ZedqliteTxn`, and `ZedqliteMapStore` |
+| **Test Suites** | `tests/zedqlite_rtg_tests.zed`, `tests/zedqlite_txn_store_rtg_tests.zed`, `tests/zedqlite_taint_sqli_rtg_tests.zed` | 14 end-to-end pure-RT test suites covering SQL, B-trees, `.sqlite` interop, `ZedqliteTxn`, `ZedqliteMapStore`, and compile-time `taint(#clean)` + `@sanitizer` SQLi defense |

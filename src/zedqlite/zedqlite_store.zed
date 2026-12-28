@@ -31,6 +31,7 @@ import src.zedqlite.zedqlite.{
     zedqlite_prepare,
     zedqlite_step,
 };
+import src.zedqlite.zedqlite_sanitize.{zedqlite_is_valid_ident};
 import src.zedqlite.zedqlite_txn.{
     ZedqliteTxn,
     commit,
@@ -41,14 +42,23 @@ import src.zedqlite.zedqlite_txn.{
 };
 
 /// Declarative store descriptor constructed by `zedqlite(table)` for `with store(zedqlite(...))`.
-struct ZedqliteStoreSpec { table: Utf8String, indexed: bool, transactional: bool }
+struct ZedqliteStoreSpec { table: Utf8String with taint(#clean), indexed: bool, transactional: bool }
 
 /// DB-backed `Map(Utf8String, Utf8String)` adapter storing every entry in a real `zedqlite` table + unique
 /// B-tree index.
-struct ZedqliteMapStore { db: ZedqliteDb, table: Utf8String, spec: ZedqliteStoreSpec, in_txn: bool }
+struct ZedqliteMapStore {
+    db: ZedqliteDb,
+    table: Utf8String with taint(#clean),
+    spec: ZedqliteStoreSpec,
+    in_txn: bool,
+}
 
 /// Inner state for a linear `mustConsume`-enforced store transaction handle.
-struct ZedqliteStoreTxnState { txn: ZedqliteTxn, table: Utf8String, spec: ZedqliteStoreSpec }
+struct ZedqliteStoreTxnState {
+    txn: ZedqliteTxn,
+    table: Utf8String with taint(#clean),
+    spec: ZedqliteStoreSpec,
+}
 
 /// Linear enforced-outcome store transaction requiring explicit `zedqlite_store_commit` or
 /// `zedqlite_store_rollback` (with `zedqlite_store_on_abort` abnormal stop-release cleanup).
@@ -58,26 +68,11 @@ type ZedqliteStoreTxn = ZedqliteStoreTxnState with mustConsume(
 ) with onAbort(zedqlite_store_on_abort);
 
 /// Constructs a `ZedqliteStoreSpec` for `with store(zedqlite("table_name"))`.
-zedqlite(table: Utf8String) -> ZedqliteStoreSpec = ZedqliteStoreSpec(
+zedqlite(table: Utf8String with taint(#clean)) -> ZedqliteStoreSpec = ZedqliteStoreSpec(
     table:,
     indexed: true,
     transactional: true,
 );
-
-/// Returns `true` iff [name] is a safe, non-reserved SQLite table identifier (`[A-Za-z_][A-Za-z0-9_]*`).
-local is_valid_ident(name: Utf8String) -> bool {
-    n = name.byte_len;
-    if n <= 0 || n > 64 || name.lower().starts_with("sqlite_") { false } else {
-        loop i {
-            initial .ok = true;
-            while i < n && ok;
-            b = name.byte_at(i);
-            is_alpha = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95;
-            is_digit = b >= 48 && b <= 57;
-            ok' = if i == 0 then is_alpha else is_alpha || is_digit;
-        }.ok
-    }
-}
 
 /// Rebuilds [db] with updated [pager] and [schema].
 local db_with_ps(db: ZedqliteDb, pager: Pager, schema: Schema) -> ZedqliteDb = ZedqliteDb(
@@ -89,17 +84,27 @@ local db_with_ps(db: ZedqliteDb, pager: Pager, schema: Schema) -> ZedqliteDb = Z
     closed: db.closed,
 );
 
+/// Audited parameter-list boundary for `ZedqliteMapStore` bound data slots.
+@sanitizer
+local bound_store_params(params: [SqlValue] with taint(#untrusted)) -> [SqlValue] = params;
+
 /// Binds positional [params] onto [stmt].
-local bind_store_params(stmt: ZedqliteStmt, params: [SqlValue]) -> ZedqliteStmt = loop i {
-    initial .st = stmt;
-    while i < params.len;
-    v = params.get(i) else #outOfBounds -> @sentinel #sqlNull;
-    st' = zedqlite_bind_value(st, i + 1, v);
-}.st;
+local bind_store_params(stmt: ZedqliteStmt, params: [SqlValue] with taint(#untrusted)) -> ZedqliteStmt {
+    ps = bound_store_params(params);
+    loop i {
+        initial .st = stmt;
+        while i < ps.len;
+        v = ps.get(i) else #outOfBounds -> @sentinel #sqlNull;
+        st' = zedqlite_bind_value(st, i + 1, v);
+    }.st
+}
 
 /// Executes one parameterized SQL statement directly against [db], freeing the prepared statement cleanly.
-local store_sql(db: ZedqliteDb, sql: Utf8String, params: [SqlValue]) -> (ZedqliteDb, [[SqlValue]])
-    | #err(Utf8String) = match zedqlite_prepare(db, sql) {
+local store_sql(
+    db: ZedqliteDb,
+    sql: Utf8String with taint(#clean),
+    params: [SqlValue] with taint(#untrusted),
+) -> (ZedqliteDb, [[SqlValue]]) | #err(Utf8String) = match zedqlite_prepare(db, sql) {
     #err(e) -> #err(e),
     st0 -> {
         st1 = bind_store_params(st0, params);
@@ -122,8 +127,9 @@ local store_sql(db: ZedqliteDb, sql: Utf8String, params: [SqlValue]) -> (Zedqlit
 };
 
 /// Ensures the backing SQLite table and unique index for [table] exist in [db].
-local ensure_store_schema(db: ZedqliteDb, table: Utf8String) -> ZedqliteDb | #err(Utf8String) {
-    if !is_valid_ident(table) { #err("invalid zedqlite store table name: " ++ table) } else {
+local ensure_store_schema(db: ZedqliteDb, table: Utf8String with taint(#clean)) -> ZedqliteDb
+    | #err(Utf8String) {
+    if !zedqlite_is_valid_ident(table) { #err("invalid zedqlite store table name: " ++ table) } else {
         ddl = "CREATE TABLE IF NOT EXISTS "
             ++ table
             ++ " (id INTEGER PRIMARY KEY, k TEXT NOT NULL UNIQUE, v TEXT NOT NULL);";
@@ -145,9 +151,8 @@ zedqlite_store_open(spec: ZedqliteStoreSpec) -> ZedqliteMapStore | #err(Utf8Stri
 );
 
 /// Opens a fresh in-memory `ZedqliteMapStore` for table [table].
-zedqlite_store_open_table(table: Utf8String) -> ZedqliteMapStore | #err(Utf8String) = zedqlite_store_open(
-    zedqlite(table),
-);
+zedqlite_store_open_table(table: Utf8String with taint(#clean)) -> ZedqliteMapStore
+    | #err(Utf8String) = zedqlite_store_open(zedqlite(table));
 
 /// Opens a `ZedqliteMapStore` from an existing `Map` (e.g. `Map() with store(zedqlite("kv"))`), persisting
 /// all seed entries into real `zedqlite` SQLite tables inside an atomic transaction.
@@ -195,7 +200,7 @@ zedqlite_store_integrity_ok(s: ZedqliteMapStore) -> bool = match zedqlite_exec(
 };
 
 /// Looks up [k] in the SQLite backing table via its unique key index (`#notFound` if absent).
-ZedqliteMapStore.get(k: Utf8String) -> Utf8String | #notFound {
+ZedqliteMapStore.get(k: Utf8String with taint(#untrusted)) -> Utf8String | #notFound {
     sql = "SELECT v FROM " ++ this.table ++ " WHERE k = ?;";
     match store_sql(this.db, sql, [#sqlText(k)]) {
         #err(_) -> #notFound,
@@ -207,7 +212,10 @@ ZedqliteMapStore.get(k: Utf8String) -> Utf8String | #notFound {
 }
 
 /// Inserts or replaces `(k, v)` in the SQLite backing table and unique key index.
-ZedqliteMapStore.set(k: Utf8String, v: Utf8String) -> ZedqliteMapStore {
+ZedqliteMapStore.set(
+    k: Utf8String with taint(#untrusted),
+    v: Utf8String with taint(#untrusted),
+) -> ZedqliteMapStore {
     sql = "INSERT OR REPLACE INTO " ++ this.table ++ " (k, v) VALUES (?, ?);";
     match store_sql(this.db, sql, [#sqlText(k), #sqlText(v)]) {
         #err(_) -> this,
@@ -216,7 +224,7 @@ ZedqliteMapStore.set(k: Utf8String, v: Utf8String) -> ZedqliteMapStore {
 }
 
 /// Removes key [k] from the SQLite backing table and unique key index (no-op if absent).
-ZedqliteMapStore.remove(k: Utf8String) -> ZedqliteMapStore {
+ZedqliteMapStore.remove(k: Utf8String with taint(#untrusted)) -> ZedqliteMapStore {
     sql = "DELETE FROM " ++ this.table ++ " WHERE k = ?;";
     match store_sql(this.db, sql, [#sqlText(k)]) {
         #err(_) -> this,
@@ -225,7 +233,7 @@ ZedqliteMapStore.remove(k: Utf8String) -> ZedqliteMapStore {
 }
 
 /// Returns `true` iff key [k] exists in the SQLite backing table.
-ZedqliteMapStore.contains(k: Utf8String) -> bool {
+ZedqliteMapStore.contains(k: Utf8String with taint(#untrusted)) -> bool {
     sql = "SELECT 1 FROM " ++ this.table ++ " WHERE k = ? LIMIT 1;";
     match store_sql(this.db, sql, [#sqlText(k)]) { #err(_) -> false, (_, rows) -> rows.len > 0 }
 }
@@ -302,16 +310,14 @@ ZedqliteMapStore.rollback -> ZedqliteMapStore = if !this.in_txn { this } else {
 };
 
 /// Pushes a named savepoint [name] inside an active store transaction.
-ZedqliteMapStore.savepoint(name: Utf8String) -> ZedqliteMapStore {
+ZedqliteMapStore.savepoint(name: Utf8String with taint(#clean)) -> ZedqliteMapStore {
     db2 = db_with_ps(this.db, pager_savepoint(this.db.pager, name), this.db.schema);
     ZedqliteMapStore(db: db2, table: this.table, spec: this.spec, in_txn: this.in_txn)
 }
 
 /// Releases named savepoint [name] on this store.
-ZedqliteMapStore.release(name: Utf8String) -> ZedqliteMapStore | #err(Utf8String) = match pager_release(
-    this.db.pager,
-    name,
-) {
+ZedqliteMapStore.release(name: Utf8String with taint(#clean)) -> ZedqliteMapStore
+    | #err(Utf8String) = match pager_release(this.db.pager, name) {
     #err(e) -> #err(e),
     p2 -> ZedqliteMapStore(
         db: db_with_ps(this.db, p2, this.db.schema),
@@ -322,7 +328,7 @@ ZedqliteMapStore.release(name: Utf8String) -> ZedqliteMapStore | #err(Utf8String
 };
 
 /// Rolls back to named savepoint [name] on this store.
-ZedqliteMapStore.rollback_to(name: Utf8String) -> ZedqliteMapStore
+ZedqliteMapStore.rollback_to(name: Utf8String with taint(#clean)) -> ZedqliteMapStore
     | #err(Utf8String) = match pager_rollback_to(this.db.pager, name) {
     #err(e) -> #err(e),
     p2 -> match schema_load(p2) {
@@ -337,16 +343,24 @@ ZedqliteMapStore.rollback_to(name: Utf8String) -> ZedqliteMapStore
 };
 
 /// Free-function Map-style wrappers over `ZedqliteMapStore`.
-zedqlite_store_get(s: ZedqliteMapStore, k: Utf8String) -> Utf8String | #notFound = s.get(k);
+zedqlite_store_get(s: ZedqliteMapStore, k: Utf8String with taint(#untrusted)) -> Utf8String
+    | #notFound = s.get(k);
 
 /// Free-function wrapper for `s.set(k, v)`.
-zedqlite_store_set(s: ZedqliteMapStore, k: Utf8String, v: Utf8String) -> ZedqliteMapStore = s.set(k, v);
+zedqlite_store_set(
+    s: ZedqliteMapStore,
+    k: Utf8String with taint(#untrusted),
+    v: Utf8String with taint(#untrusted),
+) -> ZedqliteMapStore = s.set(k, v);
 
 /// Free-function wrapper for `s.remove(k)`.
-zedqlite_store_remove(s: ZedqliteMapStore, k: Utf8String) -> ZedqliteMapStore = s.remove(k);
+zedqlite_store_remove(
+    s: ZedqliteMapStore,
+    k: Utf8String with taint(#untrusted),
+) -> ZedqliteMapStore = s.remove(k);
 
 /// Free-function wrapper for `s.contains(k)`.
-zedqlite_store_contains(s: ZedqliteMapStore, k: Utf8String) -> bool = s.contains(k);
+zedqlite_store_contains(s: ZedqliteMapStore, k: Utf8String with taint(#untrusted)) -> bool = s.contains(k);
 
 /// Free-function wrapper for `s.len`.
 zedqlite_store_len(s: ZedqliteMapStore) -> int = s.len;
@@ -363,7 +377,7 @@ local wrap_store_txn(st: ZedqliteStoreTxnState) -> ZedqliteStoreTxn = st with mu
 /// Re-wraps updated [txn] carrying [stx]'s table and spec metadata.
 local rewrap_stx(
     txn: ZedqliteTxn,
-    table: Utf8String,
+    table: Utf8String with taint(#clean),
     spec: ZedqliteStoreSpec,
 ) -> ZedqliteStoreTxn = wrap_store_txn(ZedqliteStoreTxnState(txn:, table:, spec:));
 
@@ -375,7 +389,11 @@ zedqlite_store_begin_txn(s: ZedqliteMapStore) -> ZedqliteStoreTxn
 };
 
 /// Inserts or replaces `(k, v)` inside linear store transaction [stx].
-zedqlite_store_txn_set(stx: ZedqliteStoreTxn, k: Utf8String, v: Utf8String) -> ZedqliteStoreTxn {
+zedqlite_store_txn_set(
+    stx: ZedqliteStoreTxn,
+    k: Utf8String with taint(#untrusted),
+    v: Utf8String with taint(#untrusted),
+) -> ZedqliteStoreTxn {
     sql = "INSERT OR REPLACE INTO " ++ stx.table ++ " (k, v) VALUES (?, ?);";
     t2 = match zedqlite_txn_query(stx.txn, sql, [#sqlText(k), #sqlText(v)]) {
         #txnRows(t, _, _) -> t,
@@ -385,7 +403,7 @@ zedqlite_store_txn_set(stx: ZedqliteStoreTxn, k: Utf8String, v: Utf8String) -> Z
 }
 
 /// Removes key [k] inside linear store transaction [stx].
-zedqlite_store_txn_remove(stx: ZedqliteStoreTxn, k: Utf8String) -> ZedqliteStoreTxn {
+zedqlite_store_txn_remove(stx: ZedqliteStoreTxn, k: Utf8String with taint(#untrusted)) -> ZedqliteStoreTxn {
     sql = "DELETE FROM " ++ stx.table ++ " WHERE k = ?;";
     t2 = match zedqlite_txn_query(stx.txn, sql, [#sqlText(k)]) {
         #txnRows(t, _, _) -> t,
@@ -395,7 +413,10 @@ zedqlite_store_txn_remove(stx: ZedqliteStoreTxn, k: Utf8String) -> ZedqliteStore
 }
 
 /// Looks up key [k] inside linear store transaction [stx], threading [stx] back to the caller.
-zedqlite_store_txn_get(stx: ZedqliteStoreTxn, k: Utf8String) -> (ZedqliteStoreTxn, Utf8String | #notFound) {
+zedqlite_store_txn_get(stx: ZedqliteStoreTxn, k: Utf8String with taint(#untrusted)) -> (
+    ZedqliteStoreTxn,
+    Utf8String | #notFound,
+) {
     sql = "SELECT v FROM " ++ stx.table ++ " WHERE k = ?;";
     match zedqlite_txn_query(stx.txn, sql, [#sqlText(k)]) {
         #txnQueryErr(t2, _) -> (rewrap_stx(t2, stx.table, stx.spec), #notFound),
@@ -410,7 +431,10 @@ zedqlite_store_txn_get(stx: ZedqliteStoreTxn, k: Utf8String) -> (ZedqliteStoreTx
 }
 
 /// Checks whether key [k] exists inside linear store transaction [stx], threading [stx] back.
-zedqlite_store_txn_contains(stx: ZedqliteStoreTxn, k: Utf8String) -> (ZedqliteStoreTxn, bool) {
+zedqlite_store_txn_contains(stx: ZedqliteStoreTxn, k: Utf8String with taint(#untrusted)) -> (
+    ZedqliteStoreTxn,
+    bool,
+) {
     sql = "SELECT 1 FROM " ++ stx.table ++ " WHERE k = ? LIMIT 1;";
     match zedqlite_txn_query(stx.txn, sql, [#sqlText(k)]) {
         #txnQueryErr(t2, _) -> (rewrap_stx(t2, stx.table, stx.spec), false),

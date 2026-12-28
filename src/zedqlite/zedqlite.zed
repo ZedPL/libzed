@@ -74,7 +74,7 @@ zedqlite_open_bytes(raw: [int]) -> ZedqliteDb | #err(Utf8String) = match pager_i
 zedqlite_export_bytes(db: ZedqliteDb) -> [int] = pager_export_bytes(db.pager);
 
 /// Prepares a single SQL statement into a reusable compiled `ZedqliteStmt`.
-zedqlite_prepare(db: ZedqliteDb, sql: Utf8String) -> ZedqliteStmt | #err(Utf8String) {
+zedqlite_prepare(db: ZedqliteDb, sql: Utf8String with taint(#clean)) -> ZedqliteStmt | #err(Utf8String) {
     if db.closed { #err("database is closed") } else {
         match parse_sql(sql) {
             #err(e) -> #err(e),
@@ -106,9 +106,15 @@ zedqlite_prepare(db: ZedqliteDb, sql: Utf8String) -> ZedqliteStmt | #err(Utf8Str
     }
 }
 
-/// Binds a dynamic `SqlValue` at 1-based positional parameter index [idx].
-zedqlite_bind_value(stmt: ZedqliteStmt, idx: int, val: SqlValue) -> ZedqliteStmt {
+/// Audited parameter-binding boundary: lowers untrusted data into a bound `SqlValue` register slot (never
+/// into SQL command text).
+@sanitizer
+local bound_sql_value(val: SqlValue with taint(#untrusted)) -> SqlValue = val;
+
+/// Binds a dynamic `SqlValue` (clean or `#untrusted`) at 1-based positional parameter index [idx].
+zedqlite_bind_value(stmt: ZedqliteStmt, idx: int, val: SqlValue with taint(#untrusted)) -> ZedqliteStmt {
     if idx < 1 { stmt } else {
+        v_bound = bound_sql_value(val);
         ps0 = loop {
             initial .o = stmt.params;
             while o.len < idx;
@@ -116,7 +122,7 @@ zedqlite_bind_value(stmt: ZedqliteStmt, idx: int, val: SqlValue) -> ZedqliteStmt
         }.o;
         ZedqliteStmt(
             prog: stmt.prog,
-            params: set_val(ps0, idx - 1, val),
+            params: set_val(ps0, idx - 1, v_bound),
             named_keys: stmt.named_keys,
             named_vals: stmt.named_vals,
             rows: stmt.rows,
@@ -129,38 +135,43 @@ zedqlite_bind_value(stmt: ZedqliteStmt, idx: int, val: SqlValue) -> ZedqliteStmt
 }
 
 /// Binds a 64-bit integer at 1-based positional parameter [idx].
-zedqlite_bind_int(stmt: ZedqliteStmt, idx: int, v: int) -> ZedqliteStmt = zedqlite_bind_value(
-    stmt,
-    idx,
-    #sqlInt(v),
-);
+zedqlite_bind_int(
+    stmt: ZedqliteStmt,
+    idx: int,
+    v: int with taint(#untrusted),
+) -> ZedqliteStmt = zedqlite_bind_value(stmt, idx, #sqlInt(v));
 
 /// Binds an `f64` float at 1-based positional parameter [idx].
-zedqlite_bind_real(stmt: ZedqliteStmt, idx: int, v: f64) -> ZedqliteStmt = zedqlite_bind_value(
-    stmt,
-    idx,
-    #sqlReal(v),
-);
+zedqlite_bind_real(
+    stmt: ZedqliteStmt,
+    idx: int,
+    v: f64 with taint(#untrusted),
+) -> ZedqliteStmt = zedqlite_bind_value(stmt, idx, #sqlReal(v));
 
 /// Binds a UTF-8 string at 1-based positional parameter [idx].
-zedqlite_bind_text(stmt: ZedqliteStmt, idx: int, v: Utf8String) -> ZedqliteStmt = zedqlite_bind_value(
-    stmt,
-    idx,
-    #sqlText(v),
-);
+zedqlite_bind_text(
+    stmt: ZedqliteStmt,
+    idx: int,
+    v: Utf8String with taint(#untrusted),
+) -> ZedqliteStmt = zedqlite_bind_value(stmt, idx, #sqlText(v));
 
 /// Binds a raw byte array blob at 1-based positional parameter [idx].
-zedqlite_bind_blob(stmt: ZedqliteStmt, idx: int, v: [int]) -> ZedqliteStmt = zedqlite_bind_value(
-    stmt,
-    idx,
-    #sqlBlob(v),
-);
+zedqlite_bind_blob(
+    stmt: ZedqliteStmt,
+    idx: int,
+    v: [int] with taint(#untrusted),
+) -> ZedqliteStmt = zedqlite_bind_value(stmt, idx, #sqlBlob(v));
 
 /// Binds `NULL` at 1-based positional parameter [idx].
 zedqlite_bind_null(stmt: ZedqliteStmt, idx: int) -> ZedqliteStmt = zedqlite_bind_value(stmt, idx, #sqlNull);
 
 /// Binds a named parameter (e.g. `":name"`, `"@x"`, `"$id"`) to [val].
-zedqlite_bind_named(stmt: ZedqliteStmt, name: Utf8String, val: SqlValue) -> ZedqliteStmt {
+zedqlite_bind_named(
+    stmt: ZedqliteStmt,
+    name: Utf8String,
+    val: SqlValue with taint(#untrusted),
+) -> ZedqliteStmt {
+    v_bound = bound_sql_value(val);
     hit = loop i {
         initial .f = -1;
         while i < stmt.named_keys.len && f < 0;
@@ -168,8 +179,8 @@ zedqlite_bind_named(stmt: ZedqliteStmt, name: Utf8String, val: SqlValue) -> Zedq
             f' = i;
         };
     }.f;
-    (ks2, vs2) = if hit >= 0 { (stmt.named_keys, set_val(stmt.named_vals, hit, val)) } else {
-        (stmt.named_keys.push(name), stmt.named_vals.push(val))
+    (ks2, vs2) = if hit >= 0 { (stmt.named_keys, set_val(stmt.named_vals, hit, v_bound)) } else {
+        (stmt.named_keys.push(name), stmt.named_vals.push(v_bound))
     };
     ZedqliteStmt(
         prog: stmt.prog,
@@ -316,7 +327,8 @@ zedqlite_column_display(stmt: ZedqliteStmt, col: int) -> Utf8String = val_displa
 );
 
 /// Executes one or more semicolon-separated SQL statements, returning `(db', last_rows)`.
-zedqlite_exec(db: ZedqliteDb, sql: Utf8String) -> (ZedqliteDb, [[SqlValue]]) | #err(Utf8String) {
+zedqlite_exec(db: ZedqliteDb, sql: Utf8String with taint(#clean)) -> (ZedqliteDb, [[SqlValue]])
+    | #err(Utf8String) {
     if db.closed { #err("database is closed") } else {
         match parse_sql(sql) {
             #err(e) -> #err(e),
