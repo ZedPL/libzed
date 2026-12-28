@@ -5,10 +5,18 @@ PortCaps = [];
 
 import src.zedqlite.ast.{ConflictMode, get_stmt};
 import src.zedqlite.btree.{bt_table_max_rowid};
-import src.zedqlite.btree_cursor.{bt_cursor_first, bt_cursor_seek_index_ge, bt_cursor_seek_rowid};
+import src.zedqlite.btree_cursor.{bt_cursor_first};
 import src.zedqlite.pager.{Pager, pager_new};
 import src.zedqlite.schema.{Schema, schema_empty};
-import src.zedqlite.value.{SqlValue, get_val, set_val, val_compare, val_is_truthy, val_to_int};
+import src.zedqlite.value.{
+    SqlValue,
+    get_val,
+    rowid_past_upper,
+    set_val,
+    val_compare,
+    val_is_truthy,
+    val_to_int,
+};
 import src.zedqlite.vdbe.{VdbeInst, VdbeProgram, get_inst, vdbe_explain_rows};
 import src.zedqlite.vdbe_cursor.{
     VdbeCursor,
@@ -18,7 +26,9 @@ import src.zedqlite.vdbe_cursor.{
     load_cursor_row,
     open_vdbe_cursor,
     read_cursor_col,
-    seek_rowid_direct,
+    seek_index_ge_cur,
+    seek_rowid_ge_cur,
+    seek_rowid_val_cur,
     set_vdbe_cur,
     step_cursor_next,
 };
@@ -201,28 +211,16 @@ local vm_step_nav(st: VmState, ins: VdbeInst) -> VmState {
             (if v2.has_row then ins.p2 else pc + 1, v2)
         },
         #opSeekRowid -> {
-            kv = get_val(rs, ins.p3);
-            if kv is #sqlNull { (ins.p2, vc) } else {
-                (v2, hit) = seek_rowid_direct(p, vc, val_to_int(kv));
-                (if hit then pc + 1 else ins.p2, v2)
-            }
+            (v2, hit) = seek_rowid_val_cur(p, vc, get_val(rs, ins.p3));
+            (if hit then pc + 1 else ins.p2, v2)
         },
         #opSeekGE -> {
-            kv = get_val(rs, ins.p3);
-            if kv is #sqlNull { (ins.p2, vc) } else {
-                target = val_to_int(kv) + (if ins.p5 != 0 then 1 else 0);
-                (c0, _) = bt_cursor_seek_rowid(p, vc.rootpage, target);
-                v2 = load_cursor_row(p, vc, c0);
-                (if v2.has_row then pc + 1 else ins.p2, v2)
-            }
+            v2 = seek_rowid_ge_cur(p, vc, get_val(rs, ins.p3), ins.p5 != 0);
+            (if v2.has_row then pc + 1 else ins.p2, v2)
         },
         #opIdxSeekGE -> {
-            kv = get_val(rs, ins.p3);
-            if kv is #sqlNull { (ins.p2, vc) } else {
-                c0 = bt_cursor_seek_index_ge(p, vc.rootpage, [kv], ins.p5 != 0);
-                v2 = load_cursor_row(p, vc, c0);
-                (if v2.has_row then pc + 1 else ins.p2, v2)
-            }
+            v2 = seek_index_ge_cur(p, vc, get_val(rs, ins.p3), ins.p5);
+            (if v2.has_row then pc + 1 else ins.p2, v2)
         },
         _ -> (pc + 1, vc),
     };
@@ -397,9 +395,7 @@ local vm_step(st: VmState, prog: VdbeProgram, ins: VdbeInst, qp: QueryParams) ->
     },
     #opRowidGtStop -> {
         vc = get_vdbe_cur(st.curs, ins.p1);
-        hi_v = get_val(st.regs, ins.p3);
-        past = hi_v is #sqlNull
-            || (if ins.p5 != 0 then vc.cur_rowid >= val_to_int(hi_v) else vc.cur_rowid > val_to_int(hi_v));
+        past = rowid_past_upper(vc.cur_rowid, get_val(st.regs, ins.p3), ins.p5 != 0);
         vm_pc(st, if past then ins.p2 else st.pc + 1)
     },
     #opColumn -> vm_reg(
@@ -417,8 +413,13 @@ local vm_step(st: VmState, prog: VdbeProgram, ins: VdbeInst, qp: QueryParams) ->
     },
     #opIfNot -> vm_pc(st, if val_is_truthy(get_val(st.regs, ins.p1)) then st.pc + 1 else ins.p2),
     #opDecrJumpZero -> {
-        n = val_to_int(get_val(st.regs, ins.p1)) - 1;
-        vm_reg(st, if n <= 0 then ins.p2 else st.pc + 1, ins.p1, #sqlInt(n))
+        cur = val_to_int(get_val(st.regs, ins.p1));
+        if ins.p5 != 0 { vm_pc(st, if cur == 0 then ins.p2 else st.pc + 1) } else if cur < 0 {
+            vm_pc(st, st.pc + 1)
+        } else {
+            n = cur - 1;
+            vm_reg(st, if n <= 0 then ins.p2 else st.pc + 1, ins.p1, #sqlInt(n))
+        }
     },
     #opResultRow -> {
         row = loop k {

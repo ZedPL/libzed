@@ -28,6 +28,9 @@ import src.zedqlite.value_fmt.{get_i};
 local type IdxInsRes = #iiOk(pager: Pager)
     | #iiSplit(pager: Pager, promoted_leaf_cell: [int], right_pgno: int);
 
+local type IdxDelRes = #idOk(pager: Pager, deleted: bool)
+    | #idSplit(pager: Pager, promoted_leaf_cell: [int], right_pgno: int);
+
 /// Decodes the index key record of cell [idx] on index page [pgno] (zero-copy when local).
 bt_index_cell_keys(p: Pager, page: [int], pgno: int, idx: int) -> [SqlValue] {
     ptype = bt_page_type(page, pgno);
@@ -222,26 +225,29 @@ local idx_ins_node(p: Pager, pgno: int, target_keys: [SqlValue], leaf_cell: [int
     }
 }
 
+/// Splits fixed root [root] after a child split propagated [promoted] and [right_pgno].
+local split_index_root(p2: Pager, root: int, promoted: [int], right_pgno: int) -> Pager {
+    usable = p2.meta.usable_size;
+    (p3, left_pgno) = pager_alloc_page(p2);
+    (p4, root_pg) = pager_take_page(p3, root);
+    old_ptype = bt_page_type(root_pg, root);
+    old_rc = if bt_is_interior(old_ptype) then bt_right_child(root_pg, root) else 0;
+    root_cells = bt_extract_cells(root_pg, root, usable);
+    (p5, lpg0) = pager_take_page(p4, left_pgno);
+    lpg1 = bt_rebuild_page(lpg0, left_pgno, old_ptype, usable, root_cells, old_rc);
+    p6 = pager_put_page(p5, left_pgno, lpg1);
+    sep_cell = attach_left_child(left_pgno, promoted);
+    root_new = bt_rebuild_page(root_pg, root, BT_PTYPE[#intIndex], usable, [sep_cell], right_pgno);
+    pager_put_page(p6, root, root_new)
+}
+
 /// Inserts an encoded index record [payload] (matching [key_vals]) into Index B-tree [root].
 bt_index_insert(p: Pager, root: int, key_vals: [SqlValue], payload: [int]) -> Pager {
     (p1, local_bytes, ovf_pgno) = bt_write_overflow(p, payload, false);
     leaf_cell = bt_make_index_cell(false, 0, payload.len, local_bytes, ovf_pgno);
     match idx_ins_node(p1, root, key_vals, leaf_cell) {
         #iiOk(p2) -> p2,
-        #iiSplit(p2, promoted, right_pgno) -> {
-            usable = p2.meta.usable_size;
-            (p3, left_pgno) = pager_alloc_page(p2);
-            (p4, root_pg) = pager_take_page(p3, root);
-            old_ptype = bt_page_type(root_pg, root);
-            old_rc = if bt_is_interior(old_ptype) then bt_right_child(root_pg, root) else 0;
-            root_cells = bt_extract_cells(root_pg, root, usable);
-            (p5, lpg0) = pager_take_page(p4, left_pgno);
-            lpg1 = bt_rebuild_page(lpg0, left_pgno, old_ptype, usable, root_cells, old_rc);
-            p6 = pager_put_page(p5, left_pgno, lpg1);
-            sep_cell = attach_left_child(left_pgno, promoted);
-            root_new = bt_rebuild_page(root_pg, root, BT_PTYPE[#intIndex], usable, [sep_cell], right_pgno);
-            pager_put_page(p6, root, root_new)
-        },
+        #iiSplit(p2, promoted, right_pgno) -> split_index_root(p2, root, promoted, right_pgno),
     }
 }
 
@@ -272,25 +278,56 @@ local pop_rightmost_index_leaf(p: Pager, pgno: int) -> (Pager, [int], bool) {
     }
 }
 
+/// Splits interior index page [pgno] when replacing cell [idx] with a wider predecessor overflows the page.
+local split_index_int_cells(p1: Pager, pgno: int, pg1: [int], all_cells: [[int]]) -> IdxDelRes {
+    usable = p1.meta.usable_size;
+    orig_rc = bt_right_child(pg1, pgno);
+    mid = choose_split_idx(all_cells);
+    mid_cell = all_cells.get(mid) else #outOfBounds -> @sentinel [];
+    mid_lc = read_be32(mid_cell, 0);
+    up_promoted = strip_left_child(mid_cell);
+    left_cells = slice_cells(all_cells, 0, mid);
+    right_cells = slice_cells(all_cells, mid + 1, all_cells.len);
+    lpg = bt_rebuild_page(pg1, pgno, BT_PTYPE[#intIndex], usable, left_cells, mid_lc);
+    p2 = pager_put_page(p1, pgno, lpg);
+    (p3, right_pgno) = pager_alloc_page(p2);
+    (p4, rpg0) = pager_take_page(p3, right_pgno);
+    rpg1 = bt_rebuild_page(rpg0, right_pgno, BT_PTYPE[#intIndex], usable, right_cells, orig_rc);
+    #idSplit(pager_put_page(p4, right_pgno, rpg1), up_promoted, right_pgno)
+}
+
 /// Recursive index B-tree deletion of exact key [target_keys] down from [pgno].
-local idx_del_node(p: Pager, pgno: int, target_keys: [SqlValue]) -> (Pager, bool) {
+local idx_del_node(p: Pager, pgno: int, target_keys: [SqlValue]) -> IdxDelRes {
     usable = p.meta.usable_size;
     pg = pager_get_page(p, pgno);
     ptype = bt_page_type(pg, pgno);
     (idx, exact) = bt_search_index_page(p, pg, pgno, target_keys);
     if ptype == BT_PTYPE[#leafIndex] {
-        if !exact { (p, false) } else {
+        if !exact { #idOk(p, false) } else {
             (p1, lpg) = pager_take_page(p, pgno);
             c = bt_parse_index_cell(lpg, bt_cell_ptr(lpg, pgno, idx), false, usable);
             lpg2 = bt_page_delete_cell(lpg, pgno, usable, idx);
             p2 = pager_put_page(p1, pgno, lpg2);
             p3 = if c.overflow_pgno > 0 then bt_free_overflow_chain(p2, c.overflow_pgno) else p2;
-            (p3, true)
+            #idOk(p3, true)
         }
     } else if !exact {
         n = bt_cell_count(pg, pgno);
         child = if idx < n then read_be32(pg, bt_cell_ptr(pg, pgno, idx)) else bt_right_child(pg, pgno);
-        idx_del_node(p, child, target_keys)
+        match idx_del_node(p, child, target_keys) {
+            #idOk(p1, del) -> #idOk(p1, del),
+            #idSplit(p1, promoted, right_new) -> match idx_ins_into_int(
+                p1,
+                pgno,
+                idx,
+                child,
+                promoted,
+                right_new,
+            ) {
+                #iiOk(p2) -> #idOk(p2, true),
+                #iiSplit(p2, up_p, r_p) -> #idSplit(p2, up_p, r_p),
+            },
+        }
     } else {
         c = bt_parse_index_cell(pg, bt_cell_ptr(pg, pgno, idx), true, usable);
         (p1, pred_leaf, has_pred) = pop_rightmost_index_leaf(p, c.left_child);
@@ -300,18 +337,28 @@ local idx_del_node(p: Pager, pgno: int, target_keys: [SqlValue]) -> (Pager, bool
             ipg_del = bt_page_delete_cell(ipg, pgno, usable, idx);
             rep_cell = attach_left_child(c.left_child, pred_leaf);
             match bt_page_insert_cell(ipg_del, pgno, usable, idx, rep_cell) {
-                #pageFull -> (pager_put_page(p3, pgno, ipg_del), true),
-                ipg2 -> (pager_put_page(p3, pgno, ipg2), true),
+                #pageFull -> {
+                    all_cells = insert_cell_list(bt_extract_cells(ipg_del, pgno, usable), idx, rep_cell);
+                    split_index_int_cells(p3, pgno, ipg_del, all_cells)
+                },
+                ipg2 -> #idOk(pager_put_page(p3, pgno, ipg2), true),
             }
         } else {
             (p3, ipg) = pager_take_page(p2, pgno);
-            (pager_put_page(p3, pgno, bt_page_delete_cell(ipg, pgno, usable, idx)), true)
+            #idOk(pager_put_page(p3, pgno, bt_page_delete_cell(ipg, pgno, usable, idx)), true)
         }
     }
 }
 
 /// Deletes the exact index entry matching [key_vals] (including trailing rowid) from Index B-tree [root].
-bt_index_delete(p: Pager, root: int, key_vals: [SqlValue]) -> (Pager, bool) = idx_del_node(p, root, key_vals);
+bt_index_delete(p: Pager, root: int, key_vals: [SqlValue]) -> (Pager, bool) = match idx_del_node(
+    p,
+    root,
+    key_vals,
+) {
+    #idOk(p1, del) -> (p1, del),
+    #idSplit(p1, promoted, right_pgno) -> (split_index_root(p1, root, promoted, right_pgno), true),
+};
 
 /// Checks if any index entry starts with unique key prefix [prefix_vals] (ignoring NULL columns per SQLite).
 bt_index_has_prefix(p: Pager, root: int, prefix_vals: [SqlValue]) -> bool {

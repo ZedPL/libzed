@@ -18,7 +18,16 @@ import src.zedqlite.btree_cursor.{
 import src.zedqlite.pager.{Pager, pager_get_page};
 import src.zedqlite.planner.{AccessPlan, split_and_conjuncts};
 import src.zedqlite.schema.{IndexSchema, TableSchema, get_col_def, table_decode_row, table_decode_row_at};
-import src.zedqlite.value.{SqlValue, get_val, val_compare, val_is_truthy, val_to_int};
+import src.zedqlite.value.{
+    SqlValue,
+    get_val,
+    rowid_eq_key,
+    rowid_lower_bound,
+    rowid_past_upper,
+    val_compare,
+    val_is_truthy,
+    val_to_int,
+};
 import src.zedqlite.value_fmt.{get_i, get_s, str_eq_nocase};
 import src.zedqlite.vdbe_funcs.{EvalCtx, empty_eval_ctx, eval_expr_pure};
 import src.zedqlite.vdbe_sort_agg.{val_hash_key};
@@ -69,9 +78,9 @@ local scan_index_range(
     hi_inc: bool,
 ) -> ([int], [[SqlValue]]) {
     if has_lo && lo_v is #sqlNull || has_hi && hi_v is #sqlNull { ([], []) } else {
-        start_cur = if has_lo { bt_cursor_seek_index_ge(p, ix.rootpage, [lo_v], !lo_inc) } else {
-            bt_cursor_first(p, ix.rootpage, true)
-        };
+        start_cur = if has_lo { bt_cursor_seek_index_ge(p, ix.rootpage, [lo_v], !lo_inc) } else if has_hi {
+            bt_cursor_seek_index_ge(p, ix.rootpage, [#sqlNull], true)
+        } else { bt_cursor_first(p, ix.rootpage, true) };
         res = loop {
             initial .cur = start_cur;
             initial .rids: [int] = [];
@@ -110,29 +119,30 @@ local scan_rowid_range(
 ) -> ([int], [[SqlValue]]) {
     lo_v = if lo_e >= 0 then eval_expr_pure(exprs, lo_e, pctx) else #sqlNull;
     hi_v = if hi_e >= 0 then eval_expr_pure(exprs, hi_e, pctx) else #sqlNull;
-    start_cur = if lo_e >= 0 && !(lo_v is #sqlNull) {
-        (c0, _) = bt_cursor_seek_rowid(p, tbl.rootpage, val_to_int(lo_v) + (if lo_inc then 0 else 1));
-        c0
-    } else { bt_cursor_first(p, tbl.rootpage, false) };
-    has_hi = hi_e >= 0 && !(hi_v is #sqlNull);
-    hi_lim = if has_hi then val_to_int(hi_v) - (if hi_inc then 0 else 1) else 0;
-    res = loop {
-        initial .cur = start_cur;
-        initial .rids: [int] = [];
-        initial .rows: [[SqlValue]] = [];
-        initial .done = false;
-        while cur.valid && !done;
-        rid = bt_cursor_rowid(p, cur);
-        if has_hi && rid > hi_lim {
-            done' = true;
-        } else {
-            (pgno, loff, llen, psz, ovf) = bt_cursor_table_loc(p, cur);
-            row = decode_table_loc(p, tbl, rid, pgno, loff, llen, psz, ovf);
-            (rids', rows') = (rids.push(rid), rows.push(row));
-            cur' = bt_cursor_next(p, cur);
+    (lo_mode, lo_bound) = if lo_e >= 0 then rowid_lower_bound(lo_v, !lo_inc) else (1, 0);
+    if lo_mode == 0 || hi_e >= 0 && hi_v is #sqlNull { ([], []) } else {
+        start_cur = if lo_mode == 2 {
+            (c0, _) = bt_cursor_seek_rowid(p, tbl.rootpage, lo_bound);
+            c0
+        } else { bt_cursor_first(p, tbl.rootpage, false) };
+        res = loop {
+            initial .cur = start_cur;
+            initial .rids: [int] = [];
+            initial .rows: [[SqlValue]] = [];
+            initial .done = false;
+            while cur.valid && !done;
+            rid = bt_cursor_rowid(p, cur);
+            if hi_e >= 0 && rowid_past_upper(rid, hi_v, !hi_inc) {
+                done' = true;
+            } else {
+                (pgno, loff, llen, psz, ovf) = bt_cursor_table_loc(p, cur);
+                row = decode_table_loc(p, tbl, rid, pgno, loff, llen, psz, ovf);
+                (rids', rows') = (rids.push(rid), rows.push(row));
+                cur' = bt_cursor_next(p, cur);
+            };
         };
-    };
-    (res.rids, res.rows)
+        (res.rids, res.rows)
+    }
 }
 
 /// Scans [tbl] using [plan] (rowid seek, secondary index seek/range, or full scan) into `(rowid, vals)`.
@@ -143,9 +153,8 @@ scan_table_with_plan(p: Pager, exprs: [ExprNode], tbl: TableSchema, plan: Access
     pctx = empty_eval_ctx(qp.params, qp.named_keys, qp.named_vals);
     match plan {
         #planRowidEq(ke) -> {
-            kv = eval_expr_pure(exprs, ke, pctx);
-            if kv is #sqlNull { ([], []) } else {
-                rid = val_to_int(kv);
+            (ok, rid) = rowid_eq_key(eval_expr_pure(exprs, ke, pctx));
+            if !ok { ([], []) } else {
                 (found, pgno, loff, llen, psz, ovf) = bt_table_find_loc(p, tbl.rootpage, rid);
                 if !found { ([], []) } else {
                     ([rid], [decode_table_loc(p, tbl, rid, pgno, loff, llen, psz, ovf)])
@@ -287,9 +296,8 @@ local join_pk_probe(
         initial .cache: Map(int, [SqlValue]) = Map();
         while i < left_ctxs.len;
         lc = left_ctxs.get(i) else #outOfBounds -> @sentinel ec;
-        kv = eval_expr_pure(exprs, l_key_e, lc);
-        (c2, hit, rv) = if kv is #sqlNull { (cache, false, null_r) } else {
-            rid = val_to_int(kv);
+        (ok_rid, rid) = rowid_eq_key(eval_expr_pure(exprs, l_key_e, lc));
+        (c2, hit, rv) = if !ok_rid { (cache, false, null_r) } else {
             match cache.get(rid) {
                 #notFound -> {
                     (found, pgno, loff, llen, psz, ovf) = bt_table_find_loc(p, rtbl.rootpage, rid);
