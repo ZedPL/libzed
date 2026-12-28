@@ -1,0 +1,314 @@
+//! Native pure-RT live networking loopback RTG suite (`src.net.tests.net_live_rtg_tests`,
+//! `PortCaps = [#net]`).
+//!
+//! Exercises live IPv4 TCP (`listen`/`local_addr`/`connect`/`poll`/`accept`/`peer_addr`/options/`send_all`/
+//! `recv`/`send_bytes`/`recv_bytes`/`#invalidUtf8`/`shutdown(#write)`/nonblocking `#timeout`/`close`), live
+//! UDP (UTF-8 + binary `Bytes`), live `AF_UNIX` stream sockets + `poll_wait_all`, live `dns_live` RFC-1035
+//! host/reverse resolution, and live HTTP/1.1 loopback exchange under
+//! `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1` and Valgrind Memcheck with zero leaks.
+
+PortCaps = [#net];
+
+import src.net.dns.{dns_resolver_add, dns_resolver_new};
+import src.net.dns_live as dl;
+import src.net.http1.{
+    Http1Header,
+    Http1RequestDecode,
+    Http1Response,
+    Http1ResponseDecode,
+    http1_encode_response,
+    http1_parse_request,
+    http1_parse_response,
+};
+import src.net.ip_addr.{IpAddr, ip_format, ipv4_localhost};
+import src.net.socket as sock;
+import src.net.socket_types.{
+    POLL_IN,
+    POLL_OUT,
+    PollFd,
+    TcpListener,
+    TcpStream,
+    UdpBytesDatagram,
+    UdpDatagram,
+    UdpSocket,
+    UnixListener,
+    UnixStream,
+    poll_fd_is_readable,
+    poll_fd_is_writable,
+    poll_fd_unix_listener,
+    poll_fd_unix_stream,
+};
+import src.net.socket_unix as su;
+
+@foreign("c", "gn_sys6")
+local c_sys6: (nr: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 | #lost;
+
+@foreign("c", "s1_bytes_borrowed_ptr")
+local c_str_ptr: (s: Utf8String) -> i64 | #lost;
+
+local unlink_rel(path: Utf8String) -> int {
+    p = c_str_ptr(path) else #lost -> @sentinel 0;
+    rc = c_sys6(263, -100, p, 0, 0, 0, 0) else #lost -> @sentinel -1;
+    if path.byte_len < 0 { -1 } else { rc }
+}
+
+local test_live_tcp_loopback() -> bool {
+    match sock.tcp_listener_bind("127.0.0.1:0") {
+        (lis is TcpListener) -> {
+            ok_rt0 = sock.tcp_listener_set_read_timeout(lis, 1000) is #ok;
+            la = match sock.tcp_listener_local_addr(lis) { (s is Utf8String) -> s, _ -> "" };
+            ok_body = match sock.tcp_stream_connect(la) {
+                (cli is TcpStream) -> {
+                    ok_pl = match sock.tcp_listener_poll(lis, POLL_IN, 2000) {
+                        (pf is PollFd) -> poll_fd_is_readable(pf),
+                        _ -> false,
+                    };
+                    ok_acc = match sock.tcp_listener_accept(lis) {
+                        (srv is TcpStream) -> {
+                            pa = match sock.tcp_stream_peer_addr(srv) { (s is Utf8String) -> s, _ -> "" };
+                            ok_opts = sock.tcp_stream_set_nodelay(cli, true) is #ok
+                                && sock.tcp_stream_set_keepalive(cli, true) is #ok
+                                && sock.tcp_stream_set_read_timeout(srv, 1000) is #ok
+                                && sock.tcp_stream_set_read_timeout(cli, 1000) is #ok
+                                && sock.tcp_stream_set_write_timeout(cli, 1000) is #ok;
+                            ok_s = match sock.tcp_stream_send_all(cli, "hello_libzed_tcp") {
+                                (n is int) -> n == 16,
+                                _ -> false,
+                            };
+                            ok_r = match sock.tcp_stream_recv(srv, 64) {
+                                (s is Utf8String) -> s == "hello_libzed_tcp",
+                                _ -> false,
+                            };
+                            raw = Bytes(255, 254, 0, 66);
+                            ok_sb = match sock.tcp_stream_send_bytes(srv, raw) {
+                                (n is int) -> n == 4,
+                                _ -> false,
+                            };
+                            ok_rb = match sock.tcp_stream_recv_bytes(cli, 64) {
+                                (bs is Bytes) -> bs.len == 4
+                                    && (bs.byte_at(0) else #outOfBounds -> @sentinel -1) == 255
+                                    && (bs.byte_at(2) else #outOfBounds -> @sentinel -1) == 0
+                                    && (bs.byte_at(3) else #outOfBounds -> @sentinel -1) == 66,
+                                _ -> false,
+                            };
+                            ok_bad_u8 = match sock.tcp_stream_send_bytes(cli, raw) {
+                                (n is int) -> n == 4 && sock.tcp_stream_recv(srv, 64) is #invalidUtf8,
+                                _ -> false,
+                            };
+                            ok_nb = sock.tcp_stream_set_nonblocking(srv, true) is #ok
+                                && sock.tcp_stream_recv(srv, 64) is #timeout
+                                && sock.tcp_stream_set_nonblocking(srv, false) is #ok;
+                            ok_eof = sock.tcp_stream_shutdown(cli, #write) is #ok
+                                && match sock.tcp_stream_recv(srv, 64) {
+                                    (s is Utf8String) -> s == "",
+                                    _ -> false,
+                                };
+                            ok_cs = sock.tcp_stream_close(srv) is TcpStream;
+                            pa.startsWith("127.0.0.1:")
+                                && ok_opts
+                                && ok_s
+                                && ok_r
+                                && ok_sb
+                                && ok_rb
+                                && ok_bad_u8
+                                && ok_nb
+                                && ok_eof
+                                && ok_cs
+                        },
+                        _ -> false,
+                    };
+                    ok_cc = sock.tcp_stream_close(cli) is TcpStream;
+                    ok_pl && ok_acc && ok_cc
+                },
+                _ -> false,
+            };
+            ok_cl = sock.tcp_listener_close(lis) is TcpListener;
+            ok_rt0 && la.startsWith("127.0.0.1:") && ok_body && ok_cl
+        },
+        _ -> false,
+    }
+}
+
+local test_live_udp_loopback() -> bool {
+    match sock.udp_socket_bind("127.0.0.1:0") {
+        (u1 is UdpSocket) -> match sock.udp_socket_bind("127.0.0.1:0") {
+            (u2 is UdpSocket) -> {
+                ok_opts = sock.udp_socket_set_read_timeout(u1, 1000) is #ok
+                    && sock.udp_socket_set_read_timeout(u2, 1000) is #ok
+                    && sock.udp_socket_set_write_timeout(u1, 1000) is #ok;
+                a1 = match sock.udp_socket_local_addr(u1) { (s is Utf8String) -> s, _ -> "" };
+                a2 = match sock.udp_socket_local_addr(u2) { (s is Utf8String) -> s, _ -> "" };
+                ok_s1 = match sock.udp_socket_send_to(u1, a2, "ping_udp_live") {
+                    (n is int) -> n == 13,
+                    _ -> false,
+                };
+                ok_pl = match sock.udp_socket_poll(u2, POLL_IN, 1000) {
+                    (pf is PollFd) -> poll_fd_is_readable(pf),
+                    _ -> false,
+                };
+                ok_r1 = match sock.udp_socket_recv_from(u2, 128) {
+                    (dg is UdpDatagram) -> dg.peer_addr == a1 && dg.data == "ping_udp_live",
+                    _ -> false,
+                };
+                raw = Bytes(0, 255, 122, 9);
+                ok_s2 = match sock.udp_socket_send_to_bytes(u2, a1, raw) { (n is int) -> n == 4, _ -> false };
+                ok_r2 = match sock.udp_socket_recv_from_bytes(u1, 128) {
+                    (dg is UdpBytesDatagram) -> dg.peer_addr == a2
+                        && dg.data.len == 4
+                        && (dg.data.byte_at(0) else #outOfBounds -> @sentinel -1) == 0
+                        && (dg.data.byte_at(1) else #outOfBounds -> @sentinel -1) == 255
+                        && (dg.data.byte_at(3) else #outOfBounds -> @sentinel -1) == 9,
+                    _ -> false,
+                };
+                ok_c1 = sock.udp_socket_close(u1) is UdpSocket;
+                ok_c2 = sock.udp_socket_close(u2) is UdpSocket;
+                ok_opts && ok_s1 && ok_pl && ok_r1 && ok_s2 && ok_r2 && ok_c1 && ok_c2
+            },
+            _ -> {
+                _ = match sock.udp_socket_close(u1) { _ -> 0 };
+                false
+            },
+        },
+        _ -> false,
+    }
+}
+
+local test_live_unix_and_poll() -> bool {
+    sp = "./libzed_net_live_unix.sock";
+    _pre = unlink_rel(sp);
+    ok = match su.unix_listener_bind(sp) {
+        (lis is UnixListener) -> {
+            ok_rt = su.unix_listener_set_read_timeout(lis, 1000) is #ok;
+            ok_body = match su.unix_stream_connect(sp) {
+                (cli is UnixStream) -> {
+                    ok_pw = match su.poll_wait_all(
+                        [poll_fd_unix_listener(lis, POLL_IN), poll_fd_unix_stream(cli, POLL_OUT)],
+                        1000,
+                    ) {
+                        (ps is [PollFd]) -> ps.len == 2
+                            && poll_fd_is_readable(ps[0])
+                            && poll_fd_is_writable(ps[1]),
+                        _ -> false,
+                    };
+                    ok_acc = match su.unix_listener_accept(lis) {
+                        (srv is UnixStream) -> {
+                            ok_o = su.unix_stream_set_read_timeout(srv, 1000) is #ok
+                                && su.unix_stream_set_write_timeout(cli, 1000) is #ok;
+                            ok_s = match su.unix_stream_send_all(cli, "unix_live_ok") {
+                                (n is int) -> n == 12,
+                                _ -> false,
+                            };
+                            ok_r = match su.unix_stream_recv(srv, 64) {
+                                (s is Utf8String) -> s == "unix_live_ok",
+                                _ -> false,
+                            };
+                            ok_sb = match su.unix_stream_send_bytes(srv, Bytes(1, 255, 0)) {
+                                (n is int) -> n == 3,
+                                _ -> false,
+                            };
+                            ok_rb = match su.unix_stream_recv_bytes(cli, 64) {
+                                (bs is Bytes) -> bs.len == 3
+                                    && (bs.byte_at(1) else #outOfBounds -> @sentinel -1) == 255,
+                                _ -> false,
+                            };
+                            ok_sh = su.unix_stream_shutdown(cli, #write) is #ok
+                                && match su.unix_stream_recv(srv, 64) {
+                                    (s is Utf8String) -> s == "",
+                                    _ -> false,
+                                };
+                            ok_cs = su.unix_stream_close(srv) is UnixStream;
+                            ok_o && ok_s && ok_r && ok_sb && ok_rb && ok_sh && ok_cs
+                        },
+                        _ -> false,
+                    };
+                    ok_cc = su.unix_stream_close(cli) is UnixStream;
+                    ok_pw && ok_acc && ok_cc
+                },
+                _ -> false,
+            };
+            ok_cl = su.unix_listener_close(lis) is UnixListener;
+            ok_rt && ok_body && ok_cl
+        },
+        _ -> false,
+    };
+    _post = unlink_rel(sp);
+    ok
+}
+
+local test_live_dns_and_http_loopback() -> bool {
+    ok_dns = match dl.resolve("127.0.0.1") {
+        (xs is [IpAddr]) -> xs.len == 1 && ip_format(xs[0]) == "127.0.0.1",
+        _ -> false,
+    }
+        && match dl.dns_resolve_all("[::1]") {
+            (xs is [IpAddr]) -> xs.len == 1 && ip_format(xs[0]) == "::1",
+            _ -> false,
+        }
+        && match dl.resolve_primary("localhost") {
+            (ip is IpAddr) -> ip_format(ip) == "127.0.0.1" || ip_format(ip) == "::1",
+            _ -> false,
+        }
+        && match dl.resolve_reverse("127.0.0.1") { (name is Utf8String) -> name.byte_len > 0, _ -> false }
+        && dl.resolve("") is #invalidName
+        && dl.dns_resolve_reverse("not-an-ip") is #invalidName;
+    r0 = dns_resolver_add(dns_resolver_new(), "custom.test", [#v4(ipv4_localhost())]);
+    ok_fb = match dl.resolve_with_fallback(r0, "custom.test") {
+        (xs is [IpAddr]) -> xs.len == 1 && ip_format(xs[0]) == "127.0.0.1",
+        _ -> false,
+    };
+    ok_http = match sock.tcp_listener_bind("127.0.0.1:0") {
+        (lis is TcpListener) -> {
+            la = match sock.tcp_listener_local_addr(lis) { (s is Utf8String) -> s, _ -> "" };
+            ok_ex = match sock.http_request_build("GET", "http://" ++ la ++ "/ping", [], "") {
+                (hp, wire) -> match sock.tcp_stream_connect(hp) {
+                    (cli is TcpStream) -> match sock.tcp_listener_accept(lis) {
+                        (srv is TcpStream) -> {
+                            _s1 = match sock.tcp_stream_send_all(cli, wire) { _ -> 0 };
+                            req_s = match sock.tcp_stream_recv(srv, 1024) { (s is Utf8String) -> s, _ -> "" };
+                            ok_rq = match http1_parse_request(req_s) {
+                                (d is Http1RequestDecode) -> d.request.method == "GET"
+                                    && d.request.target == "/ping",
+                                _ -> false,
+                            };
+                            resp = Http1Response(
+                                version: "HTTP/1.1",
+                                status: 200,
+                                reason: "OK",
+                                headers: [Http1Header(name: "Content-Length", value: "4")],
+                                body: "pong",
+                            );
+                            rw = match http1_encode_response(resp) { (s is Utf8String) -> s, _ -> "" };
+                            _s2 = match sock.tcp_stream_send_all(srv, rw) { _ -> 0 };
+                            got_r = match sock.tcp_stream_recv(cli, 1024) { (s is Utf8String) -> s, _ -> "" };
+                            ok_rs = match http1_parse_response(got_r) {
+                                (d is Http1ResponseDecode) -> d.response.status == 200
+                                    && d.response.body == "pong",
+                                _ -> false,
+                            };
+                            _c1 = match sock.tcp_stream_close(srv) { _ -> 0 };
+                            _c2 = match sock.tcp_stream_close(cli) { _ -> 0 };
+                            ok_rq && ok_rs
+                        },
+                        _ -> {
+                            _c = match sock.tcp_stream_close(cli) { _ -> 0 };
+                            false
+                        },
+                    },
+                    _ -> false,
+                },
+                _ -> false,
+            };
+            _cl = match sock.tcp_listener_close(lis) { _ -> 0 };
+            ok_ex
+        },
+        _ -> false,
+    };
+    ok_dns && ok_fb && ok_http
+}
+
+/// Runs all 4 live loopback & DNS test suites, returning `0` on full pass or `1..=4` on first failure.
+main() -> int {
+    if !test_live_tcp_loopback() { 1 } else if !test_live_udp_loopback() {
+        2
+    } else if !test_live_unix_and_poll() { 3 } else if !test_live_dns_and_http_loopback() { 4 } else { 0 }
+}

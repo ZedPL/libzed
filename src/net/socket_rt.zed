@@ -1,0 +1,488 @@
+//! Live pure-RT Linux x86-64 socket FFI bridge (`libzed::net::socket_rt`, `PortCaps = [#net]`).
+//!
+//! Manifest grant: `src.net.socket_rt: net`. Wires all 25 socket operations (`TCP`, `UDP`, `AF_UNIX`, `poll`,
+//! socket options, shutdown, address queries, close) directly to the pure-Zed Stage Z20b
+//! `libzed_rt_pure_full.a` runtime exports (`gn_*`, `s1_bytes_borrowed_ptr`, `s1_str_concat`, `s1_rc_drop`)
+//! with zero libc and zero C shims.
+
+PortCaps = [#net];
+
+import src.net.socket_types.{NetError, UdpBytesDatagram, UdpDatagram};
+
+@foreign("c", "gn_mmap_buf")
+local c_mmap_buf: (n: i64) -> i64 | #lost;
+
+@foreign("c", "gn_munmap_buf")
+local c_munmap_buf: (p: i64, n: i64) -> i64 | #lost;
+
+@foreign("c", "gn_parse_ip_addr")
+local c_parse_ip_addr: (addr: Utf8String, sa: i64) -> i64 | #lost;
+
+@foreign("c", "gn_encode_unix_addr")
+local c_encode_unix_addr: (path: Utf8String, sa: i64) -> i64 | #lost;
+
+@foreign("c", "gn_format_sockaddr")
+local c_format_sockaddr: (sa: i64, sa_len: i64, tmp: i64) -> i64 | #lost;
+
+@foreign("c", "gn_enable_reuseaddr")
+local c_enable_reuseaddr: (fd: i64, opt: i64) -> i64 | #lost;
+
+@foreign("c", "gn_errno_tag")
+local c_errno_tag: (raw: i64) -> i64 | #lost;
+
+@foreign("c", "gn_valid_utf8")
+local c_valid_utf8: (buf: i64, n: i64) -> i64 | #lost;
+
+@foreign("c", "gn_alloc_str_raw")
+local c_alloc_str_raw: (buf: i64, n: i64, is_ascii: bool) -> i64 | #lost;
+
+@foreign("c", "gn_alloc_bytes_raw")
+local c_alloc_bytes_raw: (buf: i64, n: i64) -> i64 | #lost;
+
+@foreign("c", "gn_sys6")
+local c_sys6: (nr: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 | #lost;
+
+@foreign("c", "gn_sys_retry")
+local c_sys_retry: (nr: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 | #lost;
+
+@foreign("c", "gn_st64")
+local c_st64: (addr: i64, val: i64) -> i64 | #lost;
+
+@foreign("c", "gn_st32_le")
+local c_st32_le: (addr: i64, val: i64) -> i64 | #lost;
+
+@foreign("c", "gn_ld32_le")
+local c_ld32_le: (addr: i64) -> i64 | #lost;
+
+@foreign("c", "gn_st16_le")
+local c_st16_le: (addr: i64, val: i64) -> i64 | #lost;
+
+@foreign("c", "gn_ld16_le")
+local c_ld16_le: (addr: i64) -> i64 | #lost;
+
+@foreign("c", "s1_bytes_borrowed_ptr")
+local c_str_ptr: (s: Utf8String) -> i64 | #lost;
+
+@foreign("c", "s1_bytes_borrowed_ptr")
+local c_bytes_ptr: (b: Bytes) -> i64 | #lost;
+
+@foreign("c", "s1_str_concat")
+local c_take_str: (raw: i64, emp: Utf8String) -> Utf8String | #lost;
+
+@foreign("c", "s1_str_concat")
+local c_take_bytes: (raw: i64, emp: Bytes) -> Bytes | #lost;
+
+@foreign("c", "s1_rc_drop")
+local c_rc_drop: (p: i64) -> () | #lost;
+
+// Linux x86-64 socket syscall numbers and ABI constants (matching `s1_gap_net_aux.zed`).
+local SYS_CLOSE = 3;
+
+local SYS_POLL = 7;
+
+local SYS_SOCKET = 41;
+
+local SYS_CONNECT = 42;
+
+local SYS_SENDTO = 44;
+
+local SYS_RECVFROM = 45;
+
+local SYS_SHUTDOWN = 48;
+
+local SYS_BIND = 49;
+
+local SYS_LISTEN = 50;
+
+local SYS_GETSOCKNAME = 51;
+
+local SYS_GETPEERNAME = 52;
+
+local SYS_SETSOCKOPT = 54;
+
+local SYS_FCNTL = 72;
+
+local SYS_ACCEPT4 = 288;
+
+local MAX_RECV_BYTES = 16777216;
+
+local valid_fd(fd: int) -> bool = fd >= 0 && fd < 1048576;
+
+local sys6(nr: int, a: int, b: int, c: int, d: int, e: int, f: int) -> int {
+    c_sys6(nr, a, b, c, d, e, f) else #lost -> @sentinel -5
+}
+
+local sys_retry(nr: int, a: int, b: int, c: int, d: int, e: int, f: int) -> int {
+    c_sys_retry(nr, a, b, c, d, e, f) else #lost -> @sentinel -5
+}
+
+local map_errno(raw: int) -> NetError {
+    t = c_errno_tag(raw) else #lost -> @sentinel 0;
+    if t == 274611430 { #notFound } else if t == 82541881 { #permissionDenied } else if t == 402031496 {
+        #timeout
+    } else { #ioError }
+}
+
+local drop_raw(p: i64) -> () {
+    if p != 0 {
+        _ = c_rc_drop(p) else #lost -> @sentinel (());
+    };
+    ()
+}
+
+local take_str(raw: i64) -> Utf8String = if raw == 0 { "" } else {
+    out = c_take_str(raw, "") else #lost -> @sentinel "";
+    _ = drop_raw(raw);
+    out
+};
+
+local take_bytes(raw: i64) -> Bytes = if raw == 0 { Bytes() } else {
+    out = c_take_bytes(raw, Bytes()) else #lost -> @sentinel Bytes();
+    _ = drop_raw(raw);
+    if out is Bytes then out else Bytes()
+};
+
+local unmap_buf(buf: i64, nbytes: int) -> int = if buf == 0 { 0 } else {
+    c_munmap_buf(buf, nbytes) else #lost -> @sentinel 0
+};
+
+local close_err(fd: int, rc: int) -> NetError {
+    _cl = sys6(SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+    map_errno(rc)
+}
+
+local open_ip_sock(addr: Utf8String, sock_ty: int, mode: int) -> int | NetError {
+    pg = c_mmap_buf(4096) else #lost -> @sentinel 0;
+    if pg == 0 { #ioError } else {
+        sa_len = c_parse_ip_addr(addr, pg) else #lost -> @sentinel 0;
+        res: int | NetError = if sa_len == 0 { #ioError } else {
+            af = if sa_len == 28 { 10 } else { 2 };
+            fd = sys6(SYS_SOCKET, af, sock_ty, 0, 0, 0, 0);
+            if fd < 0 { map_errno(fd) } else if mode == 2 {
+                cr = sys_retry(SYS_CONNECT, fd, pg, sa_len, 0, 0, 0);
+                if cr < 0 { close_err(fd, cr) } else { fd }
+            } else {
+                _re = c_enable_reuseaddr(fd, pg + 256) else #lost -> @sentinel 0;
+                br = sys6(SYS_BIND, fd, pg, sa_len, 0, 0, 0);
+                if br < 0 { close_err(fd, br) } else if mode == 1 {
+                    lr = sys6(SYS_LISTEN, fd, 128, 0, 0, 0, 0);
+                    if lr < 0 { close_err(fd, lr) } else { fd }
+                } else { fd }
+            }
+        };
+        _um = unmap_buf(pg, 4096);
+        res
+    }
+}
+
+local open_unix_sock(path: Utf8String, is_listen: bool) -> int | NetError {
+    pg = c_mmap_buf(4096) else #lost -> @sentinel 0;
+    if pg == 0 { #ioError } else {
+        sa_len = c_encode_unix_addr(path, pg) else #lost -> @sentinel 0;
+        res: int | NetError = if sa_len == 0 { #ioError } else {
+            fd = sys6(SYS_SOCKET, 1, 524289, 0, 0, 0, 0);
+            if fd < 0 { map_errno(fd) } else if !is_listen {
+                cr = sys_retry(SYS_CONNECT, fd, pg, sa_len, 0, 0, 0);
+                if cr < 0 { close_err(fd, cr) } else { fd }
+            } else {
+                br = sys6(SYS_BIND, fd, pg, sa_len, 0, 0, 0);
+                if br < 0 { close_err(fd, br) } else {
+                    lr = sys6(SYS_LISTEN, fd, 128, 0, 0, 0, 0);
+                    if lr < 0 { close_err(fd, lr) } else { fd }
+                }
+            }
+        };
+        _um = unmap_buf(pg, 4096);
+        res
+    }
+}
+
+local send_stream_ptr(fd: int, dptr: i64, dlen: int) -> int | NetError {
+    if !valid_fd(fd) { #notFound } else if dptr == 0 || dlen <= 0 { 0 } else {
+        st = loop step {
+            initial .off = 0;
+            initial .err = 0;
+            initial .done = false;
+            while off < dlen && err == 0 && !done && step < 4096;
+            n = sys_retry(SYS_SENDTO, fd, dptr + off, dlen - off, 16384, 0, 0);
+            if n > 0 {
+                off' = off + n;
+            } else if n == -11 && off > 0 {
+                done' = true;
+            } else {
+                err' = if n < 0 { n } else { -32 };
+            };
+        };
+        if st.err != 0 { map_errno(st.err) } else { st.off }
+    }
+}
+
+local sock_addr_query(fd: int, sys_nr: int) -> Utf8String | NetError {
+    if !valid_fd(fd) { #notFound } else {
+        pg = c_mmap_buf(4096) else #lost -> @sentinel 0;
+        if pg == 0 { #ioError } else {
+            _sl = c_st32_le(pg + 256, 128) else #lost -> @sentinel 0;
+            rc = sys6(sys_nr, fd, pg, pg + 256, 0, 0, 0);
+            res: Utf8String | NetError = if rc < 0 { map_errno(rc) } else {
+                slen = c_ld32_le(pg + 256) else #lost -> @sentinel 0;
+                take_str(c_format_sockaddr(pg, slen, pg + 512) else #lost -> @sentinel 0)
+            };
+            _um = unmap_buf(pg, 4096);
+            res
+        }
+    }
+}
+
+local set_i32_opt(fd: int, level: int, opt: int, enabled: bool) -> #ok | NetError {
+    if !valid_fd(fd) { #notFound } else {
+        pg = c_mmap_buf(4096) else #lost -> @sentinel 0;
+        if pg == 0 { #ioError } else {
+            _sv = c_st32_le(pg, if enabled { 1 } else { 0 }) else #lost -> @sentinel 0;
+            rc = sys6(SYS_SETSOCKOPT, fd, level, opt, pg, 4, 0);
+            _um = unmap_buf(pg, 4096);
+            if rc < 0 { map_errno(rc) } else { #ok }
+        }
+    }
+}
+
+local set_timeout_opt(fd: int, opt: int, timeout_ms: int) -> #ok | NetError {
+    if !valid_fd(fd) { #notFound } else if timeout_ms < 0 { #ioError } else {
+        pg = c_mmap_buf(4096) else #lost -> @sentinel 0;
+        if pg == 0 { #ioError } else {
+            sec = timeout_ms div 1000 else #divByZero -> 0;
+            rem = timeout_ms - sec * 1000;
+            _0 = c_st64(pg, sec) else #lost -> @sentinel 0;
+            _1 = c_st64(pg + 8, rem * 1000) else #lost -> @sentinel 0;
+            rc = sys6(SYS_SETSOCKOPT, fd, 1, opt, pg, 16, 0);
+            _um = unmap_buf(pg, 4096);
+            if rc < 0 { map_errno(rc) } else { #ok }
+        }
+    }
+}
+
+local udp_send_ptr(fd: int, peer: Utf8String, dptr: i64, dlen: int) -> int | NetError {
+    if !valid_fd(fd) { #notFound } else {
+        pg = c_mmap_buf(4096) else #lost -> @sentinel 0;
+        if pg == 0 { #ioError } else {
+            sa_len = c_parse_ip_addr(peer, pg) else #lost -> @sentinel 0;
+            res: int | NetError = if sa_len == 0 { #ioError } else {
+                dbuf = if dlen > 0 && dptr != 0 { dptr } else { pg + 256 };
+                cnt = if dlen < 0 { 0 } else { dlen };
+                nr = sys_retry(SYS_SENDTO, fd, dbuf, cnt, 16384, pg, sa_len);
+                if nr < 0 { map_errno(nr) } else { nr }
+            };
+            _um = unmap_buf(pg, 4096);
+            res
+        }
+    }
+}
+
+/// Opens, sets `SO_REUSEADDR`, binds, and listens on TCP IPv4/IPv6 [addr].
+rt_tcp_listen(addr: Utf8String) -> int | NetError = open_ip_sock(addr, 524289, 1);
+
+/// Opens a TCP socket and connects to IPv4/IPv6 [addr].
+rt_tcp_connect(addr: Utf8String) -> int | NetError = open_ip_sock(addr, 524289, 2);
+
+/// Opens, sets `SO_REUSEADDR`, and binds a UDP IPv4/IPv6 socket on [addr].
+rt_udp_bind(addr: Utf8String) -> int | NetError = open_ip_sock(addr, 524290, 0);
+
+/// Opens, binds, and listens on a stream `AF_UNIX` domain socket at [path].
+rt_unix_listen(path: Utf8String) -> int | NetError = open_unix_sock(path, true);
+
+/// Connects to an `AF_UNIX` stream domain socket at [path].
+rt_unix_connect(path: Utf8String) -> int | NetError = open_unix_sock(path, false);
+
+/// Accepts one inbound stream connection on [fd] via `accept4(..., SOCK_CLOEXEC)`.
+rt_accept(fd: int) -> int | NetError = if !valid_fd(fd) { #notFound } else {
+    cfd = sys_retry(SYS_ACCEPT4, fd, 0, 0, 524288, 0, 0);
+    if cfd < 0 { map_errno(cfd) } else { cfd }
+};
+
+/// Sends UTF-8 string [data] on stream socket [fd] (`MSG_NOSIGNAL`), keeping [data] live across syscall.
+rt_tcp_send(fd: int, data: Utf8String) -> int | NetError {
+    dptr = c_str_ptr(data) else #lost -> @sentinel 0;
+    res = send_stream_ptr(fd, dptr, data.byte_len);
+    if data.byte_len < 0 { #ioError } else { res }
+}
+
+/// Sends raw [Bytes] [data] on stream socket [fd] (`MSG_NOSIGNAL`), keeping [data] live across syscall.
+rt_tcp_send_bytes(fd: int, data: Bytes) -> int | NetError {
+    dptr = c_bytes_ptr(data) else #lost -> @sentinel 0;
+    res = send_stream_ptr(fd, dptr, data.len);
+    if data.len < 0 { #ioError } else { res }
+}
+
+/// Receives up to [max_bytes] UTF-8 bytes from stream socket [fd].
+rt_tcp_recv(fd: int, max_bytes: int) -> Utf8String | NetError {
+    if !valid_fd(fd) { #notFound } else if max_bytes <= 0 || max_bytes > MAX_RECV_BYTES {
+        #limitExceeded
+    } else {
+        buf = c_mmap_buf(max_bytes) else #lost -> @sentinel 0;
+        if buf == 0 { #ioError } else {
+            nr = sys_retry(SYS_RECVFROM, fd, buf, max_bytes, 0, 0, 0);
+            res: Utf8String | NetError = if nr < 0 { map_errno(nr) } else if nr == 0 { "" } else {
+                u8 = c_valid_utf8(buf, nr) else #lost -> @sentinel 0;
+                if u8 == 0 { #invalidUtf8 } else {
+                    take_str(c_alloc_str_raw(buf, nr, u8 == 2) else #lost -> @sentinel 0)
+                }
+            };
+            _um = unmap_buf(buf, max_bytes);
+            res
+        }
+    }
+}
+
+/// Receives up to [max_bytes] raw binary bytes from stream socket [fd].
+rt_tcp_recv_bytes(fd: int, max_bytes: int) -> Bytes | NetError {
+    if !valid_fd(fd) { #notFound } else if max_bytes <= 0 || max_bytes > MAX_RECV_BYTES {
+        #limitExceeded
+    } else {
+        buf = c_mmap_buf(max_bytes) else #lost -> @sentinel 0;
+        if buf == 0 { #ioError } else {
+            nr = sys_retry(SYS_RECVFROM, fd, buf, max_bytes, 0, 0, 0);
+            res: Bytes | NetError = if nr < 0 { map_errno(nr) } else if nr == 0 { Bytes() } else {
+                take_bytes(c_alloc_bytes_raw(buf, nr) else #lost -> @sentinel 0)
+            };
+            _um = unmap_buf(buf, max_bytes);
+            res
+        }
+    }
+}
+
+/// Shuts down read (`0`), write (`1`), or both (`2`) halves of stream socket [fd].
+rt_tcp_shutdown(fd: int, how: int) -> #ok | NetError {
+    if !valid_fd(fd) { #notFound } else if how < 0 || how > 2 { #ioError } else {
+        rc = sys6(SYS_SHUTDOWN, fd, how, 0, 0, 0, 0);
+        if rc < 0 { map_errno(rc) } else { #ok }
+    }
+}
+
+/// Queries local address of socket [fd] via `SYS_getsockname`.
+rt_local_addr(fd: int) -> Utf8String | NetError = sock_addr_query(fd, SYS_GETSOCKNAME);
+
+/// Queries remote peer address of socket [fd] via `SYS_getpeername`.
+rt_peer_addr(fd: int) -> Utf8String | NetError = sock_addr_query(fd, SYS_GETPEERNAME);
+
+/// Sets `SO_RCVTIMEO` on [fd] to [timeout_ms] milliseconds.
+rt_set_read_timeout(fd: int, timeout_ms: int) -> #ok | NetError = set_timeout_opt(fd, 20, timeout_ms);
+
+/// Sets `SO_SNDTIMEO` on [fd] to [timeout_ms] milliseconds.
+rt_set_write_timeout(fd: int, timeout_ms: int) -> #ok | NetError = set_timeout_opt(fd, 21, timeout_ms);
+
+/// Sets `TCP_NODELAY` on [fd].
+rt_set_nodelay(fd: int, enabled: bool) -> #ok | NetError = set_i32_opt(fd, 6, 1, enabled);
+
+/// Sets `SO_KEEPALIVE` on [fd].
+rt_set_keepalive(fd: int, enabled: bool) -> #ok | NetError = set_i32_opt(fd, 1, 9, enabled);
+
+/// Toggles `O_NONBLOCK` on [fd] via `SYS_fcntl`.
+rt_set_nonblocking(fd: int, enabled: bool) -> #ok | NetError {
+    if !valid_fd(fd) { #notFound } else {
+        fl = sys6(SYS_FCNTL, fd, 3, 0, 0, 0, 0);
+        if fl < 0 { map_errno(fl) } else {
+            nfl = if enabled { bitOr(fl, 2048) } else { fl - bitAnd(fl, 2048) };
+            rc = sys6(SYS_FCNTL, fd, 4, nfl, 0, 0, 0);
+            if rc < 0 { map_errno(rc) } else { #ok }
+        }
+    }
+}
+
+/// Polls [fd] for [events] up to [timeout_ms] milliseconds via `SYS_poll`.
+rt_poll(fd: int, events: int, timeout_ms: int) -> int | NetError {
+    if !valid_fd(fd) { #notFound } else {
+        pg = c_mmap_buf(4096) else #lost -> @sentinel 0;
+        if pg == 0 { #ioError } else {
+            _0 = c_st32_le(pg, fd) else #lost -> @sentinel 0;
+            _1 = c_st16_le(pg + 4, bitAnd(events, 65535)) else #lost -> @sentinel 0;
+            _2 = c_st16_le(pg + 6, 0) else #lost -> @sentinel 0;
+            rc = sys_retry(SYS_POLL, pg, 1, timeout_ms, 0, 0, 0);
+            res: int | NetError = if rc < 0 { map_errno(rc) } else if rc == 0 { 0 } else {
+                rev = c_ld16_le(pg + 6) else #lost -> @sentinel 0;
+                if bitAnd(rev, 32) != 0 { #notFound } else { rev }
+            };
+            _um = unmap_buf(pg, 4096);
+            res
+        }
+    }
+}
+
+/// Closes socket descriptor [fd] via `SYS_close`.
+rt_close(fd: int) -> #ok | NetError = if !valid_fd(fd) { #notFound } else {
+    rc = sys6(SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+    if rc < 0 { map_errno(rc) } else { #ok }
+};
+
+/// Sends UTF-8 UDP datagram [data] to [peer] via [fd].
+rt_udp_send_to(fd: int, peer: Utf8String, data: Utf8String) -> int | NetError {
+    dptr = c_str_ptr(data) else #lost -> @sentinel 0;
+    res = udp_send_ptr(fd, peer, dptr, data.byte_len);
+    if data.byte_len < 0 { #ioError } else { res }
+}
+
+/// Sends raw [Bytes] UDP datagram [data] to [peer] via [fd].
+rt_udp_send_to_bytes(fd: int, peer: Utf8String, data: Bytes) -> int | NetError {
+    dptr = c_bytes_ptr(data) else #lost -> @sentinel 0;
+    res = udp_send_ptr(fd, peer, dptr, data.len);
+    if data.len < 0 { #ioError } else { res }
+}
+
+/// Receives one UTF-8 UDP datagram of up to [max_bytes] from [fd].
+rt_udp_recv_from(fd: int, max_bytes: int) -> UdpDatagram | NetError {
+    if !valid_fd(fd) { #notFound } else if max_bytes <= 0 || max_bytes > MAX_RECV_BYTES {
+        #limitExceeded
+    } else {
+        pg = c_mmap_buf(4096) else #lost -> @sentinel 0;
+        buf = if pg == 0 { 0 } else { c_mmap_buf(max_bytes) else #lost -> @sentinel 0 };
+        if pg == 0 || buf == 0 {
+            _u0 = unmap_buf(pg, 4096);
+            _u1 = unmap_buf(buf, max_bytes);
+            #ioError
+        } else {
+            _sl = c_st32_le(pg + 256, 128) else #lost -> @sentinel 0;
+            nr = sys_retry(SYS_RECVFROM, fd, buf, max_bytes, 0, pg, pg + 256);
+            res: UdpDatagram | NetError = if nr < 0 { map_errno(nr) } else {
+                u8 = c_valid_utf8(buf, nr) else #lost -> @sentinel 0;
+                if u8 == 0 { #invalidUtf8 } else {
+                    slen = c_ld32_le(pg + 256) else #lost -> @sentinel 0;
+                    peer_addr = take_str(c_format_sockaddr(pg, slen, pg + 512) else #lost -> @sentinel 0);
+                    data = if nr == 0 { "" } else {
+                        take_str(c_alloc_str_raw(buf, nr, u8 == 2) else #lost -> @sentinel 0)
+                    };
+                    UdpDatagram(data:, peer_addr:)
+                }
+            };
+            _u0 = unmap_buf(buf, max_bytes);
+            _u1 = unmap_buf(pg, 4096);
+            res
+        }
+    }
+}
+
+/// Receives one raw [Bytes] UDP datagram of up to [max_bytes] from [fd].
+rt_udp_recv_from_bytes(fd: int, max_bytes: int) -> UdpBytesDatagram | NetError {
+    if !valid_fd(fd) { #notFound } else if max_bytes <= 0 || max_bytes > MAX_RECV_BYTES {
+        #limitExceeded
+    } else {
+        pg = c_mmap_buf(4096) else #lost -> @sentinel 0;
+        buf = if pg == 0 { 0 } else { c_mmap_buf(max_bytes) else #lost -> @sentinel 0 };
+        if pg == 0 || buf == 0 {
+            _u0 = unmap_buf(pg, 4096);
+            _u1 = unmap_buf(buf, max_bytes);
+            #ioError
+        } else {
+            _sl = c_st32_le(pg + 256, 128) else #lost -> @sentinel 0;
+            nr = sys_retry(SYS_RECVFROM, fd, buf, max_bytes, 0, pg, pg + 256);
+            res: UdpBytesDatagram | NetError = if nr < 0 { map_errno(nr) } else {
+                slen = c_ld32_le(pg + 256) else #lost -> @sentinel 0;
+                peer_addr = take_str(c_format_sockaddr(pg, slen, pg + 512) else #lost -> @sentinel 0);
+                data = if nr == 0 { Bytes() } else {
+                    take_bytes(c_alloc_bytes_raw(buf, nr) else #lost -> @sentinel 0)
+                };
+                UdpBytesDatagram(data:, peer_addr:)
+            };
+            _u0 = unmap_buf(buf, max_bytes);
+            _u1 = unmap_buf(pg, 4096);
+            res
+        }
+    }
+}

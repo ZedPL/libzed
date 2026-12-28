@@ -1,0 +1,129 @@
+//! Live pure-RT RFC-1035 DNS resolver adapter (`libzed::net::dns_live`, `PortCaps = [#net]`).
+//!
+//! Manifest grant: `src.net.dns_live: net`. Wired directly to the pure-Zed RFC-1035 runtime exports
+//! (`s1_net_resolve_host_all`, `s1_net_resolve_reverse`, `s1_net_parse_host_port`; zero libc `getaddrinfo`,
+//! zero C shims). Supports IPv4/IPv6 literal fast-paths, `/etc/hosts`, `localhost`, `/etc/resolv.conf`
+//! (`search` + `ndots`), CNAME chasing, UDP + `TC=1` TCP fallback, reverse `PTR` lookups, and
+//! compression-pointer loop rejection.
+
+PortCaps = [#net];
+
+import src.net.dns as dns_mod;
+import src.net.ip_addr as ip_mod;
+
+/// Re-exported DNS failure atoms.
+type DnsErr = dns_mod.DnsErr;
+
+/// Re-exported deterministic hosts-table resolver.
+type DnsResolver = dns_mod.DnsResolver;
+
+/// Re-exported IPv4/IPv6 address union.
+type IpAddr = ip_mod.IpAddr;
+
+@foreign("c", "s1_net_resolve_host_all")
+local c_net_resolve_host_all: (host: Utf8String) -> i64 | #lost;
+
+@foreign("c", "s1_net_resolve_reverse")
+local c_net_resolve_reverse: (ip: Utf8String) -> i64 | #lost;
+
+@foreign("c", "s1_str_concat")
+local c_take_str: (raw: i64, empty: Utf8String) -> Utf8String | #lost;
+
+@foreign("c", "s1_arr_concat")
+local c_take_strs: (raw: i64, empty: [Utf8String]) -> [Utf8String] | #lost;
+
+@foreign("c", "s1_rc_drop")
+local c_rc_drop: (p: i64) -> () | #lost;
+
+local empty_strs() -> [Utf8String] = [];
+
+local drop_raw_nz(p: i64) -> () {
+    if p != 0 {
+        _ = c_rc_drop(p) else #lost -> @sentinel (());
+    };
+    ()
+}
+
+local take_owned_str_arr(raw: i64) -> [Utf8String] = if raw == 0 { empty_strs() } else {
+    out = c_take_strs(raw, empty_strs()) else #lost -> @sentinel empty_strs();
+    _ = drop_raw_nz(raw);
+    if out is [Utf8String] then out else empty_strs()
+};
+
+local take_owned_str(raw: i64) -> Utf8String = if raw == 0 { "" } else {
+    out = c_take_str(raw, "") else #lost -> @sentinel "";
+    _ = drop_raw_nz(raw);
+    out
+};
+
+local strip_brackets(s: Utf8String) -> Utf8String {
+    n = s.byte_len;
+    if n >= 2
+        && (s.byte_at(0) else #outOfBounds -> @sentinel 0) == 91
+        && (s.byte_at(n - 1) else #outOfBounds -> @sentinel 0) == 93 { s.slice(1, n - 1) } else { s }
+}
+
+local is_valid_lookup_target(host: Utf8String) -> bool {
+    unb = strip_brackets(host);
+    match ip_mod.parse_ip(unb) { (_ip is IpAddr) -> true, _ -> dns_mod.dns_is_valid_hostname(host) }
+}
+
+/// Resolves [host] via live pure-RT RFC-1035 DNS (`s1_net_resolve_host_all`), returning canonical IP strings.
+resolve_strings(host: Utf8String) -> [Utf8String] | DnsErr = if !is_valid_lookup_target(host) {
+    #invalidName
+} else {
+    query = strip_brackets(host);
+    raw = c_net_resolve_host_all(query) else #lost -> @sentinel 0;
+    ips = take_owned_str_arr(raw);
+    if ips.len == 0 { #notFound } else { ips }
+};
+
+/// Resolves [host] via live pure-RT RFC-1035 DNS into typed [IpAddr] values (IPv4/IPv6 literals,
+/// `/etc/hosts`, `localhost`, `/etc/resolv.conf`, live UDP + `TC=1` TCP queries).
+resolve(host: Utf8String) -> [IpAddr] | DnsErr = match resolve_strings(host) {
+    (raw is [Utf8String]) -> {
+        ips = dns_mod.dns_parse_ip_strings(raw);
+        if ips.len == 0 { #notFound } else { ips }
+    },
+    (e is DnsErr) -> e,
+};
+
+/// Resolves all IPv4/IPv6 addresses for [host] via live pure-RT RFC-1035 DNS (alias of [resolve]).
+resolve_all(host: Utf8String) -> [IpAddr] | DnsErr = resolve(host);
+
+/// Resolves [host] to its primary [IpAddr] via live pure-RT RFC-1035 DNS.
+resolve_primary(host: Utf8String) -> IpAddr | DnsErr = match resolve(host) {
+    (ips is [IpAddr]) -> if ips.len > 0 { ips[0] } else { #notFound },
+    (e is DnsErr) -> e,
+};
+
+/// Reverse-resolves IP address [ip] via `/etc/hosts` and live RFC-1035 `PTR` query
+/// (`s1_net_resolve_reverse`).
+resolve_reverse(ip: Utf8String) -> Utf8String | DnsErr {
+    unb = strip_brackets(ip);
+    match ip_mod.parse_ip(unb) {
+        (_addr is IpAddr) -> {
+            raw = c_net_resolve_reverse(unb) else #lost -> @sentinel 0;
+            name = take_owned_str(raw);
+            if name.byte_len == 0 { #notFound } else { name }
+        },
+        _ -> #invalidName,
+    }
+}
+
+/// Checks deterministic [resolver]'s hosts table first, falling back to live pure-RT RFC-1035 [resolve].
+resolve_with_fallback(resolver: DnsResolver, host: Utf8String) -> [IpAddr]
+    | DnsErr = match dns_mod.dns_resolver_lookup(resolver, host) {
+    (ips is [IpAddr]) -> ips,
+    #invalidName -> #invalidName,
+    _ -> resolve(host),
+};
+
+/// `dns_*`-prefixed alias of [resolve] for ergonomic API symmetry with `src.net.dns`.
+dns_resolve(host: Utf8String) -> [IpAddr] | DnsErr = resolve(host);
+
+/// `dns_*`-prefixed alias of [resolve_all].
+dns_resolve_all(host: Utf8String) -> [IpAddr] | DnsErr = resolve(host);
+
+/// `dns_*`-prefixed alias of [resolve_reverse].
+dns_resolve_reverse(ip: Utf8String) -> Utf8String | DnsErr = resolve_reverse(ip);

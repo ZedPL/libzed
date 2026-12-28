@@ -1,0 +1,288 @@
+//! Pure-Zed socket handle types, poll event descriptors, shutdown modes, path validators, and HTTP/1.1
+//! request framing (`libzed::net::socket_types`, `PortCaps = []`).
+//!
+//! Cleanly decouples pure domain types and protocol framing from live `PortCaps = [#net]` OS-socket adapters
+//! (`src.net.socket`, `src.net.socket_unix`, `src.net.dns_live`).
+
+PortCaps = [];
+
+import src.net.dns.{DnsResolver, dns_resolver_lookup};
+import src.net.http1.{Http1Header, Http1Request, http1_encode_request, http1_header_has, http1_header_set};
+import src.net.ip_addr as ip_addr;
+import src.net.url.{Url, url_host_port, url_parse, url_request_target};
+
+/// Re-exported IP address union (`#v4(Ipv4Addr) | #v6(Ipv6Addr)`).
+type IpAddr = ip_addr.IpAddr;
+
+/// Re-exported socket address combining an [IpAddr] and a 16-bit TCP/UDP port.
+type SocketAddr = ip_addr.SocketAddr;
+
+/// Fail-closed networking error union covering socket port errors, validation, DNS, and HTTP/1.1.
+type NetError = #permissionDenied
+    | #notFound
+    | #limitExceeded
+    | #invalidUtf8
+    | #ioError
+    | #timeout
+    | #invalidAddr
+    | #invalidUrl
+    | #invalidResponse
+    | #closed
+    | #unsupportedScheme
+    | #dnsFailed;
+
+/// Raw runtime result union for `#ok`-returning socket option/close/shutdown builtins.
+type PortOkRes = #ok | #notFound | #permissionDenied | #ioError | #timeout;
+
+/// Raw runtime result union for socket bind/listen/connect builtins returning a descriptor.
+type PortBindRes = int | #permissionDenied | #ioError | #timeout;
+
+/// Raw runtime result union for fd-taking socket builtins returning an `int` count, fd, or poll mask.
+type PortIntRes = int | #notFound | #permissionDenied | #ioError | #timeout;
+
+/// Raw runtime result union for socket address query builtins (`netLocalAddr`, `netPeerAddr`).
+type PortStrRes = Utf8String | #notFound | #permissionDenied | #ioError | #timeout;
+
+/// Raw runtime result union for UTF-8 stream receive (`netTcpRecv`).
+type PortRecvRes = Utf8String
+    | #notFound
+    | #permissionDenied
+    | #limitExceeded
+    | #invalidUtf8
+    | #ioError
+    | #timeout;
+
+/// Raw runtime result union for raw binary stream receive (`netTcpRecvBytes`).
+type PortRecvBytesRes = Bytes | #notFound | #permissionDenied | #limitExceeded | #ioError | #timeout;
+
+/// Normalizes a [PortOkRes] into `#ok | NetError`.
+net_map_ok(r: PortOkRes) -> #ok | NetError = match r {
+    #ok -> #ok,
+    #notFound -> #notFound,
+    #permissionDenied -> #permissionDenied,
+    #ioError -> #ioError,
+    #timeout -> #timeout,
+};
+
+/// Normalizes a [PortBindRes] into `int | NetError`.
+net_map_bind(r: PortBindRes) -> int | NetError = match r {
+    (fd is int) -> fd,
+    #permissionDenied -> #permissionDenied,
+    #ioError -> #ioError,
+    #timeout -> #timeout,
+};
+
+/// Normalizes a [PortIntRes] into `int | NetError`.
+net_map_int(r: PortIntRes) -> int | NetError = match r {
+    (n is int) -> n,
+    #notFound -> #notFound,
+    #permissionDenied -> #permissionDenied,
+    #ioError -> #ioError,
+    #timeout -> #timeout,
+};
+
+/// Normalizes a [PortStrRes] into `Utf8String | NetError`.
+net_map_str(r: PortStrRes) -> Utf8String | NetError = match r {
+    (s is Utf8String) -> s,
+    #notFound -> #notFound,
+    #permissionDenied -> #permissionDenied,
+    #ioError -> #ioError,
+    #timeout -> #timeout,
+};
+
+/// Normalizes a [PortRecvRes] into `Utf8String | NetError`.
+net_map_recv(r: PortRecvRes) -> Utf8String | NetError = match r {
+    (s is Utf8String) -> s,
+    #notFound -> #notFound,
+    #permissionDenied -> #permissionDenied,
+    #limitExceeded -> #limitExceeded,
+    #invalidUtf8 -> #invalidUtf8,
+    #ioError -> #ioError,
+    #timeout -> #timeout,
+};
+
+/// Normalizes a [PortRecvBytesRes] into `Bytes | NetError`.
+net_map_recv_bytes(r: PortRecvBytesRes) -> Bytes | NetError = match r {
+    (bs is Bytes) -> bs,
+    #notFound -> #notFound,
+    #permissionDenied -> #permissionDenied,
+    #limitExceeded -> #limitExceeded,
+    #ioError -> #ioError,
+    #timeout -> #timeout,
+};
+
+/// Half-close shutdown direction for stream sockets (`#read` = 0, `#write` = 1, `#both` = 2).
+type ShutdownHow = #read | #write | #both;
+
+/// POSIX `SHUT_RD` constant (`0`).
+SHUT_RD = 0;
+
+/// POSIX `SHUT_WR` constant (`1`).
+SHUT_WR = 1;
+
+/// POSIX `SHUT_RDWR` constant (`2`).
+SHUT_RDWR = 2;
+
+/// Converts a typed [ShutdownHow] variant to its runtime integer code (`0`, `1`, or `2`).
+shutdown_how_code(how: ShutdownHow) -> int = match how {
+    #read -> SHUT_RD,
+    #write -> SHUT_WR,
+    #both -> SHUT_RDWR,
+};
+
+/// POSIX `POLLIN` readiness mask (`0x0001`).
+POLL_IN = 1;
+
+/// POSIX `POLLPRI` urgent-data mask (`0x0002`).
+POLL_PRI = 2;
+
+/// POSIX `POLLOUT` writability mask (`0x0004`).
+POLL_OUT = 4;
+
+/// POSIX `POLLERR` socket error mask (`0x0008`).
+POLL_ERR = 8;
+
+/// POSIX `POLLHUP` peer hangup mask (`0x0010`).
+POLL_HUP = 16;
+
+/// POSIX `POLLNVAL` invalid descriptor mask (`0x0020`).
+POLL_NVAL = 32;
+
+/// Listening TCP socket handle with bound local address and lifecycle state.
+struct TcpListener { local _tag: #tcpListener = #tcpListener, fd: int, local_addr: Utf8String, closed: bool }
+
+/// Connected TCP stream handle with peer address and lifecycle state.
+struct TcpStream { local _tag: #tcpStream = #tcpStream, fd: int, peer_addr: Utf8String, closed: bool }
+
+/// Bound UDP socket handle with local address and lifecycle state.
+struct UdpSocket { local _tag: #udpSocket = #udpSocket, fd: int, local_addr: Utf8String, closed: bool }
+
+/// Received UTF-8 UDP datagram payload and sender socket address.
+struct UdpDatagram { data: Utf8String, peer_addr: Utf8String }
+
+/// Received raw binary UDP datagram payload and sender socket address.
+struct UdpBytesDatagram { data: Bytes, peer_addr: Utf8String }
+
+/// Listening `AF_UNIX` stream domain socket handle with bound filesystem path and lifecycle state.
+struct UnixListener { local _tag: #unixListener = #unixListener, fd: int, path: Utf8String, closed: bool }
+
+/// Connected `AF_UNIX` stream domain socket handle with socket path and lifecycle state.
+struct UnixStream { local _tag: #unixStream = #unixStream, fd: int, path: Utf8String, closed: bool }
+
+/// Readiness poll descriptor pairing a socket descriptor with requested [events] and returned [revents].
+struct PollFd { local _tag: #pollFd = #pollFd, fd: int, events: int, revents: int }
+
+/// Maximum byte length of a POSIX `sockaddr_un.sun_path` excluding trailing NUL (`107` bytes).
+UNIX_PATH_MAX_LEN = 107;
+
+/// Creates a [PollFd] monitoring [fd] for bitmask [events] with zeroed [revents].
+poll_fd_new(fd: int, events: int) -> PollFd = PollFd(fd:, events:, revents: 0);
+
+/// Creates a [PollFd] monitoring [fd] for readability (`POLL_IN`).
+poll_fd_for_read(fd: int) -> PollFd = PollFd(fd:, events: POLL_IN, revents: 0);
+
+/// Creates a [PollFd] monitoring [fd] for writability (`POLL_OUT`).
+poll_fd_for_write(fd: int) -> PollFd = PollFd(fd:, events: POLL_OUT, revents: 0);
+
+/// Creates a [PollFd] monitoring [fd] for both readability and writability (`POLL_IN | POLL_OUT`).
+poll_fd_for_rw(fd: int) -> PollFd = PollFd(fd:, events: bitOr(POLL_IN, POLL_OUT), revents: 0);
+
+/// Builds a [PollFd] from a [TcpListener] (using `fd = -1` if closed).
+poll_fd_tcp_listener(lis: TcpListener, events: int) -> PollFd = PollFd(
+    fd: if lis.closed { -1 } else { lis.fd },
+    events:,
+    revents: 0,
+);
+
+/// Builds a [PollFd] from a [TcpStream] (using `fd = -1` if closed).
+poll_fd_tcp_stream(s: TcpStream, events: int) -> PollFd = PollFd(
+    fd: if s.closed { -1 } else { s.fd },
+    events:,
+    revents: 0,
+);
+
+/// Builds a [PollFd] from a [UdpSocket] (using `fd = -1` if closed).
+poll_fd_udp_socket(u: UdpSocket, events: int) -> PollFd = PollFd(
+    fd: if u.closed { -1 } else { u.fd },
+    events:,
+    revents: 0,
+);
+
+/// Builds a [PollFd] from a [UnixListener] (using `fd = -1` if closed).
+poll_fd_unix_listener(lis: UnixListener, events: int) -> PollFd = PollFd(
+    fd: if lis.closed { -1 } else { lis.fd },
+    events:,
+    revents: 0,
+);
+
+/// Builds a [PollFd] from a [UnixStream] (using `fd = -1` if closed).
+poll_fd_unix_stream(s: UnixStream, events: int) -> PollFd = PollFd(
+    fd: if s.closed { -1 } else { s.fd },
+    events:,
+    revents: 0,
+);
+
+/// Returns `true` iff [p.revents] has `POLL_IN` set.
+poll_fd_is_readable(p: PollFd) -> bool = bitAnd(p.revents, POLL_IN) != 0;
+
+/// Returns `true` iff [p.revents] has `POLL_OUT` set.
+poll_fd_is_writable(p: PollFd) -> bool = bitAnd(p.revents, POLL_OUT) != 0;
+
+/// Returns `true` iff [p.revents] has `POLL_ERR` set.
+poll_fd_has_error(p: PollFd) -> bool = bitAnd(p.revents, POLL_ERR) != 0;
+
+/// Returns `true` iff [p.revents] has `POLL_HUP` set.
+poll_fd_has_hup(p: PollFd) -> bool = bitAnd(p.revents, POLL_HUP) != 0;
+
+/// Returns `true` iff [p.revents] has `POLL_NVAL` set.
+poll_fd_has_nval(p: PollFd) -> bool = bitAnd(p.revents, POLL_NVAL) != 0;
+
+/// Validates an `AF_UNIX` filesystem socket path (`1..=107` bytes, zero embedded NUL bytes).
+unix_path_is_valid(path: Utf8String) -> bool = if path.byte_len <= 0 || path.byte_len > UNIX_PATH_MAX_LEN {
+    false
+} else {
+    loop i {
+        initial .ok = true;
+        while i < path.byte_len && ok;
+        b = path.byte_at(i) else #outOfBounds -> @sentinel 0;
+        if b == 0 {
+            ok' = false;
+        };
+    }.ok
+};
+
+/// Resolves [host] deterministically against [resolver]'s hosts table, IP literals, and loopback aliases.
+resolve_host_with(resolver: DnsResolver, host: Utf8String) -> [IpAddr] | NetError = match dns_resolver_lookup(
+    resolver,
+    host,
+) {
+    (ips is [IpAddr]) -> ips,
+    #invalidName -> #invalidAddr,
+    _ -> #dnsFailed,
+};
+
+/// Purely parses [url_raw] (requiring `http://`) and encodes an HTTP/1.1 wire request returning
+/// `(dial_host_port, wire_request)`.
+http_request_build(method: Utf8String, url_raw: Utf8String, headers: [Http1Header], body: Utf8String) -> (
+    Utf8String,
+    Utf8String,
+)
+    | NetError = match url_parse(url_raw) {
+    (u is Url) -> if u.scheme != "http" { #unsupportedScheme } else if !u.has_authority
+        || u.host.byte_len == 0 { #invalidUrl } else {
+        hp = url_host_port(u);
+        host_val = if u.has_port { hp } else { u.host };
+        h1 = if http1_header_has(headers, "Host") { headers } else {
+            http1_header_set(headers, "Host", host_val)
+        };
+        h2 = if http1_header_has(h1, "Connection") { h1 } else {
+            http1_header_set(h1, "Connection", "close")
+        };
+        h3 = if http1_header_has(h2, "User-Agent") { h2 } else {
+            http1_header_set(h2, "User-Agent", "libzed/0.1")
+        };
+        req = Http1Request(method:, target: url_request_target(u), version: "HTTP/1.1", headers: h3, body:);
+        match http1_encode_request(req) { (wire is Utf8String) -> (hp, wire), _ -> #invalidUrl }
+    },
+    _ -> #invalidUrl,
+};
