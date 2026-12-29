@@ -61,5 +61,6 @@ solve_normal_example() -> Tensor | #shapeMismatch | #singularMatrix {
 | [`linalg.zed`](linalg.zed) | Norms, triangular solves, LU & Cholesky | `LuResult`, `norm_l1`, `norm_inf`, `norm_l2`, `norm_frobenius`, `solve_lower_triangular`, `solve_upper_triangular`, `lu_factor`, `lu_solve`, `lu_det`, `lu_inv`, `cholesky_factor`, `cholesky_solve`, `cholesky_inv` |
 | [`qr.zed`](qr.zed) | Householder QR & QR solve | `QrResult`, `qr_householder`, `qr_solve` |
 | [`eigen.zed`](eigen.zed) | Jacobi `eigh`/SVD & unit-checked mechanics | `EigResult`, `SvdResult`, `eigh_jacobi`, `svd_jacobi`, `Vec2Meters`, `Vec2Newtons`, `Mat2Rot`, `vec2_add_meters`, `mat2_rotate_meters`, `vec2_work_joules`, `vec2_speed_mps` |
+| [`structured.zed`](structured.zed) | Typed structured matrices & `[[f64]]` prelude overloads | `LinalgError`, `Diagonal`, `UpperTriangular`, `LowerTriangular`, `Symmetric`, `Hermitian`, `Orthogonal`, `Unitary`, `Banded`, `Spd`, plus overloaded `dot`, `outer`, `norm2`, `frobeniusNorm`, `cross3`/`cross7`, `transpose`, `trace`, `matvec`, `matmul`, `batched_matmul`, `det`, `cholesky`, `solve`, `inv` |
 
 Tests exercising all six modules live in [`../tensor/tests/`](../tensor/tests/) (`core_ops_extra_tests.zed`, `linalg_qr_eigen_extra_tests.zed`) and [`../tensor/`](../tensor/) (`linalg_test.zed`, etc.).

@@ -178,6 +178,8 @@ All `9` `.zed` files inside `src/math/`:
 
 | File | Role | Contents & Responsibilities |
 |---|---|---|
+| `src/math/prelude.zed` | Standard Math Prelude | Total `clamp`, `sign`, `is_even`/`is_odd`, `in_range`, `abs_diff`, `midpoint`, `lerp`, `gcd`/`lcm`, `pow_int`, `factorial`, `sat_sub`, IEEE-754 `fabs`/`round_even`/`trunc_f64`/`floor_f64`/`ceil_f64`/`copysign`/`min_ieee`/`max_ieee`/`sqrt`/`fma` (`PortCaps = []`) |
+| `src/math/algebras.zed` | Division Algebras & Elementary Functions | Cayley-Dickson `Complex`, `Quat`, `Oct` (`int` & `f64`) arithmetic/conjugation/norms/inversion plus `hypot`, `expm1`, `log1p`, `sin`/`cos`/`tan`/`exp`/`log`, `csqrt`/`cexp`/`clog`/`cpow`, and exact integer `isqrt`/`iroot`/`ilog2`/`ilog` (`PortCaps = []`) |
 | `src/math/num.zed` | Core Math Facade | Public number theory, canonical `Rat`, `IntInterval`, `Congruence`, IEEE-754 `f64` total order, `TensorShape`, `QuantFormat`, `AdMode`/`GradKink`, and PMU scaling predicates |
 | `src/math/num/number_theory.zed` | Submodule Kernel | Primitive/tuple implementations of `floor_div`, `ceil_div`, `egcd`, `crt`, `pow_mod`, `rat_reduce`, `int_to_f64`, and binomial `revolve_max_steps` |
 | `src/math/num/tensor_ops.zed` | Submodule Kernel | Zero-overhead `O(rank)` raw `[int]` shape numel, contiguous strides, NumPy broadcasting, and flat index kernels |

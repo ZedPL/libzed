@@ -487,6 +487,8 @@ Complete inventory of all `123` `.zed` files under `src/sys/`:
 | `src/sys/cli.zed` | Pure deterministic CLI subcommand, flag, and option parser (`parse_cli`) |
 | `src/sys/cli/helpers.zed` | `--flag=value` splitting, SymSpell typo suggestions, and `--help` usage renderer |
 | `src/sys/cli/validators.zed` | Declarative typed CLI flag parsers (`uint`/`pos_int`/`range`/`bool`/`enum`), positional checks, and conflict/requires validators (`PortCaps = []`) |
+| `src/sys/cli/args.zed` | Declarative `@cli` runtime schema, short-flag stacking engine, conditional requirement validator (`requiredIf`), and auto-`--help` formatter (`PortCaps = []`) |
+| `src/sys/cli/args_parse.zed` | Strict typed `@cli` scalar parsers (`int`, bounded `int[a..=b]`, finite `f64`, `bool`, UTF-8 `char`, Gregorian `IsoDate` `YYYY-MM-DD`, `PortCaps = []`) |
 | `src/sys/fs.zed` | Capability-safe filesystem (`grants: fs`), `FsCap`, `VirtualFs`, `AtomicStage`, and OS FS entrypoints |
 | `src/sys/fs/paths.zed` | Pure lexical POSIX byte-path normalization, `#pathTraversal` rejection, and prefix checks |
 | `src/sys/proc.zed` | Capability-safe process specs (`grants: proc, env`), `EnvFilter`, `ProcCap`, `MockProcRunner`, OS proc |

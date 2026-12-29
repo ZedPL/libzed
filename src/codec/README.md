@@ -289,6 +289,7 @@ All `63` `.zed` files inside `src/codec/`:
 
 | Layer | Modules | Responsibilities |
 |---|---|---|
+| **Declarative Codec Layers** (3) | `layer.zed`, `bin_layers.zed`, `text_layers.zed` | `CodecLayer`/`CodecError`/`InvertibilityTier` algebra (`then`/`encode`/`decode`/`via`), `Endian`/`BinWidth`/`bin_*` binary/archive layers, and `utf8Text`/`lines`/`csv`/`tsv`/`escaped` text layers (`PortCaps = []`) |
 | **Base & Text** (4) | `base.zed`, `base/bin_ops.zed`, `base/rev_writer.zed`, `base/text_enc.zed` | `BinWriter`/`BinReader`, `RevBytesWriter`, `JsonWriter`, Hex/Base64/CSV kernels |
 | **Checksums** (1) | `crc.zed` | IEEE CRC-32, MSB CRC-32, ECMA CRC-64, Adler-32, `Bytes`/LE/BE utilities |
 | **DEFLATE & GZIP** (8) | `deflate.zed`, `deflate/compress.zed`, `deflate/inflate.zed`, `deflate_huff.zed`, `deflate_huff/bits.zed`, `deflate_huff/dynamic.zed`, `deflate_huff/tables.zed`, `gzip.zed` | RFC 1951 DEFLATE encoder/inflater, LSB bitstreams & Huffman tables, RFC 1952 multi-member GZIP |

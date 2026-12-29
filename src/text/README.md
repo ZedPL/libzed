@@ -202,8 +202,8 @@ example_structured_log() -> (Utf8String, Utf8String, int) {
 
 | File | Role & Contents |
 |---|---|
-| `src/text/text.zed` | Public facade for ASCII/integer helpers, byte slices, RFC 3629 UTF-8, `Span`, `LineIndex`, and `SourceMap` (`PortCaps = []`) |
-| `src/text/text/ascii.zed` | ASCII classifiers, case folding, base-10/16 formatters & parsers, `Bytes` fast paths, and rope joining (`PortCaps = []`) |
+| `src/text/text.zed` | Public facade for ASCII/integer/hex helpers (`int_to_dec`, `hex_nibble{,_upper}`, `dec_digit`, `ascii_str`, `byte_to_hex`, `bytes_to_hex`, `@sanitizer sanitize`), byte slices, RFC 3629 UTF-8, `Span`, `LineIndex`, and `SourceMap` (`PortCaps = []`) |
+| `src/text/text/ascii.zed` | ASCII classifiers, case folding, hex/base-10 formatters & parsers, HTML taint sanitizer, `Bytes` fast paths, and rope joining (`PortCaps = []`) |
 | `src/text/text/utf8_slices.zed` | Byte-slice ops, RFC 3629 UTF-8 validators (`[int]` & `Bytes`), scalar boundary clamps, and `O(log L)` line-start binary search (`PortCaps = []`) |
 | `src/text/line_index.zed` | 128-byte block-indexed `FastLineIndex` with worst-case `O(1)` UTF-8/byte `line_col`, LSP UTF-16 `line_col_utf16`, and `line_byte_range` (`PortCaps = []`) |
 | `src/text/unicode_case_table.zed` | Unicode 18.0.0 simple-lowercase 194-run lookup table (`unicode_lower_runs`, `PortCaps = []`) |

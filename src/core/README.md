@@ -262,9 +262,10 @@ example_core_intern() -> (Utf8String, int, int) {
 
 | File | Role & Contents |
 |---|---|
+| `src/core/prelude.zed` | Core prelude types & helpers: `Ordering`, `IntOption`/`BoolOption`/`StrOption`, `IntResult`/`StrResult`, `Pair`, `compare`, `unwrap_or`/`result_or`, 64-bit `popcount`/`clz`/`ctz`/`rotl`/`rotr`/`bswap`/`bitreverse`, and `Cursor` tree navigation (`PortCaps = []`) |
 | `src/core/brand.zed` | 12 zero-byte `#semantic brand(#tag)` index types, `BrandKind`, `BrandMeta`, wrap/unwrap/validate/compare helpers |
 | `src/core/ds.zed` | Public facade for `IntArena`, `StrArena`, `DenseIntMap`, `BitSet`, `UnionFind`, `UndoLog`, and radix sort |
-| `src/core/ds/arrays.zed` | Leaf `O(N)` array builders (`fill_ints_raw`, `fill_bools_raw`, `iota_ints_raw`, `fill_f64_raw`, `zeros_f64_raw`) shared across `ds` submodules |
+| `src/core/ds/arrays.zed` | Leaf `O(N)` array builders & bounds-checked `RC = 1` helpers (`fill_ints_raw`, `fill_bools_raw`, `iota_ints_raw`, `fill_f64_raw`, `zeros_f64_raw`, `get_int_raw`, `get_f64_raw`, `set_int_raw`, `set_f64_raw`, `next_pow2_clamped`, `is_pow2_min`) shared across `libzed` |
 | `src/core/ds/bit_ops.zed` | 60-bit unboxed word primitives (`bs_word_bits`, `bs_word_mask`, `bs_word_not`, `bs_word_popcount`, `bs_word_ctz`) and `nonneg_bit_len` (`PortCaps = []`) |
 | `src/core/ds/bitset.zed` | 60-bit word-packed bitset kernels delegating `bs_word_mask` / `bs_word_popcount` to `bit_ops` and `O(W + popcount)` `bs_words_ones` |
 | `src/core/ds/radix.zed` | Stable 8-bit LSD radix sort kernels (`radix_sort_pairs_impl`, `radix_sort_keys_impl`) |

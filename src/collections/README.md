@@ -237,6 +237,14 @@ example_unique_arena() -> (bool, int, int) {
 | `src/collections/fast_map.zed` | Deterministic `FxHash`-backed `FastHashMap` (`Utf8String -> int`) and `FastHashSet` (`int`) (`PortCaps = []`) |
 | `src/collections/keyed_graph_backlinks.zed` | `KeyedGraph` with dual intrusive `(OutSlot, BacklinkSlot)` backlinks and total `NodeView` cursors |
 | `src/collections/unique_arena.zed` | Generational `UniqueArena`, iterative `DisjointSet`, `CyclicGraph`, and iterative `tarjan_scc` |
+| `src/collections/search.zed` | Collection search, uniqueness, extrema, top-k/bottom-k, and `foldr`/`reduce` helpers (`PortCaps = []`) |
+| `src/collections/bimap_dyn.zed` | Co-indexed dynamic bijection `BiMap` (`int <-> int`) with `O(1)` `.invert()` and Perceus `RC == 1` reuse (`PortCaps = []`) |
+| `src/collections/btree.zed` | Order-4 flat-arena ordered `BTree` map (`int -> int`) with `O(log n)` lookup/insert/delete (`PortCaps = []`) |
+| `src/collections/btree_scan.zed` | Iterative `O(log n + k)` `btree_range_keys`, `btree_to_keys`, and structural `btree_check_invariants` (`PortCaps = []`) |
+| `src/collections/deque.zed` | Power-of-2 ring-buffer `Deque` with `O(1)` push/pop/index/rotate and Perceus `RC == 1` reuse (`PortCaps = []`) |
+| `src/collections/interval_set.zed` | Canonical sorted disjoint `IntIntervalSet` with `O(log k)` membership and `O(n + m)` sweep-line set algebra (`PortCaps = []`) |
+| `src/collections/tests/containers_prelude_tests.zed` | Unit, property, Perceus CoW, and negative-control suite for `bimap_dyn`, `btree`, `btree_scan`, `deque`, and `interval_set` |
+| `src/collections/tests/containers_d19_rtg_tests.zed` | Regression suite for `bimap_dyn` and `btree`/`btree_scan` structural and reachability invariants |
 | `src/collections/bench_pmu.zed` | Hardware-PMU `1x -> 8x` scaling benchmarks for `robin_hood` and `signal_deadline` |
 | `src/collections/keyed_graph_backlinks_bench.zed` | Hardware-PMU `1x -> 8x` scaling benchmarks for `KeyedGraph` `RC == 1` churn and COW snapshots |
 | `src/collections/parity_driver.zed` | 4-way differential parity driver (`main() -> int`, returns `11111` on pass) |
