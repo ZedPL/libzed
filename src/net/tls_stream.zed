@@ -1,0 +1,210 @@
+//! Live TLS 1.3 encrypted record stream (`libzed::net::tls_stream`, `PortCaps = [#net]`).
+//!
+//! Composes live `TcpStream` (`src.net.socket`) with the `@cryptosafe` RFC 8446 record state machine
+//! (`src.crypto.tls13_record_fsm`) and provides shared bounded binary TCP read/write helpers
+//! (`tcp_send_all_u8`, `tcp_recv_exact_u8`) for framed network transports.
+
+PortCaps = [#net];
+
+import src.codec.crc.{codec_bytes_to_u8, codec_u8_to_bytes};
+import src.crypto.tls13_key_schedule.{TlsTrafficKeys, tls_concat_bytes};
+import src.crypto.tls13_record_fsm.{
+    TLS_REC_CFG,
+    TlsRecordState,
+    tls_record_open,
+    tls_record_seal,
+    tls_record_state_new,
+};
+import src.net.socket.{NetError, TcpStream, tcp_stream_close, tcp_stream_recv_bytes, tcp_stream_send_bytes};
+
+/// Fail-closed TLS 1.3 live stream transport error union.
+type TlsStreamErr = #eof
+    | #closed
+    | #badRecordMac
+    | #recordOverflow
+    | #unexpectedRecord
+    | #invalidContentType
+    | #seqOverflow
+    | #invalidKeyLen
+    | #invalidNonceLen
+    | #closeNotify
+    | NetError;
+
+/// Live bidirectional TLS 1.3 record stream over a connected [TcpStream].
+struct TlsStream { tcp: TcpStream, write_state: TlsRecordState, read_state: TlsRecordState, closed: bool }
+
+local IO_LIM = { #maxSendSteps -> 1024, #maxRecvSteps -> 4096 };
+
+local byte_u8(xs: [int], i: int) -> int = if i >= 0 && i < xs.len { bitAnd(xs[i], 255) } else { 0 };
+
+/// Loops `tcp_stream_send_bytes` until every byte of [data] is written or an error / stall occurs.
+tcp_send_all_u8(stream: TcpStream, data: [int]) -> int | NetError = if stream.closed { #closed } else {
+    total = data.len;
+    acc = loop step {
+        initial .sent = 0;
+        initial .err: NetError | #ok = #ok;
+        while sent < total && step < IO_LIM[#maxSendSteps] && err is #ok;
+        chunk = if sent == 0 { data } else { data.slice(sent, total) };
+        match tcp_stream_send_bytes(stream, codec_u8_to_bytes(chunk)) {
+            (n is int) -> if n <= 0 {
+                err' = #ioError;
+            } else {
+                sent' = sent + n;
+            },
+            (e is NetError) -> {
+                err' = e;
+            },
+        };
+    };
+    match acc.err { #ok -> if acc.sent == total { acc.sent } else { #ioError }, (e is NetError) -> e }
+};
+
+/// Reads exactly [n] raw bytes from [stream], failing closed with `#eof` on premature peer close.
+tcp_recv_exact_u8(stream: TcpStream, n: int) -> [int] | NetError | #eof = if stream.closed {
+    #closed
+} else if n < 0 { #limitExceeded } else if n == 0 { [] } else {
+    acc = loop step {
+        initial .out: [int] = [];
+        initial .err: NetError | #eof | #ok = #ok;
+        while out.len < n && step < IO_LIM[#maxRecvSteps] && err is #ok;
+        need = n - out.len;
+        match tcp_stream_recv_bytes(stream, need) {
+            (bs is Bytes) -> if bs.len == 0 {
+                err' = #eof;
+            } else {
+                part = codec_bytes_to_u8(bs);
+                out' = loop i {
+                    initial .o = out;
+                    while i < part.len;
+                    o' = o.push(byte_u8(part, i));
+                }.o;
+            },
+            (e is NetError) -> {
+                err' = e;
+            },
+        };
+    };
+    match acc.err { #ok -> if acc.out.len == n { acc.out } else { #eof }, #eof -> #eof, (e is NetError) -> e }
+};
+
+/// Wraps a connected [TcpStream] with separate RFC 8446 write and read traffic keys.
+tls_stream_new(
+    tcp: TcpStream,
+    write_keys: TlsTrafficKeys,
+    read_keys: TlsTrafficKeys,
+) -> TlsStream = TlsStream(
+    tcp:,
+    write_state: tls_record_state_new(write_keys),
+    read_state: tls_record_state_new(read_keys),
+    closed: tcp.closed,
+);
+
+/// Seals [plaintext] into one or more TLS 1.3 `application_data` records (<= 16384 B each) and writes them
+/// over [ts.tcp], returning the updated [TlsStream] and total wire bytes sent.
+tls_stream_send_app_data(ts: TlsStream, plaintext: [int]) -> (TlsStream, int) | TlsStreamErr = if ts.closed
+    || ts.tcp.closed { #closed } else {
+    max_pt = TLS_REC_CFG[#maxPlaintext];
+    total = plaintext.len;
+    acc = loop {
+        initial .off = 0;
+        initial .sent_wire = 0;
+        initial .wst = ts.write_state;
+        initial .first = true;
+        initial .err: TlsStreamErr | #ok = #ok;
+        while (first || off < total) && err is #ok;
+        rem = total - off;
+        clen = if rem > max_pt { max_pt } else { rem };
+        chunk = if clen == 0 { [] } else { plaintext.slice(off, off + clen) };
+        match tls_record_seal(wst, TLS_REC_CFG[#ctAppData], chunk, 0) {
+            (nst, wire) -> match tcp_send_all_u8(ts.tcp, wire) {
+                (n is int) -> {
+                    wst' = nst;
+                    sent_wire' = sent_wire + n;
+                    off' = off + clen;
+                    first' = false;
+                },
+                (e is NetError) -> {
+                    err' = e;
+                },
+            },
+            #recordOverflow -> {
+                err' = #recordOverflow;
+            },
+            #invalidContentType -> {
+                err' = #invalidContentType;
+            },
+            #seqOverflow -> {
+                err' = #seqOverflow;
+            },
+            #invalidKeyLen -> {
+                err' = #invalidKeyLen;
+            },
+            #invalidNonceLen -> {
+                err' = #invalidNonceLen;
+            },
+        };
+    };
+    match acc.err { #ok -> (ts with { write_state = acc.wst }, acc.sent_wire), (e is TlsStreamErr) -> e }
+};
+
+/// Reads, authenticates, and decrypts one TLS 1.3 `application_data` record from [ts.tcp], enforcing RFC 8446
+/// record length bounds and returning `#closeNotify` on a peer close alert.
+tls_stream_recv_app_data(ts: TlsStream) -> (TlsStream, [int]) | TlsStreamErr = if ts.closed || ts.tcp.closed {
+    #closed
+} else {
+    match tcp_recv_exact_u8(ts.tcp, TLS_REC_CFG[#hdrLen]) {
+        (hdr is [int]) -> {
+            r0 = byte_u8(hdr, 0);
+            r1 = byte_u8(hdr, 1);
+            r2 = byte_u8(hdr, 2);
+            enc_len = bitOr(shl(byte_u8(hdr, 3), 8), byte_u8(hdr, 4));
+            if r0 != TLS_REC_CFG[#ctAppData] || r1 != TLS_REC_CFG[#verMajor] || r2 != TLS_REC_CFG[#verMinor] {
+                #unexpectedRecord
+            } else if enc_len > TLS_REC_CFG[#maxCiphertext] { #recordOverflow } else if enc_len
+                <= TLS_REC_CFG[#tagLen] { #unexpectedRecord } else {
+                match tcp_recv_exact_u8(ts.tcp, enc_len) {
+                    (body is [int]) -> {
+                        rec = tls_concat_bytes(hdr, body);
+                        match tls_record_open(ts.read_state, rec) {
+                            (nst, ct, pt) -> if ct == TLS_REC_CFG[#ctAppData] {
+                                (ts with { read_state = nst }, pt)
+                            } else if ct == TLS_REC_CFG[#ctAlert] && pt.len >= 2 && byte_u8(pt, 1) == 0 {
+                                #closeNotify
+                            } else { #unexpectedRecord },
+                            #badRecordMac -> #badRecordMac,
+                            #recordOverflow -> #recordOverflow,
+                            #unexpectedRecord -> #unexpectedRecord,
+                            #seqOverflow -> #seqOverflow,
+                            #invalidKeyLen -> #invalidKeyLen,
+                            #invalidNonceLen -> #invalidNonceLen,
+                        }
+                    },
+                    #eof -> #eof,
+                    (e is NetError) -> e,
+                }
+            }
+        },
+        #eof -> #eof,
+        (e is NetError) -> e,
+    }
+};
+
+/// Sends an encrypted RFC 8446 §6.1 `close_notify` alert and closes the underlying [TcpStream].
+tls_stream_close(ts: TlsStream) -> TlsStream | TlsStreamErr = if ts.closed { #closed } else {
+    wst2 = match tls_record_seal(ts.write_state, TLS_REC_CFG[#ctAlert], [1, 0], 0) {
+        (nst, wire) -> {
+            _ = match tcp_send_all_u8(ts.tcp, wire) { _ -> 0 };
+            nst
+        },
+        _ -> ts.write_state,
+    };
+    match tcp_stream_close(ts.tcp) {
+        (closed_tcp is TcpStream) -> TlsStream(
+            tcp: closed_tcp,
+            write_state: wst2,
+            read_state: ts.read_state,
+            closed: true,
+        ),
+        (e is NetError) -> e,
+    }
+};

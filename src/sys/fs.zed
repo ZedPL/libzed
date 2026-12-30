@@ -1,9 +1,9 @@
 //! Capability-safe filesystem, lexical path normalization with traversal guard, in-memory `VirtualFs`, and
 //! atomic BLAKE3-checked staging (`libzed::sys::fs`, `PortCaps = [fs]`).
 //!
-//! Manifest grant: `src.sys.fs: fs`. Public facade defining `FsError`, `FsCap`, `VirtualFs`, `StageOp`, and
-//! `AtomicStage`, delegating pure POSIX lexical path logic to `src.sys.fs.paths`. Normalizes all paths prior
-//! to allowlist checks.
+//! Manifest grant: `src.sys.fs: fs`. Public facade defining `FsError`, `FsCap`, `VirtualFs`, `StageOp`,
+//! `AtomicStage`, and live OS atomic write/remove entrypoints (`s1_fs_write_file_atomic`, `s1_unlink`),
+//! relying on `src.sys.fs.paths` for pure POSIX lexical path logic.
 
 import src.core.hash.{Digest256, blake3_u8, digest_eq};
 import src.sys.fs.paths.{
@@ -16,6 +16,12 @@ import src.sys.fs.paths.{
     fs_str_to_u8,
     fs_u8_path_key,
 };
+
+@foreign("c", "s1_fs_write_file_atomic")
+local c_s1_fs_write_file_atomic: (path: Utf8String, content: Utf8String) -> i64 | #lost;
+
+@foreign("c", "s1_unlink")
+local c_s1_unlink: (path: Utf8String) -> i64 | #lost;
 
 /// Failure atoms returned by normalized path checks, `VirtualFs` I/O, and atomic staging.
 type FsError = #pathTraversal | #permissionDenied | #notFound | #readOnly | #digestMismatch;
@@ -231,6 +237,37 @@ stage_commit(stage: AtomicStage, vfs: VirtualFs) -> VirtualFs | FsError {
     }
 }
 
+// --- Real OS Atomic File Write & Cleanup (`s1_fs_write_file_atomic`, `s1_unlink`) ---
+
+/// Atomically writes UTF-8 [content] to [path] via the pure-Zed runtime `s1_fs_write_file_atomic`
+/// (temp-file + rename), rejecting traversal/NUL/backslash/empty paths fail-closed.
+os_atomic_write_file(path: Utf8String, content: Utf8String) -> #ok | OsFsError {
+    raw = fs_str_to_u8(path);
+    if fs_has_os_traversal_u8(raw) { #pathTraversal } else {
+        match normalize_path_u8(raw) {
+            #pathTraversal -> #pathTraversal,
+            _ -> {
+                rc = c_s1_fs_write_file_atomic(path, content) else #lost -> @sentinel -1;
+                if rc == 0 { #ok } else { #ioError }
+            },
+        }
+    }
+}
+
+/// Removes an OS file at [path] via the pure-Zed runtime `s1_unlink`, rejecting traversal paths fail-closed.
+os_remove_file(path: Utf8String) -> #ok | OsFsError {
+    raw = fs_str_to_u8(path);
+    if fs_has_os_traversal_u8(raw) { #pathTraversal } else {
+        match normalize_path_u8(raw) {
+            #pathTraversal -> #pathTraversal,
+            _ -> {
+                rc = c_s1_unlink(path) else #lost -> @sentinel -1;
+                if rc == 0 { #ok } else { #ioError }
+            },
+        }
+    }
+}
+
 // --- Capability-Checked OS Filesystem Port Entrypoints (`PortCaps = [fs]`) ---
 
 /// Builds an `FsCap` from UTF-8 path prefix strings, normalizing and rejecting traversal prefixes.
@@ -284,6 +321,17 @@ os_fs_write(cap: FsCap, raw_path: Utf8String, content: Utf8String) -> #ok
         #timeout -> #timeout,
         _ -> #ok,
     },
+    #pathTraversal -> #pathTraversal,
+    #permissionDenied -> #permissionDenied,
+    #notFound -> #notFound,
+    #readOnly -> #readOnly,
+    #digestMismatch -> #digestMismatch,
+};
+
+/// Atomically writes UTF-8 `content` to `raw_path` after `FsCap`, read-only, and traversal checks.
+os_fs_atomic_write(cap: FsCap, raw_path: Utf8String, content: Utf8String) -> #ok
+    | OsFsError = match os_fs_validate_path(cap, raw_path, true) {
+    #ok -> os_atomic_write_file(raw_path, content),
     #pathTraversal -> #pathTraversal,
     #permissionDenied -> #permissionDenied,
     #notFound -> #notFound,

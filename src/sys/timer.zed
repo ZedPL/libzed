@@ -7,14 +7,18 @@
 //! - Windows: 128-bit overflow-safe scaled `QueryPerformanceCounter`.
 //! - WASI: `clock_time_get(MONOTONIC, 1)`.
 //!
-//! All state transitions (`Timer`, `InstantNs`, `DurationNs`) are pure and value-threaded (`(delta, next)`)
-//! so Perceus `RC == 1` updates `Timer` in-place with zero heap allocations.
+//! All state transitions (`Timer`, `InstantNs`, `DurationNs`, `OsTimerPort`) are value-threaded
+//! (`(delta, next)`) so Perceus `RC == 1` updates state in-place with zero heap allocations. Live OS
+//! monotonic reads are wired to the pure-Zed runtime `s1_clock_now` export (`CLOCK_MONOTONIC`).
 
 import src.sys.arch.os.{time_timer_plan};
 import src.sys.arch.os.contract.{TimerPlan};
 import src.sys.arch.os.macos.time_sync.{mach_ticks_to_ns};
 import src.sys.arch.os.windows.time_sync.{qpc_ticks_to_ns};
 import src.sys.arch.spec.{TargetSpec};
+
+@foreign("c", "s1_clock_now")
+local c_s1_clock_now: () -> i64 | #lost;
 
 /// Integer nanosecond scale factors per physical time unit.
 local TIMER_CFG = { #nsPerUs -> 1_000, #nsPerMs -> 1_000_000, #nsPerSec -> 1_000_000_000 };
@@ -40,6 +44,9 @@ struct Timer {
     last_ns: int[0..],
     samples: int[0..],
 }
+
+/// Real OS monotonic timer port tracking a non-decreasing high-water mark over live `s1_clock_now` reads.
+struct OsTimerPort { local _tag: #osTimerPort = #osTimerPort, high_water_ns: int[0..], samples: int[0..] }
 
 // --- Stratum-S0 OS Dispatch ---
 
@@ -173,3 +180,36 @@ timer_elapsed_duration(t: Timer) -> DurationNs = DurationNs(ns: max(0, t.last_ns
 
 /// Returns `true` iff [t]'s selected `TimerPlan` strictly avoids wall-clock `CLOCK_REALTIME`.
 timer_avoids_wall_clock(t: Timer) -> bool = t.plan.avoids_wall_clock;
+
+// --- Real OS Monotonic Clock Port (`s1_clock_now`) ---
+
+/// Reads the live OS monotonic clock in nanoseconds via the pure-Zed runtime (`s1_clock_now`).
+os_monotonic_now_ns() -> int[0..] {
+    raw = c_s1_clock_now() else #lost -> @sentinel 0;
+    max(0, raw)
+}
+
+/// Captures a live OS monotonic `InstantNs` snapshot from [os_monotonic_now_ns].
+os_monotonic_instant() -> InstantNs = InstantNs(ns: os_monotonic_now_ns());
+
+/// Constructs a live `OsTimerPort` anchored at the current OS monotonic timestamp.
+os_timer_port_new() -> OsTimerPort = OsTimerPort(high_water_ns: os_monotonic_now_ns(), samples: 0);
+
+/// Reads a strictly non-decreasing `InstantNs` from [port], advancing its high-water mark and sample count.
+os_timer_now(port: OsTimerPort) -> (InstantNs, OsTimerPort) {
+    clamped = clamp_monotonic(InstantNs(ns: port.high_water_ns), os_monotonic_instant());
+    next_port = port with { high_water_ns = clamped.ns, samples = port.samples + 1 };
+    (clamped, next_port)
+}
+
+/// Starts a new `Timer` for [spec] anchored at the live OS monotonic clock.
+os_timer_start(spec: TargetSpec) -> Timer = timer_start(spec, os_monotonic_instant());
+
+/// Returns elapsed nanoseconds on [t] against the live OS monotonic clock.
+os_timer_elapsed_ns(t: Timer) -> int[0..] = elapsed_ns(t, os_monotonic_instant());
+
+/// Samples [t] against the live OS monotonic clock, returning `(total_elapsed, updated_timer)`.
+os_timer_sample(t: Timer) -> (DurationNs, Timer) = timer_sample(t, os_monotonic_instant());
+
+/// Records one monotonic lap on [t] against the live OS monotonic clock.
+os_timer_lap(t: Timer) -> (DurationNs, Timer) = timer_lap(t, os_monotonic_instant());

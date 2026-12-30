@@ -1,0 +1,88 @@
+//! OS cryptographic entropy source and CSPRNG seeder (`libzed::random::os_entropy`, `PortCaps = [#random]`).
+//!
+//! Draws live kernel entropy via the runtime syscall bridge (`getrandom`) into slab-pooled scratch buffers
+//! (zero `mmap`/`munmap` thrash, zero leaks) and seeds `src.random.csprng.CryptoRandom` with 32 real OS
+//! entropy bytes checked by the NIST SP 800-90B continuous health monitor.
+
+PortCaps = [#random];
+
+import src.random.csprng.{CryptoRandom, random_crypto_from_entropy};
+
+/// Canonical CSPRNG state seeded from live OS entropy (re-exported `CryptoRandom`).
+type CsprngState = CryptoRandom;
+
+@foreign("c", "__rt_syscall6")
+local c_syscall6: (nr: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 | #lost;
+
+@foreign("c", "s1_slab_buf_alloc")
+local c_slab_alloc: (n: i64) -> i64 | #lost;
+
+@foreign("c", "s1_slab_buf_free")
+local c_slab_free: (p: i64, n: i64) -> i64 | #lost;
+
+@foreign("c", "gn_ld8")
+local c_ld8: (addr: i64) -> i64 | #lost;
+
+local SYS_GETRANDOM = 318;
+
+local EINTR = -4;
+
+local SEED_BYTES = 32;
+
+local fill_os_buf(buf: i64, n: int) -> bool {
+    st = loop step {
+        initial .off = 0;
+        initial .failed = false;
+        while off < n && !failed && step < 4096;
+        got = c_syscall6(SYS_GETRANDOM, buf + off, n - off, 0, 0, 0, 0) else #lost -> @sentinel -5;
+        if got > 0 {
+            off' = off + got;
+        } else if got == EINTR {
+            off' = off;
+        } else {
+            failed' = true;
+        };
+    };
+    !st.failed && st.off == n
+}
+
+local read_u8_list(buf: i64, n: int) -> [int[0..=255]] = loop i {
+    initial .out: [int[0..=255]] = [];
+    while i < n;
+    raw = c_ld8(buf + i) else #lost -> @sentinel 0;
+    b = bitAnd(raw, 255);
+    out' = out.push(b);
+}.out;
+
+local widen_bytes(bs: [int[0..=255]]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < bs.len;
+    v = bs.get(i) else #outOfBounds -> @sentinel 0;
+    out' = out.push(v);
+}.out;
+
+/// Reads [len] cryptographically secure random bytes from the host OS entropy pool.
+///
+/// Fails closed with `#entropyUnavailable` if the OS entropy call fails or cannot supply all [len] bytes.
+os_random_bytes(len: int[0..=65536]) -> [int[0..=255]] | #entropyUnavailable = if len == 0 { [] } else {
+    buf = c_slab_alloc(len) else #lost -> @sentinel 0;
+    if buf == 0 { #entropyUnavailable } else {
+        ok = fill_os_buf(buf, len);
+        res: [int[0..=255]] | #entropyUnavailable = if ok { read_u8_list(buf, len) } else {
+            #entropyUnavailable
+        };
+        _fb = c_slab_free(buf, len) else #lost -> @sentinel 0;
+        res
+    }
+};
+
+/// Constructs a healthy ChaCha20 DRBG (`CsprngState`) seeded with 32 live OS entropy bytes.
+///
+/// Fails closed with `#entropyUnavailable` if OS entropy cannot be drawn or fails health checks.
+csprng_from_os_entropy() -> CsprngState | #entropyUnavailable = match os_random_bytes(SEED_BYTES) {
+    #entropyUnavailable -> #entropyUnavailable,
+    bs -> match random_crypto_from_entropy(widen_bytes(bs)) {
+        (rng is CryptoRandom) -> rng,
+        _ -> #entropyUnavailable,
+    },
+};

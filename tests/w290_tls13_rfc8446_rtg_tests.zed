@@ -1,0 +1,401 @@
+//! End-to-End & Negative-Control Native RTG Test Suite for RFC 8446 TLS 1.3 ChaCha20-Poly1305 Record Layer,
+//! RFC 8446 §7.1 `HKDF-Expand-Label`, and Live Ed25519 ASN.1 DER X.509v3 + `CertificateVerify` Verification.
+
+import src.crypto.aead_chacha_poly.{aead_chacha20_poly1305_open, aead_chacha20_poly1305_seal, hex_to_bytes};
+import src.crypto.tls13_key_schedule.{
+    TlsTrafficKeys,
+    bytes_to_hex,
+    ct_bytes_eq,
+    sha256_bytes,
+    tls_concat_bytes,
+    tls_derive_traffic_keys,
+    tls_finished_verify_data,
+    tls_slice_bytes,
+    tls_zero_bytes,
+};
+import src.crypto.tls13_record_fsm.{
+    TLS_REC_CFG,
+    TlsHandshakeFsm,
+    tls_fsm_new_for_host,
+    tls_fsm_on_client_hello,
+    tls_fsm_on_handshake_msg,
+    tls_fsm_on_server_finished,
+    tls_fsm_on_server_hello,
+    tls_hkdf_expand_label,
+    tls_record_nonce,
+    tls_record_open,
+    tls_record_seal,
+    tls_record_state_new,
+    transcript_hash,
+};
+import src.crypto.tls13_x509_verify.{tls13_cert_verify_input, x509_match_hostname, x509_parse_der};
+import src.crypto.x25519_ed25519.{ed25519_public_key, ed25519_sign};
+
+/// Converts a `Utf8String` into an `[int]` byte slice.
+local s2b(s: Utf8String) -> [int] {
+    raw = s.bytes();
+    loop i {
+        initial .out: [int] = [];
+        while i < raw.len;
+        out' = out.push(raw[i]);
+    }.out
+}
+
+/// Flips bit 0 of byte [idx] in [xs].
+local flip_bit(xs: [int], idx: int) -> [int] {
+    b = xs.get(idx) else #outOfBounds -> @sentinel 0;
+    xs.set(idx, bitXor(b, 1)) else #outOfBounds -> @sentinel xs
+}
+
+/// Encodes canonical ASN.1 DER TLV `(tag, value)`.
+local der_tlv(tag: int, val: [int]) -> [int] {
+    n = val.len;
+    hdr = if n < 128 { [tag, n] } else if n < 256 { [tag, 129, n] } else {
+        [tag, 130, bitAnd(shr(n, 8), 255), bitAnd(n, 255)]
+    };
+    tls_concat_bytes(hdr, val)
+}
+
+/// Encodes an Ed25519 `AlgorithmIdentifier` (`SEQUENCE { OID 1.3.101.112 }`).
+local der_ed25519_alg() -> [int] = der_tlv(48, der_tlv(6, [43, 101, 112]));
+
+/// Encodes a single-CN X.509 `Name` (`SEQUENCE { SET { SEQUENCE { OID 2.5.4.3, UTF8String cn } } }`).
+local der_name_cn(cn: Utf8String) -> [int] {
+    atv = der_tlv(48, tls_concat_bytes(der_tlv(6, [85, 4, 3]), der_tlv(12, s2b(cn))));
+    der_tlv(48, der_tlv(49, atv))
+}
+
+/// Builds a real self-signed ASN.1 DER X.509v3 Ed25519 certificate with SAN DNS entries and validity times.
+local build_self_signed_ed25519_cert(
+    seed: [int],
+    cn: Utf8String,
+    san1: Utf8String,
+    san2: Utf8String,
+    nb_tag: int,
+    nb_str: Utf8String,
+    na_tag: int,
+    na_str: Utf8String,
+) -> [int] {
+    pub_k: [int] = ed25519_public_key(seed) else #invalidKeyLen -> @sentinel [];
+    ver = der_tlv(160, der_tlv(2, [2]));
+    ser = der_tlv(2, [1, 2, 3, 4]);
+    alg = der_ed25519_alg();
+    name = der_name_cn(cn);
+    val = der_tlv(48, tls_concat_bytes(der_tlv(nb_tag, s2b(nb_str)), der_tlv(na_tag, s2b(na_str))));
+    spki = der_tlv(48, tls_concat_bytes(alg, der_tlv(3, tls_concat_bytes([0], pub_k))));
+    gns = der_tlv(48, tls_concat_bytes(der_tlv(130, s2b(san1)), der_tlv(130, s2b(san2))));
+    san_ext = der_tlv(48, tls_concat_bytes(der_tlv(6, [85, 29, 17]), der_tlv(4, gns)));
+    exts = der_tlv(163, der_tlv(48, san_ext));
+    tbs_body = tls_concat_bytes(
+        tls_concat_bytes(tls_concat_bytes(tls_concat_bytes(ver, ser), alg), name),
+        tls_concat_bytes(tls_concat_bytes(tls_concat_bytes(val, name), spki), exts),
+    );
+    tbs = der_tlv(48, tbs_body);
+    sig: [int] = ed25519_sign(seed, tbs) else #invalidKeyLen -> @sentinel [];
+    sig_bs = der_tlv(3, tls_concat_bytes([0], sig));
+    der_tlv(48, tls_concat_bytes(tls_concat_bytes(tbs, alg), sig_bs))
+}
+
+/// Wraps a single DER certificate in an RFC 8446 §4.4.2 `Certificate` handshake message (`msg_type = 11`).
+local wrap_tls13_cert_msg(cert_der: [int]) -> [int] {
+    clen = cert_der.len;
+    entry = tls_concat_bytes(
+        [bitAnd(shr(clen, 16), 255), bitAnd(shr(clen, 8), 255), bitAnd(clen, 255)],
+        tls_concat_bytes(cert_der, [0, 0]),
+    );
+    llen = entry.len;
+    body = tls_concat_bytes(
+        [0, bitAnd(shr(llen, 16), 255), bitAnd(shr(llen, 8), 255), bitAnd(llen, 255)],
+        entry,
+    );
+    blen = body.len;
+    tls_concat_bytes([11, bitAnd(shr(blen, 16), 255), bitAnd(shr(blen, 8), 255), bitAnd(blen, 255)], body)
+}
+
+/// Wraps a 64-byte Ed25519 signature in an RFC 8446 §4.4.3 `CertificateVerify` handshake message
+/// (`type 15`).
+local wrap_tls13_cv_msg(sig64: [int]) -> [int] = tls_concat_bytes([15, 0, 0, 68, 8, 7, 0, 64], sig64);
+
+/// Advances a fresh `TlsHandshakeFsm` to `#waitCertCr` for [host] at [now_secs].
+local make_fsm_at_cert_stage(host: Utf8String, now_secs: int) -> TlsHandshakeFsm | #setupFailed {
+    shared = hex_to_bytes("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d");
+    srv_rand = hex_to_bytes("0102030405060708090a0b0c0d0e0f1011121314151617180102030405060708");
+    f0 = tls_fsm_new_for_host(host, now_secs);
+    match tls_fsm_on_client_hello(f0, [1, 0, 0, 4, 11, 22, 33, 44]) {
+        #unexpectedMessage -> #setupFailed,
+        f1 -> match tls_fsm_on_server_hello(f1, [2, 0, 0, 4, 55, 66, 77, 88], srv_rand, shared) {
+            (#unexpectedMessage
+            | #downgradeDetected
+            | #invalidRandom
+            | #invalidKeyScheduleState
+            | #invalidLength) -> #setupFailed,
+            f2 -> match tls_fsm_on_handshake_msg(f2, #encryptedExtensions, [8, 0, 0, 2, 0, 0]) {
+                (#unexpectedMessage
+                | #badDer
+                | #unsupportedAlg
+                | #badCertSignature
+                | #certExpired
+                | #certNotYetValid
+                | #hostnameMismatch
+                | #badCertificate
+                | #badCertVerify) -> #setupFailed,
+                f3 -> f3,
+            },
+        },
+    }
+}
+
+/// Positive: Verifies RFC 8446 §7.1 `HKDF-Expand-Label` against RFC 8448 §3 vectors + error bounds.
+test_rfc8446_hkdf_expand_label() -> bool {
+    early_secret = hex_to_bytes("33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a");
+    s_hs_traffic = hex_to_bytes("b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38");
+    empty_h = sha256_bytes([]);
+    d_ok = match tls_hkdf_expand_label(early_secret, s2b("derived"), empty_h, 32) {
+        #invalidLength -> false,
+        out -> bytes_to_hex(out) == "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba",
+    };
+    k16_ok = match tls_hkdf_expand_label(s_hs_traffic, s2b("key"), [], 16) {
+        #invalidLength -> false,
+        out -> bytes_to_hex(out) == "3fce516009c21727d0f2e4e86ee403bc",
+    };
+    iv12_ok = match tls_hkdf_expand_label(s_hs_traffic, s2b("iv"), [], 12) {
+        #invalidLength -> false,
+        out -> bytes_to_hex(out) == "5d313eb2671276ee13000b30",
+    };
+    k32_ok = match tls_hkdf_expand_label(s_hs_traffic, s2b("key"), [], 32) {
+        #invalidLength -> false,
+        k32 -> match tls_derive_traffic_keys(s_hs_traffic, 32) {
+            #invalidLength -> false,
+            tk -> k32.len == 32 && ct_bytes_eq(k32, tk.key),
+        },
+    };
+    err_ok = tls_hkdf_expand_label(early_secret, [], [], 16) is #invalidLength
+        && tls_hkdf_expand_label(early_secret, s2b("key"), [], -1) is #invalidLength
+        && tls_hkdf_expand_label(early_secret, s2b("key"), [], 8161) is #invalidLength;
+    d_ok && k16_ok && iv12_ok && k32_ok && err_ok
+}
+
+/// Positive + Negative (a): Verifies real RFC 8439 ChaCha20-Poly1305 TLS 1.3 record seal/open, nonce, AAD.
+test_chacha_poly_tls13_record_and_neg_controls() -> bool {
+    secret = hex_to_bytes("b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38");
+    key32: [int] = tls_hkdf_expand_label(secret, s2b("key"), [], 32) else #invalidLength -> @sentinel [];
+    iv12: [int] = tls_hkdf_expand_label(secret, s2b("iv"), [], 12) else #invalidLength -> @sentinel [];
+    tk = TlsTrafficKeys(key: key32, iv: iv12);
+    tx0 = tls_record_state_new(tk);
+    rx0 = tls_record_state_new(tk);
+    pt0 = s2b("hello tls13 chacha20-poly1305");
+    pt1 = s2b("second record seq=1");
+    bad_k = tls_record_seal(
+        tls_record_state_new(TlsTrafficKeys(key: tls_zero_bytes(16), iv: iv12)),
+        23,
+        pt0,
+        0,
+    ) is #invalidKeyLen;
+    match tls_record_seal(tx0, TLS_REC_CFG[#ctAppData], pt0, 5) {
+        (tx1, rec0) -> {
+            inner0 = tls_concat_bytes(tls_concat_bytes(pt0, [23]), tls_zero_bytes(5));
+            enc0 = inner0.len + 16;
+            aad0 = [23, 3, 3, bitAnd(shr(enc0, 8), 255), bitAnd(enc0, 255)];
+            n0 = tls_record_nonce(iv12, 0);
+            wire_ok = match aead_chacha20_poly1305_seal(key32, n0, aad0, inner0) {
+                (#invalidKeyLen | #invalidNonceLen) -> false,
+                ref0 -> ct_bytes_eq(
+                    rec0,
+                    tls_concat_bytes(tls_concat_bytes(aad0, ref0.ciphertext), ref0.tag),
+                ),
+            };
+            neg_ct = tls_record_open(rx0, flip_bit(rec0, 6)) is #badRecordMac;
+            neg_tag = tls_record_open(rx0, flip_bit(rec0, rec0.len - 1)) is #badRecordMac;
+            neg_aad_hdr = tls_record_open(rx0, flip_bit(rec0, 0)) is #unexpectedRecord
+                && tls_record_open(rx0, flip_bit(rec0, 2)) is #unexpectedRecord
+                && tls_record_open(rx0, flip_bit(rec0, 4)) is #unexpectedRecord;
+            ct0 = tls_slice_bytes(rec0, 5, inner0.len);
+            tag0 = tls_slice_bytes(rec0, 5 + inner0.len, 16);
+            neg_aad_aead = aead_chacha20_poly1305_open(
+                key32,
+                n0,
+                flip_bit(aad0, 4),
+                ct0,
+                tag0,
+            ) is #authFailed;
+            neg_seq = tls_record_open(rx0 with { seq = 1 }, rec0) is #badRecordMac;
+            rt_ok = match tls_record_open(rx0, rec0) {
+                (rx1, t0, out0) -> match tls_record_seal(tx1, TLS_REC_CFG[#ctHandshake], pt1, 3) {
+                    (tx2, rec1) -> match tls_record_open(rx1, rec1) {
+                        (rx2, t1, out1) -> t0 == 23
+                            && ct_bytes_eq(out0, pt0)
+                            && t1 == 22
+                            && ct_bytes_eq(out1, pt1)
+                            && tx2.seq == 2
+                            && rx2.seq == 2,
+                        _ -> false,
+                    },
+                    _ -> false,
+                },
+                _ -> false,
+            };
+            bad_k && wire_ok && neg_ct && neg_tag && neg_aad_hdr && neg_aad_aead && neg_seq && rt_ok
+        },
+        _ -> false,
+    }
+}
+
+/// Positive: Verifies GeneralizedTime parsing and wildcard SAN DNS matching rules.
+test_x509_generalized_and_wildcard() -> bool {
+    seed = hex_to_bytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    cert_gen = build_self_signed_ed25519_cert(
+        seed,
+        "gen.example.com",
+        "gen.example.com",
+        "*.gen.example.com",
+        24,
+        "20250101000000Z",
+        24,
+        "20280101000000Z",
+    );
+    gen_ok = match x509_parse_der(cert_gen) {
+        (#badDer | #unsupportedAlg) -> false,
+        c -> x509_match_hostname(c, "node1.gen.example.com") is #ok
+            && x509_match_hostname(c, "a.b.gen.example.com") is #hostnameMismatch
+            && x509_match_hostname(c, "gen.example.com") is #ok,
+    };
+    cert_msg = wrap_tls13_cert_msg(cert_gen);
+    wc_ok = match make_fsm_at_cert_stage("edge1.gen.example.com", 1770000000) {
+        #setupFailed -> false,
+        f3 -> match tls_fsm_on_handshake_msg(f3, #certificate, cert_msg) {
+            (#unexpectedMessage
+            | #badDer
+            | #unsupportedAlg
+            | #badCertSignature
+            | #certExpired
+            | #certNotYetValid
+            | #hostnameMismatch
+            | #badCertificate
+            | #badCertVerify) -> false,
+            fw -> fw.state == #waitCv && fw.cert_verified,
+        },
+    };
+    gen_ok && wc_ok
+}
+
+/// Positive: Full TLS 1.3 handshake with self-signed Ed25519 X.509v3 + CertificateVerify -> #connected.
+test_x509_positive_full_handshake() -> bool {
+    seed = hex_to_bytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    cert_der = build_self_signed_ed25519_cert(
+        seed,
+        "zed.example.com",
+        "api.example.com",
+        "*.svc.example.com",
+        23,
+        "250101000000Z",
+        23,
+        "271231235959Z",
+    );
+    cert_msg = wrap_tls13_cert_msg(cert_der);
+    match make_fsm_at_cert_stage("api.example.com", 1770000000) {
+        #setupFailed -> false,
+        f3 -> match tls_fsm_on_handshake_msg(f3, #certificate, cert_msg) {
+            (#unexpectedMessage
+            | #badDer
+            | #unsupportedAlg
+            | #badCertSignature
+            | #certExpired
+            | #certNotYetValid
+            | #hostnameMismatch
+            | #badCertificate
+            | #badCertVerify) -> false,
+            f4 -> {
+                cv_sig: [int] = ed25519_sign(seed, tls13_cert_verify_input(transcript_hash(f4.transcript)))
+                    else #invalidKeyLen -> @sentinel [];
+                cv_msg = wrap_tls13_cv_msg(cv_sig);
+                neg_cv = tls_fsm_on_handshake_msg(
+                    f4,
+                    #certificateVerify,
+                    flip_bit(cv_msg, 71),
+                ) is #badCertVerify;
+                match tls_fsm_on_handshake_msg(f4, #certificateVerify, cv_msg) {
+                    (#unexpectedMessage
+                    | #badDer
+                    | #unsupportedAlg
+                    | #badCertSignature
+                    | #certExpired
+                    | #certNotYetValid
+                    | #hostnameMismatch
+                    | #badCertificate
+                    | #badCertVerify) -> false,
+                    f5 -> {
+                        fin_vd: [int] = tls_finished_verify_data(
+                            f5.ks.server_hs_traffic,
+                            transcript_hash(f5.transcript),
+                        )
+                            else #invalidLength -> @sentinel [];
+                        match tls_fsm_on_server_finished(f5, [20, 0, 0, 32], fin_vd) {
+                            (#unexpectedMessage
+                            | #decryptError
+                            | #invalidKeyScheduleState
+                            | #invalidLength) -> false,
+                            f6 -> neg_cv
+                                && f6.state == #connected
+                                && f6.cert_verified
+                                && f6.cv_verified
+                                && f6.ks.stage == #master,
+                        }
+                    },
+                }
+            },
+        },
+    }
+}
+
+/// Negative controls (b, c, d): bad X.509 sig, wrong hostname "evil.example", expired cert, raw stub bytes.
+test_x509_negative_controls() -> bool {
+    seed = hex_to_bytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    cert_der = build_self_signed_ed25519_cert(
+        seed,
+        "zed.example.com",
+        "api.example.com",
+        "*.svc.example.com",
+        23,
+        "250101000000Z",
+        23,
+        "271231235959Z",
+    );
+    cert_msg = wrap_tls13_cert_msg(cert_der);
+    match make_fsm_at_cert_stage("api.example.com", 1770000000) {
+        #setupFailed -> false,
+        f3 -> {
+            neg_sig = tls_fsm_on_handshake_msg(
+                f3,
+                #certificate,
+                wrap_tls13_cert_msg(flip_bit(cert_der, cert_der.len - 1)),
+            ) is #badCertSignature;
+            neg_host = tls_fsm_on_handshake_msg(
+                f3 with { expected_host = "evil.example" },
+                #certificate,
+                cert_msg,
+            ) is #hostnameMismatch;
+            neg_exp = tls_fsm_on_handshake_msg(
+                f3 with { now_unix_secs = 1900000000 },
+                #certificate,
+                cert_msg,
+            ) is #certExpired;
+            neg_early = tls_fsm_on_handshake_msg(
+                f3 with { now_unix_secs = 1700000000 },
+                #certificate,
+                cert_msg,
+            ) is #certNotYetValid;
+            neg_stub = tls_fsm_on_handshake_msg(f3, #certificate, [11, 0, 0, 2, 1, 2]) is #badCertificate;
+            neg_sig && neg_host && neg_exp && neg_early && neg_stub
+        },
+    }
+}
+
+/// Standalone native RTG entrypoint (`0` on all positive & negative-control pass, `1` on failure).
+main() -> int {
+    ok = test_rfc8446_hkdf_expand_label()
+        && test_chacha_poly_tls13_record_and_neg_controls()
+        && test_x509_generalized_and_wildcard()
+        && test_x509_positive_full_handshake()
+        && test_x509_negative_controls();
+    if ok { 0 } else { 1 }
+}

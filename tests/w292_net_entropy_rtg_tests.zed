@@ -1,0 +1,169 @@
+//! End-to-end native RTG test suite for portable `src.net.socket_rt` / `src.net.socket` and live OS entropy
+//! (`src.random.os_entropy`), executed under `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`.
+
+PortCaps = [#net, #random];
+
+import src.net.socket as sock;
+import src.net.socket_rt.{rt_close, rt_tcp_recv};
+import src.net.socket_types.{POLL_IN, PollFd, TcpListener, TcpStream, poll_fd_is_readable};
+import src.random.csprng.{CryptoRandom, crypto_next_bytes};
+import src.random.os_entropy.{CsprngState, csprng_from_os_entropy, os_random_bytes};
+
+local has_nonzero_u8(bs: [int[0..=255]]) -> bool = loop i {
+    initial .nz = false;
+    while i < bs.len;
+    v = bs.get(i) else #outOfBounds -> @sentinel 0;
+    if v != 0 {
+        nz' = true;
+    };
+}.nz;
+
+local u8_lists_equal(a: [int[0..=255]], b: [int[0..=255]]) -> bool = if a.len != b.len { false } else {
+    loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        va = a.get(i) else #outOfBounds -> @sentinel -1;
+        vb = b.get(i) else #outOfBounds -> @sentinel -2;
+        if va != vb {
+            eq' = false;
+        };
+    }.eq
+};
+
+local has_nonzero_int(bs: [int]) -> bool = loop i {
+    initial .nz = false;
+    while i < bs.len;
+    v = bs.get(i) else #outOfBounds -> @sentinel 0;
+    if v != 0 {
+        nz' = true;
+    };
+}.nz;
+
+local int_lists_equal(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+    loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        va = a.get(i) else #outOfBounds -> @sentinel -1;
+        vb = b.get(i) else #outOfBounds -> @sentinel -2;
+        if va != vb {
+            eq' = false;
+        };
+    }.eq
+};
+
+local run_tcp_exchange(cli: TcpStream, srv: TcpStream) -> bool {
+    ok_opts = sock.tcp_stream_set_nodelay(cli, true) is #ok
+        && sock.tcp_stream_set_keepalive(cli, true) is #ok
+        && sock.tcp_stream_set_read_timeout(srv, 1000) is #ok
+        && sock.tcp_stream_set_write_timeout(cli, 1000) is #ok;
+    ok_r1 = match sock.tcp_stream_recv(srv, 64) { (s is Utf8String) -> s == "ping", _ -> false };
+    ok_s2 = match sock.tcp_stream_send_all(srv, "pong") { (n is int) -> n == 4, _ -> false };
+    ok_r2 = match sock.tcp_stream_recv(cli, 64) { (s is Utf8String) -> s == "pong", _ -> false };
+    raw = Bytes(255, 254, 0, 66);
+    ok_sb = match sock.tcp_stream_send_bytes(srv, raw) { (n is int) -> n == 4, _ -> false };
+    ok_rb = match sock.tcp_stream_recv_bytes(cli, 64) {
+        (bs is Bytes) -> bs.len == 4
+            && (bs.byte_at(0) else #outOfBounds -> @sentinel -1) == 255
+            && (bs.byte_at(2) else #outOfBounds -> @sentinel -1) == 0
+            && (bs.byte_at(3) else #outOfBounds -> @sentinel -1) == 66,
+        _ -> false,
+    };
+    ok_bad_u8 = match sock.tcp_stream_send_bytes(cli, raw) {
+        (n is int) -> n == 4 && sock.tcp_stream_recv(srv, 64) is #invalidUtf8,
+        _ -> false,
+    };
+    ok_nb = sock.tcp_stream_set_nonblocking(srv, true) is #ok
+        && sock.tcp_stream_recv(srv, 64) is #timeout
+        && sock.tcp_stream_set_nonblocking(srv, false) is #ok;
+    ok_eof = sock.tcp_stream_shutdown(cli, #write) is #ok
+        && match sock.tcp_stream_recv(srv, 64) { (s is Utf8String) -> s == "", _ -> false };
+    ok_opts && ok_r1 && ok_s2 && ok_r2 && ok_sb && ok_rb && ok_bad_u8 && ok_nb && ok_eof
+}
+
+local test_tcp_loopback_ping_pong() -> bool = match sock.tcp_listener_bind("127.0.0.1:0") {
+    (lis is TcpListener) -> {
+        la = match sock.tcp_listener_local_addr(lis) { (s is Utf8String) -> s, _ -> "" };
+        ok_body = match sock.tcp_stream_connect(la) {
+            (cli is TcpStream) -> {
+                ok_s1 = match sock.tcp_stream_send_all(cli, "ping") { (n is int) -> n == 4, _ -> false };
+                ok_pl = match sock.tcp_listener_poll(lis, POLL_IN, 2000) {
+                    (pf is PollFd) -> poll_fd_is_readable(pf),
+                    _ -> false,
+                };
+                ok_acc = match sock.tcp_listener_accept(lis) {
+                    (srv is TcpStream) -> {
+                        ok_ex = run_tcp_exchange(cli, srv);
+                        ok_cs = match sock.tcp_stream_close(srv) {
+                            (closed_srv is TcpStream) -> sock.tcp_stream_close(closed_srv) is #closed,
+                            _ -> false,
+                        };
+                        ok_ex && ok_cs
+                    },
+                    _ -> false,
+                };
+                ok_cc = match sock.tcp_stream_close(cli) {
+                    (closed_cli is TcpStream) -> sock.tcp_stream_close(closed_cli) is #closed,
+                    _ -> false,
+                };
+                ok_s1 && ok_pl && ok_acc && ok_cc
+            },
+            _ -> false,
+        };
+        ok_cl = match sock.tcp_listener_close(lis) {
+            (closed_lis is TcpListener) -> sock.tcp_listener_close(closed_lis) is #closed,
+            _ -> false,
+        };
+        la.startsWith("127.0.0.1:") && la != "127.0.0.1:0" && ok_body && ok_cl
+    },
+    _ -> false,
+};
+
+local test_net_negative_controls() -> bool {
+    ok_bad_bind = sock.tcp_listener_bind("not-an-addr") is #invalidAddr;
+    ok_bad_conn = sock.tcp_stream_connect("bad:addr:here") is #invalidAddr;
+    ok_bad_fd = rt_close(-1) is #notFound;
+    ok_bad_lim = rt_tcp_recv(0, 0) is #limitExceeded;
+    ok_bad_bind && ok_bad_conn && ok_bad_fd && ok_bad_lim
+}
+
+local test_os_entropy_bytes() -> bool {
+    ok_zero = match os_random_bytes(0) { #entropyUnavailable -> false, bs -> bs.len == 0 };
+    ok_two = match os_random_bytes(32) {
+        #entropyUnavailable -> false,
+        b1 -> match os_random_bytes(32) {
+            #entropyUnavailable -> false,
+            b2 -> b1.len == 32
+                && b2.len == 32
+                && has_nonzero_u8(b1)
+                && has_nonzero_u8(b2)
+                && !u8_lists_equal(b1, b2),
+        },
+    };
+    ok_zero && ok_two
+}
+
+local test_csprng_from_os_entropy() -> bool = match csprng_from_os_entropy() {
+    (r1 is CsprngState) -> match csprng_from_os_entropy() {
+        (r2 is CsprngState) -> match crypto_next_bytes(r1, 32) {
+            (o1, _r1b) -> match crypto_next_bytes(r2, 32) {
+                (o2, _r2b) -> o1.len == 32
+                    && o2.len == 32
+                    && has_nonzero_int(o1)
+                    && has_nonzero_int(o2)
+                    && !int_lists_equal(o1, o2),
+                _ -> false,
+            },
+            _ -> false,
+        },
+        #entropyUnavailable -> false,
+    },
+    #entropyUnavailable -> false,
+};
+
+main() -> int {
+    ok1 = test_tcp_loopback_ping_pong();
+    ok2 = test_net_negative_controls();
+    ok3 = test_os_entropy_bytes();
+    ok4 = test_csprng_from_os_entropy();
+    if !ok1 { 1 } else if !ok2 { 2 } else if !ok3 { 3 } else if !ok4 { 4 } else { 0 }
+}

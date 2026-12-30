@@ -1,8 +1,14 @@
-//! Deterministic scoped `Signal` port double (`PortCaps = []`) for pure-Zed testing.
+//! Deterministic scoped `Signal` port double (`MockSignalPort`) and live OS deadline signal port
+//! (`OsSignalPort`) (`PortCaps = []`).
 //!
-//! Provides a pure value-typed `MockSignalPort` supporting POSIX signal registration, deterministic FIFO
-//! pending-signal queueing with bitmask blocking/unblocking, RAII-style scoped handler install/restore
-//! transitions (preventing handler leaks across scopes), and replayable trace event recording.
+//! Clearly separates:
+//! - `MockSignalPort`: pure value-typed unit-test double supporting POSIX signal registration, FIFO pending
+//!   queueing with bitmask blocking/unblocking, RAII-style scoped install/restore, and replayable traces.
+//! - `OsSignalPort`: real OS signal/deadline port performing explicit monotonic deadline checks against live
+//!   OS monotonic time (`os_monotonic_now_ns` / `s1_clock_now`).
+
+import src.sys.signal_deadline.deadline.{Deadline, deadline_is_expired, deadline_remaining_ns, sat_add_ns};
+import src.sys.timer.{os_monotonic_now_ns};
 
 /// Supported POSIX-style signal kinds for deterministic signal port doubles.
 type SignalKind = #sigInt | #sigTerm | #sigHup | #sigUsr1 | #sigUsr2 | #sigChld | #sigPipe | #sigAlrm;
@@ -12,6 +18,9 @@ type SignalDisposition = #default | #ignore | #catch(int);
 
 /// Trace event categories recorded by `MockSignalPort` for deterministic replay verification.
 type SignalTraceKind = #queued | #delivered | #ignored | #installed | #restored | #blocked | #unblocked;
+
+/// Live OS deadline check outcome returned by `os_signal_check_deadline`.
+type OsDeadlineStatus = #active(int) | #expired;
 
 /// Total singleton-key integer configuration map for `signal_port`.
 SIGNAL_PORT_CFG = { #signalSlotCount -> 8, #noHandlerId -> -1 };
@@ -35,7 +44,7 @@ struct SignalTraceEvent { seq: int, kind: SignalTraceKind, sig: SignalKind, hand
 /// guarantee prior dispositions are restored in LIFO order.
 struct SignalScopeGuard { sig: SignalKind, prev_disposition: SignalDisposition, expected_depth: int }
 
-/// Pure deterministic `Signal` port double (`PortCaps = []`, zero ambient capabilities).
+/// Pure deterministic `Signal` port double (`PortCaps = []`, zero ambient capabilities) for unit tests.
 struct MockSignalPort {
     dispositions: [SignalDisposition],
     blocked_mask: int,
@@ -43,6 +52,15 @@ struct MockSignalPort {
     trace: [SignalTraceEvent],
     next_seq: int,
     scope_depth: int,
+}
+
+/// Real OS signal port tracking live monotonic deadline checks against `os_monotonic_now_ns`
+/// (`s1_clock_now`).
+struct OsSignalPort {
+    local _tag: #osSignalPort = #osSignalPort,
+    blocked_mask: int,
+    last_monotonic_ns: int,
+    checks: int,
 }
 
 /// Returns the canonical dense slot index (`0..=7`) for [sig].
@@ -96,6 +114,8 @@ local append_trace(
         scope_depth: port.scope_depth,
     )
 }
+
+// --- Pure Unit-Test Double (`MockSignalPort`) ---
 
 /// Constructs a fresh `MockSignalPort` with `#default` dispositions, empty block mask, empty pending queue,
 /// and zero scope depth.
@@ -369,3 +389,53 @@ signal_drain_unblocked(port: MockSignalPort) -> (MockSignalPort, [SignalKind]) {
     );
     (updated, res.delivered)
 }
+
+// --- Real OS Signal & Monotonic Deadline Port (`OsSignalPort`) ---
+
+/// Constructs a live `OsSignalPort` anchored at the current OS monotonic timestamp (`s1_clock_now`).
+os_signal_port_new() -> OsSignalPort = OsSignalPort(
+    blocked_mask: 0,
+    last_monotonic_ns: os_monotonic_now_ns(),
+    checks: 0,
+);
+
+/// Reads live OS monotonic time in nanoseconds for real OS deadline evaluation.
+os_signal_monotonic_now_ns() -> int = os_monotonic_now_ns();
+
+/// Creates an absolute `Deadline` expiring [timeout_ns] nanoseconds from live OS monotonic time.
+os_signal_deadline_after(timeout_ns: int) -> Deadline {
+    now = os_monotonic_now_ns();
+    Deadline(start_ns: now, deadline_ns: sat_add_ns(now, timeout_ns))
+}
+
+/// Checks [dl] against live OS monotonic time (`s1_clock_now`), updating [port]'s monotonic high-water mark
+/// and check counter.
+os_signal_check_deadline(port: OsSignalPort, dl: Deadline) -> (OsSignalPort, OsDeadlineStatus) {
+    raw_now = os_monotonic_now_ns();
+    now = if raw_now < port.last_monotonic_ns { port.last_monotonic_ns } else { raw_now };
+    next_port = port with { last_monotonic_ns = now, checks = port.checks + 1 };
+    status: OsDeadlineStatus = if deadline_is_expired(dl, now) { #expired } else {
+        #active(deadline_remaining_ns(dl, now))
+    };
+    (next_port, status)
+}
+
+/// Returns `true` iff [dl] has expired against live OS monotonic time (`s1_clock_now`).
+os_signal_deadline_expired(dl: Deadline) -> bool = deadline_is_expired(dl, os_monotonic_now_ns());
+
+/// Returns remaining nanoseconds until [dl] expires against live OS monotonic time (`s1_clock_now`).
+os_signal_deadline_remaining_ns(dl: Deadline) -> int = deadline_remaining_ns(dl, os_monotonic_now_ns());
+
+/// Returns `true` iff [sig] is masked in [port].
+os_signal_is_blocked(port: OsSignalPort, sig: SignalKind) -> bool = bitAnd(port.blocked_mask, signal_bit(sig))
+    != 0;
+
+/// Masks [sig] in [port]'s real OS signal mask.
+os_signal_block(port: OsSignalPort, sig: SignalKind) -> OsSignalPort = port with {
+    blocked_mask = bitOr(port.blocked_mask, signal_bit(sig)),
+};
+
+/// Unmasks [sig] in [port]'s real OS signal mask.
+os_signal_unblock(port: OsSignalPort, sig: SignalKind) -> OsSignalPort = port with {
+    blocked_mask = bitAnd(port.blocked_mask, bitXor(signal_bit(sig), -1)),
+};

@@ -1,0 +1,481 @@
+//! Native pure-RT loopback end-to-end & negative-control RTG suite (`w319_net_transport_rtg_tests`,
+//! `PortCaps = [#net]`).
+//!
+//! Exercises live `TcpStream` loopback round-trips and fail-closed negative controls across:
+//! 1. `src.net.websocket`: `ws_send_frame`, `ws_recv_frame`, `ws_recv_frame_checked`,
+//!    `ws_handle_control_frame`.
+//! 2. `src.net.http2_hpack`: `h2_write_frame`, `h2_read_frame`, `hpack_encode_header_block`,
+//!    `hpack_decode_header_block`.
+//! 3. `src.net.tls_stream`: `tls_stream_new`, `tls_stream_send_app_data`, `tls_stream_recv_app_data`,
+//!    `tls_stream_close`.
+
+PortCaps = [#net];
+
+import src.core.bytes_util.{bytes_eq};
+import src.crypto.tls13_key_schedule.{TlsTrafficKeys, tls_derive_traffic_keys};
+import src.crypto.tls13_record_fsm.{TLS_REC_CFG, tls_record_seal, tls_record_state_new};
+import src.net.http2_hpack.{
+    H2Frame,
+    H2_FLAG,
+    H2_FRAME,
+    HpackHeader,
+    h2_read_frame,
+    h2_write_frame,
+    hpack_decode_header_block,
+    hpack_encode_header_block,
+    hpack_lookup,
+    hpack_table_new,
+};
+import src.net.socket.{
+    TcpListener,
+    TcpStream,
+    tcp_listener_accept,
+    tcp_listener_bind,
+    tcp_listener_close,
+    tcp_listener_local_addr,
+    tcp_stream_close,
+    tcp_stream_connect,
+    tcp_stream_set_nodelay,
+    tcp_stream_set_read_timeout,
+};
+import src.net.tls_stream.{
+    TlsStream,
+    tcp_send_all_u8,
+    tls_stream_close,
+    tls_stream_new,
+    tls_stream_recv_app_data,
+    tls_stream_send_app_data,
+};
+import src.net.websocket.{
+    WS_CLOSE,
+    WS_OP,
+    WsClosePayload,
+    WsFrame,
+    ws_binary_frame,
+    ws_close_frame,
+    ws_decode_close_payload,
+    ws_handle_control_frame,
+    ws_ping_frame,
+    ws_recv_frame,
+    ws_recv_frame_checked,
+    ws_send_frame,
+    ws_text_frame,
+};
+import src.text.text.ascii.{ascii_bytes_to_u8};
+
+local mk_pattern(n: int, seed: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(bitAnd(i * 37 + seed, 255));
+}.out;
+
+local close_pair(lis: TcpListener, cli: TcpStream, srv: TcpStream) -> int {
+    _c1 = match tcp_stream_close(cli) { _ -> 0 };
+    _c2 = match tcp_stream_close(srv) { _ -> 0 };
+    _c3 = match tcp_listener_close(lis) { _ -> 0 };
+    0
+}
+
+local open_loopback() -> (TcpListener, TcpStream, TcpStream) | #fail {
+    match tcp_listener_bind("127.0.0.1:0") {
+        (lis is TcpListener) -> {
+            la = match tcp_listener_local_addr(lis) { (s is Utf8String) -> s, _ -> "" };
+            match tcp_stream_connect(la) {
+                (cli is TcpStream) -> match tcp_listener_accept(lis) {
+                    (srv is TcpStream) -> {
+                        _ = match tcp_stream_set_nodelay(cli, true) { _ -> 0 };
+                        _ = match tcp_stream_set_nodelay(srv, true) { _ -> 0 };
+                        _ = match tcp_stream_set_read_timeout(cli, 2000) { _ -> 0 };
+                        _ = match tcp_stream_set_read_timeout(srv, 2000) { _ -> 0 };
+                        (lis, cli, srv)
+                    },
+                    _ -> {
+                        _ = match tcp_stream_close(cli) { _ -> 0 };
+                        _ = match tcp_listener_close(lis) { _ -> 0 };
+                        #fail
+                    },
+                },
+                _ -> {
+                    _ = match tcp_listener_close(lis) { _ -> 0 };
+                    #fail
+                },
+            }
+        },
+        _ -> #fail,
+    }
+}
+
+/// Test 1: Loopback TCP WebSocket masked client -> server, 16-bit binary server -> client, ping/pong, close.
+local test_ws_loopback_roundtrip() -> bool {
+    match open_loopback() {
+        (lis, cli, srv) -> {
+            mkey = [0x37, 0xfa, 0x21, 0x3d];
+            txt = "hello_ws_live_rtg";
+            exp_txt = ascii_bytes_to_u8(txt.bytes());
+            f1 = ws_text_frame(txt, true, mkey);
+            ok1 = match ws_send_frame(cli, f1) {
+                (nw is int) -> nw == 2 + 4 + exp_txt.len
+                    && match ws_recv_frame_checked(srv, 65536, true) {
+                        (rf is WsFrame) -> rf.fin
+                            && rf.opcode == WS_OP[#text]
+                            && rf.masked
+                            && bytes_eq(rf.mask_key, mkey)
+                            && bytes_eq(rf.payload, exp_txt),
+                        _ -> false,
+                    },
+                _ -> false,
+            };
+            bin_pay = mk_pattern(200, 11);
+            ok2 = match ws_send_frame(srv, ws_binary_frame(bin_pay, false, [])) {
+                (nw is int) -> nw == 4 + 200
+                    && match ws_recv_frame(cli) {
+                        (rf is WsFrame) -> rf.opcode == WS_OP[#binary]
+                            && !rf.masked
+                            && bytes_eq(rf.payload, bin_pay),
+                        _ -> false,
+                    },
+                _ -> false,
+            };
+            ping_pay = [10, 20, 30, 40];
+            ok3 = match ws_send_frame(cli, ws_ping_frame(ping_pay, true, mkey)) {
+                (_n is int) -> match ws_recv_frame(srv) {
+                    (pf is WsFrame) -> ws_handle_control_frame(srv, pf, false, []) is #pongSent
+                        && match ws_recv_frame_checked(cli, 65536, false) {
+                            (pong is WsFrame) -> pong.opcode == WS_OP[#pong]
+                                && !pong.masked
+                                && bytes_eq(pong.payload, ping_pay)
+                                && ws_handle_control_frame(cli, pong, true, mkey) is #pongReceived,
+                            _ -> false,
+                        },
+                    _ -> false,
+                },
+                _ -> false,
+            };
+            ok4 = match ws_send_frame(cli, ws_close_frame(WS_CLOSE[#normal], "bye", true, mkey)) {
+                (_n is int) -> match ws_recv_frame_checked(srv, 65536, true) {
+                    (cf is WsFrame) -> ws_handle_control_frame(srv, cf, false, []) is #closeAcked
+                        && match ws_recv_frame_checked(cli, 65536, false) {
+                            (ack is WsFrame) -> match ws_decode_close_payload(ack.payload) {
+                                (cp is WsClosePayload) -> cp.code == WS_CLOSE[#normal],
+                                _ -> false,
+                            },
+                            _ -> false,
+                        },
+                    _ -> false,
+                },
+                _ -> false,
+            };
+            _ = close_pair(lis, cli, srv);
+            ok1 && ok2 && ok3 && ok4
+        },
+        #fail -> false,
+    }
+}
+
+/// Test 2: WebSocket fail-closed negative controls (unmasked client, masked server, oversize, bad
+/// length/close).
+local test_ws_negative_controls() -> bool {
+    ok_unmasked = match open_loopback() {
+        (lis, cli, srv) -> {
+            _ = match ws_send_frame(cli, ws_text_frame("bad", false, [])) { _ -> 0 };
+            res = ws_recv_frame_checked(srv, 65536, true) is #unmaskedClientFrame;
+            _ = close_pair(lis, cli, srv);
+            res
+        },
+        #fail -> false,
+    };
+    ok_masked_srv = match open_loopback() {
+        (lis, cli, srv) -> {
+            _ = match ws_send_frame(srv, ws_text_frame("bad", true, [1, 2, 3, 4])) { _ -> 0 };
+            res = ws_recv_frame_checked(cli, 65536, false) is #maskedServerFrame;
+            _ = close_pair(lis, cli, srv);
+            res
+        },
+        #fail -> false,
+    };
+    ok_oversize = match open_loopback() {
+        (lis, cli, srv) -> {
+            _ = match ws_send_frame(cli, ws_binary_frame(mk_pattern(64, 5), true, [9, 8, 7, 6])) { _ -> 0 };
+            res = ws_recv_frame_checked(srv, 16, true) is #payloadTooLarge;
+            _ = close_pair(lis, cli, srv);
+            res
+        },
+        #fail -> false,
+    };
+    ok_noncanon = match open_loopback() {
+        (lis, cli, srv) -> {
+            _ = match tcp_send_all_u8(cli, [0x82, 0x7e, 0x00, 0x05, 1, 2, 3, 4, 5]) { _ -> 0 };
+            res = ws_recv_frame(srv) is #nonCanonicalLength;
+            _ = close_pair(lis, cli, srv);
+            res
+        },
+        #fail -> false,
+    };
+    ok_bad_close = match open_loopback() {
+        (lis, cli, srv) -> {
+            _ = match tcp_send_all_u8(cli, [0x88, 0x01, 0x03]) { _ -> 0 };
+            res = ws_recv_frame(srv) is #invalidCloseFrame;
+            _ = close_pair(lis, cli, srv);
+            res
+        },
+        #fail -> false,
+    };
+    ok_unmasked && ok_masked_srv && ok_oversize && ok_noncanon && ok_bad_close
+}
+
+/// Test 3a: Loopback TCP HTTP/2 SETTINGS + SETTINGS ACK round-trip.
+local test_h2_settings_roundtrip() -> bool = match open_loopback() {
+    (lis, cli, srv) -> {
+        set_pay = [0, 3, 0, 0, 0, 100];
+        f_set = H2Frame(frame_type: H2_FRAME[#settings], flags: 0, stream_id: 0, payload: set_pay);
+        ok_set = match h2_write_frame(cli, f_set) {
+            (nw is int) -> nw == 15
+                && match h2_read_frame(srv) {
+                    (rf is H2Frame) -> rf.frame_type == H2_FRAME[#settings]
+                        && rf.flags == 0
+                        && rf.stream_id == 0
+                        && bytes_eq(rf.payload, set_pay),
+                    _ -> false,
+                },
+            _ -> false,
+        };
+        f_ack = H2Frame(frame_type: H2_FRAME[#settings], flags: H2_FLAG[#ack], stream_id: 0, payload: []);
+        ok_ack = match h2_write_frame(srv, f_ack) {
+            (nw is int) -> nw == 9
+                && match h2_read_frame(cli) {
+                    (rf is H2Frame) -> rf.frame_type == H2_FRAME[#settings]
+                        && rf.flags == H2_FLAG[#ack]
+                        && rf.stream_id == 0
+                        && rf.payload.len == 0,
+                    _ -> false,
+                },
+            _ -> false,
+        };
+        _ = close_pair(lis, cli, srv);
+        ok_set && ok_ack
+    },
+    #fail -> false,
+};
+
+/// Test 3b: Loopback TCP HTTP/2 HEADERS (HPACK literal & RFC 7541 C.4.1 Huffman) round-trip.
+local test_h2_headers_hpack_roundtrip() -> bool = match open_loopback() {
+    (lis, cli, srv) -> {
+        h_list = [
+            HpackHeader(name: ascii_bytes_to_u8(":method".bytes()), val: ascii_bytes_to_u8("GET".bytes())),
+            HpackHeader(name: ascii_bytes_to_u8(":path".bytes()), val: ascii_bytes_to_u8("/v1/ping".bytes())),
+            HpackHeader(name: ascii_bytes_to_u8("x-zed".bytes()), val: ascii_bytes_to_u8("ok".bytes())),
+        ];
+        blk = hpack_encode_header_block(h_list);
+        f_hdr = H2Frame(
+            frame_type: H2_FRAME[#headers],
+            flags: bitOr(H2_FLAG[#endHeaders], H2_FLAG[#endStream]),
+            stream_id: 1,
+            payload: blk,
+        );
+        ok_hdr1 = match h2_write_frame(cli, f_hdr) {
+            (nw is int) -> nw == 9 + blk.len
+                && match h2_read_frame(srv) {
+                    (rf is H2Frame) -> {
+                        dec = hpack_decode_header_block(hpack_table_new(4096, 4096), rf.payload);
+                        rf.frame_type == H2_FRAME[#headers]
+                            && rf.stream_id == 1
+                            && dec.ok
+                            && dec.headers.len == 3
+                            && bytes_eq(dec.headers[0].val, ascii_bytes_to_u8("GET".bytes()))
+                            && bytes_eq(dec.headers[1].val, ascii_bytes_to_u8("/v1/ping".bytes()))
+                            && bytes_eq(dec.headers[2].val, ascii_bytes_to_u8("ok".bytes()))
+                    },
+                    _ -> false,
+                },
+            _ -> false,
+        };
+        c41 = [130, 134, 132, 65, 140, 241, 227, 194, 229, 242, 58, 107, 160, 171, 144, 244, 255];
+        f_c41 = H2Frame(
+            frame_type: H2_FRAME[#headers],
+            flags: H2_FLAG[#endHeaders],
+            stream_id: 3,
+            payload: c41,
+        );
+        ok_hdr2 = match h2_write_frame(cli, f_c41) {
+            (nw is int) -> nw == 9 + c41.len
+                && match h2_read_frame(srv) {
+                    (rf is H2Frame) -> {
+                        dec = hpack_decode_header_block(hpack_table_new(4096, 4096), rf.payload);
+                        exp_auth = ascii_bytes_to_u8("www.example.com".bytes());
+                        dyn_ok = match hpack_lookup(dec.table, 62) {
+                            #invalidIndex -> false,
+                            dh -> bytes_eq(dh.val, exp_auth),
+                        };
+                        rf.stream_id == 3 && dec.ok && dec.headers.len == 4 && dyn_ok
+                    },
+                    _ -> false,
+                },
+            _ -> false,
+        };
+        _ = close_pair(lis, cli, srv);
+        ok_hdr1 && ok_hdr2
+    },
+    #fail -> false,
+};
+
+/// Test 4: HTTP/2 fail-closed negative controls (oversize write/read, invalid stream IDs, bad SETTINGS
+/// length).
+local test_h2_negative_controls() -> bool {
+    match open_loopback() {
+        (lis, cli, srv) -> {
+            big = H2Frame(frame_type: H2_FRAME[#data], flags: 0, stream_id: 1, payload: mk_pattern(16385, 3));
+            ok_w_big = h2_write_frame(cli, big) is #frameTooLarge;
+            bad_set_sid = H2Frame(frame_type: H2_FRAME[#settings], flags: 0, stream_id: 1, payload: []);
+            ok_set_sid = h2_write_frame(cli, bad_set_sid) is #invalidStreamId;
+            bad_set_ack = H2Frame(
+                frame_type: H2_FRAME[#settings],
+                flags: H2_FLAG[#ack],
+                stream_id: 0,
+                payload: [0, 1, 0, 0, 0, 1],
+            );
+            ok_set_ack = h2_write_frame(cli, bad_set_ack) is #invalidFrameLength;
+            bad_set_len = H2Frame(
+                frame_type: H2_FRAME[#settings],
+                flags: 0,
+                stream_id: 0,
+                payload: [1, 2, 3, 4, 5],
+            );
+            ok_set_len = h2_write_frame(cli, bad_set_len) is #invalidFrameLength;
+            bad_hdr_sid = H2Frame(frame_type: H2_FRAME[#headers], flags: 4, stream_id: 0, payload: [130]);
+            ok_hdr_sid = h2_write_frame(cli, bad_hdr_sid) is #invalidStreamId;
+            _ = match tcp_send_all_u8(cli, [0, 78, 32, 0, 0, 0, 0, 0, 1]) { _ -> 0 };
+            ok_r_big = h2_read_frame(srv) is #frameTooLarge;
+            _ = close_pair(lis, cli, srv);
+            ok_w_big && ok_set_sid && ok_set_ack && ok_set_len && ok_hdr_sid && ok_r_big
+        },
+        #fail -> false,
+    }
+}
+
+/// Test 5: Live `TlsStream` bidirectional encrypted record round-trip and `close_notify` over loopback TCP.
+local test_tls_stream_loopback_roundtrip() -> bool {
+    c_sec = mk_pattern(32, 17);
+    s_sec = mk_pattern(32, 91);
+    match tls_derive_traffic_keys(c_sec, 32) {
+        (ck is TlsTrafficKeys) -> match tls_derive_traffic_keys(s_sec, 32) {
+            (sk is TlsTrafficKeys) -> match open_loopback() {
+                (lis, cli, srv) -> {
+                    c0 = tls_stream_new(cli, ck, sk);
+                    s0 = tls_stream_new(srv, sk, ck);
+                    msg1 = ascii_bytes_to_u8("hello_tls13_live_stream".bytes());
+                    msg2 = mk_pattern(300, 73);
+                    rep = ascii_bytes_to_u8("tls13_server_ack".bytes());
+                    ok = match tls_stream_send_app_data(c0, msg1) {
+                        (c1, w1) -> match tls_stream_send_app_data(c1, msg2) {
+                            (c2, w2) -> match tls_stream_recv_app_data(s0) {
+                                (s1, p1) -> match tls_stream_recv_app_data(s1) {
+                                    (s2, p2) -> match tls_stream_send_app_data(s2, rep) {
+                                        (s3, _w3) -> match tls_stream_recv_app_data(c2) {
+                                            (c3, rp) -> match tls_stream_close(c3) {
+                                                (c4 is TlsStream) -> {
+                                                    got_cn = tls_stream_recv_app_data(s3) is #closeNotify;
+                                                    got_cl = tls_stream_send_app_data(c4, [1]) is #closed;
+                                                    _ = match tls_stream_close(s3) { _ -> 0 };
+                                                    w1 == 5 + msg1.len + 1 + 16
+                                                        && w2 == 5 + msg2.len + 1 + 16
+                                                        && c2.write_state.seq == 2
+                                                        && s2.read_state.seq == 2
+                                                        && bytes_eq(p1, msg1)
+                                                        && bytes_eq(p2, msg2)
+                                                        && bytes_eq(rp, rep)
+                                                        && got_cn
+                                                        && got_cl
+                                                },
+                                                _ -> false,
+                                            },
+                                            _ -> false,
+                                        },
+                                        _ -> false,
+                                    },
+                                    _ -> false,
+                                },
+                                _ -> false,
+                            },
+                            _ -> false,
+                        },
+                        _ -> false,
+                    };
+                    _ = match tcp_listener_close(lis) { _ -> 0 };
+                    ok
+                },
+                #fail -> false,
+            },
+            _ -> false,
+        },
+        _ -> false,
+    }
+}
+
+/// Test 6: `TlsStream` fail-closed negative controls (tampered MAC, record overflow > 16640, bad outer CT).
+local test_tls_stream_negative_controls() -> bool {
+    c_sec = mk_pattern(32, 41);
+    s_sec = mk_pattern(32, 83);
+    match tls_derive_traffic_keys(c_sec, 32) {
+        (ck is TlsTrafficKeys) -> match tls_derive_traffic_keys(s_sec, 32) {
+            (sk is TlsTrafficKeys) -> {
+                ok_tamper = match open_loopback() {
+                    (lis, cli, srv) -> {
+                        s0 = tls_stream_new(srv, sk, ck);
+                        res = match tls_record_seal(
+                            tls_record_state_new(ck),
+                            TLS_REC_CFG[#ctAppData],
+                            [65, 66, 67, 68],
+                            0,
+                        ) {
+                            (_nst, wire) -> {
+                                bad = loop i {
+                                    initial .out: [int] = [];
+                                    while i < wire.len;
+                                    b = wire[i];
+                                    out' = out.push(if i == wire.len - 1 { bitXor(b, 1) } else { b });
+                                }.out;
+                                _ = match tcp_send_all_u8(cli, bad) { _ -> 0 };
+                                tls_stream_recv_app_data(s0) is #badRecordMac
+                            },
+                            _ -> false,
+                        };
+                        _ = close_pair(lis, cli, srv);
+                        res
+                    },
+                    #fail -> false,
+                };
+                ok_ovf = match open_loopback() {
+                    (lis, cli, srv) -> {
+                        s0 = tls_stream_new(srv, sk, ck);
+                        _ = match tcp_send_all_u8(cli, [23, 3, 3, 65, 1]) { _ -> 0 };
+                        res = tls_stream_recv_app_data(s0) is #recordOverflow;
+                        _ = close_pair(lis, cli, srv);
+                        res
+                    },
+                    #fail -> false,
+                };
+                ok_bad_ct = match open_loopback() {
+                    (lis, cli, srv) -> {
+                        s0 = tls_stream_new(srv, sk, ck);
+                        _ = match tcp_send_all_u8(cli, [22, 3, 3, 0, 24]) { _ -> 0 };
+                        res = tls_stream_recv_app_data(s0) is #unexpectedRecord;
+                        _ = close_pair(lis, cli, srv);
+                        res
+                    },
+                    #fail -> false,
+                };
+                ok_tamper && ok_ovf && ok_bad_ct
+            },
+            _ -> false,
+        },
+        _ -> false,
+    }
+}
+
+main() -> int = if !test_ws_loopback_roundtrip() { 1 } else if !test_ws_negative_controls() {
+    2
+} else if !(test_h2_settings_roundtrip() && test_h2_headers_hpack_roundtrip()) {
+    3
+} else if !test_h2_negative_controls() { 4 } else if !test_tls_stream_loopback_roundtrip() {
+    5
+} else if !test_tls_stream_negative_controls() { 6 } else { 0 };

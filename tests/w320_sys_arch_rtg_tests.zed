@@ -1,0 +1,170 @@
+//! Native RTG verification suite for `libzed::sys::arch` (`w320_libzed_readme_and_arch_honesty`,
+//! `PortCaps = []`).
+//!
+//! Verifies:
+//! 1. Runtime target-introspection helpers (`arch_host_is_little_endian`, `arch_pointer_bits`,
+//!    `arch_default_page_size`) against actual runtime and host target invariants.
+//! 2. Round-trip integrity of all pure `*_plan` constructors across all 7 canonical `TargetSpec` profiles
+//!    (`vm_alloc_plan`, `vm_protect_plan`, `fs_open_plan`, `proc_spawn_plan`, `proc_exit_plan`,
+//!    `net_poller_plan`, `time_clock_plan`, `time_timer_plan`, `time_entropy_plan`, `time_thread_plan`,
+//!    `console_plan`, `pmu_open_plan`, `rc_plan`, `probe_plan`) and `arch_profile`.
+//! 3. Negative-control fail-closed checks: invalid triples, foreign SIMD tiers, zero-byte VM allocations, W^X
+//!    violations, denied/traversal FS roots, denied PMU grants, and unsupported WASI completion pollers.
+
+PortCaps = [];
+
+import src.sys.arch as arch;
+
+/// 1. Verifies runtime target-introspection helpers (`arch_host_is_little_endian`, `arch_pointer_bits`,
+///    `arch_default_page_size`) against host invariants.
+local test_host_introspection() -> int {
+    le = arch.arch_host_is_little_endian();
+    bits = arch.arch_pointer_bits();
+    page = arch.arch_default_page_size();
+    is_pow2 = bitAnd(page, page - 1) == 0;
+    host_spec = arch.target_x86_64_linux();
+    if !le { 10 } else if bits != 64 || bits != host_spec.pointer_bits { 11 } else if page < 4096
+        || page > 65536
+        || !is_pow2
+        || page != host_spec.page_size_bytes { 12 } else { 0 }
+}
+
+/// 2. Verifies VM allocation and W^X protection plan constructors across all 7 release targets.
+local test_vm_plans_roundtrip() -> int {
+    all = arch.target_all();
+    bad = loop i {
+        initial .err = 0;
+        while i < all.len && err == 0;
+        t = all[i];
+        err' = match arch.vm_alloc_plan(t, 5000, 1, true) {
+            #badSize -> 20,
+            #unsupported -> if t.os is #wasi { 0 } else { 21 },
+            #wxViolation -> 22,
+            vp -> if vp.usable_bytes < 5000 || vp.granule_bytes < 4096 { 23 } else {
+                match arch.vm_protect_plan(t, vp, #readExec) {
+                    #badSize -> 24,
+                    #unsupported -> if t.os is #wasi { 0 } else { 25 },
+                    #wxViolation -> 26,
+                    pp -> if pp.calls.len > 0 { 0 } else { 27 },
+                }
+            },
+        };
+    }.err;
+    bad
+}
+
+/// 3. Verifies FS open, process spawn, and exit plan constructors across all 7 release targets.
+local test_fs_and_proc_plans_roundtrip() -> int {
+    all = arch.target_all();
+    root = arch.fs_root_grant("/srv/app", false);
+    bad = loop i {
+        initial .err = 0;
+        while i < all.len && err == 0;
+        t = all[i];
+        fs_ok = match arch.fs_open_plan(t, root, "data/config.json", false) {
+            (#notFound | #notADirectory | #denied | #badName | #unsupported) -> false,
+            fp -> fp.primary_call.len > 0,
+        };
+        req = arch.ProcRequest(
+            granted: true,
+            program: if t.os is #windows { "C:\\bin\\tool.exe" } else { "/usr/bin/echo" },
+            args: ["ok"],
+            path_dirs: [],
+            sandbox: true,
+        );
+        proc_ok = match arch.proc_spawn_plan(t, req) {
+            (_e is arch.ProcError) -> t.os is #wasi,
+            sp -> sp.spawn_call.len > 0,
+        };
+        ep = arch.proc_exit_plan(t, 0);
+        exit_ok = ep.call.len > 0 && ep.code == 0;
+        err' = if !fs_ok { 30 } else if !proc_ok { 31 } else if !exit_ok { 32 } else { 0 };
+    }.err;
+    bad
+}
+
+/// 4. Verifies net poller, clock/timer/entropy/thread, console, PMU, RC, and stack-probe plans.
+local test_sys_and_isa_plans_roundtrip() -> int {
+    all = arch.target_all();
+    grant = arch.PmuGrant(granted: true, in_pure: false, in_cryptosafe: false, kernel_permits: true);
+    bad = loop i {
+        initial .err = 0;
+        while i < all.len && err == 0;
+        t = all[i];
+        net_ok = match arch.net_poller_plan(t, false, 64) {
+            #unsupported -> t.os is #wasi,
+            np -> np.max_events == 64,
+        };
+        clk = arch.time_clock_plan(t, #monotonic);
+        tmr = arch.time_timer_plan(t);
+        ent = arch.time_entropy_plan(t, 32);
+        thr = arch.time_thread_plan(t);
+        con = arch.console_plan(t, #stdout, false);
+        pmu_ok = match arch.pmu_open_plan(t, grant) {
+            #pmuUnavailable -> t.os is #wasi,
+            pp -> pp.open_call.len > 0,
+        };
+        rcp = arch.rc_plan(t);
+        prb = arch.probe_plan(t, 16384);
+        prof = arch.arch_profile(t);
+        thr_ok = if t.os is #wasi { thr.scheduler is #serial } else { thr.spawn_call.len > 0 };
+        ok = net_ok
+            && clk.call.len > 0
+            && tmr.call.len > 0
+            && tmr.avoids_wall_clock
+            && ent.call.len > 0
+            && ent.calls >= 1
+            && thr_ok
+            && con.call.len > 0
+            && pmu_ok
+            && rcp.inc_seq.len > 0
+            && prb.frame_bytes == 16384
+            && prof.triple == t.triple
+            && prof.vm_granule >= 4096;
+        err' = if ok { 0 } else { 40 + i };
+    }.err;
+    bad
+}
+
+/// 5. Negative-control fail-closed checks across target specs and pure plan constructors.
+local test_negative_controls() -> int {
+    t_lin = arch.target_x86_64_linux();
+    t_wasi = arch.target_wasm32_wasi();
+    bad_triple = arch.target_from_triple("sparc64-solaris") is #unknownTarget;
+    bad_tier = arch.target_with_tier(t_lin, #sve2) is #invalidTier;
+    bad_vm_zero = arch.vm_alloc_plan(t_lin, 0, 0, false) is #badSize;
+    no_jit_wx = match arch.vm_alloc_plan(t_lin, 4096, 0, false) {
+        (#badSize | #unsupported | #wxViolation) -> false,
+        vp -> arch.vm_protect_plan(t_lin, vp, #readExec) is #wxViolation,
+    };
+    denied_fs = arch.fs_open_plan(t_lin, arch.fs_root_deny(), "a.txt", false) is #denied;
+    traversal_fs = arch.fs_open_plan(
+        t_lin,
+        arch.fs_root_grant("/srv/app", false),
+        "../etc/passwd",
+        false,
+    ) is #denied;
+    no_grant = arch.PmuGrant(granted: false, in_pure: false, in_cryptosafe: false, kernel_permits: true);
+    denied_pmu = arch.pmu_open_plan(t_lin, no_grant) is #pmuUnavailable;
+    wasi_comp = arch.net_poller_plan(t_wasi, true, 64) is #unsupported;
+    if !bad_triple { 50 } else if !bad_tier { 51 } else if !bad_vm_zero { 52 } else if !no_jit_wx {
+        53
+    } else if !denied_fs { 54 } else if !traversal_fs { 55 } else if !denied_pmu { 56 } else if !wasi_comp {
+        57
+    } else { 0 }
+}
+
+/// Standalone native entry point: returns `0` iff all positive and negative-control checks pass.
+main() -> int {
+    r1 = test_host_introspection();
+    if r1 != 0 { r1 } else {
+        r2 = test_vm_plans_roundtrip();
+        if r2 != 0 { r2 } else {
+            r3 = test_fs_and_proc_plans_roundtrip();
+            if r3 != 0 { r3 } else {
+                r4 = test_sys_and_isa_plans_roundtrip();
+                if r4 != 0 { r4 } else { test_negative_controls() }
+            }
+        }
+    }
+}

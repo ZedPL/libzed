@@ -1,0 +1,149 @@
+//! End-to-end & negative-control native runtime tests for real OS timer (`src/sys/timer.zed`), real OS signal
+//! deadline port (`src/sys/signal_deadline/signal_port.zed`), and real OS atomic filesystem writes
+//! (`src/sys/fs.zed`).
+//!
+//! Run under `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`; exits `0` with `0` leaked heap objects.
+
+import src.sys.arch.{target_x86_64_linux};
+import src.sys.fs.{
+    OsFsError,
+    fs_cap_from_strings,
+    os_atomic_write_file,
+    os_fs_atomic_write,
+    os_fs_exists,
+    os_fs_read,
+    os_remove_file,
+};
+import src.sys.signal_deadline.deadline.{Deadline};
+import src.sys.signal_deadline.signal_port.{
+    os_signal_block,
+    os_signal_check_deadline,
+    os_signal_deadline_after,
+    os_signal_deadline_expired,
+    os_signal_deadline_remaining_ns,
+    os_signal_is_blocked,
+    os_signal_monotonic_now_ns,
+    os_signal_port_new,
+    os_signal_unblock,
+    signal_block,
+    signal_is_blocked,
+    signal_port_new,
+};
+import src.sys.timer.{
+    checked_sub,
+    instant_ns,
+    os_monotonic_now_ns,
+    os_timer_elapsed_ns,
+    os_timer_lap,
+    os_timer_now,
+    os_timer_port_new,
+    os_timer_sample,
+    os_timer_start,
+};
+
+/// Verifies live `os_monotonic_now_ns()` returns `t1 > 0`, `t2 >= t1`, and `OsTimerPort` tracks samples.
+local verify_os_timer() -> bool {
+    t1 = os_monotonic_now_ns();
+    t2 = os_monotonic_now_ns();
+    raw_ok = t1 > 0 && t2 >= t1;
+
+    p0 = os_timer_port_new();
+    (i1, p1) = os_timer_now(p0);
+    (i2, p2) = os_timer_now(p1);
+    port_ok = i1.ns > 0 && i2.ns >= i1.ns && p2.samples == 2 && p2.high_water_ns == i2.ns;
+
+    t_live = os_timer_start(target_x86_64_linux());
+    el0 = os_timer_elapsed_ns(t_live);
+    (d1, t_live2) = os_timer_sample(t_live);
+    (d2, t_live3) = os_timer_lap(t_live2);
+    timer_ok = el0 >= 0 && d1.ns >= 0 && d2.ns >= 0 && t_live3.samples == 2;
+
+    // Pure `InstantNs` arithmetic remains intact alongside live OS timer reads.
+    pure_ok = match checked_sub(instant_ns(t2), instant_ns(t1)) {
+        #nonMonotonic -> false,
+        d -> d.ns == t2 - t1,
+    }
+        && checked_sub(instant_ns(10), instant_ns(20)) is #nonMonotonic;
+
+    raw_ok && port_ok && timer_ok && pure_ok
+}
+
+/// Verifies `OsSignalPort` checks deadlines against live monotonic time and stays separate from
+/// `MockSignalPort`.
+local verify_os_signal_port() -> bool {
+    p0 = os_signal_port_new();
+    now0 = os_signal_monotonic_now_ns();
+    base_ok = now0 > 0 && p0.last_monotonic_ns > 0 && p0.checks == 0;
+
+    // Positive control: generous 60s future deadline is active with positive remaining nanoseconds.
+    dl_future = os_signal_deadline_after(60_000_000_000);
+    (p1, st_future) = os_signal_check_deadline(p0, dl_future);
+    future_ok = match st_future { #active(rem) -> rem > 0, #expired -> false }
+        && !os_signal_deadline_expired(dl_future)
+        && os_signal_deadline_remaining_ns(dl_future) > 0
+        && p1.checks == 1;
+
+    // Negative control: already-elapsed past deadline is immediately `#expired` with `0` remaining.
+    dl_past = Deadline(start_ns: 0, deadline_ns: 1);
+    (p2, st_past) = os_signal_check_deadline(p1, dl_past);
+    past_ok = st_past is #expired
+        && os_signal_deadline_expired(dl_past)
+        && os_signal_deadline_remaining_ns(dl_past) == 0
+        && p2.checks == 2;
+
+    // Signal mask operations on `OsSignalPort` are independent of `MockSignalPort`.
+    p3 = os_signal_block(p2, #sigInt);
+    p4 = os_signal_unblock(p3, #sigInt);
+    mock0 = signal_block(signal_port_new(), #sigTerm);
+    mask_ok = os_signal_is_blocked(p3, #sigInt)
+        && !os_signal_is_blocked(p4, #sigInt)
+        && signal_is_blocked(mock0, #sigTerm)
+        && !os_signal_is_blocked(p3, #sigTerm);
+
+    base_ok && future_ok && past_ok && mask_ok
+}
+
+/// Verifies `os_atomic_write_file("/tmp/w318_atomic.txt", "hello_zed")` writes, reads back exact
+/// `"hello_zed"`, cleans up, and rejects traversal/read-only negative controls.
+local verify_os_atomic_fs() -> bool {
+    path = "/tmp/w318_atomic.txt";
+    expected = "hello_zed";
+    tmp_cap = fs_cap_from_strings(["/tmp"], false);
+    ro_cap = fs_cap_from_strings(["/tmp"], true);
+
+    write_ok = os_atomic_write_file(path, expected) is #ok;
+    exists_before = match os_fs_exists(tmp_cap, path) { (_e is OsFsError) -> false, b -> b };
+    read_ok = match os_fs_read(tmp_cap, path) { (_e is OsFsError) -> false, body -> body == expected };
+
+    // Overwrite atomically with updated content via capability-checked wrapper and verify exact readback.
+    cap_write_ok = os_fs_atomic_write(tmp_cap, path, expected) is #ok;
+    read_ok2 = match os_fs_read(tmp_cap, path) { (_e is OsFsError) -> false, body -> body == expected };
+
+    // Cleanup via `os_remove_file` and verify the file no longer exists.
+    rm_ok = os_remove_file(path) is #ok;
+    gone_after = match os_fs_exists(tmp_cap, path) { (_e is OsFsError) -> false, b -> !b };
+
+    // Negative controls: traversal path, empty path, read-only cap, and out-of-allowlist path fail closed.
+    neg_trav = os_atomic_write_file("/tmp/../w318_escape.txt", "bad") is #pathTraversal;
+    neg_empty = os_atomic_write_file("", "bad") is #pathTraversal;
+    neg_ro = os_fs_atomic_write(ro_cap, path, "bad") is #readOnly;
+    neg_perm = os_fs_atomic_write(tmp_cap, "/etc/w318_denied.txt", "bad") is #permissionDenied;
+    neg_rm_trav = os_remove_file("/tmp/../w318_escape.txt") is #pathTraversal;
+
+    write_ok
+        && exists_before
+        && read_ok
+        && cap_write_ok
+        && read_ok2
+        && rm_ok
+        && gone_after
+        && neg_trav
+        && neg_empty
+        && neg_ro
+        && neg_perm
+        && neg_rm_trav
+}
+
+main() -> int {
+    if verify_os_timer() && verify_os_signal_port() && verify_os_atomic_fs() { 0 } else { 1 }
+}

@@ -1,7 +1,11 @@
-//! Pure-Zed RFC 6455 WebSocket frame codec, masking/unmasking, close payload codec, and SHA-1
-//! `Sec-WebSocket-Accept` handshake helpers (`libzed::net::websocket`, `PortCaps = []`).
+//! RFC 6455 WebSocket frame codec, masking/unmasking, close payload codec, SHA-1 `Sec-WebSocket-Accept`
+//! handshake helpers, and live `TcpStream` transport (`PortCaps = [#net]`).
+
+PortCaps = [#net];
 
 import src.codec.base.{base64_encode_u8};
+import src.net.socket.{NetError, TcpStream};
+import src.net.tls_stream.{tcp_recv_exact_u8, tcp_send_all_u8};
 import src.sys.arch.os.text16.{utf8_bytes_to_str};
 import src.text.text.ascii.{ascii_bytes_to_u8};
 
@@ -35,6 +39,12 @@ type WsErr = #incomplete
     | #invalidCloseFrame
     | #invalidUtf8;
 
+/// Fail-closed live WebSocket transport error union.
+type WsTransportErr = WsErr | NetError | #eof;
+
+/// Default maximum inbound WebSocket frame payload (`1 MiB`).
+WS_DEFAULT_MAX_PAYLOAD = 1048576;
+
 /// Decoded or outbound RFC 6455 WebSocket frame (payload is always stored unmasked).
 struct WsFrame {
     fin: bool,
@@ -62,6 +72,34 @@ local u8_at(xs: [int], i: int) -> int = if i >= 0 && i < xs.len { bitAnd(xs[i], 
 local is_valid_opcode(op: int) -> bool = op == 0 || op == 1 || op == 2 || op == 8 || op == 9 || op == 10;
 
 local is_control_op(op: int) -> bool = op >= 8;
+
+local be32_at(xs: [int], p: int) -> int = bitOr(
+    bitOr(shl(u8_at(xs, p), 24), shl(u8_at(xs, p + 1), 16)),
+    bitOr(shl(u8_at(xs, p + 2), 8), u8_at(xs, p + 3)),
+);
+
+local push_be32(xs: [int], v: int) -> [int] = xs
+    .push(bitAnd(shr(v, 24), 255))
+    .push(bitAnd(shr(v, 16), 255))
+    .push(bitAnd(shr(v, 8), 255))
+    .push(bitAnd(v, 255));
+
+local push_be64(xs: [int], v: int) -> [int] = push_be32(push_be32(xs, shr(v, 32)), v);
+
+local ws_cat(a: [int], b: [int]) -> [int] = loop i {
+    initial .out = a;
+    while i < b.len;
+    out' = out.push(u8_at(b, i));
+}.out;
+
+local ws_parse_ext_len(len7: int, eb: [int], off: int) -> int | WsErr = if len7 <= 125 { len7 } else if len7
+    == 126 {
+    v = bitOr(shl(u8_at(eb, off), 8), u8_at(eb, off + 1));
+    if v < 126 { #nonCanonicalLength } else { v }
+} else if bitAnd(u8_at(eb, off), 128) != 0 { #nonCanonicalLength } else {
+    v = bitOr(shl(be32_at(eb, off), 32), be32_at(eb, off + 4));
+    if v < 65536 { #nonCanonicalLength } else { v }
+};
 
 /// Applies (or removes) RFC 6455 §5.3 4-byte XOR masking key to [payload].
 ws_apply_mask(payload: [int], mask_key: [int]) -> [int] | WsErr = if mask_key.len != 4 {
@@ -94,35 +132,12 @@ ws_encode_frame(frame: WsFrame) -> [int] | WsErr {
         plen = frame.payload.len;
         hdr = if plen <= 125 { [b0, bitOr(mbit, plen)] } else if plen <= 65535 {
             [b0, bitOr(mbit, 126), bitAnd(shr(plen, 8), 255), bitAnd(plen, 255)]
-        } else {
-            [
-                b0,
-                bitOr(mbit, 127),
-                bitAnd(shr(plen, 56), 255),
-                bitAnd(shr(plen, 48), 255),
-                bitAnd(shr(plen, 40), 255),
-                bitAnd(shr(plen, 32), 255),
-                bitAnd(shr(plen, 24), 255),
-                bitAnd(shr(plen, 16), 255),
-                bitAnd(shr(plen, 8), 255),
-                bitAnd(plen, 255),
-            ]
-        };
-        hdr2 = if frame.masked {
-            hdr
-                .push(u8_at(frame.mask_key, 0))
-                .push(u8_at(frame.mask_key, 1))
-                .push(u8_at(frame.mask_key, 2))
-                .push(u8_at(frame.mask_key, 3))
-        } else { hdr };
+        } else { push_be64([b0, bitOr(mbit, 127)], plen) };
+        hdr2 = if frame.masked { ws_cat(hdr, frame.mask_key) } else { hdr };
         wire_pay = if frame.masked {
             ws_apply_mask(frame.payload, frame.mask_key) else _ -> @sentinel []
         } else { frame.payload };
-        loop i {
-            initial .out = hdr2;
-            while i < wire_pay.len;
-            out' = out.push(u8_at(wire_pay, i));
-        }.out
+        ws_cat(hdr2, wire_pay)
     }
 }
 
@@ -132,70 +147,31 @@ ws_decode_frame(buf: [int], pos: int, max_payload: int) -> WsFrameDecode | WsErr
         b0 = u8_at(buf, pos);
         b1 = u8_at(buf, pos + 1);
         fin = bitAnd(b0, 128) != 0;
-        rsv = bitAnd(b0, 112);
         opcode = bitAnd(b0, 15);
         masked = bitAnd(b1, 128) != 0;
         len7 = bitAnd(b1, 127);
-        if rsv != 0 { #reservedBitsSet } else if !is_valid_opcode(opcode) {
+        hlen = if len7 <= 125 { 2 } else if len7 == 126 { 4 } else { 10 };
+        if bitAnd(b0, 112) != 0 { #reservedBitsSet } else if !is_valid_opcode(opcode) {
             #invalidOpcode
         } else if is_control_op(opcode) && !fin { #fragmentedControl } else if is_control_op(opcode)
-            && len7 > 125 { #controlPayloadTooLarge } else {
-            (plen, hlen, len_err) = if len7 <= 125 { (len7, 2, #ok) } else if len7 == 126 {
-                if pos + 4 > buf.len { (0, 0, #incomplete) } else {
-                    v = bitOr(shl(u8_at(buf, pos + 2), 8), u8_at(buf, pos + 3));
-                    if v < 126 { (0, 0, #nonCanonicalLength) } else { (v, 4, #ok) }
-                }
-            } else if pos + 10 > buf.len { (0, 0, #incomplete) } else if bitAnd(u8_at(buf, pos + 2), 128)
-                != 0 { (0, 0, #nonCanonicalLength) } else {
-                hi = bitOr(
-                    bitOr(shl(u8_at(buf, pos + 2), 24), shl(u8_at(buf, pos + 3), 16)),
-                    bitOr(shl(u8_at(buf, pos + 4), 8), u8_at(buf, pos + 5)),
-                );
-                lo = bitOr(
-                    bitOr(shl(u8_at(buf, pos + 6), 24), shl(u8_at(buf, pos + 7), 16)),
-                    bitOr(shl(u8_at(buf, pos + 8), 8), u8_at(buf, pos + 9)),
-                );
-                v = bitOr(shl(hi, 32), lo);
-                if v < 65536 { (0, 0, #nonCanonicalLength) } else { (v, 10, #ok) }
-            };
-            match len_err {
-                #incomplete -> #incomplete,
-                #nonCanonicalLength -> #nonCanonicalLength,
-                #ok -> if plen > max_payload { #payloadTooLarge } else {
+            && len7 > 125 { #controlPayloadTooLarge } else if pos + hlen > buf.len { #incomplete } else {
+            match ws_parse_ext_len(len7, buf, pos + 2) {
+                (plen is int) -> if plen > max_payload { #payloadTooLarge } else {
                     mpos = pos + hlen;
                     ppos = mpos + if masked { 4 } else { 0 };
                     if ppos + plen > buf.len { #incomplete } else {
-                        mkey = if masked {
-                            [
-                                u8_at(buf, mpos),
-                                u8_at(buf, mpos + 1),
-                                u8_at(buf, mpos + 2),
-                                u8_at(buf, mpos + 3),
-                            ]
-                        } else { [] };
-                        raw_pay = loop i {
-                            initial .out: [int] = [];
-                            while i < plen;
-                            out' = out.push(u8_at(buf, ppos + i));
-                        }.out;
+                        mkey = if masked { buf.slice(mpos, mpos + 4) } else { [] };
+                        raw_pay = if plen == 0 { [] } else { buf.slice(ppos, ppos + plen) };
                         pay = if masked { ws_apply_mask(raw_pay, mkey) else _ -> @sentinel [] } else {
                             raw_pay
                         };
                         WsFrameDecode(
-                            frame: WsFrame(
-                                fin:,
-                                rsv1: false,
-                                rsv2: false,
-                                rsv3: false,
-                                opcode:,
-                                masked:,
-                                mask_key: mkey,
-                                payload: pay,
-                            ),
+                            frame: mk_frame(opcode, pay, masked, mkey) with { fin = fin },
                             consumed: ppos - pos + plen,
                         )
                     }
                 },
+                (e is WsErr) -> e,
             }
         }
     }
@@ -250,12 +226,7 @@ ws_pong_frame(data: [int], masked: bool, mask_key: [int]) -> WsFrame = mk_frame(
 );
 
 ws_close_frame(code: int, reason: Utf8String, masked: bool, mask_key: [int]) -> WsFrame {
-    rbs = ascii_bytes_to_u8(reason.bytes());
-    pay = loop i {
-        initial .out: [int] = [bitAnd(shr(code, 8), 255), bitAnd(code, 255)];
-        while i < rbs.len;
-        out' = out.push(u8_at(rbs, i));
-    }.out;
+    pay = ws_cat([bitAnd(shr(code, 8), 255), bitAnd(code, 255)], ascii_bytes_to_u8(reason.bytes()));
     mk_frame(WS_OP[#close], pay, masked, mask_key)
 }
 
@@ -269,8 +240,7 @@ ws_decode_close_payload(payload: [int]) -> WsClosePayload | WsErr = if payload.l
 } else if payload.len == 1 { #invalidCloseFrame } else {
     code = bitOr(shl(u8_at(payload, 0), 8), u8_at(payload, 1));
     if !is_valid_close_code(code) { #invalidCloseFrame } else {
-        rbs = payload.slice(2, payload.len);
-        match utf8_bytes_to_str(rbs) {
+        match utf8_bytes_to_str(payload.slice(2, payload.len)) {
             #badEncoding -> #invalidUtf8,
             reason -> WsClosePayload(code:, reason:),
         }
@@ -294,28 +264,14 @@ local sha1_pad(msg: [int]) -> [int] {
         while i < zcnt;
         out' = out.push(0);
     }.out;
-    blen = msg.len * 8;
-    p1
-        .push(bitAnd(shr(blen, 56), 255))
-        .push(bitAnd(shr(blen, 48), 255))
-        .push(bitAnd(shr(blen, 40), 255))
-        .push(bitAnd(shr(blen, 32), 255))
-        .push(bitAnd(shr(blen, 24), 255))
-        .push(bitAnd(shr(blen, 16), 255))
-        .push(bitAnd(shr(blen, 8), 255))
-        .push(bitAnd(blen, 255))
+    push_be64(p1, msg.len * 8)
 }
 
 local sha1_schedule(buf: [int], off: int) -> [int] {
     w0 = loop i {
         initial .out: [int] = [];
         while i < 16;
-        p = off + i * 4;
-        word = bitOr(
-            bitOr(shl(u8_at(buf, p), 24), shl(u8_at(buf, p + 1), 16)),
-            bitOr(shl(u8_at(buf, p + 2), 8), u8_at(buf, p + 3)),
-        );
-        out' = out.push(word);
+        out' = out.push(be32_at(buf, off + i * 4));
     }.out;
     loop {
         initial t = 16;
@@ -368,17 +324,7 @@ ws_sha1(msg: [int]) -> [int] {
         h4' = bitAnd(h4 + r.e, U32_MASK);
         off' = off + 64;
     };
-    hs = [st.h0, st.h1, st.h2, st.h3, st.h4];
-    loop i {
-        initial .out: [int] = [];
-        while i < 5;
-        v = hs[i] else #outOfBounds -> @sentinel 0;
-        out' = out
-            .push(bitAnd(shr(v, 24), 255))
-            .push(bitAnd(shr(v, 16), 255))
-            .push(bitAnd(shr(v, 8), 255))
-            .push(bitAnd(v, 255));
-    }.out
+    push_be32(push_be32(push_be32(push_be32(push_be32([], st.h0), st.h1), st.h2), st.h3), st.h4)
 }
 
 /// Computes RFC 6455 §1.3 `Sec-WebSocket-Accept` from client `Sec-WebSocket-Key`.
@@ -403,3 +349,99 @@ ws_upgrade_response(sec_ws_key: Utf8String) -> Utf8String = "HTTP/1.1 101 Switch
     ++ "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
     ++ ws_accept_key(sec_ws_key)
     ++ "\r\n\r\n";
+
+// --- Live RFC 6455 TcpStream Transport ---
+
+/// Encodes [frame] (applying client masking when `frame.masked`) and writes all wire bytes to [stream].
+ws_send_frame(stream: TcpStream, frame: WsFrame) -> int | WsTransportErr = match ws_encode_frame(frame) {
+    (wire is [int]) -> tcp_send_all_u8(stream, wire),
+    (e is WsErr) -> e,
+};
+
+local ws_recv_frame_core(
+    stream: TcpStream,
+    max_payload: int,
+    check_mask: bool,
+    expect_masked: bool,
+) -> WsFrame | WsTransportErr = match tcp_recv_exact_u8(stream, 2) {
+    (hb is [int]) -> {
+        b0 = u8_at(hb, 0);
+        b1 = u8_at(hb, 1);
+        op = bitAnd(b0, 15);
+        masked = bitAnd(b1, 128) != 0;
+        len7 = bitAnd(b1, 127);
+        if bitAnd(b0, 112) != 0 { #reservedBitsSet } else if !is_valid_opcode(op) {
+            #invalidOpcode
+        } else if is_control_op(op) && bitAnd(b0, 128) == 0 { #fragmentedControl } else if is_control_op(op)
+            && len7 > 125 { #controlPayloadTooLarge } else if check_mask && expect_masked && !masked {
+            #unmaskedClientFrame
+        } else if check_mask && !expect_masked && masked { #maskedServerFrame } else {
+            ext_n = if len7 == 126 { 2 } else if len7 == 127 { 8 } else { 0 };
+            match tcp_recv_exact_u8(stream, ext_n) {
+                (eb is [int]) -> match ws_parse_ext_len(len7, eb, 0) {
+                    (plen is int) -> if plen > max_payload { #payloadTooLarge } else {
+                        rem_n = plen + if masked { 4 } else { 0 };
+                        match tcp_recv_exact_u8(stream, rem_n) {
+                            (rb is [int]) -> match ws_decode_frame(
+                                ws_cat(ws_cat(hb, eb), rb),
+                                0,
+                                max_payload,
+                            ) {
+                                (d is WsFrameDecode) -> if op == WS_OP[#close] {
+                                    match ws_decode_close_payload(d.frame.payload) {
+                                        (ce is WsErr) -> ce,
+                                        _ -> d.frame,
+                                    }
+                                } else { d.frame },
+                                (de is WsErr) -> de,
+                            },
+                            #eof -> #eof,
+                            (e is NetError) -> e,
+                        }
+                    },
+                    (le is WsErr) -> le,
+                },
+                #eof -> #eof,
+                (e is NetError) -> e,
+            }
+        }
+    },
+    #eof -> #eof,
+    (e is NetError) -> e,
+};
+
+/// Reads and unmasks one RFC 6455 WebSocket frame from [stream], honoring the mask bit and close validation.
+ws_recv_frame(stream: TcpStream) -> WsFrame | WsTransportErr = ws_recv_frame_core(
+    stream,
+    WS_DEFAULT_MAX_PAYLOAD,
+    false,
+    false,
+);
+
+/// Reads one RFC 6455 frame from [stream], enforcing [max_payload] and strict client/server masking policy.
+ws_recv_frame_checked(stream: TcpStream, max_payload: int, expect_masked: bool) -> WsFrame
+    | WsTransportErr = ws_recv_frame_core(stream, max_payload, true, expect_masked);
+
+/// Handles inbound RFC 6455 control frames (`ping` -> sends `pong`, `pong` -> ack, `close` -> echoes
+/// `close`).
+ws_handle_control_frame(stream: TcpStream, frame: WsFrame, is_client: bool, mask_key: [int]) -> #pongSent
+    | #pongReceived
+    | #closeAcked
+    | #notControl
+    | WsTransportErr = if frame.opcode == WS_OP[#ping] {
+    match ws_send_frame(stream, ws_pong_frame(frame.payload, is_client, mask_key)) {
+        (_n is int) -> #pongSent,
+        (e is WsTransportErr) -> e,
+    }
+} else if frame.opcode == WS_OP[#pong] { #pongReceived } else if frame.opcode == WS_OP[#close] {
+    match ws_decode_close_payload(frame.payload) {
+        (cp is WsClosePayload) -> {
+            code = if cp.code == 1005 { WS_CLOSE[#normal] } else { cp.code };
+            match ws_send_frame(stream, ws_close_frame(code, "", is_client, mask_key)) {
+                (_n is int) -> #closeAcked,
+                (e is WsTransportErr) -> e,
+            }
+        },
+        (e is WsErr) -> e,
+    }
+} else { #notControl };

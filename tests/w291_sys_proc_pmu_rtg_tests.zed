@@ -1,0 +1,218 @@
+//! End-to-end native RTG verification suite for `src.sys.proc`, `src.sys.pmu`, and `src.sys.cli`
+//! (`w291_libzed_real_proc_env_cwd_timeout`).
+//!
+//! Verifies real POSIX hermetic `env -i`, `cwd` (`-C`), and `timeout_ms` enforcement in `src.sys.proc`, real
+//! Linux `perf_event_open` + `s1_rc_live_objects` wiring in `src.sys.pmu`, and the unified `src.sys.cli` /
+//! `src.sys.cli.args` API with zero heap leaks under `ZED_S1_VERIFY_LIVE_ZERO=1`.
+
+import src.sys.cli.{
+    CliOptSpec,
+    CliSchema,
+    CommandSpec,
+    FlagSpec,
+    ParsedCli,
+    cli_format_help,
+    cli_get_bool,
+    cli_get_int,
+    cli_get_str,
+    cli_has_flag,
+    cli_parse_argv,
+    parse_cli,
+};
+import src.sys.pmu.{
+    MockPmuPort,
+    PMU_HW_INSTRUCTIONS,
+    PmuSample,
+    os_pmu_live_objects,
+    os_pmu_measure,
+    os_pmu_port_new,
+    pmu_cap_deny_all,
+    pmu_cap_grant,
+    pmu_cap_with_scope,
+    pmu_port_close,
+    pmu_port_new,
+    pmu_port_open,
+    pmu_port_start,
+    pmu_port_stop_read,
+    pmu_port_with_samples,
+};
+import src.sys.proc.{
+    EnvVar,
+    OsProcResult,
+    env_filter_hermetic,
+    env_filter_set,
+    os_proc_run,
+    os_proc_run_hermetic,
+    proc_cap_allow_program,
+    proc_cap_new,
+    proc_spec_new,
+};
+
+/// Returns `true` iff `haystack` contains the exact byte substring `needle`.
+local str_contains(haystack: Utf8String, needle: Utf8String) -> bool {
+    hn = haystack.byte_len;
+    nn = needle.byte_len;
+    if nn == 0 { true } else if nn > hn { false } else {
+        loop i {
+            initial .found = false;
+            while i + nn <= hn && !found;
+            if haystack.slice(i, i + nn) == needle {
+                found' = true;
+            };
+        }.found
+    }
+}
+
+/// Positive 1: `os_proc_run_hermetic` with `ZED_TEST_K=OK_42` invoking `/usr/bin/env` emits
+/// `ZED_TEST_K=OK_42` and leaks neither unselected `host_env` nor ambient host variables.
+local test_proc_hermetic_env() -> bool {
+    cap = proc_cap_allow_program(proc_cap_new(5000, false), "/usr/bin/env");
+    filt = env_filter_set(env_filter_hermetic(), "ZED_TEST_K", "OK_42");
+    host_env = [EnvVar(key: "HOST_SECRET", val: "LEAKED_99"), EnvVar(key: "PATH", val: "/usr/bin")];
+    spec = proc_spec_new("/usr/bin/env", [], ".") with { timeout_ms = 3000 };
+    match os_proc_run_hermetic(cap, filt, host_env, spec) {
+        (res is OsProcResult) -> res.exit_code == 0
+            && str_contains(res.stdout, "ZED_TEST_K=OK_42\n")
+            && str_contains(res.stdout, "PATH=/nonexistent\n")
+            && !str_contains(res.stdout, "HOST_SECRET")
+            && !str_contains(res.stdout, "HOME=")
+            && !str_contains(res.stdout, "TMPDIR="),
+        _ -> false,
+    }
+}
+
+/// Positive 2: `os_proc_run` with `cwd: "/tmp"` invoking `/bin/pwd` returns `"/tmp\n"`.
+local test_proc_real_cwd() -> bool {
+    cap = proc_cap_allow_program(proc_cap_new(5000, false), "/bin/pwd");
+    spec = proc_spec_new("/bin/pwd", [], "/tmp") with { timeout_ms = 3000 };
+    match os_proc_run(cap, spec) {
+        (res is OsProcResult) -> res.exit_code == 0 && res.stdout == "/tmp\n",
+        _ -> false,
+    }
+}
+
+/// Negative control: `os_proc_run` with `timeout_ms: 100` invoking `/bin/sleep 5` terminates early with
+/// `#timeout`, and invalid env/program options fail closed with `#unsupportedProcOption`.
+local test_proc_timeout_and_fail_closed() -> bool {
+    cap_sleep = proc_cap_allow_program(proc_cap_new(5000, false), "/bin/sleep");
+    spec_sleep = proc_spec_new("/bin/sleep", ["5"], "/tmp") with { timeout_ms = 100 };
+    to_ok = os_proc_run(cap_sleep, spec_sleep) is #timeout;
+
+    cap_env = proc_cap_allow_program(proc_cap_new(5000, false), "/usr/bin/env");
+    bad_env = proc_spec_new("/usr/bin/env", [], ".") with {
+        env = [EnvVar(key: "BAD=KEY", val: "1")],
+        timeout_ms = 1000,
+    };
+    bad_env_ok = match os_proc_run(cap_env, bad_env) {
+        #unsupportedProcOption(name) -> name == "env",
+        _ -> false,
+    };
+
+    cap_prog = proc_cap_allow_program(proc_cap_new(5000, false), "BAD=PROG");
+    bad_prog = proc_spec_new("BAD=PROG", [], ".") with { timeout_ms = 1000 };
+    bad_prog_ok = match os_proc_run(cap_prog, bad_prog) {
+        #unsupportedProcOption(name) -> name == "program",
+        _ -> false,
+    };
+    to_ok && bad_env_ok && bad_prog_ok
+}
+
+/// Deterministic scalar loop workload for live `os_pmu_measure`.
+local sum_to_99() -> int = loop i {
+    initial .acc = 0;
+    while i < 100;
+    acc' = acc + i;
+}.acc;
+
+/// Verifies live `OsPmuPort` / `os_pmu_measure`, `os_pmu_live_objects`, capability denials, and
+/// `MockPmuPort`.
+local test_os_pmu_and_mock() -> bool {
+    cap_ok = pmu_cap_grant();
+    cap_deny = pmu_cap_deny_all();
+    cap_pure = pmu_cap_with_scope(cap_ok, true, false);
+    live_ok = match os_pmu_live_objects(cap_ok) { #pmuUnavailable -> false, n -> n >= 0 };
+    deny_live_ok = os_pmu_live_objects(cap_deny) is #pmuUnavailable
+        && os_pmu_live_objects(cap_pure) is #pmuUnavailable;
+
+    p_deny = os_pmu_port_new(cap_deny, PMU_HW_INSTRUCTIONS);
+    deny_meas_ok = os_pmu_measure(p_deny, sum_to_99) is #err(#pmuUnavailable);
+
+    p_live = os_pmu_port_new(cap_ok, PMU_HW_INSTRUCTIONS);
+    live_meas_ok = match os_pmu_measure(p_live, sum_to_99) {
+        #ok(r) -> r.result == 4950 && r.count >= 0 && r.live_after == r.live_before,
+        #err(#pmuUnavailable) -> true,
+        _ -> false,
+    };
+
+    // Exercise explicit unit-test `MockPmuPort` alias.
+    mp0: MockPmuPort = pmu_port_with_samples(
+        pmu_port_new(cap_ok),
+        [PmuSample(count: 123, time_enabled: 50, time_running: 50)],
+    );
+    mock_ok = match pmu_port_open(mp0) {
+        #pmuUnavailable -> false,
+        (mp1, h0) -> match pmu_port_start(mp1, h0) {
+            #pmuUnavailable -> false,
+            mp2 -> match pmu_port_stop_read(mp2, h0) {
+                (mp3, cnt) -> cnt == 123 && !(pmu_port_close(mp3, h0) is #pmuUnavailable),
+                _ -> false,
+            },
+        },
+    };
+    live_ok && deny_live_ok && deny_meas_ok && live_meas_ok && mock_ok
+}
+
+/// Verifies unified `src.sys.cli` re-exports from `src.sys.cli.args` alongside `parse_cli`.
+local test_unified_cli() -> bool {
+    cmd = CommandSpec(
+        name: "zed-tool",
+        summary: "Unified CLI smoke check",
+        flags: [FlagSpec(long_name: "verbose", short_name: "v", kind: #boolFlag, help: "Verbose")],
+        subcommands: ["run"],
+    );
+    cmd_ok = match parse_cli(cmd, ["run", "-v", "input.zed"]) {
+        (p is ParsedCli) -> p.command == "run"
+            && cli_has_flag(p, "verbose")
+            && p.positionals == ["input.zed"],
+        _ -> false,
+    };
+
+    schema = CliSchema(
+        prog: "zed-tool",
+        summary: "Declarative CLI",
+        opts: [
+            CliOptSpec(field: "count", short_flag: "-n", long_flag: "--count", kind: #kInt, takes_arg: true),
+            CliOptSpec(field: "flag", short_flag: "-f", long_flag: "--flag", kind: #kBool),
+            CliOptSpec(
+                field: "tag",
+                short_flag: "-t",
+                long_flag: "--tag",
+                kind: #kStr,
+                takes_arg: true,
+                default_val: "dev",
+                has_default: true,
+            ),
+        ],
+    );
+    typed_ok = match cli_parse_argv(schema, ["-fn", "42"]) {
+        #ok(parsed) -> cli_get_int(parsed, "count", 0) == 42
+            && cli_get_bool(parsed, "flag", false)
+            && cli_get_str(parsed, "tag", "") == "dev",
+        _ -> false,
+    };
+    help_ok = str_contains(cli_format_help(schema), "Usage: zed-tool [OPTIONS]");
+    bad_ok = cli_parse_argv(schema, ["--count", "not_an_int"]) is #err(_);
+    cmd_ok && typed_ok && help_ok && bad_ok
+}
+
+/// Entrypoint executing all positive and negative-control RTG checks; returns `0` iff all pass.
+main(_m: MainArgs) -> int {
+    ok1 = test_proc_hermetic_env();
+    ok2 = test_proc_real_cwd();
+    ok3 = test_proc_timeout_and_fail_closed();
+    ok4 = test_os_pmu_and_mock();
+    ok5 = test_unified_cli();
+    if ok1 && ok2 && ok3 && ok4 && ok5 { 0 } else if !ok1 { 1 } else if !ok2 { 2 } else if !ok3 {
+        3
+    } else if !ok4 { 4 } else { 5 }
+}
