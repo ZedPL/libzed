@@ -2,7 +2,7 @@
 //! index (`libzed::text::line_index`, `PortCaps = []`).
 //!
 //! Pushed down from `zed/selfhost/span/line_index.zed` (per `w225_06`). Builds `line_starts`, sparse UTF-8
-//! continuation offsets `cont_bytes`, and a 128-byte coarse block directory (`line_blocks`, plus
+//! continuation offsets `cont_bytes`, and 128-byte line and UTF-16 prefix directories (plus
 //! `cont_blocks` when non-ASCII bytes exist) in one `O(n)` scan. Every query searches at most 129 entries
 //! (`<= 8` comparisons), giving worst-case `O(1)` lookups independent of file size.
 
@@ -60,6 +60,8 @@ struct FastLineIndex {
     cont_bytes: [int],
     cont_blocks: [int],
     text_len: int,
+    /// Number of UTF-16 units before each block start.
+    utf16_blocks: [int] = [],
 }
 
 /// Builds the 128-byte coarse continuation-byte directory for non-ASCII inputs in `O(B + C)`.
@@ -79,6 +81,11 @@ local build_cont_blocks(cont_bytes: [int], num_blocks: int) -> [int] = if cont_b
     }.cb
 };
 
+/// Number of UTF-16 code units contributed by a UTF-8 byte.
+local li_utf16_width(byte: int) -> int = if utf8_is_cont(byte) { 0 } else if byte >= LI_K[#utf84ByteLead] {
+    LI_K[#utf16Surrogate]
+} else { 1 };
+
 /// Builds a [FastLineIndex] from raw UTF-8 [bs] in a single `O(n)` scan.
 ///
 /// Recognizes `\r\n`, bare `\r`, and `\n` each as a single line break while preserving exact byte offsets.
@@ -89,6 +96,8 @@ fast_line_index_from_bytes(bs: Bytes) -> FastLineIndex {
         initial block_start = 0;
         initial .line_starts: [int] = [0];
         initial .line_blocks: [int] = [];
+        initial .utf16_blocks: [int] = [];
+        initial .units = 0;
         initial .cont_bytes: [int] = [];
         while block_start < clamped_len;
         block_end = li_nonneg(min(block_start + LI_BLOCK_SIZE, clamped_len));
@@ -96,9 +105,11 @@ fast_line_index_from_bytes(bs: Bytes) -> FastLineIndex {
         inner = loop {
             initial idx = block_start;
             initial .ls = .line_starts;
+            initial .u = .units;
             initial .cb = .cont_bytes;
             while idx >= 0 && idx < block_end && idx < bs.len;
             byte = bs[idx];
+            .u' = .u + li_utf16_width(byte);
             if byte == LI_K[#asciiLf] {
                 .ls' = .ls.push(idx + 1);
             } else if byte == LI_K[#asciiCr]
@@ -109,6 +120,8 @@ fast_line_index_from_bytes(bs: Bytes) -> FastLineIndex {
             }
             idx' = idx + 1;
         };
+        .utf16_blocks' = .utf16_blocks.push(.units);
+        .units' = inner.u;
         .line_starts' = inner.ls;
         .line_blocks' = lb_next;
         .cont_bytes' = inner.cb;
@@ -125,6 +138,9 @@ fast_line_index_from_bytes(bs: Bytes) -> FastLineIndex {
         cont_bytes: scan.cont_bytes,
         cont_blocks: build_cont_blocks(scan.cont_bytes, num_blocks),
         text_len: clamped_len,
+        utf16_blocks: if scan.utf16_blocks.len < num_blocks {
+            scan.utf16_blocks.push(scan.units)
+        } else { scan.utf16_blocks },
     )
 }
 
@@ -234,6 +250,21 @@ fast_line_col_byte(idx: FastLineIndex, offset: ByteOff) -> LineCol {
     LineCol(line: li + 1, col: max(0, clamped - line_start) + 1)
 }
 
+/// Counts UTF-16 units in a half-open byte range.
+local li_utf16_units(bs: Bytes, start: int, end: int) -> int = loop {
+    initial i = start;
+    initial .acc = 0;
+    while i >= 0 && i < bs.len && i < end;
+    .acc' = .acc + li_utf16_width(bs[i]);
+    i' = i + 1;
+}.acc;
+
+/// The block prefix leaves at most 127 bytes to count.
+local li_utf16_prefix(idx: FastLineIndex, bs: Bytes, end: int[0..]) -> int {
+    block = end div LI_BLOCK_SIZE;
+    li_at(idx.utf16_blocks, block) + li_utf16_units(bs, block * LI_BLOCK_SIZE, end)
+}
+
 /// Resolves [offset] to 1-based line and LSP UTF-16 code-unit column using cached [raw_bytes].
 fast_line_col_utf16_bytes(idx: FastLineIndex, raw_bytes: Bytes, offset: ByteOff) -> LineCol {
     limit = min(idx.text_len, raw_bytes.len);
@@ -245,17 +276,9 @@ fast_line_col_utf16_bytes(idx: FastLineIndex, raw_bytes: Bytes, offset: ByteOff)
     }.pos;
     li = li_line_of(idx, snapped);
     line_start = li_nonneg(li_at(idx.line_starts, li));
-    units = loop {
-        initial i = line_start;
-        initial .acc = 0;
-        while i >= 0 && i < raw_bytes.len && i < snapped;
-        b = raw_bytes[i];
-        step = if utf8_is_cont(b) { 0 } else if b >= LI_K[#utf84ByteLead] { LI_K[#utf16Surrogate] } else {
-            1
-        };
-        .acc' = .acc + step;
-        i' = i + 1;
-    }.acc;
+    units = if snapped div LI_BLOCK_SIZE == line_start div LI_BLOCK_SIZE || idx.utf16_blocks.len == 0 {
+        li_utf16_units(raw_bytes, line_start, snapped)
+    } else { li_utf16_prefix(idx, raw_bytes, snapped) - li_utf16_prefix(idx, raw_bytes, line_start) };
     LineCol(line: li + 1, col: units + 1)
 }
 
