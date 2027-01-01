@@ -173,7 +173,7 @@ example_structured_log() -> (Utf8String, Utf8String, int) {
 | **Spans & LineIndex** | `Span { file, start, end }`: `span_new`, `span_len`, `span_is_empty`, `span_merge`, `span_contains_off`, `span_overlaps`, `span_cmp`; `LineCol { line, col }`, `LineIndex`: `line_index_build`, `line_index_line_count`, `line_index_line_at`, `line_index_col_at` |
 | **SourceMap** | `SourceFile { id, name, content, lines }`, `SourceMap`: `source_map_new()`, `source_map_len(sm)`, `source_map_add(sm, name, content) -> (SourceMap, FileIdx)`, `source_map_get(sm, fid) -> SourceFile \| #outOfBounds`, `source_map_line_col(sm, fid, off) -> LineCol \| #outOfBounds` |
 | **`O(1)` Block LineIndex (`line_index.zed`)** | `FastLineIndex`: `fast_line_index_new`, `fast_line_index_from_bytes`, `fast_line_index_try_new`, `fast_line_count`, `fast_line_start`, `fast_line_col` (`O(1)` UTF-8 scalar col), `fast_line_col_byte`, `fast_line_col_utf16` (LSP UTF-16 col), `fast_line_byte_range` |
-| **Unicode 18.0.0 Case Folding (`unicode_case*.zed`)** | `unicode_lower_runs()` (194 runs), `utf8_decode_scalars(text)`, `lowercase_with(runs, cp)`, `unicode_to_lower(cp)`, `fold_scalars(text)` (including `U+0130 -> i + U+0307`) |
+| **Unicode 18.0.0 Case Folding (`unicode_case*.zed`)** | `unicode_lower_runs()` (195 runs), `utf8_decode_scalars(text)`, `lowercase_with(runs, cp)`, `unicode_to_lower(cp)`, `fold_scalars(text)` (including `U+0130 -> i + U+0307`) |
 
 ### Diagnostics & Repair Plans (`src/text/diag.zed`)
 
@@ -206,7 +206,7 @@ example_structured_log() -> (Utf8String, Utf8String, int) {
 | `src/text/text/ascii.zed` | ASCII classifiers, case folding, hex/base-10 formatters & parsers, HTML taint sanitizer, `Bytes` fast paths, and rope joining (`PortCaps = []`) |
 | `src/text/text/utf8_slices.zed` | Byte-slice ops, RFC 3629 UTF-8 validators (`[int]` & `Bytes`), scalar boundary clamps, and `O(log L)` line-start binary search (`PortCaps = []`) |
 | `src/text/line_index.zed` | 128-byte block-indexed `FastLineIndex` with worst-case `O(1)` UTF-8/byte `line_col`, LSP UTF-16 `line_col_utf16`, and `line_byte_range` (`PortCaps = []`) |
-| `src/text/unicode_case_table.zed` | Unicode 18.0.0 simple-lowercase 194-run lookup table (`unicode_lower_runs`, `PortCaps = []`) |
+| `src/text/unicode_case_table.zed` | Unicode 18.0.0 simple-lowercase 195-run lookup table (`unicode_lower_runs`, `PortCaps = []`) |
 | `src/text/unicode_case.zed` | UTF-8 scalar decoding and Unicode lowercase / underscore identifier folding (`PortCaps = []`) |
 | `src/text/diag.zed` | Public facade for `DiagDoc`, `DiagBag`, `RepairOption`, `FixPlan`, `sanitize_u8`, and plain/ANSI/JSON renderers (`PortCaps = []`) |
 | `src/text/diag/fix_plan.zed` | Pure `O(K + E)` two-pass `(file, start)` 8-bit LSD radix sort and non-overlapping interval conflict sweep (`PortCaps = []`) |
