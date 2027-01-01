@@ -103,13 +103,19 @@ zstd_encode_rle_block(byte_val: int, count: int, last: bool) -> [int] = zstd_pus
 
 /// Encodes an RFC 8878 Compressed block (`block_type = 2`) using Raw/RLE literals and RLE-mode sequences.
 zstd_encode_compressed_block(lits: [int], rle_lit: bool, seqs: [ZstdSeq], last: bool) -> [int] {
-    b0_base = bitOr(
-        shl(1, ZSTD_CFG[#litFmtShift]),
+    ltype = if rle_lit && lits.len > 0 { 1 } else { 0 };
+    is_3b = lits.len >= 4096;
+    sfmt = if is_3b { 3 } else { 1 };
+    b0 = bitOr(
+        bitOr(ltype, shl(sfmt, ZSTD_CFG[#litFmtShift])),
         shl(bitAnd(lits.len, ZSTD_CFG[#litSizeNibbleMask]), ZSTD_CFG[#litSizeShift]),
     );
     b1 = bitAnd(shr(lits.len, ZSTD_CFG[#litSizeShift]), ZSTD_CFG[#byteMask]);
-    lit_hdr: [int] = if rle_lit && lits.len > 0 { [bitOr(1, b0_base), b1, get_u8(lits, 0)] } else {
-        push_slice([b0_base, b1], lits, 0, lits.len)
+    hdr_only: [int] = if is_3b {
+        [b0, b1, bitAnd(shr(lits.len, ZSTD_CFG[#shift12]), ZSTD_CFG[#byteMask])]
+    } else { [b0, b1] };
+    lit_hdr: [int] = if ltype == 1 { hdr_only.push(get_u8(lits, 0)) } else {
+        push_slice(hdr_only, lits, 0, lits.len)
     };
     payload = if seqs.len <= 0 { lit_hdr.push(0) } else {
         s0 = seqs[0];
@@ -124,17 +130,32 @@ zstd_encode_compressed_block(lits: [int], rle_lit: bool, seqs: [ZstdSeq], last: 
         bw = loop k {
             initial .vs: [int] = [];
             initial .ws: [int] = [];
-            while k < seqs.len;
+            initial .ok = true;
+            while k < seqs.len && .ok;
             sidx = seqs.len - 1 - k;
             si = seqs[sidx] else #outOfBounds -> @sentinel s0;
-            .vs' = .vs.push(si.lit_len - ll_b).push(si.match_len - ml_b).push(si.offset_val - of_b);
-            .ws' = .ws.push(ll_nb).push(ml_nb).push(of_c);
+            dl = si.lit_len - ll_b;
+            dm = si.match_len - ml_b;
+            dof = si.offset_val - of_b;
+            if dl < 0 || dl >= shl(1, ll_nb) || dm < 0 || dm >= shl(1, ml_nb) || dof < 0
+                || dof >= shl(1, of_c) {
+                .ok' = false;
+            } else {
+                .vs' = .vs.push(dl).push(dm).push(dof);
+                .ws' = .ws.push(ll_nb).push(ml_nb).push(of_c);
+            }
         };
-        bits = rev_write_bits(bw.vs, bw.ws);
-        p1 = lit_hdr.push(seqs.len).push(ZSTD_CFG[#rleModesByte]).push(ll_c).push(of_c).push(ml_c);
-        push_slice(p1, bits, 0, bits.len)
+        if !bw.ok { [] } else {
+            bits = rev_write_bits(bw.vs, bw.ws);
+            p1 = lit_hdr.push(seqs.len).push(ZSTD_CFG[#rleModesByte]).push(ll_c).push(of_c).push(ml_c);
+            push_slice(p1, bits, 0, bits.len)
+        }
     };
-    push_slice(zstd_push_block_header([], last, ZSTD_CFG[#blkComp], payload.len), payload, 0, payload.len)
+    if seqs.len > 0 && payload.len == 0 {
+        zstd_push_block_header([], last, ZSTD_CFG[#blkReserved], 0)
+    } else {
+        push_slice(zstd_push_block_header([], last, ZSTD_CFG[#blkComp], payload.len), payload, 0, payload.len)
+    }
 }
 
 /// Decodes a `Raw_Literals_Block` (`0`) or `RLE_Literals_Block` (`1`) starting at [pos].
@@ -432,36 +453,45 @@ zstd_decode_frame(frame: [int], max_out: int) -> [int] | ZstdError = if frame.le
             == ZSTD_CFG[#fcs2Bytes] then ZSTD_CFG[#fcs2Bytes] else ZSTD_CFG[#fcs4Bytes];
         fsz = if ff == 0 then if single_seg then 1 else 0 else if ff == 1 then ZSTD_CFG[#fcs2Bytes] else if ff
             == ZSTD_CFG[#fcs2Bytes] then ZSTD_CFG[#fcs4Bytes] else ZSTD_CFG[#fcs8Bytes];
-        p0 = ZSTD_CFG[#fhdBaseLen] + (if single_seg then 0 else 1) + dsz + fsz;
+        fcs_off = ZSTD_CFG[#fhdBaseLen] + (if single_seg then 0 else 1) + dsz;
+        p0 = fcs_off + fsz;
         if p0 > frame.len { #truncated } else {
-            st = loop {
-                initial .pos = p0;
-                initial .out: [int] = [];
-                initial .zst = zstd_state_new(ring_cap_for(max_out, ZSTD_CFG[#defaultRingCap]));
-                initial .done = false;
-                initial .err: ZstdError | #ok = #ok;
-                while !.done && .err is #ok;
-                match zstd_decode_block_stream(frame, .pos, .zst, max_out - .out.len) {
-                    (e is ZstdError) -> {
-                        .err' = e;
-                    },
-                    (last, blk, z1, np) -> {
-                        .out' = push_slice(.out, blk, 0, blk.len);
-                        .zst' = z1;
-                        .pos' = np;
-                        .done' = last;
-                    },
-                };
+            fcs_val = if fsz == 0 { -1 } else if fsz == 1 { get_u8(frame, fcs_off) } else if fsz
+                == ZSTD_CFG[#fcs2Bytes] {
+                get_u8(frame, fcs_off) + shl(get_u8(frame, fcs_off + 1), ZSTD_CFG[#shift8]) + 256
+            } else if fsz == ZSTD_CFG[#fcs4Bytes] { read_u32_le(frame, fcs_off) } else {
+                read_u32_le(frame, fcs_off) + shl(read_u32_le(frame, fcs_off + ZSTD_CFG[#u32Bytes]), 32)
             };
-            match st.err {
-                #ok -> if has_chk {
-                    if st.pos + ZSTD_CFG[#u32Bytes] > frame.len { #truncated } else if read_u32_le(
-                        frame,
-                        st.pos,
-                    )
-                        != xxh32(st.out, 0) { #checksumMismatch } else { st.out }
-                } else { st.out },
-                e -> e,
+            if fcs_val >= 0 && fcs_val > max_out { #outputOverflow } else {
+                st = loop {
+                    initial .pos = p0;
+                    initial .out: [int] = [];
+                    initial .zst = zstd_state_new(ring_cap_for(max_out, ZSTD_CFG[#defaultRingCap]));
+                    initial .done = false;
+                    initial .err: ZstdError | #ok = #ok;
+                    while !.done && .err is #ok;
+                    match zstd_decode_block_stream(frame, .pos, .zst, max_out - .out.len) {
+                        (e is ZstdError) -> {
+                            .err' = e;
+                        },
+                        (last, blk, z1, np) -> {
+                            .out' = push_slice(.out, blk, 0, blk.len);
+                            .zst' = z1;
+                            .pos' = np;
+                            .done' = last;
+                        },
+                    };
+                };
+                match st.err {
+                    #ok -> if fcs_val >= 0 && st.out.len != fcs_val { #corruptBlock } else if has_chk {
+                        if st.pos + ZSTD_CFG[#u32Bytes] > frame.len { #truncated } else if read_u32_le(
+                            frame,
+                            st.pos,
+                        )
+                            != xxh32(st.out, 0) { #checksumMismatch } else { st.out }
+                    } else { st.out },
+                    e -> e,
+                }
             }
         }
     }
