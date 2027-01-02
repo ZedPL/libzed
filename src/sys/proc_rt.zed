@@ -1,0 +1,324 @@
+//! Portable pure-RT OS subprocess execution bridge (`libzed::sys::proc_rt`, `PortCaps = [proc, env]`).
+//!
+//! Executes validated process specs with hermetic `envp`, `cwd` (`chdir` with safe `execve` `/bin/sh`
+//! positional `"$@"` fallback on `-ENOSYS`), and `timeout_ms` enforcement via portable syscalls
+//! (`pipe2`/`clone`/`dup3`/`faccessat`/`newfstatat`/`execve`/`ppoll`/`tgkill`/`wait4`/`exit_group`) across
+//! Linux (`x86_64`/`aarch64`/`riscv64`) and macOS (`x86_64`/`aarch64`), with zero shell interpolation.
+
+/// Raw OS execution outcome returned before mapping into `OsProcResult | OsProcError`.
+type RawProcOutcome = (int, Utf8String, Utf8String)
+    | #notFound
+    | #permissionDenied
+    | #invalidUtf8
+    | #ioError
+    | #timeout;
+
+@foreign("c", "gn_sys6")
+local c_sys6: (nr: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 | #lost;
+
+@foreign("c", "gn_mmap_buf")
+local c_mmap: (n: i64) -> i64 | #lost;
+
+@foreign("c", "gn_munmap_buf")
+local c_munmap: (p: i64, n: i64) -> i64 | #lost;
+
+@foreign("c", "gn_st64")
+local c_st64: (addr: i64, val: i64) -> i64 | #lost;
+
+@foreign("c", "gn_st32_le")
+local c_st32: (addr: i64, val: i64) -> i64 | #lost;
+
+@foreign("c", "gn_ld32_le")
+local c_ld32: (addr: i64) -> i64 | #lost;
+
+@foreign("c", "__rt_store_u8")
+local c_st8: (addr: i64, val: i64) -> () | #lost;
+
+@foreign("c", "__rt_load_u64")
+local c_ld64: (addr: i64) -> i64 | #lost;
+
+@foreign("c", "gn_valid_utf8")
+local c_valid_utf8: (buf: i64, n: i64) -> i64 | #lost;
+
+@foreign("c", "gn_alloc_str_raw")
+local c_alloc_str: (buf: i64, n: i64, is_ascii: bool) -> i64 | #lost;
+
+@foreign("c", "s1_str_concat")
+local c_take_str: (raw: i64, emp: Utf8String) -> Utf8String | #lost;
+
+@foreign("c", "s1_rc_drop")
+local c_rc_drop: (p: i64) -> () | #lost;
+
+local sys6(nr: int, a: int, b: int, c: int, d: int, e: int, f: int) -> int = c_sys6(nr, a, b, c, d, e, f)
+    else #lost -> @sentinel -5;
+
+local close2(a: int, b: int) -> int = sys6(3, a, 0, 0, 0, 0, 0) + sys6(3, b, 0, 0, 0, 0, 0);
+
+local unmap_if(p: i64, sz: int) -> int = if p == 0 { 0 } else { c_munmap(p, sz) else #lost -> @sentinel 0 };
+
+local wait_pid_retry(pid: int, st_p: i64) -> int = loop {
+    initial .rc = -4;
+    while .rc == -4;
+    .rc' = sys6(61, pid, st_p, 0, 0, 0, 0);
+}.rc;
+
+local kill_child(pid: int) -> int {
+    // `tgkill(pid, pid, SIGKILL)` works on Linux x64/arm64/rv64; fall back to `kill(62)` on `-ENOSYS`.
+    kr = sys6(234, pid, pid, 9, 0, 0, 0);
+    if kr == -38 { sys6(62, pid, 9, 0, 0, 0, 0) } else { kr }
+}
+
+local write_cstr(dst: i64, s: Utf8String) -> i64 {
+    _ = loop i {
+        while i < s.byte_len;
+        _ = c_st8(dst + i, s.byte_at(i) else #outOfBounds -> @sentinel 0) else #lost -> @sentinel (());
+    };
+    _ = c_st8(dst + s.byte_len, 0) else #lost -> @sentinel (());
+    dst + s.byte_len + 1
+}
+
+local build_cstr_vec(items: [Utf8String]) -> (i64, int) {
+    tot = loop i {
+        initial .acc = 0;
+        while i < items.len;
+        .acc' = .acc + items[i].byte_len + 1;
+    }.acc;
+    ptrs_sz = (items.len + 1) * 8;
+    sz = ptrs_sz + tot + 16;
+    buf = c_mmap(sz) else #lost -> @sentinel 0;
+    if buf == 0 { (0, 0) } else {
+        _ = loop i {
+            initial .cur = buf + ptrs_sz;
+            while i < items.len;
+            _ = c_st64(buf + i * 8, .cur) else #lost -> @sentinel 0;
+            .cur' = write_cstr(.cur, items[i]);
+        };
+        _ = c_st64(buf + items.len * 8, 0) else #lost -> @sentinel 0;
+        (buf, sz)
+    }
+}
+
+local mono_ms(ts: i64) -> int {
+    _ = sys6(228, 1, ts, 0, 0, 0, 0);
+    (c_ld64(ts) else #lost -> @sentinel 0) * 1000 + (c_ld64(ts + 8) else #lost -> @sentinel 0) / 1_000_000
+}
+
+local read_fd_nb(fd: int, buf: i64, drain: i64, cur: int, cap: int) -> (int, bool) {
+    st = loop {
+        initial .n = cur;
+        initial .eof = false;
+        initial .go = true;
+        while .go;
+        r = if .n < cap { sys6(0, fd, buf + .n, cap - .n, 0, 0, 0) } else {
+            sys6(0, fd, drain, 4096, 0, 0, 0)
+        };
+        if r > 0 {
+            .n' = if .n < cap { .n + r } else { .n };
+        } else if r == 0 {
+            .eof' = true;
+            .go' = false;
+        } else if r != -4 {
+            .go' = false;
+        }
+    };
+    (st.n, st.eof)
+}
+
+local buf_to_utf8(buf: i64, n: int) -> Utf8String | #invalidUtf8 = if n <= 0 { "" } else {
+    u8 = c_valid_utf8(buf, n) else #lost -> @sentinel 0;
+    if u8 == 0 { #invalidUtf8 } else {
+        raw = c_alloc_str(buf, n, u8 == 2) else #lost -> @sentinel 0;
+        if raw == 0 { "" } else {
+            out = c_take_str(raw, "") else #lost -> @sentinel "";
+            _ = c_rc_drop(raw) else #lost -> @sentinel (());
+            out
+        }
+    }
+};
+
+local ppoll_wait(sc: i64, o_r: int, oe: bool, e_r: int, ee: bool, rem_ms: int) -> int {
+    _ = c_st32(sc + 32, if oe { -1 } else { o_r }) else #lost -> @sentinel 0;
+    _ = c_st32(sc + 36, 1) else #lost -> @sentinel 0;
+    _ = c_st32(sc + 40, if ee { -1 } else { e_r }) else #lost -> @sentinel 0;
+    _ = c_st32(sc + 44, 1) else #lost -> @sentinel 0;
+    ts_p = if rem_ms < 0 { 0 } else {
+        sec = rem_ms div 1000 else #divByZero -> @sentinel 0;
+        rem = rem_ms - sec * 1000;
+        _ = c_st64(sc + 56, sec) else #lost -> @sentinel 0;
+        _ = c_st64(sc + 64, rem * 1_000_000) else #lost -> @sentinel 0;
+        sc + 56
+    };
+    sys6(271, sc + 32, 2, ts_p, 0, 8, 0)
+}
+
+local wait_and_drain(pid: int, o_r: int, e_r: int, io_b: i64, sc: i64, timeout_ms: int) -> (int, int, int)
+    | #timeout
+    | #ioError {
+    dl = if timeout_ms > 0 { mono_ms(sc + 16) + timeout_ms } else { 0 };
+    st = loop {
+        initial .ol = 0;
+        initial .el = 0;
+        initial .oe = false;
+        initial .ee = false;
+        initial .to = false;
+        initial .err = false;
+        while (!.oe || !.ee) && !.to && !.err;
+        rem = if timeout_ms > 0 { dl - mono_ms(sc + 16) } else { -1 };
+        if timeout_ms > 0 && rem <= 0 {
+            .to' = true;
+        } else {
+            pr = ppoll_wait(sc, o_r, .oe, e_r, .ee, rem);
+            if pr < 0 && pr != -4 {
+                .err' = true;
+            } else if pr != -4 {
+                if !.oe {
+                    (ol2, oe2) = read_fd_nb(o_r, io_b, io_b + 131072, .ol, 65536);
+                    .ol' = ol2;
+                    .oe' = oe2;
+                }
+                if !.ee {
+                    (el2, ee2) = read_fd_nb(e_r, io_b + 65536, io_b + 131072, .el, 65536);
+                    .el' = el2;
+                    .ee' = ee2;
+                }
+            }
+        }
+    };
+    if st.to {
+        _ = kill_child(pid) + wait_pid_retry(pid, sc + 48);
+        #timeout
+    } else if st.err {
+        _ = kill_child(pid) + wait_pid_retry(pid, sc + 48);
+        #ioError
+    } else if wait_pid_retry(pid, sc + 48) < 0 { #ioError } else {
+        ws = c_ld32(sc + 48) else #lost -> @sentinel 0;
+        (if ws mod 128 == 0 { ws / 256 mod 256 } else { 128 + ws mod 128 }, st.ol, st.el)
+    }
+}
+
+local dup_to_stdio(fd: int, target: int) -> int = if fd == target { sys6(72, target, 2, 0, 0, 0, 0) } else {
+    sys6(292, fd, target, 0, 0, 0, 0) + sys6(3, fd, 0, 0, 0, 0, 0)
+};
+
+local child_exec_in_cwd(prog_p: i64, av_b: i64, sh_av_b: i64, ev_b: i64, cwd_p: i64, has_cwd: bool) -> int {
+    if !has_cwd {
+        _ = sys6(59, prog_p, av_b, ev_b, 0, 0, 0);
+    } else {
+        cr = sys6(80, cwd_p, 0, 0, 0, 0, 0);
+        if cr == 0 {
+            _ = sys6(59, prog_p, av_b, ev_b, 0, 0, 0);
+        } else if cr == -38 && sh_av_b != 0 {
+            // Portable fallback when `chdir` (80) returns `-ENOSYS` (zero shell interpolation via `"$@"`).
+            sh_p = c_ld64(sh_av_b) else #lost -> @sentinel 0;
+            _ = sys6(59, sh_p, sh_av_b, ev_b, 0, 0, 0);
+        }
+    }
+    sys6(231, 127, 0, 0, 0, 0, 0)
+}
+
+local run_forked(
+    prog_p: i64,
+    av_b: i64,
+    sh_av_b: i64,
+    ev_b: i64,
+    meta: i64,
+    has_cwd: bool,
+    timeout_ms: int,
+) -> RawProcOutcome {
+    if sys6(293, meta, 524288, 0, 0, 0, 0) < 0 || sys6(293, meta + 8, 524288, 0, 0, 0, 0) < 0 {
+        #ioError
+    } else {
+        o_r = c_ld32(meta) else #lost -> @sentinel -1;
+        o_w = c_ld32(meta + 4) else #lost -> @sentinel -1;
+        e_r = c_ld32(meta + 8) else #lost -> @sentinel -1;
+        e_w = c_ld32(meta + 12) else #lost -> @sentinel -1;
+        // `clone(SIGCHLD=17, ...)` works on Linux x64/arm64/rv64 and macOS (`s1_os_macos_syscall6`).
+        pid = sys6(56, 17, 0, 0, 0, 0, 0);
+        if pid == 0 {
+            _ = close2(o_r, e_r);
+            ew = if e_w == 1 {
+                nfd = sys6(72, e_w, 1030, 3, 0, 0, 0);
+                _ = sys6(3, e_w, 0, 0, 0, 0, 0);
+                nfd
+            } else { e_w };
+            _ = dup_to_stdio(o_w, 1) + dup_to_stdio(ew, 2);
+            _ = child_exec_in_cwd(prog_p, av_b, sh_av_b, ev_b, meta + 192, has_cwd);
+            #ioError
+        } else if pid < 0 {
+            _ = close2(o_r, o_w) + close2(e_r, e_w);
+            #ioError
+        } else {
+            _ = close2(o_w, e_w);
+            _ = sys6(72, o_r, 4, 2048, 0, 0, 0) + sys6(72, e_r, 4, 2048, 0, 0, 0);
+            io_b = c_mmap(135168) else #lost -> @sentinel 0;
+            r2: RawProcOutcome = if io_b == 0 {
+                _ = kill_child(pid) + wait_pid_retry(pid, meta + 48);
+                #ioError
+            } else {
+                match wait_and_drain(pid, o_r, e_r, io_b, meta, timeout_ms) {
+                    (code, ol, el) -> match buf_to_utf8(io_b, ol) {
+                        #invalidUtf8 -> #invalidUtf8,
+                        (os is Utf8String) -> match buf_to_utf8(io_b + 65536, el) {
+                            #invalidUtf8 -> #invalidUtf8,
+                            (es is Utf8String) -> (code, os, es),
+                        },
+                    },
+                    #timeout -> #timeout,
+                    #ioError -> #ioError,
+                }
+            };
+            _ = close2(o_r, e_r) + unmap_if(io_b, 135168);
+            r2
+        }
+    }
+}
+
+/// Validates that `cwd_p` exists and is a directory via portable `newfstatat` (262).
+local check_cwd_dir(cwd_p: i64, stat_buf: i64) -> int {
+    sr = sys6(262, -100, cwd_p, stat_buf, 0, 0, 0);
+    if sr < 0 { sr } else {
+        mode = c_ld32(stat_buf + 24) else #lost -> @sentinel 0;
+        if bitAnd(mode, 61440) == 16384 { 0 } else { -20 }
+    }
+}
+
+/// Executes [program] with [args], hermetic `"KEY=VAL"` [env_lines], optional [cwd], and [timeout_ms].
+rt_exec_proc(
+    program: Utf8String,
+    args: [Utf8String],
+    env_lines: [Utf8String],
+    cwd: Utf8String,
+    timeout_ms: int,
+) -> RawProcOutcome {
+    av = loop i {
+        initial .out = [program];
+        while i < args.len;
+        .out' = .out.push(args[i]);
+    }.out;
+    has_cwd = cwd.byte_len > 0 && cwd != "." && cwd.byte_len < 3900;
+    sh_av = if has_cwd {
+        loop i {
+            initial .out = ["/bin/sh", "-c", "cd -- \"$1\" && shift && exec \"$@\"", "sh", cwd, program];
+            while i < args.len;
+            .out' = .out.push(args[i]);
+        }.out
+    } else { [] };
+    (av_b, av_sz) = build_cstr_vec(av);
+    (ev_b, ev_sz) = build_cstr_vec(env_lines);
+    (sh_b, sh_sz) = if has_cwd { build_cstr_vec(sh_av) } else { (0, 0) };
+    meta = c_mmap(4096) else #lost -> @sentinel 0;
+    res: RawProcOutcome = if av_b == 0 || ev_b == 0 || meta == 0 || has_cwd && sh_b == 0 { #ioError } else {
+        prog_p = c_ld64(av_b) else #lost -> @sentinel 0;
+        _ = if has_cwd { write_cstr(meta + 192, cwd) } else { 0 };
+        // `faccessat(AT_FDCWD=-100, prog, X_OK=1, 0)` (269) works on Linux x64/arm64/rv64, macOS, Windows.
+        acc = sys6(269, -100, prog_p, 1, 0, 0, 0);
+        cwd_rc = if has_cwd { check_cwd_dir(meta + 192, meta) } else { 0 };
+        if acc == -2 || has_cwd && cwd_rc == -2 { #notFound } else if acc == -13 || has_cwd && cwd_rc == -13 {
+            #permissionDenied
+        } else if acc < 0 || has_cwd && cwd_rc < 0 { #notFound } else {
+            run_forked(prog_p, av_b, sh_b, ev_b, meta, has_cwd, timeout_ms)
+        }
+    };
+    _ = unmap_if(av_b, av_sz) + unmap_if(ev_b, ev_sz) + unmap_if(sh_b, sh_sz) + unmap_if(meta, 4096);
+    res
+}

@@ -1,16 +1,25 @@
 //! Capability-safe process execution (`libzed::sys::proc`, `PortCaps = [proc, env]`).
 //!
-//! Enforces `ProcCap`, hermetic `EnvFilter`, `spec.env`, `spec.cwd`, and `spec.timeout_ms` via native POSIX
-//! `pipe2`/`fork`/`chdir`/`execve`/`poll` with zero shell interpolation or ambient env leakage.
+//! Enforces `ProcCap`, hermetic `EnvFilter`, `spec.env`, `spec.cwd`, `spec.timeout_ms`, and
+//! `spec.need_network` via portable `src.sys.proc_rt` syscalls (`pipe2`/`clone`/`dup3`/`faccessat`/
+//! `newfstatat`/`execve`/`ppoll`/`tgkill`/`wait4`/`exit_group`) with zero shell interpolation or ambient env
+//! leakage, failing closed without silent ignores on unsupported options.
 
+import src.sys.proc_rt.{RawProcOutcome, rt_exec_proc};
+
+/// Standard POSIX success exit code (`0`).
 exit_ok() -> int = 0;
 
+/// Standard generic failure exit code (`1`).
 exit_err() -> int = 1;
 
+/// Standard CLI argument / usage error exit code (`2`).
 exit_usage() -> int = 2;
 
+/// Single `KEY=VAL` environment variable entry.
 struct EnvVar { key: Utf8String, val: Utf8String }
 
+/// Allowlist + canonical override policy controlling which host env vars reach a child process.
 struct EnvFilter {
     local _tag: #envFilter = #envFilter,
     allowed_keys: Set(Utf8String),
@@ -18,21 +27,27 @@ struct EnvFilter {
     override_keys: [Utf8String],
 }
 
+/// Strict hermetic environment baseline (`PATH=/nonexistent`, `LC_ALL=C`, `TZ=UTC`) blocking all host
+/// variables until explicitly allowlisted.
 env_filter_hermetic() -> EnvFilter {
     ov0: Utf8String ->? Utf8String = Map();
     ov1 = ov0.set("PATH", "/nonexistent").set("LC_ALL", "C").set("TZ", "UTC");
     EnvFilter(allowed_keys: Set(), overrides: ov1, override_keys: ["LC_ALL", "PATH", "TZ"])
 }
 
+/// Permits host environment variable `key` to pass through `f` unless overridden.
 env_filter_allow(f: EnvFilter, key: Utf8String) -> EnvFilter = f with {
     allowed_keys = f.allowed_keys.insert(key),
 };
 
+/// Sets or updates an explicit deterministic override `key = val` in `f`.
 env_filter_set(f: EnvFilter, key: Utf8String, val: Utf8String) -> EnvFilter {
     keys2 = if f.overrides.contains(key) { f.override_keys } else { f.override_keys.push(key) };
     f with { overrides = f.overrides.set(key, val), override_keys = keys2 }
 }
 
+/// Filters `host_env` to explicitly allowed keys (excluding overridden keys) and appends deterministic
+/// overrides in canonical insertion order.
 env_filter_apply(f: EnvFilter, host_env: [EnvVar]) -> [EnvVar] {
     kept = loop i {
         initial .out: [EnvVar] = [];
@@ -51,6 +66,7 @@ env_filter_apply(f: EnvFilter, host_env: [EnvVar]) -> [EnvVar] {
     }.out
 }
 
+/// Linearly looks up `key` in `vars`, returning its first matching value or `#notFound`.
 env_lookup(vars: [EnvVar], key: Utf8String) -> Utf8String | #notFound = loop i {
     initial .res: Utf8String | #notFound = #notFound;
     while i < vars.len && .res is #notFound;
@@ -59,6 +75,7 @@ env_lookup(vars: [EnvVar], key: Utf8String) -> Utf8String | #notFound = loop i {
     }
 }.res;
 
+/// Declarative specification of one child process invocation.
 struct ProcSpec {
     program: Utf8String,
     args: [Utf8String],
@@ -68,8 +85,10 @@ struct ProcSpec {
     need_network: bool,
 }
 
+/// Default child process timeout in milliseconds (`30_000 ms`).
 DEFAULT_PROC_TIMEOUT_MS = 30_000;
 
+/// Builds a hermetic `ProcSpec` (`30_000 ms` timeout, network disabled, hermetic baseline env).
 proc_spec_new(program: Utf8String, args: [Utf8String], cwd: Utf8String) -> ProcSpec = ProcSpec(
     program:,
     args:,
@@ -83,6 +102,7 @@ proc_spec_new(program: Utf8String, args: [Utf8String], cwd: Utf8String) -> ProcS
     need_network: false,
 );
 
+/// Explicit least-privilege process capability (program allowlist, network flag, timeout cap).
 struct ProcCap {
     local _tag: #procCap = #procCap,
     allowed_programs: Set(Utf8String),
@@ -90,23 +110,28 @@ struct ProcCap {
     max_timeout_ms: int,
 }
 
+/// Fail-closed capability denying every program, network access, and non-zero timeout.
 proc_cap_deny_all() -> ProcCap = ProcCap(allowed_programs: Set(), allow_network: false, max_timeout_ms: 0);
 
+/// Creates a `ProcCap` with empty program allowlist, `allow_network`, and `max(0, max_timeout_ms)`.
 proc_cap_new(max_timeout_ms: int, allow_network: bool) -> ProcCap = ProcCap(
     allowed_programs: Set(),
     allow_network:,
     max_timeout_ms: max(0, max_timeout_ms),
 );
 
+/// Adds `program` to `cap.allowed_programs`.
 proc_cap_allow_program(cap: ProcCap, program: Utf8String) -> ProcCap = cap with {
     allowed_programs = cap.allowed_programs.insert(program),
 };
 
+/// Closed failure union emitted by `proc_cap_validate` and `mock_proc_run`.
 type ProcError = #programNotAllowed(program: Utf8String)
     | #networkDenied
     | #timeoutExceeded(requested_ms: int, limit_ms: int)
     | #notStubbed(program: Utf8String);
 
+/// Validates `spec` against `cap`, failing closed on disallowed program, network, or timeout.
 proc_cap_validate(cap: ProcCap, spec: ProcSpec) -> #ok | ProcError = if !cap.allowed_programs.contains(
     spec.program,
 ) { #programNotAllowed(program: spec.program) } else if spec.need_network && !cap.allow_network {
@@ -115,27 +140,34 @@ proc_cap_validate(cap: ProcCap, spec: ProcSpec) -> #ok | ProcError = if !cap.all
     #timeoutExceeded(requested_ms: spec.timeout_ms, limit_ms: cap.max_timeout_ms)
 } else { #ok };
 
+/// Captured exit status and raw stdout/stderr byte streams of a completed process.
 struct ProcOutput { exit_code: int, stdout: [int], stderr: [int] }
 
+/// Returns `true` iff `output.exit_code == exit_ok()` (`0`).
 proc_output_ok(output: ProcOutput) -> bool = output.exit_code == exit_ok() test {
     ProcOutput(exit_code: 0, stdout: [], stderr: []) -> true,
     ProcOutput(exit_code: 1, stdout: [], stderr: []) -> false,
 }
 
+/// Deterministic in-memory mock process runner enforcing `proc_cap_validate` before stub lookup.
 struct MockProcRunner { local _tag: #mockProcRunner = #mockProcRunner, stubs: Utf8String ->? ProcOutput }
 
+/// Creates an empty `MockProcRunner` with zero registered program stubs.
 mock_proc_new() -> MockProcRunner = MockProcRunner(stubs: Map());
 
+/// Registers deterministic stub `output` for `program` in `r`.
 mock_proc_register(r: MockProcRunner, program: Utf8String, output: ProcOutput) -> MockProcRunner = r with {
     stubs = r.stubs.set(program, output),
 };
 
+/// Validates `spec` under `cap` before returning the registered stub output (or `#notStubbed`).
 mock_proc_run(r: MockProcRunner, cap: ProcCap, spec: ProcSpec) -> ProcOutput
     | ProcError = match proc_cap_validate(cap, spec) {
     #ok -> r.stubs.get(spec.program) else #notFound -> #notStubbed(program: spec.program),
     err -> err,
 };
 
+/// Extended failure union returned by real OS process execution entrypoints.
 type OsProcError = ProcError
     | #notFound
     | #permissionDenied
@@ -144,15 +176,10 @@ type OsProcError = ProcError
     | #timeout
     | #unsupportedProcOption(name: Utf8String);
 
-type RawProcOutcome = (int, Utf8String, Utf8String)
-    | #notFound
-    | #permissionDenied
-    | #invalidUtf8
-    | #ioError
-    | #timeout;
-
+/// Completed live OS process result carrying exit status, captured UTF-8 streams, and applied env.
 struct OsProcResult { exit_code: int, stdout: Utf8String, stderr: Utf8String, env_applied: [EnvVar] }
 
+/// Returns `true` iff `res.exit_code == exit_ok()` (`0`).
 os_proc_result_ok(res: OsProcResult) -> bool = res.exit_code == exit_ok() test {
     OsProcResult(exit_code: 0, stdout: "", stderr: "", env_applied: []) -> true,
     OsProcResult(exit_code: 1, stdout: "", stderr: "", env_applied: []) -> false,
@@ -166,6 +193,8 @@ local str_has_byte(s: Utf8String, target: int) -> bool = loop i {
     }
 }.hit;
 
+/// Validates `spec` options fail-closed (`program`, `cwd`, `args`, `env`, and `need_network`, which cannot be
+/// granted without a `#net` port capability or OS network-namespace mediator).
 local validate_proc_spec(spec: ProcSpec) -> #ok | #unsupportedProcOption(name: Utf8String) {
     args_ok = loop i {
         initial .ok = true;
@@ -188,240 +217,22 @@ local validate_proc_spec(spec: ProcSpec) -> #ok | #unsupportedProcOption(name: U
     if spec.program.byte_len == 0 || str_has_byte(spec.program, 0) || str_has_byte(spec.program, 61) {
         #unsupportedProcOption(name: "program")
     } else if spec.cwd.byte_len >= 3900 || str_has_byte(spec.cwd, 0) {
-        #unsupportedProcOption(name: "cwd") } else if !args_ok {
-        #unsupportedProcOption(name: "args")
-    } else if !env_ok { #unsupportedProcOption(name: "env") } else { #ok }
+        #unsupportedProcOption(name: "cwd")
+    } else if !args_ok { #unsupportedProcOption(name: "args") } else if !env_ok {
+        #unsupportedProcOption(name: "env")
+    } else if spec.need_network { #unsupportedProcOption(name: "need_network") } else { #ok }
 }
 
-@foreign("c", "gn_sys6")
-local c_sys6: (nr: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 | #lost;
-@foreign("c", "gn_mmap_buf")
-local c_mmap: (n: i64) -> i64 | #lost;
-@foreign("c", "gn_munmap_buf")
-local c_munmap: (p: i64, n: i64) -> i64 | #lost;
-@foreign("c", "gn_st64")
-local c_st64: (addr: i64, val: i64) -> i64 | #lost;
-@foreign("c", "gn_st32_le")
-local c_st32: (addr: i64, val: i64) -> i64 | #lost;
-@foreign("c", "gn_ld32_le")
-local c_ld32: (addr: i64) -> i64 | #lost;
-@foreign("c", "__rt_store_u8")
-local c_st8: (addr: i64, val: i64) -> () | #lost;
-@foreign("c", "__rt_load_u64")
-local c_ld64: (addr: i64) -> i64 | #lost;
-@foreign("c", "gn_valid_utf8")
-local c_valid_utf8: (buf: i64, n: i64) -> i64 | #lost;
-@foreign("c", "gn_alloc_str_raw")
-local c_alloc_str: (buf: i64, n: i64, is_ascii: bool) -> i64 | #lost;
-@foreign("c", "s1_str_concat")
-local c_take_str: (raw: i64, emp: Utf8String) -> Utf8String | #lost;
-@foreign("c", "s1_rc_drop")
-local c_rc_drop: (p: i64) -> () | #lost;
-
-local sys6(nr: int, a: int, b: int, c: int, d: int, e: int, f: int) -> int = c_sys6(nr, a, b, c, d, e, f)
-    else #lost -> @sentinel -5;
-local close2(a: int, b: int) -> int = sys6(3, a, 0, 0, 0, 0, 0) + sys6(3, b, 0, 0, 0, 0, 0);
-local unmap_if(p: i64, sz: int) -> int = if p == 0 { 0 } else { c_munmap(p, sz) else #lost -> @sentinel 0 };
-local wait_pid_retry(pid: int, st_p: i64) -> int = loop {
-    initial .rc = -4;
-    while .rc == -4;
-    .rc' = sys6(61, pid, st_p, 0, 0, 0, 0);
-}.rc;
-
-local write_cstr(dst: i64, s: Utf8String) -> i64 {
-    _ = loop i {
-        while i < s.byte_len;
-        _ = c_st8(dst + i, s.byte_at(i) else #outOfBounds -> @sentinel 0) else #lost -> @sentinel (());
-    };
-    _ = c_st8(dst + s.byte_len, 0) else #lost -> @sentinel (());
-    dst + s.byte_len + 1
-}
-
-local build_cstr_vec(items: [Utf8String]) -> (i64, int) {
-    tot = loop i {
-        initial .acc = 0;
-        while i < items.len;
-        .acc' = .acc + items[i].byte_len + 1;
-    }.acc;
-    ptrs_sz = (items.len + 1) * 8;
-    sz = ptrs_sz + tot + 16;
-    buf = c_mmap(sz) else #lost -> @sentinel 0;
-    if buf == 0 { (0, 0) } else {
-        _ = loop i {
-            initial .cur = buf + ptrs_sz;
-            while i < items.len;
-            _ = c_st64(buf + i * 8, .cur) else #lost -> @sentinel 0;
-            .cur' = write_cstr(.cur, items[i]);
-        };
-        _ = c_st64(buf + items.len * 8, 0) else #lost -> @sentinel 0;
-        (buf, sz)
-    }
-}
-
-local mono_ms(ts: i64) -> int {
-    _ = sys6(228, 1, ts, 0, 0, 0, 0);
-    (c_ld64(ts) else #lost -> @sentinel 0) * 1000 + (c_ld64(ts + 8) else #lost -> @sentinel 0) / 1_000_000
-}
-
-local read_fd_nb(fd: int, buf: i64, drain: i64, cur: int, cap: int) -> (int, bool) {
-    st = loop {
-        initial .n = cur;
-        initial .eof = false;
-        initial .go = true;
-        while .go;
-        r = if .n < cap { sys6(0, fd, buf + .n, cap - .n, 0, 0, 0) } else {
-            sys6(0, fd, drain, 4096, 0, 0, 0)
-        };
-        if r > 0 {
-            .n' = if .n < cap { .n + r } else { .n };
-        } else if r == 0 {
-            .eof' = true;
-            .go' = false;
-        } else if r != -4 { .go' = false; }
-    };
-    (st.n, st.eof)
-}
-
-local buf_to_utf8(buf: i64, n: int) -> Utf8String | #invalidUtf8 = if n <= 0 { "" } else {
-    u8 = c_valid_utf8(buf, n) else #lost -> @sentinel 0;
-    if u8 == 0 { #invalidUtf8 } else {
-        raw = c_alloc_str(buf, n, u8 == 2) else #lost -> @sentinel 0;
-        if raw == 0 { "" } else {
-            out = c_take_str(raw, "") else #lost -> @sentinel "";
-            _ = c_rc_drop(raw) else #lost -> @sentinel (());
-            out
-        }
-    }
-};
-
-local wait_and_drain(pid: int, o_r: int, e_r: int, io_b: i64, sc: i64, timeout_ms: int) -> (int, int, int)
-    | #timeout
-    | #ioError {
-    dl = if timeout_ms > 0 { mono_ms(sc + 16) + timeout_ms } else { 0 };
-    st = loop {
-        initial .ol = 0;
-        initial .el = 0;
-        initial .oe = false;
-        initial .ee = false;
-        initial .to = false;
-        while (!.oe || !.ee) && !.to;
-        rem = if timeout_ms > 0 { dl - mono_ms(sc + 16) } else { -1 };
-        if timeout_ms > 0 && rem <= 0 {
-            .to' = true;
-        } else {
-            _ = c_st32(sc + 32, if .oe { -1 } else { o_r }) else #lost -> @sentinel 0;
-            _ = c_st32(sc + 36, 1) else #lost -> @sentinel 0;
-            _ = c_st32(sc + 40, if .ee { -1 } else { e_r }) else #lost -> @sentinel 0;
-            _ = c_st32(sc + 44, 1) else #lost -> @sentinel 0;
-            pr = sys6(7, sc + 32, 2, rem, 0, 0, 0);
-            if pr != -4 {
-                if !.oe {
-                    (ol2, oe2) = read_fd_nb(o_r, io_b, io_b + 131072, .ol, 65536);
-                    .ol' = ol2;
-                    .oe' = oe2;
-                }
-                if !.ee {
-                    (el2, ee2) = read_fd_nb(e_r, io_b + 65536, io_b + 131072, .el, 65536);
-                    .el' = el2;
-                    .ee' = ee2;
-                }
-            }
-        }
-    };
-    if st.to {
-        _ = sys6(62, pid, 9, 0, 0, 0, 0) + wait_pid_retry(pid, sc + 48);
-        #timeout
-    } else if wait_pid_retry(pid, sc + 48) < 0 { #ioError } else {
-        ws = c_ld32(sc + 48) else #lost -> @sentinel 0;
-        (if ws mod 128 == 0 { ws / 256 mod 256 } else { 128 + ws mod 128 }, st.ol, st.el)
-    }
-}
-
-local run_forked(
-    prog_p: i64,
-    av_b: i64,
-    ev_b: i64,
-    meta: i64,
-    has_cwd: bool,
-    timeout_ms: int,
-) -> RawProcOutcome {
-    if sys6(293, meta, 524288, 0, 0, 0, 0) < 0 || sys6(293, meta + 8, 524288, 0, 0, 0, 0) < 0 {
-        #ioError
-    } else {
-        o_r = c_ld32(meta) else #lost -> @sentinel -1;
-        o_w = c_ld32(meta + 4) else #lost -> @sentinel -1;
-        e_r = c_ld32(meta + 8) else #lost -> @sentinel -1;
-        e_w = c_ld32(meta + 12) else #lost -> @sentinel -1;
-        pid = sys6(57, 0, 0, 0, 0, 0, 0);
-        if pid == 0 {
-            _ = close2(o_r, e_r) + sys6(33, o_w, 1, 0, 0, 0, 0) + sys6(33, e_w, 2, 0, 0, 0, 0);
-            _ = close2(o_w, e_w);
-            if !has_cwd || sys6(80, meta + 64, 0, 0, 0, 0, 0) == 0 {
-                _ = sys6(59, prog_p, av_b, ev_b, 0, 0, 0);
-            }
-            _ = sys6(60, 127, 0, 0, 0, 0, 0);
-            #ioError
-        } else if pid < 0 {
-            _ = close2(o_r, o_w) + close2(e_r, e_w);
-            #ioError
-        } else {
-            _ = close2(o_w, e_w);
-            _ = sys6(72, o_r, 4, 2048, 0, 0, 0) + sys6(72, e_r, 4, 2048, 0, 0, 0);
-            io_b = c_mmap(135168) else #lost -> @sentinel 0;
-            r2: RawProcOutcome = if io_b == 0 {
-                _ = sys6(62, pid, 9, 0, 0, 0, 0) + wait_pid_retry(pid, meta + 48);
-                #ioError
-            } else {
-                match wait_and_drain(pid, o_r, e_r, io_b, meta, timeout_ms) {
-                    (code, ol, el) -> match buf_to_utf8(io_b, ol) {
-                        #invalidUtf8 -> #invalidUtf8,
-                        (os is Utf8String) -> match buf_to_utf8(io_b + 65536, el) {
-                            #invalidUtf8 -> #invalidUtf8,
-                            (es is Utf8String) -> (code, os, es),
-                        },
-                    },
-                    #timeout -> #timeout,
-                    #ioError -> #ioError,
-                }
-            };
-            _ = close2(o_r, e_r) + unmap_if(io_b, 135168);
-            r2
-        }
-    }
-}
-
-/// Executes `spec` on POSIX with real hermetic `envp`, `chdir(cwd)`, and `timeout_ms` enforcement.
-local exec_posix_proc(spec: ProcSpec) -> RawProcOutcome {
-    av = loop i {
-        initial .out = [spec.program];
-        while i < spec.args.len;
-        .out' = .out.push(spec.args[i]);
-    }.out;
+local exec_spec_os(spec: ProcSpec) -> RawProcOutcome {
     ev = loop i {
         initial .out: [Utf8String] = [];
         while i < spec.env.len;
         .out' = .out.push(spec.env[i].key ++ "=" ++ spec.env[i].val);
     }.out;
-    (av_b, av_sz) = build_cstr_vec(av);
-    (ev_b, ev_sz) = build_cstr_vec(ev);
-    meta = c_mmap(4096) else #lost -> @sentinel 0;
-    res: RawProcOutcome = if av_b == 0 || ev_b == 0 || meta == 0 { #ioError } else {
-        prog_p = c_ld64(av_b) else #lost -> @sentinel 0;
-        has_cwd = spec.cwd.byte_len > 0 && spec.cwd.byte_len < 3900;
-        _ = if has_cwd { write_cstr(meta + 64, spec.cwd) } else { 0 };
-        acc = sys6(21, prog_p, 1, 0, 0, 0, 0);
-        cwd_fd = if has_cwd { sys6(257, -100, meta + 64, 65536, 0, 0, 0) } else { 0 };
-        _ = if has_cwd && cwd_fd >= 0 { sys6(3, cwd_fd, 0, 0, 0, 0, 0) } else { 0 };
-        if acc == -2 || has_cwd && cwd_fd == -2 { #notFound } else if acc == -13 || has_cwd && cwd_fd == -13 {
-            #permissionDenied
-        } else if acc < 0 || has_cwd && cwd_fd < 0 { #notFound } else {
-            run_forked(prog_p, av_b, ev_b, meta, has_cwd, spec.timeout_ms)
-        }
-    };
-    _ = unmap_if(av_b, av_sz) + unmap_if(ev_b, ev_sz) + unmap_if(meta, 4096);
-    res
+    rt_exec_proc(spec.program, spec.args, ev, spec.cwd, spec.timeout_ms)
 }
 
+/// Maps a raw OS execution outcome and applied environment into `OsProcResult | OsProcError`.
 os_proc_map_result(raw: RawProcOutcome, env: [EnvVar]) -> OsProcResult | OsProcError = match raw {
     #notFound -> #notFound,
     #permissionDenied -> #permissionDenied,
@@ -431,17 +242,20 @@ os_proc_map_result(raw: RawProcOutcome, env: [EnvVar]) -> OsProcResult | OsProcE
     (code, out, err) -> OsProcResult(exit_code: code, stdout: out, stderr: err, env_applied: env),
 };
 
+/// Validates `spec` against `cap` and executes the real OS child process directly without shell interpolation
+/// via `src.sys.proc_rt.rt_exec_proc`.
 os_proc_run(cap: ProcCap, spec: ProcSpec) -> OsProcResult | OsProcError = match proc_cap_validate(cap, spec) {
-    #ok -> match validate_proc_spec(spec) {
-        #ok -> os_proc_map_result(exec_posix_proc(spec), spec.env),
-        e -> e,
-    },
+    #ok -> match validate_proc_spec(spec) { #ok -> os_proc_map_result(exec_spec_os(spec), spec.env), e -> e },
     e -> e,
 };
 
+/// Filters `host_env` through hermetic `filter`, validates `spec` under `cap`, and executes the child process
+/// on the OS without ambient environment leakage.
 os_proc_run_hermetic(cap: ProcCap, filter: EnvFilter, host_env: [EnvVar], spec: ProcSpec) -> OsProcResult
     | OsProcError = os_proc_run(cap, spec with { env = env_filter_apply(filter, host_env) });
 
+/// Result of auditing both `ProcCap` policy rejection and OS sandbox denial alongside an allowed real child
+/// process invocation.
 struct OsProcAudit {
     allowed_ok: bool,
     exit_code: int,
@@ -451,6 +265,7 @@ struct OsProcAudit {
     os_denied: bool,
 }
 
+/// Evaluates raw OS outcomes for `allowed_spec` and `os_blocked_exe` into a structured `OsProcAudit`.
 os_proc_eval_audit_outcomes(
     env_applied: [EnvVar],
     cap_denied: bool,
@@ -475,6 +290,8 @@ os_proc_eval_audit_outcomes(
     )
 }
 
+/// Runs a single-session OS process audit: validates `cap_blocked_spec` fails closed under `cap`, filters
+/// `host_env` hermetically, runs `allowed_spec`, and probes `os_blocked_exe`.
 os_proc_audit_allowlist(
     cap: ProcCap,
     filter: EnvFilter,
@@ -489,8 +306,8 @@ os_proc_audit_allowlist(
         os_proc_eval_audit_outcomes(f, cd, #notFound, #notFound)
     } else {
         eff = allowed_spec with { env = f };
-        ar = match validate_proc_spec(eff) { #ok -> exec_posix_proc(eff), _ -> #ioError };
-        br = exec_posix_proc(proc_spec_new(os_blocked_exe, [], ""));
+        ar = match validate_proc_spec(eff) { #ok -> exec_spec_os(eff), _ -> #ioError };
+        br = exec_spec_os(proc_spec_new(os_blocked_exe, [], ""));
         os_proc_eval_audit_outcomes(f, cd, ar, br)
     }
 }

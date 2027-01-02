@@ -1,9 +1,11 @@
 //! OS cryptographic entropy source and CSPRNG seeder (`libzed::random::os_entropy`,
 //! `PortCaps = [#random, #foreign]`).
 //!
-//! Draws live kernel entropy via the runtime syscall bridge (`getrandom`) into slab-pooled scratch buffers
-//! (zero `mmap`/`munmap` thrash, zero leaks) and seeds `src.random.csprng.CryptoRandom` with 32 real OS
-//! entropy bytes checked by the NIST SP 800-90B continuous health monitor.
+//! Draws live kernel entropy via the portable runtime export `s1_random_bytes` (with automatic
+//! `openat("/dev/urandom", O_RDONLY | O_CLOEXEC)` + `read` fallback on POSIX hosts where `getrandom` returns
+//! `-ENOSYS`, such as macOS or older Linux kernels) into slab-pooled scratch buffers (zero `mmap`/`munmap`
+//! thrash, zero leaks), then seeds `src.random.csprng.CryptoRandom` with 32 real OS entropy bytes checked by
+//! the NIST SP 800-90B continuous health monitor.
 
 PortCaps = [#random, #foreign];
 
@@ -11,6 +13,12 @@ import src.random.csprng.{CryptoRandom, random_crypto_from_entropy};
 
 /// Canonical CSPRNG state seeded from live OS entropy (re-exported `CryptoRandom`).
 type CsprngState = CryptoRandom;
+
+@foreign("c", "s1_random_bytes")
+local c_random_bytes: (n: i64) -> i64 | #lost;
+
+@foreign("c", "s1_rc_drop")
+local c_rc_drop: (p: i64) -> () | #lost;
 
 @foreign("c", "__rt_syscall6")
 local c_syscall6: (nr: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 | #lost;
@@ -24,27 +32,78 @@ local c_slab_free: (p: i64, n: i64) -> i64 | #lost;
 @foreign("c", "gn_ld8")
 local c_ld8: (addr: i64) -> i64 | #lost;
 
-local SYS_GETRANDOM = 318;
+@foreign("c", "__rt_store_u8")
+local c_st8: (addr: i64, val: i64) -> () | #lost;
+
+local SYS_READ = 0;
+
+local SYS_CLOSE = 3;
+
+local SYS_OPENAT = 257;
+
+local AT_FDCWD = -100;
+
+local O_RDONLY_CLOEXEC = 524288;
 
 local EINTR = -4;
 
 local SEED_BYTES = 32;
 
-local fill_os_buf(buf: i64, n: int) -> bool {
-    st = loop step {
-        initial .off = 0;
-        initial .failed = false;
-        while .off < n && !.failed && step < 4096;
-        got = c_syscall6(SYS_GETRANDOM, buf + .off, n - .off, 0, 0, 0, 0) else #lost -> @sentinel -5;
-        if got > 0 {
-            .off' = .off + got;
-        } else if got == EINTR {
-            .off' = .off;
-        } else {
-            .failed' = true;
-        }
+local st8(addr: i64, val: int) -> () = c_st8(addr, val) else #lost -> @sentinel (());
+
+local zero_buf(buf: i64, n: int) -> () {
+    _ = loop i {
+        while i < n;
+        _ = st8(buf + i, 0);
     };
-    !st.failed && st.off == n
+    ()
+}
+
+local write_dev_urandom(dst: i64) -> () {
+    // "/dev/urandom\0"
+    _ = st8(dst, 47);
+    _ = st8(dst + 1, 100);
+    _ = st8(dst + 2, 101);
+    _ = st8(dst + 3, 118);
+    _ = st8(dst + 4, 47);
+    _ = st8(dst + 5, 117);
+    _ = st8(dst + 6, 114);
+    _ = st8(dst + 7, 97);
+    _ = st8(dst + 8, 110);
+    _ = st8(dst + 9, 100);
+    _ = st8(dst + 10, 111);
+    _ = st8(dst + 11, 109);
+    _ = st8(dst + 12, 0);
+    ()
+}
+
+local open_urandom_retry(path_p: i64) -> int = loop step {
+    initial .fd = EINTR;
+    while .fd == EINTR && step < 32;
+    .fd' = c_syscall6(SYS_OPENAT, AT_FDCWD, path_p, O_RDONLY_CLOEXEC, 0, 0, 0) else #lost -> @sentinel -5;
+}.fd;
+
+local fill_from_urandom(buf: i64, n: int) -> bool {
+    path_p = buf + n;
+    _ = write_dev_urandom(path_p);
+    fd = open_urandom_retry(path_p);
+    if fd < 0 { false } else {
+        st = loop step {
+            initial .off = 0;
+            initial .failed = false;
+            while .off < n && !.failed && step < 4096;
+            got = c_syscall6(SYS_READ, fd, buf + .off, n - .off, 0, 0, 0) else #lost -> @sentinel -5;
+            if got > 0 {
+                .off' = .off + got;
+            } else if got == EINTR {
+                .off' = .off;
+            } else {
+                .failed' = true;
+            }
+        };
+        _cl = c_syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0) else #lost -> @sentinel 0;
+        !st.failed && st.off == n
+    }
 }
 
 local read_u8_list(buf: i64, n: int) -> [int[0..=255]] = loop i {
@@ -55,6 +114,20 @@ local read_u8_list(buf: i64, n: int) -> [int[0..=255]] = loop i {
     .out' = .out.push(b);
 }.out;
 
+local urandom_random_bytes(len: int[0..=65536]) -> [int[0..=255]] | #entropyUnavailable {
+    total = len + 16;
+    buf = c_slab_alloc(total) else #lost -> @sentinel 0;
+    if buf == 0 { #entropyUnavailable } else {
+        ok = fill_from_urandom(buf, len);
+        res: [int[0..=255]] | #entropyUnavailable = if ok { read_u8_list(buf, len) } else {
+            #entropyUnavailable
+        };
+        _ = zero_buf(buf, total);
+        _fb = c_slab_free(buf, total) else #lost -> @sentinel 0;
+        res
+    }
+}
+
 local widen_bytes(bs: [int[0..=255]]) -> [int] = loop i {
     initial .out: [int] = [];
     while i < bs.len;
@@ -64,17 +137,18 @@ local widen_bytes(bs: [int[0..=255]]) -> [int] = loop i {
 
 /// Reads [len] cryptographically secure random bytes from the host OS entropy pool.
 ///
-/// Fails closed with `#entropyUnavailable` if the OS entropy call fails or cannot supply all [len] bytes.
+/// Uses the portable runtime `s1_random_bytes` export first (Linux `getrandom` across x86-64/ARM64/RV64, and
+/// Windows `BCryptGenRandom` once wired in the runtime), falling back to `openat("/dev/urandom")` + `read` on
+/// POSIX hosts (such as macOS) where `getrandom` returns `-ENOSYS`. Fails closed with `#entropyUnavailable`
+/// if OS entropy cannot supply all [len] bytes.
 os_random_bytes(len: int[0..=65536]) -> [int[0..=255]] | #entropyUnavailable = if len == 0 { [] } else {
-    buf = c_slab_alloc(len) else #lost -> @sentinel 0;
-    if buf == 0 { #entropyUnavailable } else {
-        ok = fill_os_buf(buf, len);
-        res: [int[0..=255]] | #entropyUnavailable = if ok { read_u8_list(buf, len) } else {
-            #entropyUnavailable
-        };
-        _fb = c_slab_free(buf, len) else #lost -> @sentinel 0;
-        res
-    }
+    raw = c_random_bytes(len) else #lost -> @sentinel 0;
+    if raw != 0 {
+        out = read_u8_list(raw + 8, len);
+        _ = zero_buf(raw + 8, len);
+        _dr = c_rc_drop(raw) else #lost -> @sentinel (());
+        out
+    } else { urandom_random_bytes(len) }
 };
 
 /// Constructs a healthy ChaCha20 DRBG (`CsprngState`) seeded with 32 live OS entropy bytes.

@@ -1,126 +1,19 @@
-//! Portable pure-RT socket FFI bridge (`libzed::net::socket_rt`, `PortCaps = [#net, #foreign]`).
+//! Portable pure-RT socket bridge (`libzed::net::socket_rt`, `PortCaps = [#net, #foreign]`).
 //!
-//! Manifest grant: `src.net.socket_rt: net`. Uses portable pure-Zed runtime C-ABI imports (`s1_net_*`,
-//! `s1_reactor_*`, `rt_exp_linux_sys_nr`, `gds_poll`, `s1_slab_buf_alloc` / `s1_slab_buf_free`) with zero
-//! hardcoded x86-64 syscall numbers, zero per-call `mmap`/`munmap` page thrash, zero libc, and zero C shims.
+//! Manifest grant: `src.net.socket_rt: net`. Wires all 25 TCP, UDP, `AF_UNIX`, address-query, socket-option,
+//! poll, and close operations directly to Zed's capability-gated `net*` compiler builtins (lowered to
+//! pure-Zed `s1_net_*` 2-word `S1NetWord` runtime C-ABI exports with zero libc, zero C shims, arbitrary
+//! IPv4/IPv6/fixed-port support, and zero `#ioError` stubs).
 
 PortCaps = [#net, #foreign];
 
-import src.net.ip_addr.{SocketAddr, parse_socket_addr};
 import src.net.socket_types.{NetError, UdpBytesDatagram, UdpDatagram};
-import src.text.text.ascii.{ascii_int_to_dec};
-
-@foreign("c", "s1_net_close")
-local c_net_close: (fd: i64) -> i64 | #lost;
-
-@foreign("c", "s1_net_tcp_shutdown")
-local c_net_tcp_shutdown: (fd: i64, how: i64) -> i64 | #lost;
-
-@foreign("c", "s1_net_set_read_timeout")
-local c_net_set_read_timeout: (fd: i64, timeout_ms: i64) -> i64 | #lost;
-
-@foreign("c", "s1_net_set_write_timeout")
-local c_net_set_write_timeout: (fd: i64, timeout_ms: i64) -> i64 | #lost;
-
-@foreign("c", "s1_net_set_nodelay")
-local c_net_set_nodelay: (fd: i64, enabled: bool) -> i64 | #lost;
-
-@foreign("c", "s1_net_set_keepalive")
-local c_net_set_keepalive: (fd: i64, enabled: bool) -> i64 | #lost;
-
-@foreign("c", "s1_net_set_nonblocking")
-local c_net_set_nonblocking: (fd: i64, enabled: bool) -> i64 | #lost;
-
-@foreign("c", "s1_reactor_tcp_listen_loopback")
-local c_tcp_listen_loopback: () -> i64 | #lost;
-
-@foreign("c", "s1_reactor_tcp_connect_loopback")
-local c_tcp_connect_loopback: (port: i64) -> i64 | #lost;
-
-@foreign("c", "s1_reactor_tcp_accept_nb")
-local c_tcp_accept_nb: (fd: i64) -> i64 | #lost;
-
-@foreign("c", "s1_reactor_sock_port")
-local c_sock_port: (fd: i64) -> i64 | #lost;
-
-@foreign("c", "gds_poll")
-local c_gds_poll: (pg: i64, fd: i64, events: i64, timeout_ms: i64) -> i64 | #lost;
-
-@foreign("c", "rt_exp_linux_sys_nr")
-local c_sys_nr: (op: i64) -> i64 | #lost;
-
-@foreign("c", "gn_sys_retry")
-local c_sys_retry: (nr: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 | #lost;
-
-@foreign("c", "s1_slab_buf_alloc")
-local c_slab_alloc: (n: i64) -> i64 | #lost;
-
-@foreign("c", "s1_slab_buf_free")
-local c_slab_free: (p: i64, n: i64) -> i64 | #lost;
-
-@foreign("c", "gn_errno_tag")
-local c_errno_tag: (raw: i64) -> i64 | #lost;
-
-@foreign("c", "gn_valid_utf8")
-local c_valid_utf8: (buf: i64, n: i64) -> i64 | #lost;
-
-@foreign("c", "gn_alloc_str_raw")
-local c_alloc_str_raw: (buf: i64, n: i64, is_ascii: bool) -> i64 | #lost;
-
-@foreign("c", "gn_alloc_bytes_raw")
-local c_alloc_bytes_raw: (buf: i64, n: i64) -> i64 | #lost;
-
-@foreign("c", "s1_bytes_borrowed_ptr")
-local c_str_ptr: (s: Utf8String) -> i64 | #lost;
-
-@foreign("c", "s1_bytes_borrowed_ptr")
-local c_bytes_ptr: (b: Bytes) -> i64 | #lost;
 
 @foreign("c", "s1_str_concat")
 local c_take_str: (raw: i64, emp: Utf8String) -> Utf8String | #lost;
 
-@foreign("c", "s1_str_concat")
-local c_take_bytes: (raw: i64, emp: Bytes) -> Bytes | #lost;
-
 @foreign("c", "s1_rc_drop")
 local c_rc_drop: (p: i64) -> () | #lost;
-
-local MAX_RECV_BYTES = 16777216;
-
-local TAG_OK = 1714698159;
-
-local TAG_NOT_FOUND = 274611430;
-
-local TAG_PERM_DENIED = 82541881;
-
-local TAG_TIMEOUT = 402031496;
-
-local OP_READ = 0;
-
-local OP_WRITE = 1;
-
-local valid_fd(fd: int) -> bool = fd >= 0 && fd < 1048576;
-
-local map_errno(raw: int) -> NetError {
-    t = c_errno_tag(raw) else #lost -> @sentinel 0;
-    if t == TAG_NOT_FOUND { #notFound } else if t == TAG_PERM_DENIED { #permissionDenied } else if t
-        == TAG_TIMEOUT { #timeout } else { #ioError }
-}
-
-local decode_ok_tag(tag: i64) -> #ok | NetError = if tag == TAG_OK { #ok } else if tag == TAG_NOT_FOUND {
-    #notFound
-} else if tag == TAG_PERM_DENIED { #permissionDenied } else if tag == TAG_TIMEOUT { #timeout } else {
-    #ioError
-};
-
-local is_ipv4_loopback(sa: SocketAddr) -> bool = match sa.ip {
-    #v4(ip) -> ip.a == 127 && ip.b == 0 && ip.c == 0 && ip.d == 1,
-    _ -> false,
-};
-
-local free_slab(buf: i64, nbytes: int) -> int = if buf == 0 { 0 } else {
-    c_slab_free(buf, nbytes) else #lost -> @sentinel 0
-};
 
 /// Releases a non-zero owned runtime heap handle via `s1_rc_drop`.
 rt_drop_raw(p: i64) -> () {
@@ -138,209 +31,99 @@ rt_take_str(raw: i64) -> Utf8String = if raw == 0 { "" } else {
     out
 };
 
-local take_bytes(raw: i64) -> Bytes = if raw == 0 { Bytes() } else {
-    out = c_take_bytes(raw, Bytes()) else #lost -> @sentinel Bytes();
-    _ = rt_drop_raw(raw);
-    if out is Bytes then out else Bytes()
+/// Opens, sets `SO_REUSEADDR`, binds, and listens on TCP IPv4/IPv6 [addr] (arbitrary IP and port).
+rt_tcp_listen(addr: Utf8String) -> int | NetError = netTcpListen(addr);
+
+/// Opens a TCP socket and connects to IPv4/IPv6 or DNS-resolved [addr].
+rt_tcp_connect(addr: Utf8String) -> int | NetError = netTcpConnect(addr);
+
+/// Opens, sets `SO_REUSEADDR`, and binds a UDP IPv4/IPv6 socket on [addr].
+rt_udp_bind(addr: Utf8String) -> int | NetError = netUdpBind(addr);
+
+/// Opens, binds, and listens on a stream `AF_UNIX` domain socket at [path].
+rt_unix_listen(path: Utf8String) -> int | NetError = netUnixListen(path);
+
+/// Connects to an `AF_UNIX` stream domain socket at [path].
+rt_unix_connect(path: Utf8String) -> int | NetError = netUnixConnect(path);
+
+/// Accepts one inbound stream connection on TCP or `AF_UNIX` listener [fd].
+rt_accept(fd: int) -> int | NetError = netTcpAccept(fd);
+
+/// Accepts one inbound `AF_UNIX` stream connection on listener [fd].
+rt_unix_accept(fd: int) -> int | NetError = netUnixAccept(fd);
+
+/// Sends UTF-8 string [data] on stream socket [fd].
+rt_tcp_send(fd: int, data: Utf8String) -> int | NetError = netTcpSend(fd, data);
+
+/// Sends raw [Bytes] [data] on stream socket [fd].
+rt_tcp_send_bytes(fd: int, data: Bytes) -> int | NetError = netTcpSendBytes(fd, data);
+
+/// Receives up to [max_bytes] UTF-8 bytes from stream socket [fd].
+rt_tcp_recv(fd: int, max_bytes: int) -> Utf8String | NetError = netTcpRecv(fd, max_bytes);
+
+/// Receives up to [max_bytes] raw binary bytes from stream socket [fd].
+rt_tcp_recv_bytes(fd: int, max_bytes: int) -> Bytes | NetError = netTcpRecvBytes(fd, max_bytes);
+
+/// Shuts down read (`0`), write (`1`), or both (`2`) halves of stream socket [fd].
+rt_tcp_shutdown(fd: int, how: int) -> #ok | NetError = netTcpShutdown(fd, how);
+
+/// Queries the bound local address of socket [fd] via `getsockname`.
+rt_local_addr(fd: int) -> Utf8String | NetError = netLocalAddr(fd);
+
+/// Queries the remote peer address of connected socket [fd] via `getpeername`.
+rt_peer_addr(fd: int) -> Utf8String | NetError = netPeerAddr(fd);
+
+/// Sets `SO_RCVTIMEO` on [fd] to [timeout_ms] milliseconds.
+rt_set_read_timeout(fd: int, timeout_ms: int) -> #ok | NetError = netSetReadTimeout(fd, timeout_ms);
+
+/// Sets `SO_SNDTIMEO` on [fd] to [timeout_ms] milliseconds.
+rt_set_write_timeout(fd: int, timeout_ms: int) -> #ok | NetError = netSetWriteTimeout(fd, timeout_ms);
+
+/// Sets `TCP_NODELAY` on [fd].
+rt_set_nodelay(fd: int, enabled: bool) -> #ok | NetError = netSetNodelay(fd, enabled);
+
+/// Sets `SO_KEEPALIVE` on [fd].
+rt_set_keepalive(fd: int, enabled: bool) -> #ok | NetError = netSetKeepalive(fd, enabled);
+
+/// Toggles `O_NONBLOCK` on [fd].
+rt_set_nonblocking(fd: int, enabled: bool) -> #ok | NetError = netSetNonblocking(fd, enabled);
+
+/// Polls [fd] for [events] up to [timeout_ms] milliseconds.
+rt_poll(fd: int, events: int, timeout_ms: int) -> int | NetError = netPoll(fd, events, timeout_ms);
+
+/// Closes socket descriptor [fd].
+rt_close(fd: int) -> #ok | NetError = netClose(fd);
+
+/// Sends UTF-8 UDP datagram [data] to [peer] via [fd].
+rt_udp_send_to(fd: int, peer: Utf8String, data: Utf8String) -> int | NetError = netUdpSendTo(fd, peer, data);
+
+/// Sends raw [Bytes] UDP datagram [data] to [peer] via [fd].
+rt_udp_send_to_bytes(fd: int, peer: Utf8String, data: Bytes) -> int | NetError = netUdpSendToBytes(
+    fd,
+    peer,
+    data,
+);
+
+/// Receives one UTF-8 UDP datagram of up to [max_bytes] from [fd].
+rt_udp_recv_from(fd: int, max_bytes: int) -> UdpDatagram | NetError = match netUdpRecvFrom(fd, max_bytes) {
+    (peer_addr, data) -> UdpDatagram(data:, peer_addr:),
+    #notFound -> #notFound,
+    #permissionDenied -> #permissionDenied,
+    #limitExceeded -> #limitExceeded,
+    #invalidUtf8 -> #invalidUtf8,
+    #ioError -> #ioError,
+    #timeout -> #timeout,
 };
 
-local send_stream_ptr(fd: int, dptr: i64, dlen: int) -> int | NetError {
-    if !valid_fd(fd) { #notFound } else if dptr == 0 || dlen <= 0 { 0 } else {
-        nr_wr = c_sys_nr(OP_WRITE) else #lost -> @sentinel -1;
-        if nr_wr < 0 { #ioError } else {
-            st = loop step {
-                initial .off = 0;
-                initial .err = 0;
-                initial .done = false;
-                while .off < dlen && .err == 0 && !.done && step < 4096;
-                n = c_sys_retry(nr_wr, fd, dptr + .off, dlen - .off, 0, 0, 0) else #lost -> @sentinel -5;
-                if n > 0 {
-                    .off' = .off + n;
-                } else if n == -11 && .off > 0 {
-                    .done' = true;
-                } else {
-                    .err' = if n < 0 { n } else { -32 };
-                }
-            };
-            if st.err != 0 { map_errno(st.err) } else { st.off }
-        }
-    }
-}
-
-/// Opens, binds, and listens on TCP loopback (`127.0.0.1:0`) via portable runtime C-ABI.
-rt_tcp_listen(addr: Utf8String) -> int | NetError = match parse_socket_addr(addr) {
-    (sa is SocketAddr) -> if is_ipv4_loopback(sa) && sa.port == 0 {
-        fd = c_tcp_listen_loopback() else #lost -> @sentinel -5;
-        if fd < 0 { map_errno(fd) } else {
-            _nb = c_net_set_nonblocking(fd, false) else #lost -> @sentinel 0;
-            fd
-        }
-    } else { #ioError },
-    _ -> #ioError,
+/// Receives one raw [Bytes] UDP datagram of up to [max_bytes] from [fd].
+rt_udp_recv_from_bytes(fd: int, max_bytes: int) -> UdpBytesDatagram | NetError = match netUdpRecvFromBytes(
+    fd,
+    max_bytes,
+) {
+    (peer_addr, data) -> UdpBytesDatagram(data:, peer_addr:),
+    #notFound -> #notFound,
+    #permissionDenied -> #permissionDenied,
+    #limitExceeded -> #limitExceeded,
+    #ioError -> #ioError,
+    #timeout -> #timeout,
 };
-
-/// Opens a TCP socket and connects to IPv4 loopback [addr] via portable runtime C-ABI.
-rt_tcp_connect(addr: Utf8String) -> int | NetError = match parse_socket_addr(addr) {
-    (sa is SocketAddr) -> if is_ipv4_loopback(sa) && sa.port > 0 {
-        fd = c_tcp_connect_loopback(sa.port) else #lost -> @sentinel -5;
-        if fd < 0 { map_errno(fd) } else {
-            _nb = c_net_set_nonblocking(fd, false) else #lost -> @sentinel 0;
-            fd
-        }
-    } else { #ioError },
-    _ -> #ioError,
-};
-
-/// Binds a UDP socket on [addr] (fails closed until 1-word runtime C-ABI export is available).
-rt_udp_bind(addr: Utf8String) -> int | NetError = if addr.byte_len == 0 { #ioError } else { #ioError };
-
-/// Opens a stream `AF_UNIX` listener at [path] (fails closed until 1-word runtime C-ABI export).
-rt_unix_listen(path: Utf8String) -> int | NetError = if path.byte_len == 0 { #ioError } else { #ioError };
-
-/// Connects to an `AF_UNIX` stream socket at [path] (fails closed until 1-word runtime C-ABI export).
-rt_unix_connect(path: Utf8String) -> int | NetError = if path.byte_len == 0 { #ioError } else { #ioError };
-
-/// Accepts one inbound stream connection on [fd] via portable runtime C-ABI.
-rt_accept(fd: int) -> int | NetError = if !valid_fd(fd) { #notFound } else {
-    cfd0 = c_tcp_accept_nb(fd) else #lost -> @sentinel -5;
-    cfd = if cfd0 == -11 {
-        pg = c_slab_alloc(64) else #lost -> @sentinel 0;
-        rc = if pg == 0 { -5 } else { c_gds_poll(pg, fd, 1, 5000) else #lost -> @sentinel -5 };
-        _f = free_slab(pg, 64);
-        if rc > 0 { c_tcp_accept_nb(fd) else #lost -> @sentinel -5 } else if rc == 0 { -11 } else { rc }
-    } else { cfd0 };
-    if cfd < 0 { map_errno(cfd) } else {
-        _nb = c_net_set_nonblocking(cfd, false) else #lost -> @sentinel 0;
-        cfd
-    }
-};
-
-/// Sends UTF-8 string [data] on stream socket [fd], keeping [data] live across the runtime write.
-rt_tcp_send(fd: int, data: Utf8String) -> int | NetError {
-    dptr = c_str_ptr(data) else #lost -> @sentinel 0;
-    res = send_stream_ptr(fd, dptr, data.byte_len);
-    if data.byte_len < 0 { #ioError } else { res }
-}
-
-/// Sends raw [Bytes] [data] on stream socket [fd], keeping [data] live across the runtime write.
-rt_tcp_send_bytes(fd: int, data: Bytes) -> int | NetError {
-    dptr = c_bytes_ptr(data) else #lost -> @sentinel 0;
-    res = send_stream_ptr(fd, dptr, data.len);
-    if data.len < 0 { #ioError } else { res }
-}
-
-/// Receives up to [max_bytes] UTF-8 bytes from stream socket [fd] using slab-pooled buffers.
-rt_tcp_recv(fd: int, max_bytes: int) -> Utf8String | NetError {
-    if !valid_fd(fd) { #notFound } else if max_bytes <= 0 || max_bytes > MAX_RECV_BYTES {
-        #limitExceeded
-    } else {
-        nr_rd = c_sys_nr(OP_READ) else #lost -> @sentinel -1;
-        buf = if nr_rd < 0 { 0 } else { c_slab_alloc(max_bytes) else #lost -> @sentinel 0 };
-        if buf == 0 { #ioError } else {
-            nr = c_sys_retry(nr_rd, fd, buf, max_bytes, 0, 0, 0) else #lost -> @sentinel -5;
-            res: Utf8String | NetError = if nr < 0 { map_errno(nr) } else if nr == 0 { "" } else {
-                u8 = c_valid_utf8(buf, nr) else #lost -> @sentinel 0;
-                if u8 == 0 { #invalidUtf8 } else {
-                    rt_take_str(c_alloc_str_raw(buf, nr, u8 == 2) else #lost -> @sentinel 0)
-                }
-            };
-            _fb = free_slab(buf, max_bytes);
-            res
-        }
-    }
-}
-
-/// Receives up to [max_bytes] raw binary bytes from stream socket [fd] using slab-pooled buffers.
-rt_tcp_recv_bytes(fd: int, max_bytes: int) -> Bytes | NetError {
-    if !valid_fd(fd) { #notFound } else if max_bytes <= 0 || max_bytes > MAX_RECV_BYTES {
-        #limitExceeded
-    } else {
-        nr_rd = c_sys_nr(OP_READ) else #lost -> @sentinel -1;
-        buf = if nr_rd < 0 { 0 } else { c_slab_alloc(max_bytes) else #lost -> @sentinel 0 };
-        if buf == 0 { #ioError } else {
-            nr = c_sys_retry(nr_rd, fd, buf, max_bytes, 0, 0, 0) else #lost -> @sentinel -5;
-            res: Bytes | NetError = if nr < 0 { map_errno(nr) } else if nr == 0 { Bytes() } else {
-                take_bytes(c_alloc_bytes_raw(buf, nr) else #lost -> @sentinel 0)
-            };
-            _fb = free_slab(buf, max_bytes);
-            res
-        }
-    }
-}
-
-/// Shuts down read (`0`), write (`1`), or both (`2`) halves of stream socket [fd] via `s1_net_tcp_shutdown`.
-rt_tcp_shutdown(fd: int, how: int) -> #ok | NetError = if !valid_fd(fd) { #notFound } else if how < 0
-    || how > 2 { #ioError } else { decode_ok_tag(c_net_tcp_shutdown(fd, how) else #lost -> @sentinel 0) };
-
-/// Queries local address of socket [fd] via portable `s1_reactor_sock_port`.
-rt_local_addr(fd: int) -> Utf8String | NetError = if !valid_fd(fd) { #notFound } else {
-    port = c_sock_port(fd) else #lost -> @sentinel -5;
-    if port <= 0 { map_errno(port) } else { "127.0.0.1:" ++ ascii_int_to_dec(port) }
-};
-
-/// Queries remote peer address of socket [fd] (fails closed when peer metadata is unavailable).
-rt_peer_addr(fd: int) -> Utf8String | NetError = if !valid_fd(fd) { #notFound } else { #ioError };
-
-/// Sets `SO_RCVTIMEO` on [fd] to [timeout_ms] milliseconds via `s1_net_set_read_timeout`.
-rt_set_read_timeout(fd: int, timeout_ms: int) -> #ok | NetError = if !valid_fd(fd) {
-    #notFound
-} else if timeout_ms < 0 { #ioError } else {
-    decode_ok_tag(c_net_set_read_timeout(fd, timeout_ms) else #lost -> @sentinel 0)
-};
-
-/// Sets `SO_SNDTIMEO` on [fd] to [timeout_ms] milliseconds via `s1_net_set_write_timeout`.
-rt_set_write_timeout(fd: int, timeout_ms: int) -> #ok | NetError = if !valid_fd(fd) {
-    #notFound
-} else if timeout_ms < 0 { #ioError } else {
-    decode_ok_tag(c_net_set_write_timeout(fd, timeout_ms) else #lost -> @sentinel 0)
-};
-
-/// Sets `TCP_NODELAY` on [fd] via `s1_net_set_nodelay`.
-rt_set_nodelay(fd: int, enabled: bool) -> #ok | NetError = if !valid_fd(fd) { #notFound } else {
-    decode_ok_tag(c_net_set_nodelay(fd, enabled) else #lost -> @sentinel 0)
-};
-
-/// Sets `SO_KEEPALIVE` on [fd] via `s1_net_set_keepalive`.
-rt_set_keepalive(fd: int, enabled: bool) -> #ok | NetError = if !valid_fd(fd) { #notFound } else {
-    decode_ok_tag(c_net_set_keepalive(fd, enabled) else #lost -> @sentinel 0)
-};
-
-/// Toggles `O_NONBLOCK` on [fd] via `s1_net_set_nonblocking`.
-rt_set_nonblocking(fd: int, enabled: bool) -> #ok | NetError = if !valid_fd(fd) { #notFound } else {
-    decode_ok_tag(c_net_set_nonblocking(fd, enabled) else #lost -> @sentinel 0)
-};
-
-/// Polls [fd] for [events] up to [timeout_ms] milliseconds via portable `gds_poll` with slab scratch.
-rt_poll(fd: int, events: int, timeout_ms: int) -> int | NetError = if !valid_fd(fd) { #notFound } else {
-    pg = c_slab_alloc(64) else #lost -> @sentinel 0;
-    if pg == 0 { #ioError } else {
-        rc = c_gds_poll(pg, fd, bitAnd(events, 65535), timeout_ms) else #lost -> @sentinel -5;
-        _fb = free_slab(pg, 64);
-        if rc < 0 { map_errno(rc) } else if rc == 0 { 0 } else { bitAnd(events, 65535) }
-    }
-};
-
-/// Closes socket descriptor [fd] via portable `s1_net_close`.
-rt_close(fd: int) -> #ok | NetError = if !valid_fd(fd) { #notFound } else {
-    decode_ok_tag(c_net_close(fd) else #lost -> @sentinel 0)
-};
-
-/// Sends UTF-8 UDP datagram [data] to [peer] via [fd] (fails closed until 1-word runtime C-ABI export).
-rt_udp_send_to(fd: int, peer: Utf8String, data: Utf8String) -> int | NetError = if !valid_fd(fd) {
-    #notFound
-} else if peer.byte_len == 0 || data.byte_len < 0 { #ioError } else { #ioError };
-
-/// Sends raw [Bytes] UDP datagram [data] to [peer] via [fd] (fails closed until 1-word runtime C-ABI).
-rt_udp_send_to_bytes(fd: int, peer: Utf8String, data: Bytes) -> int | NetError = if !valid_fd(fd) {
-    #notFound
-} else if peer.byte_len == 0 || data.len < 0 { #ioError } else { #ioError };
-
-/// Receives one UTF-8 UDP datagram of up to [max_bytes] from [fd] (fails closed until 1-word C-ABI).
-rt_udp_recv_from(fd: int, max_bytes: int) -> UdpDatagram | NetError = if !valid_fd(fd) {
-    #notFound
-} else if max_bytes <= 0 || max_bytes > MAX_RECV_BYTES { #limitExceeded } else { #ioError };
-
-/// Receives one raw [Bytes] UDP datagram of up to [max_bytes] from [fd] (fails closed until 1-word C-ABI).
-rt_udp_recv_from_bytes(fd: int, max_bytes: int) -> UdpBytesDatagram | NetError = if !valid_fd(fd) {
-    #notFound
-} else if max_bytes <= 0 || max_bytes > MAX_RECV_BYTES { #limitExceeded } else { #ioError };
