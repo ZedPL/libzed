@@ -1,0 +1,439 @@
+//! Red-Then-Green regression & certification test suite for Audit Slice `lz_10` (`src/math/`).
+//!
+//! Covers confirmed defects `LZ_10-1` through `LZ_10-7` plus comprehensive IEEE-754 specials, huge-arg trig
+//! range reduction, cancellation, `hypot`, `f128`, `float_canon`, `num`, `prelude`, and `tensor_ad`
+//! certification controls:
+//! - `LZ_10-1`: `src/math/algebras.zed` `clog` catastrophic unit-circle cancellation (`4.36e18` ULP) and
+//!   `NaN` real part on `(±Inf, ±Inf)` / `(NaN, ±Inf)`.
+//! - `LZ_10-2`: `src/math/algebras.zed` `cexp` C99 G.6.3.1 infinity violations (`(+Inf, +Inf)` /
+//!   `(+Inf, NaN)`) and spurious overflow for finite `re in (709.78, 1455]` with tiny `cos(im)` / `sin(im)`.
+//! - `LZ_10-3`: `src/math/algebras.zed` `csqrt` catastrophic subnormal underflow to `0.0` (`8.12e17` ULP)
+//!   when `|b|` is subnormal and `|a|` is small normal (`~1e-140`).
+//! - `LZ_10-4`: `src/math/algebras.zed` `log1p` subnormal underflow (`±MIN_SUBNORMAL -> ±0.0`) and LSB
+//!   truncation across odd subnormals (`MAX_SUBNORMAL`).
+//! - `LZ_10-5`: `src/math/algebras.zed` `alg_div` spurious overflow on finite quotients + `NaN` on
+//!   `finite / Inf`, `finite / 0`, `finite / (Inf + i*NaN)`; `alg_mul` C99 G.5.1 `(Inf, Inf) * (0, 1)`; and
+//!   `inv(QuatF64)` / `inv(OctF64)` returning `NaN` on infinite components.
+//! - `LZ_10-6`: `src/math/trig_reduce.zed` `trig_reduce_ph` returning bogus finite `(q, r)` on `±Inf`/`NaN`
+//!   and underflowing subnormals to `0.0`.
+//! - `LZ_10-7`: `src/math/tensor_ad/vjp.zed` `ad_vjp_step_node` `Square(a)` spurious overflow in
+//!   `g * 2.0 * va` when `2 * g * va` is finite.
+//! - Certification controls (`test_lz10_8_ieee754_certification_controls`): `hypot`, `exp`, `expm1`, `log`,
+//!   `prelude` (`fma`, `sqrt`, `lerp`, `midpoint`, `clamp`, rounding), `f128` RNE arithmetic, `float_canon`
+//!   single-step RNE narrowings, and `num` exact `Rat` / `egcd` / `crt` / `pow_mod`.
+
+PortCaps = [];
+
+import src.core.ieee754_bits.{bits_to_f64, f64_to_bits};
+import src.math.algebras.{
+    alg_div,
+    alg_mul,
+    cexp,
+    clog,
+    complex,
+    cos,
+    csqrt,
+    exp,
+    expm1,
+    hypot,
+    inv,
+    log,
+    log1p,
+    oct,
+    quat,
+    sin,
+    tan,
+};
+import src.math.f128.{
+    canon_f128_add_rne,
+    canon_f128_div_rne,
+    canon_f128_from_bits,
+    canon_f128_from_f64,
+    canon_f128_from_i64,
+    canon_f128_mul_rne,
+    canon_f128_sub_rne,
+    canon_f128_to_bits,
+    canon_f128_to_f64,
+};
+import src.math.float_canon.{canon_bf16_from_f64, canon_bf16_to_bits, canon_f16_from_f64, canon_f16_to_bits};
+import src.math.num.{
+    crt,
+    egcd,
+    f64_is_inf,
+    f64_is_nan,
+    pow_mod,
+    rat_add,
+    rat_div,
+    rat_eq,
+    rat_from_int,
+    rat_mul,
+    rat_new,
+    rat_sub,
+};
+import src.math.prelude as mp;
+import src.math.tensor_ad.{ad_tape_input, ad_tape_mul, ad_tape_new, ad_tape_square, ad_tape_vjp_reverse};
+import src.math.trig_reduce.{trig_reduce_ph};
+
+/// Monotonic IEEE-754 ordering key on unsigned 64-bit float patterns for exact ULP distance.
+local ordered_f64_key(x: f64) -> int {
+    b = f64_to_bits(x);
+    sign_bit = shl(1, 63);
+    all_mask = shl(1, 64) - 1;
+    if bitAnd(b, sign_bit) != 0 { bitXor(b, all_mask) } else { bitOr(b, sign_bit) }
+}
+
+/// Exact ULP distance between finite `f64` values [a] and [b].
+local ulp_dist(a: f64, b: f64) -> int = abs(ordered_f64_key(a) - ordered_f64_key(b));
+
+/// Returns `true` iff [x] is `-0.0` (IEEE-754 negative zero).
+local is_neg_zero(x: f64) -> bool = x == 0.0 && 1.0 / x < 0.0;
+
+/// Returns `true` iff [x] is `+0.0` (IEEE-754 positive zero).
+local is_pos_zero(x: f64) -> bool = x == 0.0 && 1.0 / x > 0.0;
+
+/// `LZ_10-1`: Verifies `clog` eliminates unit-circle cancellation (`<= 2 ULP`) and satisfies C99 G.6.3.2
+/// infinities (`(±Inf, ±Inf)`, `(NaN, ±Inf)`, `(±Inf, NaN)`).
+test_lz10_1_clog_unit_circle_and_infinities() -> bool {
+    inf = 1.0 / 0.0;
+    nan = 0.0 / 0.0;
+    // Unit-circle points that previously suffered 4.36e18 ULP catastrophic cancellation (returning 0.0).
+    z1 = clog(complex(0.7289686274214114, 0.6845471059286887));
+    z2 = clog(complex(0.7996846584870906, 0.600420225325884));
+    z3 = clog(complex(0.9268565956401208, 0.3754155712252831));
+    z4 = clog(complex(0.7071067811865476, 0.7071067811865476));
+    z5 = clog(complex(0.9999999999999999, 1.4142135623730951e-8));
+    z6 = clog(complex(0.9408807689542255, 0.3387379202452914));
+    uc_ok = ulp_dist(z1.c_re, bits_to_f64(13581549349443311982)) <= 1
+        && ulp_dist(z2.c_re, bits_to_f64(4355344935724147748)) <= 1
+        && ulp_dist(z3.c_re, bits_to_f64(13577552525790166371)) <= 1
+        && ulp_dist(z4.c_re, bits_to_f64(4365030306141315625)) <= 1
+        && ulp_dist(z5.c_re, bits_to_f64(13576499560573547037)) <= 1
+        && ulp_dist(z6.c_re, bits_to_f64(13565379988251257804)) <= 1;
+    // C99 G.6.3.2 infinities and signed-zero branch cuts.
+    zi1 = clog(complex(inf, inf));
+    zi2 = clog(complex(inf, -inf));
+    zi3 = clog(complex(-inf, inf));
+    zi4 = clog(complex(nan, inf));
+    zi5 = clog(complex(inf, nan));
+    zi6 = clog(complex(-1.0, -0.0));
+    zi7 = clog(complex(-0.0, -0.0));
+    inf_ok = zi1.c_re == inf
+        && ulp_dist(zi1.c_im, 0.7853981633974483) <= 1
+        && zi2.c_re == inf
+        && ulp_dist(zi2.c_im, -0.7853981633974483) <= 1
+        && zi3.c_re == inf
+        && ulp_dist(zi3.c_im, 2.356194490192345) <= 1
+        && zi4.c_re == inf
+        && f64_is_nan(zi4.c_im)
+        && zi5.c_re == inf
+        && f64_is_nan(zi5.c_im)
+        && is_pos_zero(zi6.c_re)
+        && ulp_dist(zi6.c_im, -3.141592653589793) <= 1
+        && zi7.c_re == -inf
+        && ulp_dist(zi7.c_im, -3.141592653589793) <= 1;
+    uc_ok && inf_ok
+} test { () -> true }
+
+/// `LZ_10-2`: Verifies `cexp` C99 G.6.3.1 infinity semantics and overflow-safe finite `re in (709.78, 1455]`.
+test_lz10_2_cexp_c99_infinities_and_large_re_overflow() -> bool {
+    inf = 1.0 / 0.0;
+    nan = 0.0 / 0.0;
+    min_sub = bits_to_f64(1);
+    // C99 G.6.3.1 special cases: (+Inf, +Inf) -> (±Inf, NaN); (+Inf, NaN) -> (+Inf, NaN).
+    e1 = cexp(complex(inf, inf));
+    e2 = cexp(complex(inf, nan));
+    e3 = cexp(complex(-inf, inf));
+    e4 = cexp(complex(-inf, 3.0));
+    e5 = cexp(complex(nan, -0.0));
+    e6 = cexp(complex(inf, -0.0));
+    sp_ok = f64_is_inf(e1.c_re)
+        && f64_is_nan(e1.c_im)
+        && e2.c_re == inf
+        && f64_is_nan(e2.c_im)
+        && e3.c_re == 0.0
+        && e3.c_im == 0.0
+        && is_neg_zero(e4.c_re)
+        && is_pos_zero(e4.c_im)
+        && f64_is_nan(e5.c_re)
+        && is_neg_zero(e5.c_im)
+        && e6.c_re == inf
+        && is_neg_zero(e6.c_im);
+    // Finite real > 709.7827 with tiny cos(im) or sin(im) must stay finite within <= 4 ULP!
+    e7 = cexp(complex(710.0, 1.5707963267948966));
+    e8 = cexp(complex(710.0, 1.0e-300));
+    e9 = cexp(complex(1450.0, min_sub));
+    ovf_ok = ulp_dist(e7.c_re, bits_to_f64(8977343894257323085)) <= 4
+        && e7.c_im == inf
+        && e8.c_re == inf
+        && ulp_dist(e8.c_im, bits_to_f64(4731772051658603207)) <= 4
+        && e9.c_re == inf
+        && ulp_dist(e9.c_im, bits_to_f64(9191289268433450340)) <= 6;
+    sp_ok && ovf_ok
+} test { () -> true }
+
+/// `LZ_10-3`: Verifies `csqrt` avoids subnormal underflow to zero when `|b|` is subnormal and `|a|` is small.
+test_lz10_3_csqrt_subnormal_underflow_and_specials() -> bool {
+    inf = 1.0 / 0.0;
+    nan = 0.0 / 0.0;
+    min_sub = bits_to_f64(1);
+    dbl_max = bits_to_f64(9218868437227405311);
+    s1 = csqrt(complex(-1.0e-140, min_sub));
+    s2 = csqrt(complex(1.0e-140, min_sub));
+    s3 = csqrt(complex(-4.0, -0.0));
+    s4 = csqrt(complex(-4.0, 0.0));
+    s5 = csqrt(complex(-0.0, -0.0));
+    s6 = csqrt(complex(dbl_max, dbl_max));
+    s7 = csqrt(complex(min_sub, min_sub));
+    s8 = csqrt(complex(nan, -inf));
+    ulp_dist(s1.c_re, 2.470328229206233e-254) <= 2
+        && ulp_dist(s1.c_im, 1.0e-70) <= 1
+        && ulp_dist(s2.c_re, 1.0e-70) <= 1
+        && ulp_dist(s2.c_im, 2.470328229206233e-254) <= 2
+        && is_pos_zero(s3.c_re)
+        && s3.c_im == -2.0
+        && is_pos_zero(s4.c_re)
+        && s4.c_im == 2.0
+        && is_pos_zero(s5.c_re)
+        && is_neg_zero(s5.c_im)
+        && !f64_is_inf(s6.c_re)
+        && !f64_is_inf(s6.c_im)
+        && s7.c_re > 0.0
+        && s7.c_im > 0.0
+        && s8.c_re == inf
+        && s8.c_im == -inf
+} test { () -> true }
+
+/// `LZ_10-4`: Verifies `log1p` preserves subnormals (`±MIN_SUBNORMAL`, `±MAX_SUBNORMAL`) and cancellation.
+test_lz10_4_log1p_subnormals_and_cancellation() -> bool {
+    inf = 1.0 / 0.0;
+    nan = 0.0 / 0.0;
+    min_sub = bits_to_f64(1);
+    max_sub = bits_to_f64(4503599627370495);
+    dbl_max = bits_to_f64(9218868437227405311);
+    f64_to_bits(log1p(min_sub)) == f64_to_bits(min_sub)
+        && f64_to_bits(log1p(-min_sub)) == f64_to_bits(-min_sub)
+        && f64_to_bits(log1p(max_sub)) == f64_to_bits(max_sub)
+        && f64_to_bits(log1p(-max_sub)) == f64_to_bits(-max_sub)
+        && is_neg_zero(log1p(-0.0))
+        && is_pos_zero(log1p(0.0))
+        && log1p(-1.0) == -inf
+        && f64_is_nan(log1p(-1.5))
+        && log1p(inf) == inf
+        && f64_is_nan(log1p(nan))
+        && ulp_dist(log1p(dbl_max), 709.782712893384) <= 1
+        && ulp_dist(log1p(1.0e-16), 1.0e-16) <= 1
+        && ulp_dist(expm1(min_sub), min_sub) == 0
+        && ulp_dist(expm1(-min_sub), -min_sub) == 0
+        && is_neg_zero(expm1(-0.0))
+        && expm1(-inf) == -1.0
+        && expm1(inf) == inf
+} test { () -> true }
+
+/// `LZ_10-5`: Verifies `alg_div` overflow/infinity/zero semantics, C99 G.5.1 `alg_mul`, and `inv(Quat/Oct)`.
+test_lz10_5_alg_div_mul_and_quat_oct_inv_specials() -> bool {
+    inf = 1.0 / 0.0;
+    nan = 0.0 / 0.0;
+    // Finite quotients that previously spuriously overflowed via xr = x.c_re / m or x*u + x*v.
+    d1 = alg_div(complex(1.5e155, 0.0), complex(5.0e-154, 5.0e-154));
+    d2 = alg_div(complex(1.5e308, 1.5e308), complex(1.0, 1.0));
+    d3 = alg_div(complex(1.0e-320, 0.0), complex(1.0e-320, 1.0e-320));
+    // Infinite / zero denominators per C99 G.5.1.
+    d4 = alg_div(complex(2.0, 3.0), complex(inf, 0.0));
+    d5 = alg_div(complex(1.0, 1.0), complex(inf, inf));
+    d6 = alg_div(complex(1.0, 0.0), complex(inf, nan));
+    d7 = alg_div(complex(1.0, 0.0), complex(0.0, 0.0));
+    d8 = alg_div(complex(1.0, 1.0), complex(0.0, 0.0));
+    d9 = alg_div(complex(0.0, 0.0), complex(0.0, 0.0));
+    div_ok = ulp_dist(d1.c_re, 1.5e308) <= 2
+        && ulp_dist(d1.c_im, -1.5e308) <= 2
+        && ulp_dist(d2.c_re, 1.5e308) <= 2
+        && d2.c_im == 0.0
+        && d3.c_re == 0.5
+        && d3.c_im == -0.5
+        && d4.c_re == 0.0
+        && d4.c_im == 0.0
+        && d5.c_re == 0.0
+        && d5.c_im == 0.0
+        && d6.c_re == 0.0
+        && d6.c_im == 0.0
+        && d7.c_re == inf
+        && d8.c_re == inf
+        && d8.c_im == inf
+        && f64_is_nan(d9.c_re)
+        && f64_is_nan(d9.c_im);
+    // C99 G.5.1 complex multiplication with infinities.
+    m1 = alg_mul(complex(inf, inf), complex(0.0, 1.0));
+    m2 = alg_mul(complex(inf, inf), complex(1.0, 0.0));
+    m3 = alg_mul(complex(inf, nan), complex(1.0, 0.0));
+    mul_ok = m1.c_re == -inf && m1.c_im == inf && m2.c_re == inf && m2.c_im == inf && m3.c_re == inf;
+    // QuatF64 / OctF64 inverse on infinite & subnormal inputs.
+    qi = inv(quat(inf, 0.0, 0.0, 0.0));
+    oi = inv(oct(inf, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+    qs = inv(quat(1.0e-320, 0.0, 0.0, 0.0));
+    qn = inv(quat(inf, nan, 0.0, 0.0));
+    inv_ok = is_pos_zero(qi.q_lo.c_re)
+        && is_neg_zero(qi.q_lo.c_im)
+        && is_neg_zero(qi.q_hi.c_re)
+        && is_neg_zero(qi.q_hi.c_im)
+        && is_pos_zero(oi.o_lo.q_lo.c_re)
+        && is_neg_zero(oi.o_lo.q_lo.c_im)
+        && is_neg_zero(oi.o_hi.q_hi.c_im)
+        && qs.q_lo.c_re == inf
+        && qs.q_lo.c_im == 0.0
+        && f64_is_nan(qn.q_lo.c_re);
+    div_ok && mul_ok && inv_ok
+} test { () -> true }
+
+/// `LZ_10-6`: Verifies `trig_reduce_ph` fail-closed `±Inf`/`NaN` handling, subnormal preservation, and
+/// Kahan/Ng worst-case double `0x1.6ac5b262ca1ffp+849` + `DBL_MAX` trig accuracy.
+test_lz10_6_trig_reduce_ph_specials_and_ng_worst_case() -> bool {
+    inf = 1.0 / 0.0;
+    nan = 0.0 / 0.0;
+    min_sub = bits_to_f64(1);
+    dbl_max = bits_to_f64(9218868437227405311);
+    (q_pinf, r_pinf) = trig_reduce_ph(inf);
+    (q_ninf, r_ninf) = trig_reduce_ph(-inf);
+    (q_nan, r_nan) = trig_reduce_ph(nan);
+    (q_sub, r_sub) = trig_reduce_ph(min_sub);
+    (q_z, r_z) = trig_reduce_ph(0.0);
+    // Kahan/Ng worst-case IEEE-754 double closest to a multiple of pi/2: 0x1.6ac5b262ca1ffp+849.
+    ng_x = bits_to_f64(8432616859780293119);
+    (q_ng, r_ng) = trig_reduce_ph(ng_x);
+    q_pinf == 0
+        && f64_is_nan(r_pinf)
+        && q_ninf == 0
+        && f64_is_nan(r_ninf)
+        && q_nan == 0
+        && f64_is_nan(r_nan)
+        && q_sub == 0
+        && f64_to_bits(r_sub) == f64_to_bits(min_sub)
+        && q_z == 0
+        && is_pos_zero(r_z)
+        && q_ng == 1
+        && ulp_dist(r_ng, 4.687165924254628e-19) <= 1
+        && sin(ng_x) == 1.0
+        && ulp_dist(cos(ng_x), bits_to_f64(13556198710138610223)) <= 1
+        && ulp_dist(sin(dbl_max), 0.004961954789184062) <= 1
+        && ulp_dist(sin(-dbl_max), -0.004961954789184062) <= 1
+        && is_neg_zero(sin(-0.0))
+        && cos(-0.0) == 1.0
+        && is_neg_zero(tan(-0.0))
+        && f64_is_nan(sin(inf))
+        && f64_is_nan(cos(-inf))
+        && f64_is_nan(tan(nan))
+} test { () -> true }
+
+/// `LZ_10-7`: Verifies `ad_tape_vjp_reverse` `Square` opcode avoids spurious `g * 2.0` overflow and matches
+/// `Mul(x, x)`.
+test_lz10_7_tensor_ad_vjp_square_overflow() -> bool {
+    (t1, ix) = ad_tape_input(ad_tape_new(), 0.25);
+    (t2, isq) = ad_tape_square(t1, ix);
+    (t3, imul) = ad_tape_mul(t1, ix, ix);
+    g_sq = match ad_tape_vjp_reverse(t2, isq, 1.0e308) {
+        #invalidTape -> -1.0,
+        #notDifferentiable -> -2.0,
+        g -> if g.len > 0 then g[0] else -3.0,
+    };
+    g_mul = match ad_tape_vjp_reverse(t3, imul, 1.0e308) {
+        #invalidTape -> -1.0,
+        #notDifferentiable -> -2.0,
+        g -> if g.len > 0 then g[0] else -3.0,
+    };
+    g_sq == 5.0e307 && g_sq == g_mul
+} test { () -> true }
+
+/// Certification controls: `hypot` overflow/subnormals, `exp`/`log` boundaries, `prelude` (`fma`/`sqrt`/
+/// `lerp`/`midpoint`/`clamp`/rounding), `f128` RNE arithmetic, `float_canon` single-step RNE, and `num`
+/// `Rat`.
+test_lz10_8_ieee754_certification_controls() -> bool {
+    inf = 1.0 / 0.0;
+    nan = 0.0 / 0.0;
+    min_sub = bits_to_f64(1);
+    dbl_max = bits_to_f64(9218868437227405311);
+    // hypot overflow, subnormals, IEEE-754 Inf-beats-NaN, signed zeros
+    hp_ok = hypot(inf, nan) == inf
+        && hypot(nan, -inf) == inf
+        && f64_is_nan(hypot(nan, 1.0))
+        && is_pos_zero(hypot(-0.0, -0.0))
+        && hypot(dbl_max, 0.0) == dbl_max
+        && hypot(dbl_max, dbl_max) == inf
+        && ulp_dist(hypot(1.0e308, 1.0e308), 1.4142135623730951e308) <= 2
+        && hypot(min_sub, 0.0) == min_sub
+        && hypot(min_sub, min_sub) == min_sub;
+    // exp / log boundaries
+    el_ok = !f64_is_inf(exp(bits_to_f64(4649454530587146735)))
+        && exp(bits_to_f64(4649454530587146736)) == inf
+        && exp(bits_to_f64(13873137513782915153)) == min_sub
+        && exp(bits_to_f64(13873137513782915154)) == 0.0
+        && log(-0.0) == -inf
+        && log(0.0) == -inf
+        && f64_is_nan(log(-1.0))
+        && log(inf) == inf;
+    // prelude FMA single-rounding, sqrt, lerp, midpoint, clamp, rounding signed zeros
+    p1 = 1.0 + bits_to_f64(4372995238176751616);
+    m1 = 1.0 - bits_to_f64(4372995238176751616);
+    pre_ok = mp.fma(dbl_max, 2.0, -dbl_max) == dbl_max
+        && mp.fma(p1, m1, -1.0) == bits_to_f64(13362180094408261632)
+        && mp.fma(min_sub, 0.5, min_sub) == bits_to_f64(2)
+        && is_neg_zero(mp.fma(-0.0, 1.0, -0.0))
+        && is_neg_zero(mp.sqrt(-0.0))
+        && mp.midpoint(-1, 0) == -1
+        && mp.midpoint(-3, -2) == -3
+        && is_neg_zero(mp.floor_f64(-0.0))
+        && is_neg_zero(mp.ceil_f64(-0.5))
+        && is_neg_zero(mp.trunc_f64(-0.5))
+        && is_neg_zero(mp.round_even(-0.5))
+        && mp.lerp(-dbl_max, dbl_max, 0.5) == 0.0
+        && is_pos_zero(mp.clamp(-0.0, 0.0, 1.0));
+    // f128 & float_canon single-step RNE
+    f128_1 = canon_f128_from_i64(1);
+    f128_sub = canon_f128_sub_rne(f128_1, canon_f128_from_bits(shl(16383 - 114, 112) + 1));
+    f128_minsub = canon_f128_from_bits(1);
+    f128_3 = canon_f128_from_bits(3);
+    fc_ok = canon_f128_to_bits(f128_sub) == shl(16382, 112) + (shl(1, 112) - 1)
+        && canon_f128_to_bits(canon_f128_mul_rne(f128_minsub, canon_f128_from_f64(0.5))) == 0
+        && canon_f128_to_bits(canon_f128_mul_rne(f128_3, canon_f128_from_f64(0.5))) == 2
+        && canon_f128_to_bits(canon_f128_div_rne(f128_3, canon_f128_from_i64(2))) == 2
+        && canon_f128_to_f64(canon_f128_add_rne(f128_1, f128_1)) == 2.0
+        && canon_f16_to_bits(canon_f16_from_f64(65519.99999999999)) == 31743
+        && canon_f16_to_bits(canon_f16_from_f64(65520.0)) == 31744
+        && canon_bf16_to_bits(canon_bf16_from_f64(1.0 + 0.00390625 + 2.220446049250313e-16)) == 16257;
+    // Exact Rat & number theory invariants
+    r_a = rat_new(-6, 9) else #divByZero -> @sentinel rat_from_int(0);
+    r_b = rat_new(4, -6) else #divByZero -> @sentinel rat_from_int(0);
+    r_sum = rat_add(r_a, r_b);
+    r_zero = rat_sub(r_a, r_b);
+    r_prod = rat_mul(r_a, r_b);
+    r_quot = rat_div(r_a, r_b) else #divByZero -> @sentinel rat_from_int(0);
+    e_res = egcd(-48, 18);
+    c_res = crt(-1, 6, 3, 10);
+    p_res = pow_mod(-3, 5, 7);
+    num_ok = r_a.num == -2
+        && r_a.den == 3
+        && rat_eq(r_a, r_b)
+        && r_sum.num == -4
+        && r_sum.den == 3
+        && r_zero.num == 0
+        && r_zero.den == 1
+        && r_prod.num == 4
+        && r_prod.den == 9
+        && rat_eq(r_quot, rat_from_int(1))
+        && e_res.g == 6
+        && -48 * e_res.x + 18 * e_res.y == 6
+        && match c_res { #incompatibleModuli -> false, c -> c.rem == 23 && c.modulus == 30 }
+        && match p_res { #divByZero -> false, #negativeExponent -> false, r -> r == 2 };
+    hp_ok && el_ok && pre_ok && fc_ok && num_ok
+} test { () -> true }
+
+/// Runs all `lz_10` RTG tests, returning count of FAILED tests (`0` = all 8 GREEN).
+main() -> int {
+    f1 = if test_lz10_1_clog_unit_circle_and_infinities() { 0 } else { 1 };
+    f2 = if test_lz10_2_cexp_c99_infinities_and_large_re_overflow() { 0 } else { 1 };
+    f3 = if test_lz10_3_csqrt_subnormal_underflow_and_specials() { 0 } else { 1 };
+    f4 = if test_lz10_4_log1p_subnormals_and_cancellation() { 0 } else { 1 };
+    f5 = if test_lz10_5_alg_div_mul_and_quat_oct_inv_specials() { 0 } else { 1 };
+    f6 = if test_lz10_6_trig_reduce_ph_specials_and_ng_worst_case() { 0 } else { 1 };
+    f7 = if test_lz10_7_tensor_ad_vjp_square_overflow() { 0 } else { 1 };
+    f8 = if test_lz10_8_ieee754_certification_controls() { 0 } else { 1 };
+    f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8
+}

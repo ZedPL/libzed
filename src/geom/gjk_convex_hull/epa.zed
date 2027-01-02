@@ -1,0 +1,254 @@
+//! Internal 3D Expanding Polytope Algorithm (EPA) solver (`src.geom.gjk_convex_hull.epa`, `PortCaps = []`).
+//!
+//! Operates on primitive 3-tuples `(f64, f64, f64)` and internal polytope structs so
+//! `src.geom.gjk_convex_hull` remains compact and strictly acyclic.
+
+PortCaps = [];
+
+import src.geom.bvh_rtree_math.{geom_gi};
+import src.math.algebras as alg;
+
+/// Primitive 3D point/vector tuple `(x, y, z)`.
+local type Pt3 = (f64, f64, f64);
+
+/// EPA iteration cap.
+local EPA_MAX_ITERS = 48;
+
+/// Floating-point tolerances (`eps`, `epaTol`) and sentinel distance (`big`) for EPA.
+local EPA_F = { #eps -> 1.0e-9, #epaTol -> 1.0e-7, #big -> 1.0e300 };
+
+/// Oriented triangular face of the EPA polytope with outward unit normal and origin distance.
+local struct EpaFace { a: int, b: int, c: int, nx: f64, ny: f64, nz: f64, dist: f64 }
+
+/// Open horizon edge list `(eu[k] -> ev[k])` collected during EPA face culling.
+local struct EdgeBuf { eu: [int], ev: [int] }
+
+/// Bounds-checked 3-tuple read from [xs] at [idx], defaulting to the origin.
+local g3(xs: [Pt3], idx: int) -> Pt3 = xs[idx] else #outOfBounds -> @sentinel (0.0, 0.0, 0.0);
+
+/// Bounds-checked [EpaFace] read from [xs] at [idx], defaulting to a sentinel face at `EPA_F[#big]`.
+local gface(xs: [EpaFace], idx: int) -> EpaFace = xs[idx]
+    else #outOfBounds -> @sentinel EpaFace(a: 0, b: 0, c: 0, nx: 0.0, ny: 0.0, nz: 0.0, dist: EPA_F[#big]);
+
+/// Component-wise difference `a - b` of two 3-tuples.
+local t3_sub(a: Pt3, b: Pt3) -> Pt3 = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+
+/// Component-wise negation `-a` of a 3-tuple.
+local t3_neg(a: Pt3) -> Pt3 = (-a[0], -a[1], -a[2]);
+
+/// Euclidean dot product `a · b` of two 3-tuples.
+local t3_dot(a: Pt3, b: Pt3) -> f64 = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+/// 3D cross product `a × b` of two 3-tuples.
+local t3_cross(a: Pt3, b: Pt3) -> Pt3 = (
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+);
+
+/// Euclidean L2 norm `||a||` of 3-tuple [a].
+local t3_norm(a: Pt3) -> f64 = alg.hypot(alg.hypot(a[0], a[1]), a[2]);
+
+/// Returns unit direction `(v / ||v||, ||v||)`, or zero vector if `||v|| <= 1e-15`.
+local t3_unit(v: Pt3) -> (Pt3, f64) {
+    n = t3_norm(v);
+    if n > 1.0e-15 then ((v[0] / n, v[1] / n, v[2] / n), n) else ((0.0, 0.0, 0.0), 0.0)
+}
+
+/// Returns the support point of 3-tuple cloud [pts] in direction [dir].
+local t3_support(pts: [Pt3], dir: Pt3) -> Pt3 = loop i {
+    initial .best = g3(pts, 0);
+    initial .best_d = t3_dot(g3(pts, 0), dir);
+    while i < pts.len;
+    p = g3(pts, i);
+    d = t3_dot(p, dir);
+    .best' = if d > .best_d then p else .best;
+    .best_d' = if d > .best_d then d else .best_d;
+}.best;
+
+/// Minkowski difference support `support(A, dir) - support(B, -dir)`.
+local t3_minkowski_support(a: [Pt3], b: [Pt3], dir: Pt3) -> Pt3 = t3_sub(
+    t3_support(a, dir),
+    t3_support(b, t3_neg(dir)),
+);
+
+/// Returns `true` iff [p] matches any vertex in [vs] within tolerance [tol].
+local t3_has_near(vs: [Pt3], p: Pt3, tol: f64) -> bool = loop j {
+    initial .found = false;
+    while j < vs.len && !.found;
+    .found' = t3_norm(t3_sub(g3(vs, j), p)) <= tol;
+}.found;
+
+/// Constructs an initial tetrahedron [EpaFace] oriented consistently outward away from [iopp].
+local make_epa_face_init(verts: [Pt3], ia: int, ib: int, ic: int, iopp: int) -> EpaFace {
+    va = g3(verts, ia);
+    n = t3_cross(t3_sub(g3(verts, ib), va), t3_sub(g3(verts, ic), va));
+    (u, len) = t3_unit(n);
+    if len <= 1.0e-12 {
+        EpaFace(a: ia, b: ib, c: ic, nx: 0.0, ny: 0.0, nz: 0.0, dist: EPA_F[#big])
+    } else if t3_dot(u, t3_sub(g3(verts, iopp), va)) > 0.0 {
+        un = t3_neg(u);
+        d = t3_dot(un, va);
+        EpaFace(a: ia, b: ic, c: ib, nx: un[0], ny: un[1], nz: un[2], dist: if d < 0.0 then 0.0 else d)
+    } else {
+        d = t3_dot(u, va);
+        EpaFace(a: ia, b: ib, c: ic, nx: u[0], ny: u[1], nz: u[2], dist: if d < 0.0 then 0.0 else d)
+    }
+}
+
+/// Constructs an expansion [EpaFace] preserving CCW horizon winding `(ia, ib, ic)`.
+local make_epa_face_keep(verts: [Pt3], ia: int, ib: int, ic: int) -> EpaFace {
+    va = g3(verts, ia);
+    n = t3_cross(t3_sub(g3(verts, ib), va), t3_sub(g3(verts, ic), va));
+    (u, len) = t3_unit(n);
+    if len <= 1.0e-12 { EpaFace(a: ia, b: ib, c: ic, nx: 0.0, ny: 0.0, nz: 0.0, dist: EPA_F[#big]) } else {
+        d = t3_dot(u, va);
+        if d < -1.0e-7 { EpaFace(a: ia, b: ib, c: ic, nx: 0.0, ny: 0.0, nz: 0.0, dist: EPA_F[#big]) } else {
+            EpaFace(a: ia, b: ib, c: ic, nx: u[0], ny: u[1], nz: u[2], dist: if d < 0.0 then 0.0 else d)
+        }
+    }
+}
+
+/// Checks whether appending [p] to [vs] increases affine dimension (non-degenerate simplex).
+local extends_simplex(vs: [Pt3], p: Pt3) -> bool = if vs.len == 0 { true } else if vs.len == 1 {
+    t3_norm(t3_sub(p, g3(vs, 0))) > 1.0e-10
+} else if vs.len == 2 {
+    t3_norm(t3_cross(t3_sub(g3(vs, 1), g3(vs, 0)), t3_sub(p, g3(vs, 0)))) > 1.0e-10
+} else {
+    v0 = g3(vs, 0);
+    n = t3_cross(t3_sub(g3(vs, 1), v0), t3_sub(g3(vs, 2), v0));
+    fabs(t3_dot(n, t3_sub(p, v0))) > 1.0e-10 * t3_norm(n)
+};
+
+/// Inflates a degenerate (< 4-vertex) GJK simplex into a non-degenerate tetrahedron for EPA.
+local inflate_simplex(a: [Pt3], b: [Pt3], simp: [Pt3]) -> [Pt3] {
+    axes: [Pt3] = [
+        (1.0, 0.0, 0.0),
+        (-1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        (0.0, -1.0, 0.0),
+        (0.0, 0.0, 1.0),
+        (0.0, 0.0, -1.0),
+    ];
+    v1 = loop i {
+        initial .vs = simp;
+        while i < axes.len && .vs.len < 4;
+        p = t3_minkowski_support(a, b, g3(axes, i));
+        .vs' = if extends_simplex(.vs, p) then .vs.push(p) else .vs;
+    }.vs;
+    if v1.len == 3 {
+        n = t3_cross(t3_sub(g3(v1, 1), g3(v1, 0)), t3_sub(g3(v1, 2), g3(v1, 0)));
+        (un, nl) = t3_unit(n);
+        if nl <= 1.0e-12 { v1 } else {
+            p1 = t3_minkowski_support(a, b, un);
+            if extends_simplex(v1, p1) { v1.push(p1) } else {
+                p2 = t3_minkowski_support(a, b, t3_neg(un));
+                if extends_simplex(v1, p2) then v1.push(p2) else v1
+            }
+        }
+    } else { v1 }
+}
+
+/// Inserts directed horizon edge `(u, v)` into [buf], cancelling its twin `(v, u)` if already present.
+local add_edge(buf: EdgeBuf, u: int, v: int) -> EdgeBuf {
+    hit = loop i {
+        initial .idx = -1;
+        while i < buf.eu.len && .idx < 0;
+        .idx' = if geom_gi(buf.eu, i) == v && geom_gi(buf.ev, i) == u then i else -1;
+    }.idx;
+    if hit >= 0 {
+        r = loop i {
+            initial .nu: [int] = [];
+            initial .nv: [int] = [];
+            while i < buf.eu.len;
+            if i != hit {
+                .nu' = .nu.push(geom_gi(buf.eu, i));
+                .nv' = .nv.push(geom_gi(buf.ev, i));
+            }
+        };
+        EdgeBuf(eu: r.nu, ev: r.nv)
+    } else { EdgeBuf(eu: buf.eu.push(u), ev: buf.ev.push(v)) }
+}
+
+/// Returns the index of the face in [faces] with minimum distance to the origin.
+local epa_closest(faces: [EpaFace]) -> int = loop i {
+    initial .best = 0;
+    initial .bd = gface(faces, 0).dist;
+    while i < faces.len;
+    f = gface(faces, i);
+    if f.dist < .bd {
+        .best' = i;
+        .bd' = f.dist;
+    }
+}.best;
+
+/// Expands the terminating unit-scale GJK simplex [simp] via EPA and returns `(depth, nx, ny, nz)`.
+@docHidden
+epa_core_raw(
+    a: [(f64, f64, f64)],
+    b: [(f64, f64, f64)],
+    simp: [(f64, f64, f64)],
+    scale: f64,
+) -> (f64, f64, f64, f64) {
+    vs0 = if simp.len < 4 then inflate_simplex(a, b, simp) else simp;
+    if vs0.len < 4 { (0.0, 1.0, 0.0, 0.0) } else {
+        fs0 = [
+            make_epa_face_init(vs0, 0, 1, 2, 3),
+            make_epa_face_init(vs0, 0, 3, 1, 2),
+            make_epa_face_init(vs0, 0, 2, 3, 1),
+            make_epa_face_init(vs0, 1, 3, 2, 0),
+        ];
+        res = loop iter {
+            initial .verts = vs0;
+            initial .faces = fs0;
+            initial .done = false;
+            initial .out_d = 0.0;
+            initial .out_n: Pt3 = (1.0, 0.0, 0.0);
+            while iter < EPA_MAX_ITERS && !.done && .faces.len > 0;
+            cf = gface(.faces, epa_closest(.faces));
+            cn: Pt3 = (cf.nx, cf.ny, cf.nz);
+            if cf.dist >= EPA_F[#big] * 0.5 {
+                .done' = true;
+            } else {
+                p = t3_minkowski_support(a, b, cn);
+                pd = t3_dot(p, cn);
+                if pd - cf.dist <= EPA_F[#epaTol] || t3_has_near(.verts, p, 1.0e-10) {
+                    .out_d' = cf.dist;
+                    .out_n' = cn;
+                    .done' = true;
+                } else {
+                    nidx = .verts.len;
+                    .verts' = .verts.push(p);
+                    part = loop i {
+                        initial .kept: [EpaFace] = [];
+                        initial .eb = EdgeBuf(eu: [], ev: []);
+                        while i < .faces.len;
+                        f = gface(.faces, i);
+                        fn: Pt3 = (f.nx, f.ny, f.nz);
+                        if t3_dot(fn, t3_sub(p, g3(.verts, f.a))) > EPA_F[#eps] {
+                            e1 = add_edge(.eb, f.a, f.b);
+                            e2 = add_edge(e1, f.b, f.c);
+                            .eb' = add_edge(e2, f.c, f.a);
+                        } else {
+                            .kept' = .kept.push(f);
+                        }
+                    };
+                    .faces' = loop i {
+                        initial .nf = part.kept;
+                        while i < part.eb.eu.len;
+                        fnew = make_epa_face_keep(
+                            .verts',
+                            geom_gi(part.eb.eu, i),
+                            geom_gi(part.eb.ev, i),
+                            nidx,
+                        );
+                        .nf' = if fnew.dist < EPA_F[#big] * 0.5 then .nf.push(fnew) else .nf;
+                    }.nf;
+                    .out_d' = cf.dist;
+                    .out_n' = cn;
+                }
+            }
+        };
+        (res.out_d * scale, res.out_n[0], res.out_n[1], res.out_n[2])
+    }
+}

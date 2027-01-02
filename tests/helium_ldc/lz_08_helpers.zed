@@ -1,0 +1,341 @@
+//! Binary fixture builders & decomposed archive/phase-change case helpers for
+//! `tests.helium_ldc.lz_08_rtg_tests` (`PortCaps = []`).
+
+PortCaps = [];
+
+import src.codec.archive.{ARCH_TAR_GZ, archive_pack};
+import src.codec.archive_base.{ArchiveEntry};
+import src.codec.crc.{codec_append, codec_empty, codec_set_i, codec_zeros, crc32_ieee};
+import src.vfs.container.{vfs_open_slice};
+import src.vfs.core.{vfs_state_new};
+import src.vfs.policy.{
+    vfs_allowance_check_ratio,
+    vfs_allowance_new,
+    vfs_budget_default,
+    vfs_cache_policy_default,
+};
+import src.vfs.rar_view.{vfs_mount_rar5_bytes};
+import src.vfs.resource.{
+    res_acquire,
+    res_acquire_with_deps,
+    res_is_conserved,
+    res_pool_new,
+    res_release,
+    res_spec_spill_file,
+};
+import src.vfs.slice.{vfs_slice_from_bytes};
+import src.vfs.tar_view.{vfs_mount_tar_bytes};
+import src.vfs.zip_view.{VfsMount, vfs_mount_lookup, vfs_mount_zip_bytes};
+
+// --- Binary Fixture Builders ---
+
+pu16(out: [int], v: int) -> [int] = out.push(bitAnd(v, 255)).push(bitAnd(v div 256, 255));
+
+pu32(out: [int], v: int) -> [int] = pu16(pu16(out, bitAnd(v, 65535)), bitAnd(v div 65536, 65535));
+
+pu64(out: [int], v: int) -> [int] = pu32(pu32(out, bitAnd(v, 4294967295)), v div 4294967296);
+
+mk_lfh(name: [int], payload: [int], method: int, flags: int, crc: int, csz: int, usz: int) -> [int] {
+    b0 = pu16(pu16(pu16(pu32([], 67324752), 20), flags), method);
+    b1 = pu32(pu32(pu32(pu32(b0, 0), crc), csz), usz);
+    b2 = pu16(pu16(b1, name.len), 0);
+    codec_append(codec_append(b2, name), payload)
+}
+
+mk_cd_ext(
+    name: [int],
+    ver_made: int,
+    method: int,
+    flags: int,
+    crc: int,
+    csz: int,
+    usz: int,
+    disk_start: int,
+    ext_attr: int,
+    lfh_off: int,
+) -> [int] {
+    b0 = pu16(pu16(pu16(pu16(pu32([], 33639248), ver_made), 20), flags), method);
+    b1 = pu32(pu32(pu32(pu32(b0, 0), crc), csz), usz);
+    b2 = pu16(pu16(pu16(b1, name.len), 0), 0);
+    b3 = pu32(pu32(pu16(pu16(b2, disk_start), 0), ext_attr), lfh_off);
+    codec_append(b3, name)
+}
+
+mk_eocd(disk: int, cd_disk: int, d_ent: int, tot: int, cd_sz: int, cd_off: int) -> [int] {
+    b0 = pu16(pu16(pu16(pu16(pu32([], 101010256), disk), cd_disk), d_ent), tot);
+    pu16(pu32(pu32(b0, cd_sz), cd_off), 0)
+}
+
+mk_z64_tail_full(
+    z64_off: int,
+    z_disk: int,
+    z_cd_disk: int,
+    z_dent: int,
+    z_tot: int,
+    cd_sz: int,
+    cd_off: int,
+    loc_disk: int,
+    loc_tot_disks: int,
+) -> [int] {
+    r0 = pu32(pu32(pu16(pu16(pu64(pu32([], 101075792), 44), 45), 45), z_disk), z_cd_disk);
+    rec = pu64(pu64(pu64(pu64(r0, z_dent), z_tot), cd_sz), cd_off);
+    loc = pu32(pu64(pu32(pu32([], 117853008), loc_disk), z64_off), loc_tot_disks);
+    codec_append(rec, loc)
+}
+
+local put_bytes(dst: [int], off: int, src: [int]) -> [int] = loop i {
+    initial .b = dst;
+    while i < src.len;
+    .b' = codec_set_i(.b, off + i, src[i]);
+}.b;
+
+local put_octal(dst: [int], off: int, width: int, v: int) -> [int] = loop {
+    initial i = width - 2;
+    initial cur = v;
+    initial .b = codec_set_i(dst, off + width - 1, 0);
+    while i >= 0;
+    .b' = codec_set_i(.b, off + i, 48 + bitAnd(cur, 7));
+    cur' = cur div 8;
+    i' = i - 1;
+}.b;
+
+local mk_tar_hdr_link(name: [int], sz: int, tf: int, linkname: [int]) -> [int] {
+    b0 = put_bytes(codec_zeros(512), 0, name);
+    b1 = codec_set_i(put_octal(b0, 124, 12, sz), 156, tf);
+    b1b = put_bytes(b1, 157, linkname);
+    b2 = put_bytes(b1b, 257, [117, 115, 116, 97, 114, 0]);
+    b3 = put_bytes(b2, 148, [32, 32, 32, 32, 32, 32, 32, 32]);
+    sm = loop i {
+        initial .acc = 0;
+        while i < b3.len;
+        .acc' = .acc + b3[i];
+    }.acc;
+    put_octal(b3, 148, 8, sm)
+}
+
+local pad_tar(payload: [int]) -> [int] {
+    rem = payload.len mod 512;
+    if rem == 0 { payload } else { codec_append(payload, codec_zeros(512 - rem)) }
+}
+
+local r_vint(v: int) -> [int] = if v < 128 { [v] } else {
+    loop {
+        initial cur = v;
+        initial .out: [int] = [];
+        while cur > 0;
+        lo = bitAnd(cur, 127);
+        nxt = cur div 128;
+        .out' = .out.push(if nxt > 0 { lo + 128 } else { lo });
+        cur' = nxt;
+    }.out
+};
+
+local mk_rar_blk(htype: int, hflags: int, body: [int]) -> [int] {
+    inner = codec_append(codec_append(r_vint(htype), r_vint(hflags)), body);
+    framed = codec_append(r_vint(inner.len), inner);
+    c = crc32_ieee(framed);
+    codec_append(pu32([], c), framed)
+}
+
+local RAR5_SIG: [int] = [82, 97, 114, 33, 26, 7, 1, 0];
+
+// --- Decomposed Case Helpers ---
+
+/// Helper for `LZ_08-5` (Part 1): GNU `'L'` NUL smuggling, zero-block trailing smuggling, and dir payload.
+lz08_5_tar_smuggling_checks() -> bool {
+    zb = codec_zeros(512);
+    // 1. GNU `'L'` embedded NUL smuggling: `"ok.txt\0../../etc/passwd\0"`.
+    l_smug_data = [
+        111, 107, 46, 116, 120, 116, 0, 46, 46, 47, 46, 46,
+        47, 101, 116, 99, 47, 112, 97, 115, 115, 119, 100, 0,
+    ];
+    l_hdr = mk_tar_hdr_link([76], l_smug_data.len, 76, []);
+    f_ent = mk_tar_hdr_link([120], 0, 48, []);
+    t_nul_smug = codec_append(codec_append(l_hdr, pad_tar(l_smug_data)), codec_append(f_ent, zb));
+    rej_nul_smug = vfs_mount_tar_bytes(t_nul_smug, 16) is #unsafeArchivePath;
+
+    // 2. Single-zero-block TAR smuggling: `[valid file][512 zero bytes][smuggled header]`.
+    f_ok = mk_tar_hdr_link([97, 46, 116], 0, 48, []);
+    f_evil = mk_tar_hdr_link([98, 46, 116], 0, 48, []);
+    t_zero_smug = codec_append(codec_append(f_ok, zb), codec_append(f_evil, zb));
+    rej_zero_smug = vfs_mount_tar_bytes(t_zero_smug, 16) is #badTar;
+    // Unaligned trailing tail after zero block (`[valid file][512 zero bytes][0]`).
+    t_unalign = codec_append(codec_append(f_ok, zb), [0]);
+    rej_unalign = vfs_mount_tar_bytes(t_unalign, 16) is #badTar;
+
+    // 3. Directory (`tf = '5'`) carrying non-zero payload (`sz = 4`) -> `#badTar`!
+    d_nz = codec_append(codec_append(mk_tar_hdr_link([100, 47], 4, 53, []), pad_tar([1, 2, 3, 4])), zb);
+    rej_dir_nz = vfs_mount_tar_bytes(d_nz, 16) is #badTar;
+
+    rej_nul_smug && rej_zero_smug && rej_unalign && rej_dir_nz
+}
+
+/// Helper for `LZ_08-5` (Part 2): symlink/hardlink/PAX `linkpath=`/GNU `'K'` escape rejection + safe control.
+lz08_5_tar_link_escape_checks() -> bool {
+    zb = codec_zeros(512);
+    f_ok = mk_tar_hdr_link([97, 46, 116], 0, 48, []);
+    // 4. Symlink (`tf = '2'`) with escaping `linkname = "../../etc/passwd"` -> `#unsafeArchivePath`!
+    sym_esc = codec_append(
+        mk_tar_hdr_link([108, 110, 107], 0, 50, [46, 46, 47, 46, 46, 47, 101, 116, 99]),
+        zb,
+    );
+    rej_sym_esc = vfs_mount_tar_bytes(sym_esc, 16) is #unsafeArchivePath;
+
+    // 5. Hardlink (`tf = '1'`) with absolute `linkname = "/etc/passwd"` -> `#unsafeArchivePath`!
+    hl_esc = codec_append(mk_tar_hdr_link([104, 108], 0, 49, [47, 101, 116, 99]), zb);
+    rej_hl_esc = vfs_mount_tar_bytes(hl_esc, 16) is #unsafeArchivePath;
+
+    // 6. PAX `linkpath=/etc/passwd` override on symlink -> `#unsafeArchivePath`!
+    //    Payload: "24 linkpath=/etc/passwd\n" (len 24).
+    pax_lp = [
+        50, 52, 32, 108, 105, 110, 107, 112, 97, 116, 104, 61,
+        47, 101, 116, 99, 47, 112, 97, 115, 115, 119, 100, 10,
+    ];
+    t_pax_lp = codec_append(
+        codec_append(mk_tar_hdr_link([120], pax_lp.len, 120, []), pad_tar(pax_lp)),
+        codec_append(mk_tar_hdr_link([108, 110, 107], 0, 50, []), zb),
+    );
+    rej_pax_lp = vfs_mount_tar_bytes(t_pax_lp, 16) is #unsafeArchivePath;
+
+    // 7. GNU `'K'` (75) LongLink escaping target `../secret` -> `#unsafeArchivePath`!
+    k_pay = [46, 46, 47, 115, 101, 99, 114, 101, 116, 0];
+    t_gnu_k = codec_append(
+        codec_append(mk_tar_hdr_link([75], k_pay.len, 75, []), pad_tar(k_pay)),
+        codec_append(mk_tar_hdr_link([108, 110, 107], 0, 50, []), zb),
+    );
+    rej_gnu_k = vfs_mount_tar_bytes(t_gnu_k, 16) is #unsafeArchivePath;
+
+    // Positive control: safe relative symlink (`linkname = "sub/target"`) is still skipped cleanly.
+    sym_safe = codec_append(
+        codec_append(mk_tar_hdr_link([108, 110, 107], 0, 50, [115, 117, 98, 47, 116]), f_ok),
+        codec_append(zb, zb),
+    );
+    pos_safe = match vfs_mount_tar_bytes(sym_safe, 16) {
+        (m is VfsMount) -> m.entries.len == 1 && vfs_mount_lookup(m, [97, 46, 116]) == 0,
+        _ -> false,
+    };
+
+    rej_sym_esc && rej_hl_esc && rej_pax_lp && rej_gnu_k && pos_safe
+}
+
+/// Helper for `LZ_08-6`: RAR5 ENDARC, trailing data, unknown `unp_size`, dir payload, and symlink checks.
+lz08_6_rar5_checks() -> bool {
+    b_main = mk_rar_blk(1, 0, [0]);
+    b_eoa = mk_rar_blk(5, 0, [0]);
+    // 1. `ENDARC` with `EFL_NEXT_VOLUME = 1` (multivolume) -> `#unsupportedRarMethod`!
+    r_next_vol = codec_append(codec_append(RAR5_SIG, b_main), mk_rar_blk(5, 0, [1]));
+    rej_next_vol = vfs_mount_rar5_bytes(r_next_vol, 16) is #unsupportedRarMethod;
+
+    // 2. `ENDARC` with encrypted extra record (`hflags = 1`, `extra_sz = 2`, extra = `[1, 1]`, `ef = 0`) ->
+    //    `#encryptedArchive`!
+    r_eoa_enc = codec_append(codec_append(RAR5_SIG, b_main), mk_rar_blk(5, 1, [2, 0, 1, 1]));
+    rej_eoa_enc = vfs_mount_rar5_bytes(r_eoa_enc, 16) is #encryptedArchive;
+
+    // 3. Trailing smuggled bytes after `ENDARC` -> `#badRar`!
+    r_trail = codec_append(codec_append(codec_append(RAR5_SIG, b_main), b_eoa), [99, 100]);
+    rej_trail = vfs_mount_rar5_bytes(r_trail, 16) is #badRar;
+
+    // 4. File header with `fflags = 8` (`UNPACKED_SIZE_UNKNOWN`) -> `#unsupportedRarMethod`!
+    r_unk_sz = codec_append(codec_append(RAR5_SIG, mk_rar_blk(2, 0, [8, 0, 0, 0, 0, 1, 97])), b_eoa);
+    rej_unk_sz = vfs_mount_rar5_bytes(r_unk_sz, 16) is #unsupportedRarMethod;
+
+    // 5. Directory (`fflags = 1`) carrying non-zero payload (`data_sz = 2, unp_sz = 2`) -> `#badRar`!
+    r_dir_nz = codec_append(
+        codec_append(codec_append(RAR5_SIG, mk_rar_blk(2, 2, [2, 1, 2, 0, 0, 0, 1, 100])), [65, 66]),
+        b_eoa,
+    );
+    rej_dir_nz = vfs_mount_rar5_bytes(r_dir_nz, 16) is #badRar;
+
+    // 6. File header with RAR5 redirection/symlink extra record (`type == 5`: `[2, 5, 1]`) ->
+    //    `#unsafeArchivePath`!
+    r_redir = codec_append(
+        codec_append(RAR5_SIG, mk_rar_blk(2, 1, [3, 0, 0, 0, 0, 1, 1, 108, 2, 5, 1])),
+        b_eoa,
+    );
+    rej_redir = vfs_mount_rar5_bytes(r_redir, 16) is #unsafeArchivePath;
+
+    // Positive control: valid RAR5 archive mounts cleanly.
+    pos_ok = vfs_mount_rar5_bytes(codec_append(codec_append(RAR5_SIG, b_main), b_eoa), 16) is VfsMount;
+
+    rej_next_vol && rej_eoa_enc && rej_trail && rej_unk_sz && rej_dir_nz && rej_redir && pos_ok
+}
+
+/// Helper for phase-change tests (Part 1): ratio 4096 B boundary, cross-OS dup paths, dangling `'K'`, RAR5.
+lz08_phase_archive_dups_and_rar() -> bool {
+    // 1. Ratio exemption boundary `T-1, T, T+1` around `4096` bytes (`max_compression_ratio = 10`).
+    al10 = vfs_allowance_new(vfs_budget_default() with { max_compression_ratio = 10 });
+    r_4095 = vfs_allowance_check_ratio(al10, 4095, 1) else #limitExceeded -> @sentinel false;
+    r_4096 = vfs_allowance_check_ratio(al10, 4096, 1) else #limitExceeded -> @sentinel false;
+    r_4097 = vfs_allowance_check_ratio(al10, 4097, 1) is #limitExceeded;
+
+    // 2. Duplicate normalized path across POSIX `/` and Windows `\` separators (`a/b` vs `a\b`) in ZIP & TAR.
+    pay = [65];
+    pcrc = crc32_ieee(pay);
+    l1 = mk_lfh([97, 47, 98], pay, 0, 0, pcrc, 1, 1);
+    l2 = mk_lfh([97, 92, 98], pay, 0, 0, pcrc, 1, 1);
+    c1 = mk_cd_ext([97, 47, 98], 20, 0, 0, pcrc, 1, 1, 0, 0, 0);
+    c2 = mk_cd_ext([97, 92, 98], 20, 0, 0, pcrc, 1, 1, 0, 0, l1.len);
+    cds = codec_append(c1, c2);
+    lfhs = codec_append(l1, l2);
+    z_dup_sep = codec_append(codec_append(lfhs, cds), mk_eocd(0, 0, 2, 2, cds.len, lfhs.len));
+    zip_dup_rej = vfs_mount_zip_bytes(z_dup_sep, 16) is #badZip;
+
+    zb = codec_zeros(512);
+    t_dup_sep = codec_append(
+        codec_append(mk_tar_hdr_link([97, 47, 98], 0, 48, []), mk_tar_hdr_link([97, 92, 98], 0, 48, [])),
+        zb,
+    );
+    tar_dup_rej = vfs_mount_tar_bytes(t_dup_sep, 16) is #badTar;
+
+    // 3. Dangling GNU `'K'` LongLink header at EOF and before zero block fails `#badTar`.
+    k_pay = [115, 117, 98, 47, 116, 0];
+    k_hdr = mk_tar_hdr_link([75], k_pay.len, 75, []);
+    tar_k_dangle = vfs_mount_tar_bytes(codec_append(k_hdr, pad_tar(k_pay)), 16) is #badTar
+        && vfs_mount_tar_bytes(codec_append(codec_append(k_hdr, pad_tar(k_pay)), zb), 16) is #badTar;
+
+    // 4. RAR5 non-directory with trailing `/` and directory with non-zero CRC fail closed.
+    b_eoa = mk_rar_blk(5, 0, [0]);
+    r_file_slash = codec_append(codec_append(RAR5_SIG, mk_rar_blk(2, 0, [0, 0, 0, 0, 0, 2, 97, 47])), b_eoa);
+    r_dir_badcrc = codec_append(
+        codec_append(RAR5_SIG, mk_rar_blk(2, 0, [5, 0, 0, 1, 0, 0, 0, 0, 0, 1, 100])),
+        b_eoa,
+    );
+    rar_extra_rej = vfs_mount_rar5_bytes(r_file_slash, 16) is #unsafeArchivePath
+        && vfs_mount_rar5_bytes(r_dir_badcrc, 16) is #corruptChecksum;
+
+    r_4095 && r_4096 && r_4097 && zip_dup_rej && tar_dup_rej && tar_k_dangle && rar_extra_rej
+}
+
+/// Helper for phase-change tests (Part 2): `#missingTempDirCap` spill check & 256-node PerceusResource DAG.
+lz08_phase_spill_and_dag256() -> bool {
+    // 5. Missing temp-dir capability (`has_temp_dir_cap: false`) rejects large compressed `.tar.gz` spill.
+    es = [ArchiveEntry(path: [97, 46, 116, 120, 116], data: [72, 105], is_dir: false)];
+    tgz = archive_pack(ARCH_TAR_GZ(), es)
+        else (#unsafeArchivePath
+        | #unsupportedArchive
+        | #unsupportedCompression
+        | #limitExceeded) -> @sentinel codec_empty();
+    st_ro = vfs_state_new(
+        vfs_cache_policy_default() with { has_temp_dir_cap = false, mem_cache_threshold = 64 },
+        vfs_budget_default(),
+    );
+    ro_spill_rej = vfs_open_slice(vfs_slice_from_bytes(tgz), st_ro) is #missingTempDirCap;
+
+    // 6. Constant-stack 256-node PerceusResource DAG chain teardown conserves all 256 FDs & spill bytes.
+    (p0, head0) = res_acquire(res_pool_new(false), res_spec_spill_file(1, 32));
+    chain = loop {
+        initial i = 1;
+        initial .p = p0;
+        initial .prev = head0;
+        while i < 256;
+        nxt = res_acquire_with_deps(.p, res_spec_spill_file(1, 32), [.prev])
+            else #invalidResource -> @sentinel ((.p, .prev));
+        .p' = res_release(nxt[0], .prev);
+        .prev' = nxt[1];
+        i' = i + 1;
+    };
+    fin_p = res_release(chain.p, chain.prev);
+    dag_256_ok = res_is_conserved(fin_p) && fin_p.physical_close_count == 256;
+
+    ro_spill_rej && dag_256_ok
+}

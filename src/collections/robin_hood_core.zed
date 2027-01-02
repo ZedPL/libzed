@@ -39,7 +39,7 @@ rh_core_slot(arr: [int], idx: int, def: int) -> int = arr[idx] else #outOfBounds
 rh_core_set(arr: [int], idx: int, val: int) -> [int] = arr.set(idx, val) else #outOfBounds -> @sentinel arr;
 
 /// Overflow-free 64-bit integer hash mixer folding low, mid, and top lanes with independent odd primes.
-rh_core_hash(key: int) -> int {
+local rh_core_hash64(key: int) -> int {
     lo = bitAnd(key, RH_CORE_CFG[#low30Mask]);
     hi = bitAnd(shr(key, RH_CORE_CFG[#shiftHi]), RH_CORE_CFG[#low30Mask]);
     top = bitAnd(shr(key, RH_CORE_CFG[#shiftTop]), RH_CORE_CFG[#top4Mask]);
@@ -47,7 +47,27 @@ rh_core_hash(key: int) -> int {
     top_mix = bitAnd(top * RH_CORE_CFG[#topPrime], RH_CORE_CFG[#low30Mask]);
     folded = bitXor(bitXor(lo, hi_mix), top_mix);
     mixed = folded * RH_CORE_CFG[#goldenPrime];
-    bitXor(mixed, shr(mixed, RH_CORE_CFG[#shiftLo]))
+    bitXor(bitXor(mixed, shr(mixed, RH_CORE_CFG[#shiftLo])), shr(mixed, 31))
+}
+
+/// Overflow-free arbitrary-precision integer hash mixer (exact 64-bit fast path + upper-limb folding).
+rh_core_hash(key: int) -> int {
+    base = rh_core_hash64(key);
+    hi64 = shr(key, 64);
+    if hi64 == 0 || shr(key, 63) == -1 { base } else {
+        folded = loop {
+            initial .acc = base;
+            initial .rem = hi64;
+            while .rem != 0 && .rem != -1;
+            limb_h = rh_core_hash64(.rem);
+            mixed = bitAnd(bitXor(.acc, limb_h), RH_CORE_CFG[#low30Mask]) * RH_CORE_CFG[#goldenPrime];
+            .acc' = bitXor(mixed, shr(mixed, RH_CORE_CFG[#shiftLo]));
+            .rem' = shr(.rem, 64);
+        }.acc;
+        sign_salt = if hi64 < 0 then RH_CORE_CFG[#hiPrime] else RH_CORE_CFG[#topPrime];
+        fin = bitAnd(bitXor(folded, sign_salt), RH_CORE_CFG[#low30Mask]) * RH_CORE_CFG[#goldenPrime];
+        bitXor(fin, shr(fin, RH_CORE_CFG[#shiftLo]))
+    }
 }
 
 /// Rounds [requested] up to the smallest power of two in `[8..=1073741824]`.
@@ -102,17 +122,22 @@ rh_core_get(keys: [int], vals: [int], psl: [int], mask: int, key: int) -> int | 
 rh_core_insert_no_grow(m: RhCore, key: int, val: int) -> RhCore {
     empty = RH_CORE_CFG[#emptyPsl];
     mask = m.mask;
+    ks0 = m.keys;
+    vs0 = m.vals;
+    ps0 = m.psl;
+    ei: [int] = [];
+    m1 = m with { keys = ei, vals = ei, psl = ei };
     res = loop {
-        initial .ks = m.keys;
-        initial .vs = m.vals;
-        initial .ps = m.psl;
+        initial .ks = ks0;
+        initial .vs = vs0;
+        initial .ps = ps0;
         initial .idx = bitAnd(rh_core_hash(key), mask);
         initial .ck = key;
         initial .cv = val;
         initial .cd = 0;
         initial .added: int[0..] = 0;
         initial .done = false;
-        while !.done;
+        while !.done && .cd <= mask;
         sp = rh_core_slot(.ps, .idx, empty);
         if sp == empty {
             .ks' = rh_core_set(.ks, .idx, .ck);
@@ -140,15 +165,7 @@ rh_core_insert_no_grow(m: RhCore, key: int, val: int) -> RhCore {
             }
         }
     };
-    RhCore(
-        keys: res.ks,
-        vals: res.vs,
-        psl: res.ps,
-        cap: m.cap,
-        len: m.len + res.added,
-        mask: m.mask,
-        shifts: m.shifts,
-    )
+    m1 with { keys = res.ks, vals = res.vs, psl = res.ps, len = m1.len + res.added }
 }
 
 /// Rehashes all live entries of [m] into a fresh table of capacity [new_cap], preserving `shifts`.
@@ -188,11 +205,16 @@ rh_core_remove(m: RhCore, key: int) -> (RhCore, int) | #notFound {
     mask = m.mask;
     hit = rh_core_find_slot(m.keys, m.psl, mask, key);
     if hit == empty { #notFound } else {
-        old_val = rh_core_slot(m.vals, hit, 0);
+        ks0 = m.keys;
+        vs0 = m.vals;
+        ps0 = m.psl;
+        ei: [int] = [];
+        m1 = m with { keys = ei, vals = ei, psl = ei };
+        old_val = rh_core_slot(vs0, hit, 0);
         shifted = loop {
-            initial .ks = m.keys;
-            initial .vs = m.vals;
-            initial .ps = m.psl;
+            initial .ks = ks0;
+            initial .vs = vs0;
+            initial .ps = ps0;
             initial .cur = hit;
             initial .sc: int[0..] = 0;
             initial .done = false;
@@ -214,15 +236,13 @@ rh_core_remove(m: RhCore, key: int) -> (RhCore, int) | #notFound {
                 .done' = true;
             }
         };
-        updated = RhCore(
-            keys: shifted.ks,
-            vals: shifted.vs,
-            psl: shifted.ps,
-            cap: m.cap,
-            len: max(0, m.len - 1),
-            mask:,
-            shifts: m.shifts + shifted.sc,
-        );
+        updated = m1 with {
+            keys = shifted.ks,
+            vals = shifted.vs,
+            psl = shifted.ps,
+            len = max(0, m1.len - 1),
+            shifts = m1.shifts + shifted.sc,
+        };
         (updated, old_val)
     }
 }

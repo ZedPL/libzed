@@ -1,0 +1,170 @@
+//! Internal little-endian `ZCG1` C-ABI wire codecs and validators (`src.graph.cyclic_arena_ffi.wire`,
+//! `PortCaps = []`).
+//!
+//! Pure byte/LE32/i64 codecs, UTF-8 slice decoding, edge-record decoding, and header validation extracted
+//! from `src.graph.cyclic_arena_ffi` with strictly acyclic imports.
+
+PortCaps = [];
+
+import src.collections.keyed_graph_backlinks.{BacklinkSlot, OutSlot};
+import src.core.bytes_util.{push_u32_le, read_u32_le};
+import src.graph.types.{get_int};
+import src.sys.arch.os.text16.{utf8_bytes_to_str};
+
+/// Internal copy of `ZCG1` wire format magic, version, and relocation flag constants.
+local WIRE_FMT = { #magic -> 1514358577, #version -> 1, #flagsReloc -> 1 };
+
+/// Internal copy of fixed-size C-ABI arena section widths and `#maxCap` security cap.
+local WIRE_SIZE = { #word -> 4, #header -> 64, #nodeDesc -> 48, #edgeRec -> 8, #maxCap -> 1048576 };
+
+/// Internal copy of byte offsets inside the 64-byte C-ABI arena header.
+local WIRE_HDR_OFF = {
+    #magic -> 0,
+    #version -> 4,
+    #slotCap -> 8,
+    #liveCount -> 12,
+    #edgeCount -> 16,
+    #nodesOff -> 20,
+    #outOff -> 24,
+    #blOff -> 28,
+    #strOff -> 32,
+    #strBytes -> 36,
+    #totalBytes -> 40,
+    #flags -> 44,
+};
+
+/// Internal copy of little-endian 32-bit two's-complement bit-packing constants.
+local WIRE_LE32 = { #byteMask -> 255, #signBit -> 2147483648, #wrap -> 4294967296 };
+
+/// Appends `v` as a 4-byte little-endian word to `buf`.
+@docHidden
+push_le32(buf: [int], v: int) -> [int] = push_u32_le(buf, v mod WIRE_LE32[#wrap]);
+
+/// Appends four 32-bit little-endian words `(a, b, c, d)` to `buf`.
+@docHidden
+push_le32_4(buf: [int], a: int, b: int, c: int, d: int) -> [int] = push_le32(
+    push_le32(push_le32(push_le32(buf, a), b), c),
+    d,
+);
+
+/// Reads a signed 32-bit little-endian integer at byte offset `off` in `buf`.
+@docHidden
+read_le32(buf: [int], off: int) -> int {
+    u = read_u32_le(buf, off);
+    if u >= WIRE_LE32[#signBit] { u - WIRE_LE32[#wrap] } else { u }
+}
+
+/// Reads a signed 64-bit little-endian integer across two adjacent 32-bit words `(off_a, off_b)`.
+@docHidden
+read_i64_pair(buf: [int], off_a: int, off_b: int) -> int = read_le32(buf, off_b) * WIRE_LE32[#wrap]
+    + read_u32_le(buf, off_a);
+
+/// Returns `true` iff every element in `buf[lo..<hi]` is a valid unsigned byte (`0..=255`).
+@docHidden
+bytes_in_range(buf: [int], lo: int, hi: int) -> bool = loop {
+    initial i = lo;
+    initial .ok = true;
+    while i < hi && .ok;
+    b = get_int(buf, i, -1);
+    if b < 0 || b > WIRE_LE32[#byteMask] { .ok' = false; }
+    i' = i + 1;
+}.ok;
+
+/// Appends UTF-8 bytes of `s` to `pool`, returning `(next_pool, byte_len)`.
+@docHidden
+append_bytes_from_str(pool: [int], s: Utf8String) -> ([int], int) {
+    bs = s.bytes();
+    next = loop i {
+        initial .out = pool;
+        while i < bs.len;
+        .out' = .out.push(bs[i]);
+    }.out;
+    (next, bs.len)
+}
+
+/// Validates the 64-byte `ZCG1` header and section bounds of `buf`.
+@docHidden
+validate_header(buf: [int]) -> (int, int, int, int, int, int, int, int)
+    | #invalidMagic
+    | #unsupportedVersion
+    | #corruptArena
+    | #oomGuard
+    | #invalidUtf8
+    | #invariantViolation {
+    if buf.len < WIRE_SIZE[#header] || !bytes_in_range(buf, 0, WIRE_SIZE[#header]) { #corruptArena } else {
+        mg = read_le32(buf, WIRE_HDR_OFF[#magic]);
+        vr = read_le32(buf, WIRE_HDR_OFF[#version]);
+        if mg != WIRE_FMT[#magic] { #invalidMagic } else if vr != WIRE_FMT[#version] {
+            #unsupportedVersion
+        } else {
+            sc = read_le32(buf, WIRE_HDR_OFF[#slotCap]);
+            lc = read_le32(buf, WIRE_HDR_OFF[#liveCount]);
+            ec = read_le32(buf, WIRE_HDR_OFF[#edgeCount]);
+            no = read_le32(buf, WIRE_HDR_OFF[#nodesOff]);
+            oo = read_le32(buf, WIRE_HDR_OFF[#outOff]);
+            bo = read_le32(buf, WIRE_HDR_OFF[#blOff]);
+            so = read_le32(buf, WIRE_HDR_OFF[#strOff]);
+            sb = read_le32(buf, WIRE_HDR_OFF[#strBytes]);
+            tb = read_le32(buf, WIRE_HDR_OFF[#totalBytes]);
+            fl = read_le32(buf, WIRE_HDR_OFF[#flags]);
+            bad_r = fl != WIRE_FMT[#flagsReloc] || read_le32(buf, 48) != 0 || read_le32(buf, 52) != 0
+                || read_le32(buf, 56) != 0 || read_le32(buf, 60) != 0;
+            if sc < 0 || sc > WIRE_SIZE[#maxCap] || sc > buf.len { #oomGuard } else {
+                ex = WIRE_SIZE[#header] + lc * WIRE_SIZE[#nodeDesc] + ec * WIRE_SIZE[#edgeRec] * 2 + sb;
+                bad_c = lc < 0 || ec < 0 || sb < 0 || lc > sc || lc == 0 && sc > 0;
+                bad_o = no != WIRE_SIZE[#header] || oo != no + lc * WIRE_SIZE[#nodeDesc];
+                bad_e = bo != oo + ec * WIRE_SIZE[#edgeRec] || so != bo + ec * WIRE_SIZE[#edgeRec];
+                if bad_r || bad_c || bad_o || bad_e || tb != ex || buf.len != ex { #corruptArena } else {
+                    (sc, lc, ec, no, oo, bo, so, tb)
+                }
+            }
+        }
+    }
+}
+
+/// Decodes a bounds-checked UTF-8 string slice `[off, off + len)` within `[lo, hi)`.
+@docHidden
+decode_str_slice(buf: [int], off: int, len: int, lo: int, hi: int) -> Utf8String
+    | #corruptArena
+    | #invalidUtf8 {
+    if len < 0 || off < lo || off + len > hi { #corruptArena } else if len == 0 { "" } else {
+        slice = loop i {
+            initial .bs: [int] = [];
+            while i < len;
+            .bs' = .bs.push(get_int(buf, off + i, 0));
+        }.bs;
+        utf8_bytes_to_str(slice) else #badEncoding -> #invalidUtf8
+    }
+}
+
+/// Decodes `len` outgoing-edge records starting at `off` within `[lo, hi)`.
+@docHidden
+decode_outs(buf: [int], off: int, len: int, lo: int, hi: int) -> [OutSlot] | #corruptArena {
+    er = WIRE_SIZE[#edgeRec];
+    if len < 0 || off < lo || (off - lo) mod er != 0 || off + len * er > hi { #corruptArena } else {
+        loop i {
+            initial .acc: [OutSlot] = [];
+            while i < len;
+            p = off + i * er;
+            .acc' = .acc.push(
+                OutSlot(target_slot: read_le32(buf, p), bl_idx: read_le32(buf, p + WIRE_SIZE[#word])),
+            );
+        }.acc
+    }
+}
+
+/// Decodes `len` backlink records starting at `off` within `[lo, hi)`.
+@docHidden
+decode_bls(buf: [int], off: int, len: int, lo: int, hi: int) -> [BacklinkSlot] | #corruptArena {
+    er = WIRE_SIZE[#edgeRec];
+    if len < 0 || off < lo || (off - lo) mod er != 0 || off + len * er > hi { #corruptArena } else {
+        loop i {
+            initial .acc: [BacklinkSlot] = [];
+            while i < len;
+            p = off + i * er;
+            .acc' = .acc.push(
+                BacklinkSlot(owner_slot: read_le32(buf, p), out_idx: read_le32(buf, p + WIRE_SIZE[#word])),
+            );
+        }.acc
+    }
+}

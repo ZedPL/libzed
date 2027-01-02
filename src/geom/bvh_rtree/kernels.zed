@@ -1,0 +1,406 @@
+//! Internal SAH 8-bin BVH partitioning, build/validation, and R-Tree quadratic split/subtree kernels
+//! (`src.geom.bvh_rtree.kernels`, `PortCaps = []`, strict-IEEE `f64`).
+//!
+//! Operates exclusively on primitive coordinate 6-tuples `(x0, y0, z0, x1, y1, z1)` and integer index
+//! arrays so `src.geom.bvh_rtree` stays compact and strictly acyclic.
+
+PortCaps = [];
+
+import src.geom.bvh_rtree_math.{
+    geom_ax_ok,
+    geom_box_measure_mode,
+    geom_box_norm_measure,
+    geom_fin,
+    geom_gi,
+    geom_half_span,
+    geom_mid,
+    geom_mn,
+    geom_mx,
+    geom_popi,
+    geom_si,
+};
+
+/// Primitive 6-tuple bounding box `(x0, y0, z0, x1, y1, z1)`.
+local type Box6 = (f64, f64, f64, f64, f64, f64);
+
+/// Single SAH histogram bin holding accumulated primitive bounds and count.
+local struct SBin { bb: Box6, n: int }
+
+/// Internal flat BVH node used during iterative SAH construction.
+local struct RawNode { bb: Box6, left: int, right: int, start: int, count: int }
+
+/// Inverted empty-box identity element for `b6_union`.
+local EBOX6: Box6 = (1.0 / 0.0, 1.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0, -1.0 / 0.0, -1.0 / 0.0);
+
+/// Bounds-checked `Box6` read returning `EBOX6` when [i] is out of range.
+local gb6(xs: [Box6], i: int) -> Box6 = xs[i] else #outOfBounds -> @sentinel EBOX6;
+
+/// Bounds-checked `RawNode` read returning an empty sentinel node when out of range.
+local grnd(xs: [RawNode], i: int) -> RawNode = xs[i]
+    else #outOfBounds -> @sentinel RawNode(bb: EBOX6, left: -1, right: -1, start: 0, count: 0);
+
+/// Bounds-checked `RC == 1` in-place `RawNode` update.
+local srnd(a: [RawNode], i: int, v: RawNode) -> [RawNode] = a.set(i, v) else #outOfBounds -> @sentinel a;
+
+/// Returns `true` iff all coordinates of [b] are finite and `min <= max` on all axes.
+local b6_valid(b: Box6) -> bool = geom_ax_ok(b[0], b[3]) && geom_ax_ok(b[1], b[4]) && geom_ax_ok(b[2], b[5]);
+
+/// Component-wise bounding union of two `Box6` bounds.
+local b6_union(a: Box6, b: Box6) -> Box6 = (
+    geom_mn(a[0], b[0]),
+    geom_mn(a[1], b[1]),
+    geom_mn(a[2], b[2]),
+    geom_mx(a[3], b[3]),
+    geom_mx(a[4], b[4]),
+    geom_mx(a[5], b[5]),
+);
+
+/// Returns `true` iff valid box [o] fully encloses valid box [i].
+local b6_contains(o: Box6, i: Box6) -> bool = b6_valid(o)
+    && b6_valid(i)
+    && o[0] <= i[0]
+    && o[3] >= i[3]
+    && o[1] <= i[1]
+    && o[4] >= i[4]
+    && o[2] <= i[2]
+    && o[5] >= i[5];
+
+/// Returns the overflow-safe centroid coordinate of [b] along [axis] (`0` = X, `1` = Y, `2` = Z).
+local b6_c_axis(b: Box6, axis: int) -> f64 = if axis == 0 { geom_mid(b[0], b[3]) } else if axis == 1 {
+    geom_mid(b[1], b[4])
+} else { geom_mid(b[2], b[5]) };
+
+/// Returns max half-span across all 3 axes of [bb] for overflow-safe scale normalization.
+local b6_half_scale(bb: Box6) -> f64 = geom_mx(
+    geom_half_span(bb[0], bb[3]),
+    geom_mx(geom_half_span(bb[1], bb[4]), geom_half_span(bb[2], bb[5])),
+);
+
+/// Scale-invariant box measure (`3`=volume, `2`=surface area, `1`=half-perimeter).
+local b6_meas(b: Box6, hs: f64, mode: int) -> f64 = geom_box_norm_measure(
+    b[0],
+    b[1],
+    b[2],
+    b[3],
+    b[4],
+    b[5],
+    hs,
+    mode,
+);
+
+/// Merges SAH bin [b] into [a] when [b] is non-empty.
+local sb_add(a: SBin, b: SBin) -> SBin = if b.n > 0 then SBin(bb: b6_union(a.bb, b.bb), n: a.n + b.n) else a;
+
+/// Evaluates overflow-safe 8-bin SAH split `(cost, pos)` along [axis] over `ord[start .. start + count]`.
+@docHidden
+sah_axis(
+    boxes: [(f64, f64, f64, f64, f64, f64)],
+    ord: [int],
+    rng: (int, int),
+    axis: int,
+    bb: (f64, f64, f64, f64, f64, f64),
+    hs: f64,
+) -> (f64, f64) {
+    (start, count) = rng;
+    (span_lo, span_hi) = if axis == 0 { (bb[0], bb[3]) } else if axis == 1 { (bb[1], bb[4]) } else {
+        (bb[2], bb[5])
+    };
+    ax_hs = geom_half_span(span_lo, span_hi);
+    span = span_hi - span_lo;
+    if ax_hs <= 0.0 || hs <= 0.0 { (1.0 / 0.0, span_lo) } else {
+        m_sa = b6_meas(bb, hs, 2);
+        mode = if m_sa > 0.0 then 2 else 1;
+        pm = if mode == 2 then m_sa else b6_meas(bb, hs, 1);
+        eb = SBin(bb: EBOX6, n: 0);
+        bs = loop i {
+            initial .arr: [SBin] = [eb, eb, eb, eb, eb, eb, eb, eb];
+            while i < count;
+            b = gb6(boxes, geom_gi(ord, start + i));
+            c = b6_c_axis(b, axis);
+            t = if geom_fin(span) then (c - span_lo) / span else (0.5 * c - 0.5 * span_lo) / ax_hs;
+            raw = int(t * 8.0) else #notFinite -> @sentinel 0;
+            idx = if raw < 0 then 0 else if raw >= 8 then 7 else raw;
+            cur_bin = .arr[idx] else #outOfBounds -> @sentinel eb;
+            .arr' = .arr.set(idx, sb_add(cur_bin, SBin(bb: b, n: 1))) else #outOfBounds -> @sentinel .arr;
+        }.arr;
+        best = loop s {
+            initial .bc = 1.0 / 0.0;
+            initial .bp = geom_mid(span_lo, span_hi);
+            while s < 7;
+            lr = loop j {
+                initial .l = eb;
+                initial .r = eb;
+                while j < 8;
+                bj = bs[j] else #outOfBounds -> @sentinel eb;
+                .l' = if j <= s then sb_add(.l, bj) else .l;
+                .r' = if j > s then sb_add(.r, bj) else .r;
+            };
+            cost = if lr.l.n > 0 && lr.r.n > 0 && pm > 0.0 {
+                1.0 + (b6_meas(lr.l.bb, hs, mode) * f64(lr.l.n) + b6_meas(lr.r.bb, hs, mode) * f64(lr.r.n))
+                    / pm
+            } else { 1.0 / 0.0 };
+            frac = f64(s + 1) / 8.0;
+            pos = if geom_fin(span) then span_lo + span * frac else 2.0 * (0.5 * span_lo + ax_hs * frac);
+            .bp' = if cost < .bc then pos else .bp;
+            .bc' = if cost < .bc then cost else .bc;
+        };
+        (best.bc, best.bp)
+    }
+}
+
+/// Partitions `ord[start .. start + count]` by best SAH split plane, returning `(new_ord, mid)`.
+@docHidden
+bvh_partition_sah(
+    boxes: [(f64, f64, f64, f64, f64, f64)],
+    ord: [int],
+    start: int,
+    count: int,
+    bb: (f64, f64, f64, f64, f64, f64),
+) -> ([int], int) {
+    hs = b6_half_scale(bb);
+    (cx, px) = sah_axis(boxes, ord, (start, count), 0, bb, hs);
+    (cy, py) = sah_axis(boxes, ord, (start, count), 1, bb, hs);
+    (cz, pz) = sah_axis(boxes, ord, (start, count), 2, bb, hs);
+    axis = if cx <= cy && cx <= cz then 0 else if cy <= cz then 1 else 2;
+    spos = if axis == 0 then px else if axis == 1 then py else pz;
+    pt = loop i {
+        initial .ls: [int] = [];
+        initial .rs: [int] = [];
+        while i < count;
+        pid = geom_gi(ord, start + i);
+        if b6_c_axis(gb6(boxes, pid), axis) <= spos {
+            .ls' = .ls.push(pid);
+        } else {
+            .rs' = .rs.push(pid);
+        }
+    };
+    if pt.ls.len == 0 || pt.rs.len == 0 { (ord, count div 2) } else {
+        ord2 = loop i {
+            initial .o = ord;
+            while i < count;
+            v = if i < pt.ls.len then geom_gi(pt.ls, i) else geom_gi(pt.rs, i - pt.ls.len);
+            .o' = geom_si(.o, start + i, v);
+        }.o;
+        (ord2, pt.ls.len)
+    }
+}
+
+/// Builds flat SAH-partitioned BVH arrays `(node_bbs, lefts, rights, starts, counts, ord)` over [boxes].
+@docHidden
+bvh_build_raw(boxes: [(f64, f64, f64, f64, f64, f64)], ord0: [int]) -> (
+    [(f64, f64, f64, f64, f64, f64)],
+    [int],
+    [int],
+    [int],
+    [int],
+    [int],
+) {
+    stub = RawNode(bb: EBOX6, left: -1, right: -1, start: 0, count: 0);
+    built = loop {
+        initial .nodes = [stub with { count = boxes.len }];
+        initial .ord = ord0;
+        initial .stk = [0];
+        while .stk.len > 0;
+        nid = geom_gi(.stk, .stk.len - 1);
+        sp = geom_popi(.stk);
+        nd = grnd(.nodes, nid);
+        bb = loop i {
+            initial .acc = EBOX6;
+            while i < nd.count;
+            .acc' = b6_union(.acc, gb6(boxes, geom_gi(.ord, nd.start + i)));
+        }.acc;
+        if nd.count <= 4 {
+            .nodes' = srnd(.nodes, nid, nd with { bb = bb, left = -1, right = -1 });
+            .stk' = sp;
+        } else {
+            (ord2, mid) = bvh_partition_sah(boxes, .ord, nd.start, nd.count, bb);
+            lid = .nodes.len;
+            .ord' = ord2;
+            par = RawNode(bb:, left: lid, right: lid + 1, start: nd.start, count: 0);
+            .nodes' = srnd(.nodes, nid, par)
+                .push(stub with { start = nd.start, count = mid })
+                .push(stub with { start = nd.start + mid, count = nd.count - mid });
+            .stk' = sp.push(lid + 1).push(lid);
+        }
+    };
+    unpacked = loop i {
+        initial .bbs: [Box6] = [];
+        initial .ls: [int] = [];
+        initial .rs: [int] = [];
+        initial .ss: [int] = [];
+        initial .cs: [int] = [];
+        while i < built.nodes.len;
+        nd = grnd(built.nodes, i);
+        .bbs' = .bbs.push(nd.bb);
+        .ls' = .ls.push(nd.left);
+        .rs' = .rs.push(nd.right);
+        .ss' = .ss.push(nd.start);
+        .cs' = .cs.push(nd.count);
+    };
+    (unpacked.bbs, unpacked.ls, unpacked.rs, unpacked.ss, unpacked.cs, built.ord)
+}
+
+/// Verifies BVH structural invariants (bounds, indices, enclosure, and acyclicity) on flat arrays.
+@docHidden
+bvh_validate_raw(
+    nbbs: [(f64, f64, f64, f64, f64, f64)],
+    ls: [int],
+    rs: [int],
+    ss: [int],
+    cs: [int],
+    prim_ids: [int],
+    pbbs: [(f64, f64, f64, f64, f64, f64)],
+    root: int,
+) -> bool = if nbbs.len == 0 || root < 0 || root >= nbbs.len { false } else {
+    n_len = nbbs.len;
+    nodes_ok = loop i {
+        initial .ok = true;
+        while i < n_len && .ok;
+        nbb = gb6(nbbs, i);
+        cnt = geom_gi(cs, i);
+        .ok' = if cnt > 0 {
+            st = geom_gi(ss, i);
+            st >= 0
+                && st + cnt <= prim_ids.len
+                && b6_valid(nbb)
+                && loop j {
+                    initial .g = true;
+                    while j < cnt && .g;
+                    pid = geom_gi(prim_ids, st + j);
+                    .g' = pid >= 0 && pid < pbbs.len && b6_contains(nbb, gb6(pbbs, pid));
+                }.g
+        } else if cnt == 0 {
+            l = geom_gi(ls, i);
+            r = geom_gi(rs, i);
+            l >= 0
+                && l < n_len
+                && r >= 0
+                && r < n_len
+                && l != r
+                && b6_valid(nbb)
+                && b6_contains(nbb, gb6(nbbs, l))
+                && b6_contains(nbb, gb6(nbbs, r))
+        } else { false };
+    }.ok;
+    if !nodes_ok { false } else {
+        vis0 = loop i {
+            initial .v: [bool] = [];
+            while i < n_len;
+            .v' = .v.push(false);
+        }.v;
+        loop {
+            initial .stk = [root];
+            initial .vis = vis0;
+            initial .ok = true;
+            while .stk.len > 0 && .ok;
+            nid = geom_gi(.stk, .stk.len - 1);
+            sp = geom_popi(.stk);
+            seen = .vis[nid] else #outOfBounds -> @sentinel true;
+            if seen {
+                .ok' = false;
+                .stk' = sp;
+            } else {
+                .vis' = .vis.set(nid, true) else #outOfBounds -> @sentinel .vis;
+                .stk' = if geom_gi(cs, nid) == 0 {
+                    sp.push(geom_gi(rs, nid)).push(geom_gi(ls, nid))
+                } else { sp };
+            }
+        }.ok
+    }
+};
+
+/// Picks quadratic R-Tree split seed indices `(s0, s1)` maximizing dead-space waste under `(hs, mode)`.
+@docHidden
+rt_pick_seeds(bs: [(f64, f64, f64, f64, f64, f64)], hs: f64, mode: int) -> (int, int) {
+    n = bs.len;
+    sd = loop idx {
+        initial .s0 = 0;
+        initial .s1 = 1;
+        initial .bw = -1.0;
+        while idx < n * n;
+        (i, j) = (idx div n else #divByZero -> @sentinel 0, idx mod n else #divByZero -> @sentinel 0);
+        (bi, bj) = (gb6(bs, i), gb6(bs, j));
+        w = if j > i then b6_meas(b6_union(bi, bj), hs, mode)
+            - b6_meas(bi, hs, mode)
+            - b6_meas(bj, hs, mode) else -2.0;
+        .s0' = if w > .bw then i else .s0;
+        .s1' = if w > .bw then j else .s1;
+        .bw' = if w > .bw then w else .bw;
+    };
+    (sd.s0, sd.s1)
+}
+
+/// Partitions entry indices `0..<bs.len` into balanced `(left_idxs, right_idxs)` seeded at `(s0, s1)`.
+@docHidden
+rt_partition_indices(
+    bs: [(f64, f64, f64, f64, f64, f64)],
+    s0: int,
+    s1: int,
+    hs: f64,
+    mode: int,
+    min_e: int,
+) -> ([int], [int]) {
+    n = bs.len;
+    pt = loop i {
+        initial .li: [int] = [s0];
+        initial .lbb = gb6(bs, s0);
+        initial .ri: [int] = [s1];
+        initial .rbb = gb6(bs, s1);
+        while i < n;
+        skip = i == s0 || i == s1;
+        b = gb6(bs, i);
+        el = b6_meas(b6_union(.lbb, b), hs, mode) - b6_meas(.lbb, hs, mode);
+        er = b6_meas(b6_union(.rbb, b), hs, mode) - b6_meas(.rbb, hs, mode);
+        rem = n - i - (if s0 >= i then 1 else 0) - (if s1 >= i then 1 else 0);
+        tl = !skip
+            && (.li.len + rem <= min_e
+                || .ri.len + rem > min_e && (el < er || el == er && .li.len <= .ri.len));
+        if tl {
+            .li' = .li.push(i);
+            .lbb' = b6_union(.lbb, b);
+        } else if !skip {
+            .ri' = .ri.push(i);
+            .rbb' = b6_union(.rbb, b);
+        }
+    };
+    (pt.li, pt.ri)
+}
+
+/// Computes scale-invariant quadratic R-Tree split index groups `(left_idxs, right_idxs)` for [bs].
+@docHidden
+rt_split_indices(bs: [(f64, f64, f64, f64, f64, f64)], max_e: int) -> ([int], [int]) {
+    all_bb = loop i {
+        initial .acc = EBOX6;
+        while i < bs.len;
+        .acc' = b6_union(.acc, gb6(bs, i));
+    }.acc;
+    hs = b6_half_scale(all_bb);
+    mode = geom_box_measure_mode(all_bb[0], all_bb[1], all_bb[2], all_bb[3], all_bb[4], all_bb[5], hs);
+    (s0, s1) = rt_pick_seeds(bs, hs, mode);
+    rt_partition_indices(bs, s0, s1, hs, mode, max_e div 2)
+}
+
+/// Chooses the child slot in [cbs] minimizing scale-invariant enlargement (ties broken by smaller measure).
+@docHidden
+rt_choose_subtree(
+    cbs: [(f64, f64, f64, f64, f64, f64)],
+    nd_bb: (f64, f64, f64, f64, f64, f64),
+    box: (f64, f64, f64, f64, f64, f64),
+) -> int {
+    encl = b6_union(nd_bb, box);
+    hs = b6_half_scale(encl);
+    mode = geom_box_measure_mode(encl[0], encl[1], encl[2], encl[3], encl[4], encl[5], hs);
+    loop i {
+        initial .best = 0;
+        initial .ben = 1.0 / 0.0;
+        initial .bv = 1.0 / 0.0;
+        while i < cbs.len;
+        cb = gb6(cbs, i);
+        v = b6_meas(cb, hs, mode);
+        en = b6_meas(b6_union(cb, box), hs, mode) - v;
+        better = en < .ben || en == .ben && v < .bv;
+        .best' = if better then i else .best;
+        .ben' = if better then en else .ben;
+        .bv' = if better then v else .bv;
+    }.best
+}

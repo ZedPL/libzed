@@ -3,13 +3,12 @@
 PortCaps = [];
 
 import src.core.ieee754_bits.{is_finite_f64};
+import src.geom.bvh_rtree_math.{geom_half_span, geom_mid, geom_mn, geom_mx, geom_orient2d_exact};
+import src.geom.gjk_convex_hull.epa.{epa_core_raw};
 import src.math.algebras as alg;
 
-/// Iteration limits for 3D GJK simplex convergence and EPA polytope expansion.
-local GJK_C = { #maxGjkIters -> 64, #maxEpaIters -> 48 };
-
-/// Floating-point tolerances (`eps`, `epaTol`) and sentinel distance (`big`) for GJK/EPA.
-local GJK_F = { #eps -> 1.0e-9, #epaTol -> 1.0e-7, #big -> 1.0e300 };
+/// Iteration limit for 3D GJK simplex convergence.
+local GJK_C = { #maxGjkIters -> 64 };
 
 /// 2D Euclidean point or vector in strict-IEEE `f64`.
 struct Vec2 { x: f64, y: f64 }
@@ -20,17 +19,14 @@ struct Vec3 { x: f64, y: f64, z: f64 }
 /// Result of 3D GJK + EPA collision detection.
 struct EpaHit { hit: bool, depth: f64, normal: Vec3 }
 
-/// Oriented triangular face of the EPA polytope with outward unit normal and origin distance.
-local struct EpaFace { a: int, b: int, c: int, nx: f64, ny: f64, nz: f64, dist: f64 }
-
 /// Internal result of `gjk_core`: intersection flag and terminating simplex.
 local struct GjkRes { hit: bool, simp: [Vec3] }
 
 /// Simplex evolution step returned by `gjk_update_simplex`.
 local struct SimpUp { hit: bool, simp: [Vec3], dir: Vec3 }
 
-/// Open horizon edge list `(eu[k] -> ev[k])` collected during EPA face culling.
-local struct EdgeBuf { eu: [int], ev: [int] }
+/// Translation- and scale-normalized 3D point clouds for overflow-free GJK/EPA.
+local struct NormClouds { a: [Vec3], b: [Vec3], scale: f64 }
 
 /// Returns `true` iff `v` is a finite IEEE 754 `f64` (neither `NaN` nor `±Inf`).
 local is_fin(v: f64) -> bool = is_finite_f64(v);
@@ -44,12 +40,13 @@ local pop2(xs: [Vec2]) -> [Vec2] = match xs.pop() { (rest, _) -> rest, #empty ->
 /// Bounds-checked 3D vector read from [xs] at [idx], defaulting to the origin.
 local g3(xs: [Vec3], idx: int) -> Vec3 = xs[idx] else #outOfBounds -> @sentinel Vec3(x: 0.0, y: 0.0, z: 0.0);
 
-/// Bounds-checked integer read from [xs] at [idx], defaulting to `0`.
-local gi(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> @sentinel 0;
-
-/// Bounds-checked [EpaFace] read from [xs] at [idx], defaulting to a sentinel face at `GJK_F[#big]`.
-local gface(xs: [EpaFace], idx: int) -> EpaFace = xs[idx]
-    else #outOfBounds -> @sentinel EpaFace(a: 0, b: 0, c: 0, nx: 0.0, ny: 0.0, nz: 0.0, dist: GJK_F[#big]);
+/// Packs [Vec3] points into primitive 3-tuples `(x, y, z)` for `src.geom.gjk_convex_hull.epa`.
+local v3s_to_t3s(vs: [Vec3]) -> [(f64, f64, f64)] = loop i {
+    initial .out: [(f64, f64, f64)] = [];
+    while i < vs.len;
+    p = g3(vs, i);
+    .out' = .out.push((p.x, p.y, p.z));
+}.out;
 
 /// Validates and constructs a finite 2D vector.
 vec2_make(x: f64, y: f64) -> Vec2 | #nonFinite = if is_fin(x) && is_fin(y) { Vec2(x:, y:) } else {
@@ -61,9 +58,15 @@ vec3_make(x: f64, y: f64, z: f64) -> Vec3 | #nonFinite = if is_fin(x) && is_fin(
     Vec3(x:, y:, z:)
 } else { #nonFinite };
 
-/// Zero-allocation 2D orientation determinant `(ax - ox)*(by - oy) - (ay - oy)*(bx - ox)`.
-orient2d_f64(ox: f64, oy: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 = (ax - ox) * (by - oy)
-    - (ay - oy) * (bx - ox);
+/// Adaptive-precision, overflow-safe 2D orientation determinant `(a - o) x (b - o)`.
+orient2d_f64(ox: f64, oy: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 = geom_orient2d_exact(
+    ox,
+    oy,
+    ax,
+    ay,
+    bx,
+    by,
+);
 
 /// 2D signed cross product `(a - o) x (b - o)` (> 0 for strict CCW turn).
 v2_cross(o: Vec2, a: Vec2, b: Vec2) -> f64 = orient2d_f64(o.x, o.y, a.x, a.y, b.x, b.y);
@@ -105,7 +108,11 @@ local sort_vec2(pts: [Vec2]) -> [Vec2] {
             initial .ok_d = true;
             while i + 1 < n && (.ok_a || .ok_d);
             (a, b) = (g2(pts, i), g2(pts, i + 1));
-            if v2_lt(b, a) { .ok_a' = false; } else if v2_lt(a, b) { .ok_d' = false; }
+            if v2_lt(b, a) {
+                .ok_a' = false;
+            } else if v2_lt(a, b) {
+                .ok_d' = false;
+            }
         };
         if ord.ok_a { pts } else if ord.ok_d { pts.reverse() } else {
             loop {
@@ -204,27 +211,35 @@ hull_2d_area(hull: [Vec2]) -> f64 = if hull.len < 3 { 0.0 } else {
     fabs(twice_area) * 0.5
 };
 
-/// Returns `true` iff `p` lies inside or on the boundary of a CCW 2D convex hull (within `eps`).
-hull_2d_contains_point(hull: [Vec2], p: Vec2, eps: f64) -> bool = if !is_fin(p.x)
-    || !is_fin(p.y)
-    || hull.len == 0 { false } else if hull.len == 1 {
-    a = g2(hull, 0);
-    fabs(p.x - a.x) <= eps && fabs(p.y - a.y) <= eps
-} else if hull.len == 2 {
-    a = g2(hull, 0);
-    b = g2(hull, 1);
-    fabs(v2_cross(a, b, p)) <= eps
-        && p.x >= (if a.x < b.x then a.x else b.x) - eps
-        && p.x <= (if a.x > b.x then a.x else b.x) + eps
-        && p.y >= (if a.y < b.y then a.y else b.y) - eps
-        && p.y <= (if a.y > b.y then a.y else b.y) + eps
-} else {
-    loop i {
-        initial .ok = true;
-        while i < hull.len && .ok;
-        .ok' = v2_cross(g2(hull, i), g2(hull, if i + 1 < hull.len then i + 1 else 0), p) >= -eps;
-    }.ok
-};
+/// Returns `true` iff `p` lies inside or on the boundary of a CCW 2D convex hull (within `eps >= 0`).
+hull_2d_contains_point(hull: [Vec2], p: Vec2, eps: f64) -> bool {
+    if !is_fin(p.x) || !is_fin(p.y) || !is_fin(eps) || eps < 0.0 || hull.len == 0 { false } else {
+        h_fin = loop i {
+            initial .ok = true;
+            while i < hull.len && .ok;
+            v = g2(hull, i);
+            .ok' = is_fin(v.x) && is_fin(v.y);
+        }.ok;
+        if !h_fin { false } else if hull.len == 1 {
+            a = g2(hull, 0);
+            fabs(p.x - a.x) <= eps && fabs(p.y - a.y) <= eps
+        } else if hull.len == 2 {
+            a = g2(hull, 0);
+            b = g2(hull, 1);
+            fabs(v2_cross(a, b, p)) <= eps
+                && p.x >= (if a.x < b.x then a.x else b.x) - eps
+                && p.x <= (if a.x > b.x then a.x else b.x) + eps
+                && p.y >= (if a.y < b.y then a.y else b.y) - eps
+                && p.y <= (if a.y > b.y then a.y else b.y) + eps
+        } else {
+            loop i {
+                initial .ok = true;
+                while i < hull.len && .ok;
+                .ok' = v2_cross(g2(hull, i), g2(hull, if i + 1 < hull.len then i + 1 else 0), p) >= -eps;
+            }.ok
+        }
+    }
+}
 
 /// Returns the support point of a 3D point cloud in direction `dir`.
 support_point_cloud(pts: [Vec3], dir: Vec3) -> Vec3 = loop i {
@@ -254,38 +269,103 @@ local check_cloud3(pts: [Vec3]) -> #ok | #emptyInput | #nonFinite = if pts.len =
     if ok then #ok else #nonFinite
 };
 
+/// Normalizes validated 3D point clouds [a] and [b] into `[-1.0, 1.0]^3` preserving `a - b` up to `scale`.
+local normalize_clouds(a: [Vec3], b: [Vec3]) -> NormClouds {
+    p0 = g3(a, 0);
+    bb = loop i {
+        initial .x0 = p0.x;
+        initial .x1 = p0.x;
+        initial .y0 = p0.y;
+        initial .y1 = p0.y;
+        initial .z0 = p0.z;
+        initial .z1 = p0.z;
+        while i < a.len + b.len;
+        p = if i < a.len then g3(a, i) else g3(b, i - a.len);
+        .x0' = geom_mn(.x0, p.x);
+        .x1' = geom_mx(.x1, p.x);
+        .y0' = geom_mn(.y0, p.y);
+        .y1' = geom_mx(.y1, p.y);
+        .z0' = geom_mn(.z0, p.z);
+        .z1' = geom_mx(.z1, p.z);
+    };
+    ox = geom_mid(bb.x0, bb.x1);
+    oy = geom_mid(bb.y0, bb.y1);
+    oz = geom_mid(bb.z0, bb.z1);
+    sc = geom_mx(
+        geom_half_span(bb.x0, bb.x1),
+        geom_mx(geom_half_span(bb.y0, bb.y1), geom_half_span(bb.z0, bb.z1)),
+    );
+    if sc <= 0.0 { NormClouds(a: [], b: [], scale: 0.0) } else {
+        na = loop i {
+            initial .out: [Vec3] = [];
+            while i < a.len;
+            p = g3(a, i);
+            .out' = .out.push(Vec3(x: (p.x - ox) / sc, y: (p.y - oy) / sc, z: (p.z - oz) / sc));
+        }.out;
+        nb = loop i {
+            initial .out: [Vec3] = [];
+            while i < b.len;
+            p = g3(b, i);
+            .out' = .out.push(Vec3(x: (p.x - ox) / sc, y: (p.y - oy) / sc, z: (p.z - oz) / sc));
+        }.out;
+        NormClouds(a: na, b: nb, scale: sc)
+    }
+}
+
+/// Returns unit direction `(v / ||v||, ||v||)`, or zero vector if `||v|| <= 1e-15`.
+local v3_unit(v: Vec3) -> (Vec3, f64) {
+    n = v3_norm(v);
+    if n > 1.0e-15 then (v3_scale(v, 1.0 / n), n) else (Vec3(x: 0.0, y: 0.0, z: 0.0), 0.0)
+}
+
+/// Reduces a 2-point GJK line simplex `(a, b)` toward the origin (`a` is newest support point).
+local gjk_line(a: Vec3, b: Vec3) -> SimpUp {
+    ab = v3_sub(b, a);
+    ao = v3_neg(a);
+    ab_ao = v3_dot(ab, ao);
+    if ab_ao > 0.0 {
+        d = v3_cross(v3_cross(ab, ao), ab);
+        if v3_norm(d) > 1.0e-12 { SimpUp(hit: false, simp: [b, a], dir: d) } else if ab_ao
+            <= v3_dot(ab, ab) + 1.0e-12 {
+            SimpUp(hit: true, simp: [b, a], dir: Vec3(x: 0.0, y: 0.0, z: 0.0))
+        } else { SimpUp(hit: false, simp: [b], dir: v3_neg(b)) }
+    } else { SimpUp(hit: false, simp: [a], dir: ao) }
+}
+
 /// Reduces a 3-point GJK triangle simplex `(a, b, c)` to the feature closest to the origin.
 local gjk_tri(a: Vec3, b: Vec3, c: Vec3) -> SimpUp {
     ab = v3_sub(b, a);
     ac = v3_sub(c, a);
     ao = v3_neg(a);
     abc = v3_cross(ab, ac);
-    // In GJK, `a` is the latest support point toward the origin, so only edge AC, edge AB, or face ABC apply.
-    if v3_dot(v3_cross(abc, ac), ao) > 0.0 && v3_dot(ac, ao) > 0.0 {
-        SimpUp(hit: false, simp: [c, a], dir: v3_cross(v3_cross(ac, ao), ac))
-    } else if v3_dot(v3_cross(ab, abc), ao) > 0.0 && v3_dot(ab, ao) > 0.0 {
-        SimpUp(hit: false, simp: [b, a], dir: v3_cross(v3_cross(ab, ao), ab))
-    } else if v3_dot(abc, ao) > 0.0 { SimpUp(hit: false, simp: [c, b, a], dir: abc) } else {
-        SimpUp(hit: false, simp: [b, c, a], dir: v3_neg(abc))
+    abc_n = v3_norm(abc);
+    if abc_n <= 1.0e-12 {
+        l1 = gjk_line(a, b);
+        if l1.hit { l1 } else {
+            l2 = gjk_line(a, c);
+            if l2.hit || v3_dot(ac, ao) > v3_dot(ab, ao) then l2 else l1
+        }
+    } else if v3_dot(v3_cross(abc, ac), ao) > 0.0 {
+        if v3_dot(ac, ao) > 0.0 then gjk_line(a, c) else if v3_dot(ab, ao) > 0.0 then gjk_line(
+            a,
+            b,
+        ) else SimpUp(hit: false, simp: [a], dir: ao)
+    } else if v3_dot(v3_cross(ab, abc), ao) > 0.0 {
+        if v3_dot(ab, ao) > 0.0 then gjk_line(a, b) else SimpUp(hit: false, simp: [a], dir: ao)
+    } else {
+        side = v3_dot(abc, ao);
+        if fabs(side) <= 1.0e-12 * abc_n {
+            SimpUp(hit: true, simp: [c, b, a], dir: Vec3(x: 0.0, y: 0.0, z: 0.0))
+        } else if side > 0.0 { SimpUp(hit: false, simp: [c, b, a], dir: abc) } else {
+            SimpUp(hit: false, simp: [b, c, a], dir: v3_neg(abc))
+        }
     }
 }
 
 /// Updates a 2-, 3-, or 4-vertex GJK simplex toward the origin and reports containment.
 local gjk_update_simplex(simp: [Vec3]) -> SimpUp = if simp.len == 2 {
-    b = g3(simp, 0);
-    a = g3(simp, 1);
-    ab = v3_sub(b, a);
-    ao = v3_neg(a);
-    if v3_dot(ab, ao) > 0.0 {
-        d = v3_cross(v3_cross(ab, ao), ab);
-        nd = if v3_dot(d, d) > GJK_F[#eps] * GJK_F[#eps] { d } else {
-            alt = v3_cross(ab, Vec3(x: 1.0, y: 0.0, z: 0.0));
-            if v3_dot(alt, alt) > GJK_F[#eps] then alt else v3_cross(ab, Vec3(x: 0.0, y: 1.0, z: 0.0))
-        };
-        SimpUp(hit: false, simp: [b, a], dir: nd)
-    } else { SimpUp(hit: false, simp: [a], dir: ao) }
+    gjk_line(g3(simp, 1), g3(simp, 0))
 } else if simp.len == 3 { gjk_tri(g3(simp, 2), g3(simp, 1), g3(simp, 0)) } else {
-    // Caller only invokes `gjk_update_simplex` after pushing onto a 1..3-vertex simplex, so `simp.len == 4`.
     d = g3(simp, 0);
     c = g3(simp, 1);
     b = g3(simp, 2);
@@ -301,27 +381,39 @@ local gjk_update_simplex(simp: [Vec3]) -> SimpUp = if simp.len == 2 {
     }
 };
 
-/// Executes iterative GJK over validated clouds [a] and [b], returning hit status and final simplex.
+/// Returns `true` iff [p] matches any vertex in [vs] within tolerance [tol].
+local has_near_vec3(vs: [Vec3], p: Vec3, tol: f64) -> bool = loop j {
+    initial .found = false;
+    while j < vs.len && !.found;
+    .found' = v3_norm(v3_sub(g3(vs, j), p)) <= tol;
+}.found;
+
+/// Executes unit-normalized iterative GJK over normalized clouds [a] and [b].
 local gjk_core(a: [Vec3], b: [Vec3]) -> GjkRes {
-    d0 = v3_sub(g3(a, 0), g3(b, 0));
-    dir0 = if v3_dot(d0, d0) > GJK_F[#eps] then d0 else Vec3(x: 1.0, y: 0.0, z: 0.0);
+    (d0u, d0n) = v3_unit(v3_sub(g3(a, 0), g3(b, 0)));
+    dir0 = if d0n > 1.0e-12 then d0u else Vec3(x: 1.0, y: 0.0, z: 0.0);
     s0 = minkowski_support(a, b, dir0);
-    if v3_dot(s0, dir0) < -GJK_F[#eps] { GjkRes(hit: false, simp: [s0]) } else {
+    if v3_dot(s0, dir0) < -1.0e-12 { GjkRes(hit: false, simp: [s0]) } else if v3_norm(s0) <= 1.0e-12 {
+        GjkRes(hit: true, simp: [s0])
+    } else {
         res = loop iter {
             initial .simp = [s0];
             initial .dir = v3_neg(s0);
-            initial .done = v3_dot(s0, s0) <= GJK_F[#eps] * GJK_F[#eps];
-            initial .hit = v3_dot(s0, s0) <= GJK_F[#eps] * GJK_F[#eps];
+            initial .done = false;
+            initial .hit = false;
             while iter < GJK_C[#maxGjkIters] && !.done;
-            // Iteratively push Minkowski support points toward the origin until separation or containment.
-            if v3_dot(.dir, .dir) <= GJK_F[#eps] * GJK_F[#eps] {
+            (u_dir, dlen) = v3_unit(.dir);
+            if dlen <= 1.0e-12 {
                 .done' = true;
                 .hit' = true;
             } else {
-                p = minkowski_support(a, b, .dir);
-                if v3_dot(p, .dir) < -GJK_F[#eps] {
+                p = minkowski_support(a, b, u_dir);
+                if v3_dot(p, u_dir) < -1.0e-12 {
                     .done' = true;
                     .hit' = false;
+                } else if has_near_vec3(.simp, p, 1.0e-12) {
+                    .done' = true;
+                    .hit' = true;
                 } else {
                     up = gjk_update_simplex(.simp.push(p));
                     .simp' = up.simp;
@@ -342,142 +434,12 @@ gjk_intersects(a: [Vec3], b: [Vec3]) -> bool | #emptyInput | #nonFinite = match 
     #ok -> match check_cloud3(b) {
         #emptyInput -> #emptyInput,
         #nonFinite -> #nonFinite,
-        #ok -> gjk_core(a, b).hit,
+        #ok -> {
+            nc = normalize_clouds(a, b);
+            if nc.scale <= 0.0 then true else gjk_core(nc.a, nc.b).hit
+        },
     },
 };
-
-/// Constructs an outward-oriented [EpaFace] from vertex indices `(ia, ib, ic)`.
-local make_epa_face(verts: [Vec3], ia: int, ib: int, ic: int) -> EpaFace {
-    va = g3(verts, ia);
-    n = v3_cross(v3_sub(g3(verts, ib), va), v3_sub(g3(verts, ic), va));
-    len = v3_norm(n);
-    if len <= GJK_F[#eps] {
-        EpaFace(a: ia, b: ib, c: ic, nx: 0.0, ny: 0.0, nz: 0.0, dist: GJK_F[#big])
-    } else {
-        u = v3_scale(n, 1.0 / len);
-        d = v3_dot(u, va);
-        if d < 0.0 { EpaFace(a: ia, b: ic, c: ib, nx: -u.x, ny: -u.y, nz: -u.z, dist: -d) } else {
-            EpaFace(a: ia, b: ib, c: ic, nx: u.x, ny: u.y, nz: u.z, dist: d)
-        }
-    }
-}
-
-/// Inflates a degenerate (< 4-vertex) GJK simplex along cardinal axes into a tetrahedron for EPA.
-local inflate_simplex(a: [Vec3], b: [Vec3], simp: [Vec3]) -> [Vec3] {
-    axes = [
-        Vec3(x: 1.0, y: 0.0, z: 0.0),
-        Vec3(x: -1.0, y: 0.0, z: 0.0),
-        Vec3(x: 0.0, y: 1.0, z: 0.0),
-        Vec3(x: 0.0, y: -1.0, z: 0.0),
-        Vec3(x: 0.0, y: 0.0, z: 1.0),
-        Vec3(x: 0.0, y: 0.0, z: -1.0),
-    ];
-    loop i {
-        initial .vs = simp;
-        while i < axes.len && .vs.len < 4;
-        p = minkowski_support(a, b, g3(axes, i));
-        dup = loop j {
-            initial .found = false;
-            while j < .vs.len && !.found;
-            .found' = v3_norm(v3_sub(g3(.vs, j), p)) <= GJK_F[#eps];
-        }.found;
-        .vs' = if !dup then .vs.push(p) else .vs;
-    }.vs
-}
-
-/// Inserts directed horizon edge `(u, v)` into [buf], cancelling its twin `(v, u)` if already present.
-local add_edge(buf: EdgeBuf, u: int, v: int) -> EdgeBuf {
-    hit = loop i {
-        initial .idx = -1;
-        while i < buf.eu.len && .idx < 0;
-        .idx' = if gi(buf.eu, i) == v && gi(buf.ev, i) == u then i else -1;
-    }.idx;
-    if hit >= 0 {
-        r = loop i {
-            initial .nu: [int] = [];
-            initial .nv: [int] = [];
-            while i < buf.eu.len;
-            if i != hit {
-                .nu' = .nu.push(gi(buf.eu, i));
-                .nv' = .nv.push(gi(buf.ev, i));
-            }
-        };
-        EdgeBuf(eu: r.nu, ev: r.nv)
-    } else { EdgeBuf(eu: buf.eu.push(u), ev: buf.ev.push(v)) }
-}
-
-/// Returns the index of the face in [faces] with minimum distance to the origin.
-local epa_closest(faces: [EpaFace]) -> int = loop i {
-    initial .best = 0;
-    initial .bd = gface(faces, 0).dist;
-    while i < faces.len;
-    f = gface(faces, i);
-    if f.dist < .bd {
-        .best' = i;
-        .bd' = f.dist;
-    }
-}.best;
-
-/// Expands the terminating GJK simplex [simp] via EPA to find minimum penetration depth and normal.
-local epa_core(a: [Vec3], b: [Vec3], simp: [Vec3]) -> EpaHit {
-    vs0 = if simp.len < 4 then inflate_simplex(a, b, simp) else simp;
-    if vs0.len < 4 { EpaHit(hit: true, depth: 0.0, normal: Vec3(x: 1.0, y: 0.0, z: 0.0)) } else {
-        fs0 = [
-            make_epa_face(vs0, 0, 1, 2),
-            make_epa_face(vs0, 0, 3, 1),
-            make_epa_face(vs0, 0, 2, 3),
-            make_epa_face(vs0, 1, 3, 2),
-        ];
-        res = loop iter {
-            initial .verts = vs0;
-            initial .faces = fs0;
-            initial .done = false;
-            initial .out_d = 0.0;
-            initial .out_n = Vec3(x: 1.0, y: 0.0, z: 0.0);
-            while iter < GJK_C[#maxEpaIters] && !.done && .faces.len > 0;
-            cf = gface(.faces, epa_closest(.faces));
-            cn = Vec3(x: cf.nx, y: cf.ny, z: cf.nz);
-            if cf.dist >= GJK_F[#big] * 0.5 {
-                .done' = true;
-            } else {
-                p = minkowski_support(a, b, cn);
-                pd = v3_dot(p, cn);
-                if pd - cf.dist <= GJK_F[#epaTol] {
-                    .out_d' = cf.dist;
-                    .out_n' = cn;
-                    .done' = true;
-                } else {
-                    nidx = .verts.len;
-                    .verts' = .verts.push(p);
-                    // Cull faces visible from the new support vertex `p` and rebuild the horizon cone.
-                    part = loop i {
-                        initial .kept: [EpaFace] = [];
-                        initial .eb = EdgeBuf(eu: [], ev: []);
-                        while i < .faces.len;
-                        f = gface(.faces, i);
-                        fn = Vec3(x: f.nx, y: f.ny, z: f.nz);
-                        if v3_dot(fn, v3_sub(p, g3(.verts, f.a))) > GJK_F[#eps] {
-                            e1 = add_edge(.eb, f.a, f.b);
-                            e2 = add_edge(e1, f.b, f.c);
-                            .eb' = add_edge(e2, f.c, f.a);
-                        } else {
-                            .kept' = .kept.push(f);
-                        }
-                    };
-                    .faces' = loop i {
-                        initial .nf = part.kept;
-                        while i < part.eb.eu.len;
-                        fnew = make_epa_face(.verts', gi(part.eb.eu, i), gi(part.eb.ev, i), nidx);
-                        .nf' = if fnew.dist < GJK_F[#big] * 0.5 then .nf.push(fnew) else .nf;
-                    }.nf;
-                    .out_d' = cf.dist;
-                    .out_n' = cn;
-                }
-            }
-        };
-        EpaHit(hit: true, depth: res.out_d, normal: res.out_n)
-    }
-}
 
 /// Runs 3D GJK + EPA collision detection, returning penetration depth and unit normal on overlap.
 gjk_epa_collide(a: [Vec3], b: [Vec3]) -> EpaHit | #emptyInput | #nonFinite = match check_cloud3(a) {
@@ -487,9 +449,18 @@ gjk_epa_collide(a: [Vec3], b: [Vec3]) -> EpaHit | #emptyInput | #nonFinite = mat
         #emptyInput -> #emptyInput,
         #nonFinite -> #nonFinite,
         #ok -> {
-            g = gjk_core(a, b);
-            if !g.hit { EpaHit(hit: false, depth: 0.0, normal: Vec3(x: 0.0, y: 0.0, z: 0.0)) } else {
-                epa_core(a, b, g.simp)
+            nc = normalize_clouds(a, b);
+            if nc.scale <= 0.0 { EpaHit(hit: true, depth: 0.0, normal: Vec3(x: 1.0, y: 0.0, z: 0.0)) } else {
+                g = gjk_core(nc.a, nc.b);
+                if !g.hit { EpaHit(hit: false, depth: 0.0, normal: Vec3(x: 0.0, y: 0.0, z: 0.0)) } else {
+                    (depth, nx, ny, nz) = epa_core_raw(
+                        v3s_to_t3s(nc.a),
+                        v3s_to_t3s(nc.b),
+                        v3s_to_t3s(g.simp),
+                        nc.scale,
+                    );
+                    EpaHit(hit: true, depth:, normal: Vec3(x: nx, y: ny, z: nz))
+                }
             }
         },
     },

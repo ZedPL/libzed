@@ -1,0 +1,398 @@
+//! Red-Then-Green regression & certification test suite for Audit Slice `lz_08` (`src/vfs/`).
+//!
+//! Covers confirmed defects `LZ_08-1` through `LZ_08-10` plus positive/negative controls and phase-change
+//! boundary invariants:
+//! - `LZ_08-1`: `src/vfs/vfs_test.zed` + `src/vfs/parity_driver.zed` (`E_MAIN_NOT_CALLABLE` on direct
+//!   `parity_driver.main()` call — verified directly via `zedc check/test src/vfs/vfs_test.zed`).
+//! - `LZ_08-2`: `slice.zed` control-char (`0x01..0x1F`, `0x7F`) and non-byte (`< 0`, `> 255`) fail-closed
+//!   rejection in `vfs_normalize_vfs_path` and `vfs_split_chain`, plus Windows/POSIX normalization.
+//! - `LZ_08-3`: `zip_view` / `zip_view/headers` ZIP64 `0xFFFF` multi-disk sentinel bypass, ZIP64 Locator/EOCD
+//!   multi-disk checks, CD-over-ZIP64-EOCD overlap, and CD `disk_start != 0`.
+//! - `LZ_08-4`: `zip_view` Unix/macOS symlink (`S_IFLNK`) rejection, LFH/CD filename spoofing rejection,
+//!   directory non-zero payload smuggling rejection, and Windows backslash directory handling.
+//! - `LZ_08-5`: `tar_view` GNU `'L'` embedded-NUL smuggling, single-vs-double zero-block trailing smuggling,
+//!   directory non-zero payload smuggling, and symlink/hardlink/PAX `linkpath=`/GNU `'K'` escape rejection.
+//! - `LZ_08-6`: `rar_view` `ENDARC` split/data/crypt/EFL_NEXT_VOLUME validation, trailing data after EOA,
+//!   `UNPACKED_SIZE_UNKNOWN` (`fflags & 8`), directory payload/CRC checks, and redirection/symlink extra
+//!   record (`type == 5`) rejection.
+//! - `LZ_08-7`: `cache.zed` two-tier cross-tier stale-read and spill-FD leak on tier transition, plus
+//!   zero-cap and negative-length guards in `vfs_lru_insert` / `vfs_cache_insert`.
+//! - `LZ_08-8`: `container.zed` + `materialize.zed` exhausted-budget `#limitExceeded` classification on
+//!   compressed `.tar.{gz,bz2,xz}`, `4096 B` ratio-floor / `max_ratio <= 0` parity with `VfsAllowance`, and
+//!   `vfs_decompress_entry_raw` negative `uncomp_size` & unknown-format fail-closed checks.
+//! - `LZ_08-9`: `core.zed` + `core/chain.zed` negative-depth / exceeded-depth fail-closed checks in
+//!   `vfs_walk_recursive` and single-segment `vfs_resolve_chain`, plus `.tgz`/`.tbz2`/`.txz` walk probing.
+//! - `LZ_08-10`: `resource/policy.zed` deadline-before-error `#timeout` precedence in `res_retry_run`, and
+//!   `policy.zed` negative `uncompressed_size` rejection in `vfs_decide_materialization`.
+
+PortCaps = [];
+
+import src.codec.archive.{ARCH_TAR_BZ2, ARCH_TAR_GZ, archive_pack};
+import src.codec.archive_base.{ArchiveEntry};
+import src.codec.crc.{codec_append, codec_bytes_eq, codec_empty, codec_zeros, crc32_ieee};
+import src.vfs.cache.{
+    vfs_cache_clear,
+    vfs_cache_get,
+    vfs_cache_insert,
+    vfs_cache_new,
+    vfs_lru_insert,
+    vfs_lru_tier_new,
+};
+import src.vfs.container.{vfs_open_slice};
+import src.vfs.container.materialize.{vfs_decompress_entry_raw};
+import src.vfs.core.{vfs_context_default, vfs_resolve_chain, vfs_state_new, vfs_walk_recursive};
+import src.vfs.core.chain.{vfs_should_probe_nested};
+import src.vfs.parity_driver.{run_vfs_parity};
+import src.vfs.policy.{
+    VFS_HINT_RANDOM,
+    VFS_HINT_SINGLE_SEQ,
+    vfs_allowance_new,
+    vfs_budget_default,
+    vfs_cache_policy_default,
+    vfs_decide_materialization,
+    vfs_tracker_is_clean,
+    vfs_tracker_new,
+    vfs_tracker_open_spill,
+};
+import src.vfs.resource.{BACKOFF_CONST, res_policy_idempotent, res_retry_checked};
+import src.vfs.slice.{
+    SLICE_BACKING_SPILL,
+    vfs_normalize_entry_path,
+    vfs_normalize_vfs_path,
+    vfs_slice_from_backing,
+    vfs_slice_from_bytes,
+    vfs_split_chain,
+};
+import src.vfs.zip_view.{VFS_FMT_TAR, VfsMount, vfs_empty_entry_rec, vfs_mount_lookup, vfs_mount_zip_bytes};
+import src.vfs.zip_view.headers.{vz_resolve_cd};
+import tests.helium_ldc.lz_08_helpers.{
+    lz08_5_tar_link_escape_checks,
+    lz08_5_tar_smuggling_checks,
+    lz08_6_rar5_checks,
+    lz08_phase_archive_dups_and_rar,
+    lz08_phase_spill_and_dag256,
+    mk_cd_ext,
+    mk_eocd,
+    mk_lfh,
+    mk_z64_tail_full,
+};
+
+// --- RTG Tests ---
+
+/// LZ_08-1: `src/vfs/parity_driver.zed` exports `run_vfs_parity() -> int` so `src/vfs/vfs_test.zed` compiles
+/// and passes without violating `E_MAIN_NOT_CALLABLE`.
+test_lz08_1_parity_driver_entry() -> bool = run_vfs_parity() == 1111 test { () -> true }
+
+/// LZ_08-2: `vfs_normalize_vfs_path` and `vfs_split_chain` must reject C0 controls (`0x01..0x1F`), DEL
+/// (`0x7F`), and non-byte integers (`< 0`, `> 255`) fail-closed with `#unsafeArchivePath`, while still
+/// normalizing valid Windows/POSIX relative paths and UTF-8.
+test_lz08_2_path_controls_and_nonbyte() -> bool {
+    // Control bytes: LF (10), CR (13), TAB (9), ESC (27), DEL (127).
+    c_lf = vfs_normalize_vfs_path([97, 10, 98]) is #unsafeArchivePath;
+    c_cr = vfs_normalize_vfs_path([97, 13, 98]) is #unsafeArchivePath;
+    c_tab = vfs_normalize_vfs_path([97, 9, 98]) is #unsafeArchivePath;
+    c_esc = vfs_normalize_vfs_path([97, 27, 98]) is #unsafeArchivePath;
+    c_del = vfs_normalize_vfs_path([97, 127, 98]) is #unsafeArchivePath;
+    // Non-byte integers (`256 + 'a' = 353`, `-1`, `256`).
+    nb_hi = vfs_normalize_vfs_path([353]) is #unsafeArchivePath;
+    nb_neg = vfs_normalize_vfs_path([-1]) is #unsafeArchivePath;
+    nb_256 = vfs_normalize_vfs_path([256]) is #unsafeArchivePath;
+    // `vfs_split_chain` must also reject non-byte ints & controls before slicing.
+    ch_nb = vfs_split_chain([353, 33, 47, 354]) is #unsafeArchivePath;
+    ch_ctl = vfs_split_chain([97, 10, 33, 47, 98]) is #unsafeArchivePath;
+    // Positive controls: valid POSIX/Windows relative paths + UTF-8 still normalize cleanly.
+    pos_win = match vfs_normalize_entry_path([100, 105, 114, 92, 46, 92, 102, 46, 116]) {
+        #unsafeArchivePath -> false,
+        p -> codec_bytes_eq(p, [100, 105, 114, 47, 102, 46, 116]),
+    };
+    pos_utf8 = vfs_normalize_entry_path([99, 97, 102, 195, 169]) is [int];
+    c_lf
+        && c_cr
+        && c_tab
+        && c_esc
+        && c_del
+        && nb_hi
+        && nb_neg
+        && nb_256
+        && ch_nb
+        && ch_ctl
+        && pos_win
+        && pos_utf8
+} test { () -> true }
+
+/// LZ_08-3: `vz_resolve_cd` and `vfs_mount_zip_bytes` must reject `0xFFFF` multi-disk EOCD sentinels without
+/// ZIP64 records, multi-disk ZIP64 locators/records, CD-over-ZIP64-EOCD overlap, and CD `disk_start != 0`.
+test_lz08_3_zip64_multidisk_and_overlap() -> bool {
+    // 1. Classic EOCD with `disk_no = 0xFFFF`, `cd_disk = 0xFFFF`, `disk_entries = 0xFFFF` but non-saturated
+    //    `cnt32 = 0, sz32 = 0, off32 = 0` and NO ZIP64 locator -> must fail `#badZip`!
+    e_ff = mk_eocd(65535, 65535, 65535, 0, 0, 0);
+    rej_ff_sentinel = vz_resolve_cd(vfs_slice_from_bytes(e_ff), 0) is #badZip;
+
+    // 2. ZIP64 Locator with `total_disks = 2` (split archive) -> must fail `#badZip`!
+    z64_split_loc = codec_append(
+        mk_z64_tail_full(0, 0, 0, 0, 0, 0, 0, 0, 2),
+        mk_eocd(0, 0, 65535, 65535, 4294967295, 4294967295),
+    );
+    rej_split_loc = vz_resolve_cd(vfs_slice_from_bytes(z64_split_loc), 76) is #badZip;
+
+    // 3. ZIP64 Locator with `loc_disk = 1` -> must fail `#badZip`!
+    z64_bad_ldisk = codec_append(
+        mk_z64_tail_full(0, 0, 0, 0, 0, 0, 0, 1, 1),
+        mk_eocd(0, 0, 65535, 65535, 4294967295, 4294967295),
+    );
+    rej_ldisk = vz_resolve_cd(vfs_slice_from_bytes(z64_bad_ldisk), 76) is #badZip;
+
+    // 4. ZIP64 EOCD with `z_disk = 1` or `z_dent != z_tot` -> must fail `#badZip`!
+    z64_bad_zdisk = codec_append(
+        mk_z64_tail_full(0, 1, 0, 0, 0, 0, 0, 0, 1),
+        mk_eocd(0, 0, 65535, 65535, 4294967295, 4294967295),
+    );
+    z64_bad_dent = codec_append(
+        mk_z64_tail_full(0, 0, 0, 1, 2, 0, 0, 0, 1),
+        mk_eocd(0, 0, 65535, 65535, 4294967295, 4294967295),
+    );
+    rej_zdisk = vz_resolve_cd(vfs_slice_from_bytes(z64_bad_zdisk), 76) is #badZip;
+    rej_dent = vz_resolve_cd(vfs_slice_from_bytes(z64_bad_dent), 76) is #badZip;
+
+    // 5. CD overlapping the ZIP64 EOCD record (`z64_off = 16`, `cd_off = 16`, `cd_sz = 20`) -> `#badZip`!
+    z64_cd_ovl = codec_append(
+        codec_append(codec_zeros(16), mk_z64_tail_full(16, 0, 0, 0, 0, 20, 16, 0, 1)),
+        mk_eocd(0, 0, 65535, 65535, 4294967295, 4294967295),
+    );
+    rej_cd_ovl = vz_resolve_cd(vfs_slice_from_bytes(z64_cd_ovl), 92) is #badZip;
+
+    // 6. Central Directory entry with `disk_start = 1` -> must fail `#badZip`!
+    pay = [65, 66];
+    crc = crc32_ieee(pay);
+    lfh = mk_lfh([97], pay, 0, 0, crc, 2, 2);
+    cd_ds1 = mk_cd_ext([97], 20, 0, 0, crc, 2, 2, 1, 0, 0);
+    z_ds1 = codec_append(codec_append(lfh, cd_ds1), mk_eocd(0, 0, 1, 1, cd_ds1.len, lfh.len));
+    rej_ds1 = vfs_mount_zip_bytes(z_ds1, 16) is #badZip;
+
+    // Positive control: valid single-disk ZIP64 EOCD at offset 16 with CD `[0..0)`.
+    z64_ok = codec_append(
+        codec_append(codec_zeros(16), mk_z64_tail_full(16, 0, 0, 0, 0, 0, 0, 0, 1)),
+        mk_eocd(0, 0, 65535, 65535, 4294967295, 4294967295),
+    );
+    pos_ok = match vz_resolve_cd(vfs_slice_from_bytes(z64_ok), 92) { (0, 0, 0) -> true, _ -> false };
+
+    rej_ff_sentinel && rej_split_loc && rej_ldisk && rej_zdisk && rej_dent && rej_cd_ovl && rej_ds1 && pos_ok
+} test { () -> true }
+
+/// LZ_08-4: `vfs_mount_zip_bytes` must reject Unix/macOS symlinks (`S_IFLNK`), LFH/CD filename spoofing, and
+/// non-zero directory payloads, while normalizing Windows backslash directories cleanly.
+test_lz08_4_zip_symlink_lfh_dir() -> bool {
+    // 1. Unix symlink (`ver_made = 3 << 8 | 20 = 788`, `ext_attr = 0o120777 << 16 = 2717843456`).
+    target = [46, 46, 47, 101, 116, 99, 47, 112, 97, 115, 115, 119, 100];
+    tcrc = crc32_ieee(target);
+    lfh_sym = mk_lfh([108, 110, 107], target, 0, 0, tcrc, target.len, target.len);
+    cd_sym = mk_cd_ext([108, 110, 107], 788, 0, 0, tcrc, target.len, target.len, 0, 2717843456, 0);
+    z_sym = codec_append(codec_append(lfh_sym, cd_sym), mk_eocd(0, 0, 1, 1, cd_sym.len, lfh_sym.len));
+    rej_sym = vfs_mount_zip_bytes(z_sym, 16) is #unsafeArchivePath;
+
+    // 2. LFH/CD filename spoofing: LFH says `"../../etc/passwd"` while CD says `"safe.txt"`.
+    pay = [72, 105];
+    pcrc = crc32_ieee(pay);
+    lfh_spoof = mk_lfh([46, 46, 47, 101, 118, 105, 108], pay, 0, 0, pcrc, 2, 2);
+    cd_spoof = mk_cd_ext([115, 97, 102, 101, 46, 116, 120, 116], 20, 0, 0, pcrc, 2, 2, 0, 0, 0);
+    z_spoof = codec_append(
+        codec_append(lfh_spoof, cd_spoof),
+        mk_eocd(0, 0, 1, 1, cd_spoof.len, lfh_spoof.len),
+    );
+    rej_spoof = vfs_mount_zip_bytes(z_spoof, 16) is #badZip;
+
+    // 3. Directory `"dir/"` smuggling non-zero payload (`uncomp_size = 2, comp_size = 2`) -> `#badZip`!
+    cd_dir_nz = mk_cd_ext([100, 105, 114, 47], 20, 0, 0, pcrc, 2, 2, 0, 0, 0);
+    z_dir_nz = codec_append(cd_dir_nz, mk_eocd(0, 0, 1, 1, cd_dir_nz.len, 0));
+    rej_dir_nz = vfs_mount_zip_bytes(z_dir_nz, 16) is #badZip;
+
+    // 4. Windows backslash directory `"sub\\"` and root `".\\"` mount cleanly with `is_dir == true`!
+    cd_win_dir = mk_cd_ext([115, 117, 98, 92], 20, 0, 0, 0, 0, 0, 0, 0, 0);
+    cd_win_root = mk_cd_ext([46, 92], 20, 0, 0, 0, 0, 0, 0, 0, 0);
+    cds_win = codec_append(cd_win_dir, cd_win_root);
+    z_win_dir = codec_append(cds_win, mk_eocd(0, 0, 2, 2, cds_win.len, 0));
+    win_dir_ok = match vfs_mount_zip_bytes(z_win_dir, 16) {
+        (m is VfsMount) -> m.entries.len == 1
+            && vfs_mount_lookup(m, [115, 117, 98]) == 0
+            && m.entries[0].is_dir,
+        _ -> false,
+    };
+
+    rej_sym && rej_spoof && rej_dir_nz && win_dir_ok
+} test { () -> true }
+
+/// LZ_08-5: `vfs_mount_tar_bytes` must reject GNU `'L'` embedded-NUL smuggling, non-zero/unaligned trailing
+/// data after a zero sentinel block, non-zero directory payloads, and symlink/hardlink escapes (header
+/// `linkname`, GNU `'K'`, and PAX `linkpath=`).
+test_lz08_5_tar_smuggling_and_symlinks() -> bool {
+    lz08_5_tar_smuggling_checks() && lz08_5_tar_link_escape_checks()
+} test { () -> true }
+
+/// LZ_08-6: `vfs_mount_rar5_bytes` must validate `ENDARC` (split/data/crypt/EFL_NEXT_VOLUME), reject trailing
+/// data after `ENDARC`, reject `fflags & 8` (`UNPACKED_SIZE_UNKNOWN`), reject non-zero directory payloads,
+/// and reject RAR5 file redirection/symlink extra records (`type == 5`).
+test_lz08_6_rar5_eoa_trailing_and_symlink() -> bool {
+    lz08_6_rar5_checks()
+} test { () -> true }
+
+/// LZ_08-7: Two-tier `VfsSliceCache` must invalidate the opposite tier on overwrite (preventing stale reads
+/// and orphaned spill FDs) and reject inserts into zero-capacity tiers or negative-len slices.
+test_lz08_7_cache_cross_tier_and_zerocap() -> bool {
+    c0 = vfs_cache_new(64, 64);
+    t0 = vfs_tracker_new();
+    // 1. Insert `(1, "x")` into `mem` with `[1, 2]`, then overwrite same key with `spill` `[9, 8, 7]`.
+    //    `vfs_cache_get` MUST return `[9, 8, 7]`, NOT stale `[1, 2]`!
+    (c1, t1) = vfs_cache_insert(c0, t0, 1, [120], vfs_slice_from_bytes([1, 2]));
+    t1s = vfs_tracker_open_spill(t1, 3, 16, 64) else #limitExceeded -> @sentinel t1;
+    sp_sl = vfs_slice_from_backing([9, 8, 7], SLICE_BACKING_SPILL(), 1);
+    (c2, t2) = vfs_cache_insert(c1, t1s, 1, [120], sp_sl);
+    (c3, t3, got, hit) = vfs_cache_get(c2, t2, 1, [120]);
+    mem_to_spill_ok = hit
+        && codec_bytes_eq(got.data, [9, 8, 7])
+        && c3.mem.live_count == 0
+        && c3.spill.live_count == 1;
+
+    // 2. Now overwrite `(1, "x")` from `spill` back into `mem` with `[5, 6]`. The orphaned spill entry MUST
+    //    be dropped from `spill` and unlinked in `tracker` immediately!
+    (c4, t4) = vfs_cache_insert(c3, t3, 1, [120], vfs_slice_from_bytes([5, 6]));
+    spill_to_mem_ok = c4.spill.live_count == 0 && c4.mem.live_count == 1 && vfs_tracker_is_clean(t4);
+
+    // 3. Zero-capacity tier (`cap_bytes = 0`) must NOT accept 0-byte slices indefinitely!
+    z_ins = vfs_lru_insert(vfs_lru_tier_new(0), 1, [97], vfs_slice_from_bytes([]), 1);
+    z_cap_ok = z_ins[0].live_count == 0;
+
+    // 4. Spill cache clear leaves tracker clean.
+    (_, t_fin) = vfs_cache_clear(c4, t4);
+    mem_to_spill_ok && spill_to_mem_ok && z_cap_ok && vfs_tracker_is_clean(t_fin)
+} test { () -> true }
+
+/// LZ_08-8: `vfs_open_compressed_tar` must return `#limitExceeded` (not `#badBzip2`) on exhausted budget,
+/// honor `VfsAllowance`'s 4096 B ratio exemption and `max_ratio <= 0` cap, and `vfs_decompress_entry_raw`
+/// must fail closed on negative `uncomp_size` and non-ZIP/non-RAR5 formats.
+test_lz08_8_compressed_tar_budget_and_ratio() -> bool {
+    // Build a small 1-file `.tar.gz` and `.tar.bz2` (uncompressed TAR is 2048 B <= 4096 B).
+    es = [ArchiveEntry(path: [97, 46, 116, 120, 116], data: [72, 105], is_dir: false)];
+    tgz = archive_pack(ARCH_TAR_GZ(), es)
+        else (#unsafeArchivePath
+        | #unsupportedArchive
+        | #unsupportedCompression
+        | #limitExceeded) -> @sentinel codec_empty();
+    tbz = archive_pack(ARCH_TAR_BZ2(), es)
+        else (#unsafeArchivePath
+        | #unsupportedArchive
+        | #unsupportedCompression
+        | #limitExceeded) -> @sentinel codec_empty();
+
+    // 1. Exhausted inflation budget (`total_inflated_bytes > max_total_inflated_bytes`) on `.tar.bz2` MUST
+    //    return `#limitExceeded`, NOT `#badBzip2`!
+    st_exh = vfs_state_new(vfs_cache_policy_default(), vfs_budget_default()) with {
+        allowance = vfs_allowance_new(vfs_budget_default()) with { total_inflated_bytes = 67108865 },
+    };
+    exh_ok = vfs_open_slice(vfs_slice_from_bytes(tbz), st_exh) is #limitExceeded;
+
+    // 2. Small `.tar.gz` (<= 4096 B uncompressed, ratio ~40x) with `max_compression_ratio = 10` MUST succeed
+    //    per `VfsAllowance`'s documented 4096 B small-payload ratio exemption!
+    st_r10 = vfs_state_new(
+        vfs_cache_policy_default(),
+        vfs_budget_default() with { max_compression_ratio = 10 },
+    );
+    small_exempt_ok = vfs_open_slice(vfs_slice_from_bytes(tgz), st_r10) is (VfsMount, _);
+
+    // 3. Large `.tar.gz` (> 4096 B uncompressed, highly compressible zeros) with `max_compression_ratio = 0`
+    //    MUST fail closed with `#limitExceeded`!
+    big_es = [ArchiveEntry(path: [98, 46, 98, 105, 110], data: codec_zeros(8192), is_dir: false)];
+    big_tgz = archive_pack(ARCH_TAR_GZ(), big_es)
+        else (#unsafeArchivePath
+        | #unsupportedArchive
+        | #unsupportedCompression
+        | #limitExceeded) -> @sentinel codec_empty();
+    st_r0 = vfs_state_new(
+        vfs_cache_policy_default(),
+        vfs_budget_default() with { max_compression_ratio = 0 },
+    );
+    zero_ratio_rej = vfs_open_slice(vfs_slice_from_bytes(big_tgz), st_r0) is #limitExceeded;
+
+    // 4. `vfs_decompress_entry_raw` must reject non-ZIP/non-RAR5 format (`VFS_FMT_TAR`) with
+    //    `#unsupportedRarMethod` (or fail closed) and reject negative `uncomp_size < 0` without running
+    //    decoder.
+    al0 = vfs_allowance_new(vfs_budget_default());
+    rec_neg = vfs_empty_entry_rec() with { is_stored = false, comp_size = 2, uncomp_size = -5 };
+    neg_usz_rej = vfs_decompress_entry_raw(1, vfs_slice_from_bytes([1, 2]), rec_neg, al0) is #badZip;
+    bad_fmt_rej = vfs_decompress_entry_raw(
+        VFS_FMT_TAR(),
+        vfs_slice_from_bytes([1, 2]),
+        vfs_empty_entry_rec() with { is_stored = false, comp_size = 2, uncomp_size = 2 },
+        al0,
+    ) is #unsupportedRarMethod;
+
+    exh_ok && small_exempt_ok && zero_ratio_rej && neg_usz_rej && bad_fmt_rej
+} test { () -> true }
+
+/// LZ_08-9: `vfs_walk_recursive` and single-segment `vfs_resolve_chain` must reject negative or exceeded
+/// nesting depth fail-closed, and `vfs_should_probe_nested` must probe `.tgz`/`.tbz2`/`.txz`.
+test_lz08_9_depth_bounds_and_short_tar_exts() -> bool {
+    pay = [72, 105];
+    pcrc = crc32_ieee(pay);
+    lfh = mk_lfh([97], pay, 0, 0, pcrc, 2, 2);
+    cd = mk_cd_ext([97], 20, 0, 0, pcrc, 2, 2, 0, 0, 0);
+    z_raw = codec_append(codec_append(lfh, cd), mk_eocd(0, 0, 1, 1, cd.len, lfh.len));
+    z_sl = vfs_slice_from_bytes(z_raw);
+    st0 = vfs_context_default().state;
+
+    // 1. Negative `allowance.depth = -5` in `vfs_walk_recursive` MUST fail `#limitExceeded`.
+    st_neg_d = st0 with { allowance = st0.allowance with { depth = -5 } };
+    wk_neg_d = vfs_walk_recursive(z_sl, 4, st_neg_d) is #limitExceeded;
+
+    // 2. Single-segment `vfs_resolve_chain` with `allowance.depth = 99 > max_nesting_depth = 16` or `-1` MUST
+    //    fail `#limitExceeded`!
+    st_over_d = st0 with { allowance = st0.allowance with { depth = 99 } };
+    ch_over_d = vfs_resolve_chain(z_sl, [97], VFS_HINT_SINGLE_SEQ(), 1, st_over_d) is #limitExceeded;
+    ch_neg_d = vfs_resolve_chain(z_sl, [97], VFS_HINT_SINGLE_SEQ(), 1, st_neg_d) is #limitExceeded;
+
+    // 3. `vfs_should_probe_nested` recognizes `.tgz`, `.txz`, `.tbz2` (case-insensitive).
+    base_rec = vfs_empty_entry_rec() with { is_stored = false };
+    ext_ok = vfs_should_probe_nested(base_rec with { path = [97, 46, 116, 103, 122] })
+        && vfs_should_probe_nested(base_rec with { path = [97, 46, 84, 88, 90] })
+        && vfs_should_probe_nested(base_rec with { path = [97, 46, 116, 98, 122, 50] });
+
+    wk_neg_d && ch_over_d && ch_neg_d && ext_ok
+} test { () -> true }
+
+/// LZ_08-10: `res_retry_checked` must return `#timeout` when an attempt exceeds `deadline_ns` even on fatal
+/// (`code == 2`) or final-retry (`att >= max_retries`) errors, and `vfs_decide_materialization` must reject
+/// negative `uncompressed_size` with `#limitExceeded`.
+test_lz08_10_retry_deadline_and_neg_size() -> bool {
+    pol = res_policy_idempotent();
+    // Attempt takes 500 ns against a 10 ns deadline -> must return `#timeout`, NOT `#retryExhausted` or
+    // `#nonRetryableErr`!
+    r_exh_dl = res_retry_checked(pol, 0, BACKOFF_CONST(), 10, 0, 100, 0, 10, [500], [1], 42) is #timeout;
+    r_fat_dl = res_retry_checked(pol, 2, BACKOFF_CONST(), 10, 0, 100, 0, 10, [500], [2], 42) is #timeout;
+    // Negative `uncompressed_size` must fail closed with `#limitExceeded`.
+    cp = vfs_cache_policy_default();
+    neg_stored = vfs_decide_materialization(cp, true, -1, VFS_HINT_SINGLE_SEQ(), 1) is #limitExceeded;
+    neg_comp = vfs_decide_materialization(cp, false, -1, VFS_HINT_RANDOM(), 1) is #limitExceeded;
+    r_exh_dl && r_fat_dl && neg_stored && neg_comp
+} test { () -> true }
+
+/// Phase-change boundaries (`4095/4096/4097` B), cross-OS duplicate-path collisions (`a/b` vs `a\b`),
+/// missing-capability `#missingTempDirCap`, truncated archive fail-closed, and 256-node constant-stack
+/// `PerceusResource` DAG teardown.
+test_lz08_phase_change_and_boundaries() -> bool {
+    lz08_phase_archive_dups_and_rar() && lz08_phase_spill_and_dag256()
+} test { () -> true }
+
+/// Runs all `lz_08` RTG tests, returning count of FAILED tests (`0` = all 11 GREEN!).
+main() -> int {
+    f1 = if test_lz08_1_parity_driver_entry() { 0 } else { 1 };
+    f2 = if test_lz08_2_path_controls_and_nonbyte() { 0 } else { 1 };
+    f3 = if test_lz08_3_zip64_multidisk_and_overlap() { 0 } else { 1 };
+    f4 = if test_lz08_4_zip_symlink_lfh_dir() { 0 } else { 1 };
+    f5 = if test_lz08_5_tar_smuggling_and_symlinks() { 0 } else { 1 };
+    f6 = if test_lz08_6_rar5_eoa_trailing_and_symlink() { 0 } else { 1 };
+    f7 = if test_lz08_7_cache_cross_tier_and_zerocap() { 0 } else { 1 };
+    f8 = if test_lz08_8_compressed_tar_budget_and_ratio() { 0 } else { 1 };
+    f9 = if test_lz08_9_depth_bounds_and_short_tar_exts() { 0 } else { 1 };
+    f10 = if test_lz08_10_retry_deadline_and_neg_size() { 0 } else { 1 };
+    f11 = if test_lz08_phase_change_and_boundaries() { 0 } else { 1 };
+    f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9 + f10 + f11
+}

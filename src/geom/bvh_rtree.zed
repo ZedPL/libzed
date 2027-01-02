@@ -3,6 +3,14 @@
 //! Provides flat-arena Surface-Area-Heuristic (SAH) Bounding Volume Hierarchies (`O(n log n)` build,
 //! zero-allocation slab ray queries) and path-copying persistent R-Trees with structural-invariant verifiers.
 
+PortCaps = [];
+
+import src.geom.bvh_rtree.kernels.{
+    bvh_build_raw,
+    bvh_validate_raw,
+    rt_choose_subtree,
+    rt_split_indices,
+};
 import src.geom.bvh_rtree_math.{
     geom_ax_ok,
     geom_box_sa,
@@ -38,21 +46,17 @@ struct RTreeNode { is_leaf: bool, bounds: Aabb, child_boxes: [Aabb], child_ids: 
 /// Persistent R-Tree supporting structural-sharing inserts (older snapshots stay unchanged).
 struct RTree { nodes: [RTreeNode], root: int, max_entries: int, count: int }
 
-/// Best SAH split cost and coordinate along one axis.
-local struct SahRes { cost: f64, pos: f64 }
-
-/// Single SAH histogram bin holding accumulated bounds and primitive count.
-local struct SBin { bb: Aabb, n: int }
-
-/// Partition group used during R-Tree quadratic node split.
-local struct RGroup { bs: [Aabb], ids: [int], bb: Aabb }
-
 /// Result of inserting or splitting a node in the persistent R-Tree arena.
 local struct RTreeUp { nodes: [RTreeNode], lid: int, rid: int }
 
 /// Inverted empty-box identity element for `aabb_union`.
 local EBOX = Aabb(
-    x0: 1.0 / 0.0, y0: 1.0 / 0.0, z0: 1.0 / 0.0, x1: -1.0 / 0.0, y1: -1.0 / 0.0, z1: -1.0 / 0.0,
+    x0: 1.0 / 0.0,
+    y0: 1.0 / 0.0,
+    z0: 1.0 / 0.0,
+    x1: -1.0 / 0.0,
+    y1: -1.0 / 0.0,
+    z1: -1.0 / 0.0,
 );
 
 /// Bounds-checked `Aabb` read returning `EBOX` when [i] is out of range.
@@ -62,18 +66,19 @@ local gb(xs: [Aabb], i: int) -> Aabb = xs[i] else #outOfBounds -> @sentinel EBOX
 local gbn(xs: [BvhNode], i: int) -> BvhNode = xs[i]
     else #outOfBounds -> @sentinel BvhNode(bounds: EBOX, left: -1, right: -1, start: 0, count: 0);
 
-/// Bounds-checked `RC == 1` in-place `BvhNode` update.
-local sbn(a: [BvhNode], i: int, v: BvhNode) -> [BvhNode] = a.set(i, v) else #outOfBounds -> @sentinel a;
-
 /// Bounds-checked `RTreeNode` read returning an empty leaf when out of range.
 local grn(xs: [RTreeNode], i: int) -> RTreeNode = xs[i]
     else #outOfBounds -> @sentinel RTreeNode(is_leaf: true, bounds: EBOX, child_boxes: [], child_ids: []);
 
-/// Merges SAH bin [b] into [a] when [b] is non-empty.
-local sb_add(a: SBin, b: SBin) -> SBin = if b.n > 0 then SBin(
-    bb: aabb_union(a.bb, b.bb),
-    n: a.n + b.n,
-) else a;
+/// Packs an [Aabb] into a primitive coordinate 6-tuple for `src.geom.bvh_rtree.kernels`.
+local aabb_to_raw(b: Aabb) -> (f64, f64, f64, f64, f64, f64) = (b.x0, b.y0, b.z0, b.x1, b.y1, b.z1);
+
+/// Packs an array of [Aabb] values into primitive coordinate 6-tuples.
+local boxes_to_raw(bs: [Aabb]) -> [(f64, f64, f64, f64, f64, f64)] = loop i {
+    initial .out: [(f64, f64, f64, f64, f64, f64)] = [];
+    while i < bs.len;
+    .out' = .out.push(aabb_to_raw(gb(bs, i)));
+}.out;
 
 /// Returns `true` iff all AABB coordinates are finite and `min <= max` on all axes.
 aabb_is_valid(b: Aabb) -> bool = geom_ax_ok(b.x0, b.x1) && geom_ax_ok(b.y0, b.y1) && geom_ax_ok(b.z0, b.z1);
@@ -106,16 +111,20 @@ aabb_surface_area(b: Aabb) -> f64 = geom_box_sa(b.x0, b.y0, b.z0, b.x1, b.y1, b.
 /// Volume `dx * dy * dz` of an AABB.
 aabb_volume(b: Aabb) -> f64 = geom_box_vol(b.x0, b.y0, b.z0, b.x1, b.y1, b.z1);
 
-/// Returns `true` iff two closed AABBs intersect (including touching faces/edges).
-aabb_intersects(a: Aabb, b: Aabb) -> bool = a.x0 <= b.x1
+/// Returns `true` iff two valid closed AABBs intersect (including touching faces/edges).
+aabb_intersects(a: Aabb, b: Aabb) -> bool = aabb_is_valid(a)
+    && aabb_is_valid(b)
+    && a.x0 <= b.x1
     && a.x1 >= b.x0
     && a.y0 <= b.y1
     && a.y1 >= b.y0
     && a.z0 <= b.z1
     && a.z1 >= b.z0;
 
-/// Returns `true` iff [o] fully encloses [i].
-aabb_contains_box(o: Aabb, i: Aabb) -> bool = o.x0 <= i.x0
+/// Returns `true` iff valid box [o] fully encloses valid box [i].
+aabb_contains_box(o: Aabb, i: Aabb) -> bool = aabb_is_valid(o)
+    && aabb_is_valid(i)
+    && o.x0 <= i.x0
     && o.x1 >= i.x1
     && o.y0 <= i.y0
     && o.y1 >= i.y1
@@ -131,144 +140,66 @@ ray_aabb_hit(ray: Ray3, b: Aabb, t_max: f64) -> f64 = geom_ray_slab(
     t_max,
 );
 
-/// Returns the centroid coordinate of [b] along [axis] (`0` = X, `1` = Y, `2` = Z).
-local c_axis(b: Aabb, axis: int) -> f64 = if axis == 0 { 0.5 * (b.x0 + b.x1) } else if axis == 1 {
-    0.5 * (b.y0 + b.y1)
-} else { 0.5 * (b.z0 + b.z1) };
-
-/// Evaluates 8-bin SAH split cost along [axis] over `ord[start .. start + count]`.
-local sah_axis(boxes: [Aabb], ord: [int], rng: (int, int), axis: int, bb: Aabb, psa: f64) -> SahRes {
-    (start, count) = rng;
-    (span_lo, span_hi) = if axis == 0 { (bb.x0, bb.x1) } else if axis == 1 { (bb.y0, bb.y1) } else {
-        (bb.z0, bb.z1)
-    };
-    span = span_hi - span_lo;
-    if span <= 1.0e-12 || psa <= 1.0e-12 { SahRes(cost: 1.0e300, pos: span_lo) } else {
-        eb = SBin(bb: EBOX, n: 0);
-        bs = loop i {
-            initial .arr: [SBin] = [eb, eb, eb, eb, eb, eb, eb, eb];
-            while i < count;
-            b = gb(boxes, geom_gi(ord, start + i));
-            raw = int((c_axis(b, axis) - span_lo) / span * 8.0) else #notFinite -> @sentinel 0;
-            idx = if raw < 0 then 0 else if raw >= 8 then 7 else raw;
-            cur_bin = .arr[idx] else #outOfBounds -> @sentinel eb;
-            .arr' = .arr.set(idx, sb_add(cur_bin, SBin(bb: b, n: 1))) else #outOfBounds -> @sentinel .arr;
-        }.arr;
-        best = loop s {
-            initial .bc = 1.0e300;
-            initial .bp = span_lo + 0.5 * span;
-            while s < 7;
-            lr = loop j {
-                initial .l = eb;
-                initial .r = eb;
-                while j < 8;
-                bj = bs[j] else #outOfBounds -> @sentinel eb;
-                .l' = if j <= s then sb_add(.l, bj) else .l;
-                .r' = if j > s then sb_add(.r, bj) else .r;
-            };
-            cost = if lr.l.n > 0 && lr.r.n > 0 {
-                1.0
-                    + (aabb_surface_area(lr.l.bb) * f64(lr.l.n) + aabb_surface_area(lr.r.bb) * f64(lr.r.n))
-                        / psa
-            } else { 1.0e300 };
-            .bp' = if cost < .bc then span_lo + span * (f64(s + 1) / 8.0) else .bp;
-            .bc' = if cost < .bc then cost else .bc;
-        };
-        SahRes(cost: best.bc, pos: best.bp)
-    }
-}
-
-/// Partitions `ord[start .. start + count]` by best SAH split plane, returning `(new_ord, mid)`.
-local bvh_partition_sah(boxes: [Aabb], ord: [int], start: int, count: int, bb: Aabb) -> ([int], int) {
-    psa = aabb_surface_area(bb);
-    sx = sah_axis(boxes, ord, (start, count), 0, bb, psa);
-    sy = sah_axis(boxes, ord, (start, count), 1, bb, psa);
-    sz = sah_axis(boxes, ord, (start, count), 2, bb, psa);
-    axis = if sx.cost <= sy.cost && sx.cost <= sz.cost then 0 else if sy.cost <= sz.cost then 1 else 2;
-    spos = if axis == 0 then sx.pos else if axis == 1 then sy.pos else sz.pos;
-    pt = loop i {
-        initial .ls: [int] = [];
-        initial .rs: [int] = [];
-        while i < count;
-        pid = geom_gi(ord, start + i);
-        if c_axis(gb(boxes, pid), axis) <= spos {
-            .ls' = .ls.push(pid);
-        } else {
-            .rs' = .rs.push(pid);
-        }
-    };
-    if pt.ls.len == 0 || pt.rs.len == 0 { (ord, count div 2) } else {
-        ord2 = loop i {
-            initial .o = ord;
-            while i < count;
-            v = if i < pt.ls.len then geom_gi(pt.ls, i) else geom_gi(pt.rs, i - pt.ls.len);
-            .o' = geom_si(.o, start + i, v);
-        }.o;
-        (ord2, pt.ls.len)
-    }
-}
-
 /// Builds a flat SAH-partitioned BVH over [boxes] (`O(n log n)`). Rejects empty or invalid boxes.
 bvh_build(boxes: [Aabb]) -> Bvh | #emptyInput | #invalidAabb {
     chk = loop i {
         initial .ok = true;
         initial .ord: [int] = [];
+        initial .raw: [(f64, f64, f64, f64, f64, f64)] = [];
         while i < boxes.len && .ok;
-        .ok' = aabb_is_valid(gb(boxes, i));
+        b = gb(boxes, i);
+        .ok' = aabb_is_valid(b);
         .ord' = .ord.push(i);
+        .raw' = .raw.push(aabb_to_raw(b));
     };
     if boxes.len == 0 { #emptyInput } else if !chk.ok { #invalidAabb } else {
-        stub = BvhNode(bounds: EBOX, left: -1, right: -1, start: 0, count: 0);
-        built = loop {
-            initial .nodes = [stub with { count = boxes.len }];
-            initial .ord = chk.ord;
-            initial .stk = [0];
-            while .stk.len > 0;
-            nid = geom_gi(.stk, .stk.len - 1);
-            sp = geom_popi(.stk);
-            nd = gbn(.nodes, nid);
-            bb = loop i {
-                initial .acc = EBOX;
-                while i < nd.count;
-                .acc' = aabb_union(.acc, gb(boxes, geom_gi(.ord, nd.start + i)));
-            }.acc;
-            if nd.count <= 4 {
-                .nodes' = sbn(.nodes, nid, nd with { bounds = bb, left = -1, right = -1 });
-                .stk' = sp;
-            } else {
-                (ord2, mid) = bvh_partition_sah(boxes, .ord, nd.start, nd.count, bb);
-                lid = .nodes.len;
-                .ord' = ord2;
-                par = BvhNode(bounds: bb, left: lid, right: lid + 1, start: nd.start, count: 0);
-                .nodes' = sbn(.nodes, nid, par)
-                    .push(stub with { start = nd.start, count = mid })
-                    .push(stub with { start = nd.start + mid, count = nd.count - mid });
-                .stk' = sp.push(lid + 1).push(lid);
-            }
-        };
-        Bvh(nodes: built.nodes, prim_ids: built.ord, prim_boxes: boxes, root: 0)
+        (nbbs, ls, rs, ss, cs, ord) = bvh_build_raw(chk.raw, chk.ord);
+        nodes = loop i {
+            initial .out: [BvhNode] = [];
+            while i < nbbs.len;
+            bb = nbbs[i] else #outOfBounds -> @sentinel (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            (x0, y0, z0, x1, y1, z1) = bb;
+            nd = BvhNode(
+                bounds: Aabb(x0:, y0:, z0:, x1:, y1:, z1:),
+                left: geom_gi(ls, i), right: geom_gi(rs, i), start: geom_gi(ss, i), count: geom_gi(cs, i),
+            );
+            .out' = .out.push(nd);
+        }.out;
+        Bvh(nodes:, prim_ids: ord, prim_boxes: boxes, root: 0)
     }
 }
 
 /// Shared iterative BVH traversal supporting both AABB-overlap and ray-hit queries.
-local bvh_scan(bvh: Bvh, is_ray: bool, q: Aabb, ray: Ray3, t_max: f64) -> [int] = if bvh.nodes.len == 0 {
-    []
-} else {
-    loop {
+local bvh_scan(bvh: Bvh, is_ray: bool, q: Aabb, ray: Ray3, t_max: f64) -> [int] = if bvh.root < 0
+    || bvh.root >= bvh.nodes.len { [] } else {
+    n_lim = bvh.nodes.len;
+    loop steps {
         initial .stk = [bvh.root];
         initial .hits: [int] = [];
-        while .stk.len > 0;
-        nd = gbn(bvh.nodes, geom_gi(.stk, .stk.len - 1));
-        ok = if is_ray then ray_aabb_hit(ray, nd.bounds, t_max) >= 0.0 else aabb_intersects(nd.bounds, q);
-        .hits' = loop i {
-            initial .acc = .hits;
-            while ok && nd.count > 0 && i < nd.count;
-            pid = geom_gi(bvh.prim_ids, nd.start + i);
-            pb = gb(bvh.prim_boxes, pid);
-            hit = if is_ray then ray_aabb_hit(ray, pb, t_max) >= 0.0 else aabb_intersects(pb, q);
-            .acc' = if hit then .acc.push(pid) else .acc;
-        }.acc;
-        .stk' = if ok && nd.count == 0 then geom_popi(.stk).push(nd.right).push(nd.left) else geom_popi(.stk);
+        while .stk.len > 0 && steps < n_lim;
+        nid = geom_gi(.stk, .stk.len - 1);
+        sp = geom_popi(.stk);
+        if nid < 0 || nid >= n_lim {
+            .stk' = sp;
+        } else {
+            nd = gbn(bvh.nodes, nid);
+            ok = if is_ray then ray_aabb_hit(ray, nd.bounds, t_max) >= 0.0 else aabb_intersects(nd.bounds, q);
+            .hits' = loop i {
+                initial .acc = .hits;
+                while ok && nd.count > 0 && i < nd.count;
+                pid = geom_gi(bvh.prim_ids, nd.start + i);
+                pb = gb(bvh.prim_boxes, pid);
+                hit = if is_ray then ray_aabb_hit(ray, pb, t_max) >= 0.0 else aabb_intersects(pb, q);
+                .acc' = if hit then .acc.push(pid) else .acc;
+            }.acc;
+            c_ok = ok
+                && nd.count == 0
+                && nd.left >= 0
+                && nd.left < n_lim
+                && nd.right >= 0
+                && nd.right < n_lim;
+            .stk' = if c_ok then sp.push(nd.right).push(nd.left) else sp;
+        }
     }.hits
 };
 
@@ -278,70 +209,109 @@ bvh_query_aabb(bvh: Bvh, query: Aabb) -> [int] = if !aabb_is_valid(query) { [] }
 };
 
 /// Returns all primitive IDs hit by [ray] within `[0.0, t_max]`.
-bvh_query_ray(bvh: Bvh, ray: Ray3, t_max: f64) -> [int] = if !geom_fin(t_max) || t_max < 0.0 { [] } else {
+bvh_query_ray(bvh: Bvh, ray: Ray3, t_max: f64) -> [int] = if !geom_fin(t_max)
+    || t_max < 0.0
+    || !geom_ray_ok((ray.ox, ray.oy, ray.oz), (ray.dx, ray.dy, ray.dz)) { [] } else {
     bvh_scan(bvh, true, EBOX, ray, t_max)
 };
 
 /// Returns the closest primitive hit by [ray] within `[0.0, t_max]` (`id == -1` on miss).
 bvh_closest_ray_hit(bvh: Bvh, ray: Ray3, t_max: f64) -> RayHit = if !geom_fin(t_max)
     || t_max < 0.0
-    || bvh.nodes.len == 0 { RayHit(id: -1, t: -1.0) } else {
-    res = loop {
+    || !geom_ray_ok((ray.ox, ray.oy, ray.oz), (ray.dx, ray.dy, ray.dz))
+    || bvh.root < 0
+    || bvh.root >= bvh.nodes.len { RayHit(id: -1, t: -1.0) } else {
+    n_lim = bvh.nodes.len;
+    res = loop steps {
         initial .stk = [bvh.root];
         initial .bid = -1;
         initial .bt = t_max;
-        while .stk.len > 0;
-        nd = gbn(bvh.nodes, geom_gi(.stk, .stk.len - 1));
+        while .stk.len > 0 && steps < n_lim;
+        nid = geom_gi(.stk, .stk.len - 1);
         sp = geom_popi(.stk);
-        hit_nd = ray_aabb_hit(ray, nd.bounds, .bt) >= 0.0;
-        up = loop i {
-            initial .bi = .bid;
-            initial .t = .bt;
-            while hit_nd && nd.count > 0 && i < nd.count;
-            pid = geom_gi(bvh.prim_ids, nd.start + i);
-            th = ray_aabb_hit(ray, gb(bvh.prim_boxes, pid), .t);
-            better = th >= 0.0 && (.bi < 0 || th < .t || th == .t && pid < .bi);
-            .bi' = if better then pid else .bi;
-            .t' = if better then th else .t;
-        };
-        .bid' = up.bi;
-        .bt' = up.t;
-        tl = if hit_nd && nd.count == 0 then ray_aabb_hit(ray, gbn(bvh.nodes, nd.left).bounds, .bt) else -1.0;
-        tr = if hit_nd && nd.count == 0 then ray_aabb_hit(
-            ray,
-            gbn(bvh.nodes, nd.right).bounds,
-            .bt,
-        ) else -1.0;
-        .stk' = if tl >= 0.0 && tr >= 0.0 {
-            if tl <= tr then sp.push(nd.right).push(nd.left) else sp.push(nd.left).push(nd.right)
-        } else if tl >= 0.0 { sp.push(nd.left) } else if tr >= 0.0 { sp.push(nd.right) } else { sp };
+        if nid < 0 || nid >= n_lim {
+            .stk' = sp;
+        } else {
+            nd = gbn(bvh.nodes, nid);
+            hit_nd = ray_aabb_hit(ray, nd.bounds, .bt) >= 0.0;
+            up = loop i {
+                initial .bi = .bid;
+                initial .t = .bt;
+                while hit_nd && nd.count > 0 && i < nd.count;
+                pid = geom_gi(bvh.prim_ids, nd.start + i);
+                th = ray_aabb_hit(ray, gb(bvh.prim_boxes, pid), .t);
+                better = th >= 0.0 && (.bi < 0 || th < .t || th == .t && pid < .bi);
+                .bi' = if better then pid else .bi;
+                .t' = if better then th else .t;
+            };
+            .bid' = up.bi;
+            .bt' = up.t;
+            l_in = nd.left >= 0 && nd.left < n_lim;
+            r_in = nd.right >= 0 && nd.right < n_lim;
+            tl = if hit_nd && nd.count == 0 && l_in then ray_aabb_hit(
+                ray,
+                gbn(bvh.nodes, nd.left).bounds,
+                .bt,
+            ) else -1.0;
+            tr = if hit_nd && nd.count == 0 && r_in then ray_aabb_hit(
+                ray,
+                gbn(bvh.nodes, nd.right).bounds,
+                .bt,
+            ) else -1.0;
+            .stk' = if tl >= 0.0 && tr >= 0.0 {
+                if tl <= tr then sp.push(nd.right).push(nd.left) else sp.push(nd.left).push(nd.right)
+            } else if tl >= 0.0 { sp.push(nd.left) } else if tr >= 0.0 { sp.push(nd.right) } else { sp };
+        }
     };
     RayHit(id: res.bid, t: if res.bid < 0 then -1.0 else res.bt)
 };
 
-/// Verifies BVH structural invariants: every parent bounds encloses its children and leaf boxes.
-bvh_validate_invariants(bvh: Bvh) -> bool = loop i {
-    initial .ok = bvh.nodes.len > 0;
-    while i < bvh.nodes.len && .ok;
-    nd = gbn(bvh.nodes, i);
-    .ok' = if nd.count > 0 {
-        loop j {
-            initial .g = aabb_is_valid(nd.bounds);
-            while j < nd.count && .g;
-            .g' = aabb_contains_box(nd.bounds, gb(bvh.prim_boxes, geom_gi(bvh.prim_ids, nd.start + j)));
-        }.g
-    } else {
-        aabb_is_valid(nd.bounds)
-            && aabb_contains_box(nd.bounds, gbn(bvh.nodes, nd.left).bounds)
-            && aabb_contains_box(nd.bounds, gbn(bvh.nodes, nd.right).bounds)
+/// Verifies BVH structural invariants: valid root, acyclic tree, valid indices, and parent-encloses-child.
+bvh_validate_invariants(bvh: Bvh) -> bool = if bvh.nodes.len == 0
+    || bvh.root < 0
+    || bvh.root >= bvh.nodes.len { false } else {
+    flat = loop i {
+        initial .bbs: [(f64, f64, f64, f64, f64, f64)] = [];
+        initial .ls: [int] = [];
+        initial .rs: [int] = [];
+        initial .ss: [int] = [];
+        initial .cs: [int] = [];
+        while i < bvh.nodes.len;
+        nd = gbn(bvh.nodes, i);
+        .bbs' = .bbs.push(aabb_to_raw(nd.bounds));
+        .ls' = .ls.push(nd.left);
+        .rs' = .rs.push(nd.right);
+        .ss' = .ss.push(nd.start);
+        .cs' = .cs.push(nd.count);
     };
-}.ok;
+    bvh_validate_raw(
+        flat.bbs, flat.ls, flat.rs, flat.ss, flat.cs,
+        bvh.prim_ids, boxes_to_raw(bvh.prim_boxes), bvh.root,
+    )
+};
 
 /// Creates an empty persistent R-Tree with node capacity `max_entries >= 4`.
 rtree_empty(max_entries: int) -> RTree | #invalidCapacity = if max_entries
     < 4 then #invalidCapacity else RTree(nodes: [], root: -1, max_entries:, count: 0);
 
-/// Appends an R-Tree node to [nodes], performing a quadratic split when entries exceed [max_e].
+/// Gathers entries at [idxs] from `(bs, ids)` into a single [RTreeNode] with exact bounding union.
+local rt_gather_node(is_leaf: bool, bs: [Aabb], ids: [int], idxs: [int]) -> RTreeNode {
+    st = loop i {
+        initial .out_bs: [Aabb] = [];
+        initial .out_ids: [int] = [];
+        initial .bb = EBOX;
+        while i < idxs.len;
+        k = geom_gi(idxs, i);
+        b = gb(bs, k);
+        .out_bs' = .out_bs.push(b);
+        .out_ids' = .out_ids.push(geom_gi(ids, k));
+        .bb' = aabb_union(.bb, b);
+    };
+    RTreeNode(is_leaf:, bounds: st.bb, child_boxes: st.out_bs, child_ids: st.out_ids)
+}
+
+/// Appends an R-Tree node to [nodes], performing a balanced scale-invariant quadratic split if
+/// `bs.len > max_e`.
 local rt_put(nodes: [RTreeNode], is_leaf: bool, bs: [Aabb], ids: [int], max_e: int) -> RTreeUp = if bs.len
     <= max_e {
     bb = loop i {
@@ -350,146 +320,149 @@ local rt_put(nodes: [RTreeNode], is_leaf: bool, bs: [Aabb], ids: [int], max_e: i
         .acc' = aabb_union(.acc, gb(bs, i));
     }.acc;
     nd = RTreeNode(is_leaf:, bounds: bb, child_boxes: bs, child_ids: ids);
-    RTreeUp(nodes: nodes.push(nd), lid: nodes.len, rid: -1)
+    lid = nodes.len;
+    RTreeUp(nodes: nodes.push(nd), lid:, rid: -1)
 } else {
-    n = bs.len;
-    sd = loop idx {
-        initial .s0 = 0;
-        initial .s1 = 1;
-        initial .bw = -1.0;
-        while idx < n * n;
-        (i, j) = (idx div n else #divByZero -> @sentinel 0, idx mod n else #divByZero -> @sentinel 0);
-        (bi, bj) = (gb(bs, i), gb(bs, j));
-        w = if j > i then aabb_volume(aabb_union(bi, bj)) - aabb_volume(bi) - aabb_volume(bj) else -2.0;
-        .s0' = if w > .bw then i else .s0;
-        .s1' = if w > .bw then j else .s1;
-        .bw' = if w > .bw then w else .bw;
-    };
-    pt = loop i {
-        initial .l: RGroup = RGroup(bs: [gb(bs, sd.s0)], ids: [geom_gi(ids, sd.s0)], bb: gb(bs, sd.s0));
-        initial .r: RGroup = RGroup(bs: [gb(bs, sd.s1)], ids: [geom_gi(ids, sd.s1)], bb: gb(bs, sd.s1));
-        while i < n;
-        b = gb(bs, i);
-        el = aabb_volume(aabb_union(.l.bb, b)) - aabb_volume(.l.bb);
-        er = aabb_volume(aabb_union(.r.bb, b)) - aabb_volume(.r.bb);
-        skip = i == sd.s0 || i == sd.s1;
-        tl = !skip
-            && (.l.bs.len + (n - i) <= max_e div 2
-                || .r.bs.len + (n - i) > max_e div 2 && (el < er || el == er && .l.bs.len <= .r.bs.len));
-        id = geom_gi(ids, i);
-        .l' = if tl then RGroup(bs: .l.bs.push(b), ids: .l.ids.push(id), bb: aabb_union(.l.bb, b)) else .l;
-        .r' = if !skip && !tl then RGroup(
-            bs: .r.bs.push(b),
-            ids: .r.ids.push(id),
-            bb: aabb_union(.r.bb, b),
-        ) else .r;
-    };
-    ln = RTreeNode(is_leaf:, bounds: pt.l.bb, child_boxes: pt.l.bs, child_ids: pt.l.ids);
-    rn = RTreeNode(is_leaf:, bounds: pt.r.bb, child_boxes: pt.r.bs, child_ids: pt.r.ids);
-    RTreeUp(nodes: nodes.push(ln).push(rn), lid: nodes.len, rid: nodes.len + 1)
+    (l_idxs, r_idxs) = rt_split_indices(boxes_to_raw(bs), max_e);
+    ln = rt_gather_node(is_leaf, bs, ids, l_idxs);
+    rn = rt_gather_node(is_leaf, bs, ids, r_idxs);
+    lid = nodes.len;
+    RTreeUp(nodes: nodes.push(ln).push(rn), lid:, rid: lid + 1)
 };
 
 /// Persistently inserts `(id, box)` via path copying; previous [RTree] snapshots stay unchanged.
 rtree_insert(rt: RTree, id: int, box: Aabb) -> RTree | #invalidAabb = if !aabb_is_valid(box) {
     #invalidAabb
-} else if rt.root < 0 {
-    nd0 = RTreeNode(is_leaf: true, bounds: box, child_boxes: [box], child_ids: [id]);
-    rt with { nodes = rt.nodes.push(nd0), root = rt.nodes.len, count = 1 }
 } else {
-    path = loop {
-        initial .cur = rt.root;
-        initial .pn: [int] = [];
-        initial .ps: [int] = [];
-        while !grn(rt.nodes, .cur).is_leaf;
-        nd = grn(rt.nodes, .cur);
-        slot = loop i {
-            initial .best = 0;
-            initial .ben = 1.0e300;
-            initial .bv = 1.0e300;
-            while i < nd.child_boxes.len;
-            cb = gb(nd.child_boxes, i);
-            v = aabb_volume(cb);
-            en = aabb_volume(aabb_union(cb, box)) - v;
-            better = en < .ben || en == .ben && v < .bv;
-            .best' = if better then i else .best;
-            .ben' = if better then en else .ben;
-            .bv' = if better then v else .bv;
-        }.best;
-        .pn' = .pn.push(.cur);
-        .ps' = .ps.push(slot);
-        .cur' = geom_gi(nd.child_ids, slot);
-    };
-    lf = grn(rt.nodes, path.cur);
-    up0 = rt_put(rt.nodes, true, lf.child_boxes.push(box), lf.child_ids.push(id), rt.max_entries);
-    bub = loop k {
-        initial .nodes = up0.nodes;
-        initial .lid = up0.lid;
-        initial .rid = up0.rid;
-        while k < path.pn.len;
-        pnd = grn(.nodes, geom_gi(path.pn, path.pn.len - 1 - k));
-        slot = geom_gi(path.ps, path.pn.len - 1 - k);
-        b1: [Aabb] = pnd.child_boxes.set(slot, grn(.nodes, .lid).bounds)
-            else #outOfBounds -> @sentinel pnd.child_boxes;
-        i1 = geom_si(pnd.child_ids, slot, .lid);
-        nb = if .rid >= 0 then b1.push(grn(.nodes, .rid).bounds) else b1;
-        ni = if .rid >= 0 then i1.push(.rid) else i1;
-        step = rt_put(.nodes, false, nb, ni, rt.max_entries);
-        .nodes' = step.nodes;
-        .lid' = step.lid;
-        .rid' = step.rid;
-    };
-    if bub.rid >= 0 {
-        (lb, rb) = (grn(bub.nodes, bub.lid).bounds, grn(bub.nodes, bub.rid).bounds);
-        nr = RTreeNode(
-            is_leaf: false,
-            bounds: aabb_union(lb, rb),
-            child_boxes: [lb, rb],
-            child_ids: [bub.lid, bub.rid],
-        );
-        rt with { nodes = bub.nodes.push(nr), root = bub.nodes.len, count = rt.count + 1 }
-    } else { rt with { nodes = bub.nodes, root = bub.lid, count = rt.count + 1 } }
+    r_root = rt.root;
+    max_e = if rt.max_entries < 4 then 4 else rt.max_entries;
+    r_count = rt.count;
+    r_nodes = rt.nodes;
+    if r_root < 0 {
+        nd0 = RTreeNode(is_leaf: true, bounds: box, child_boxes: [box], child_ids: [id]);
+        new_root = r_nodes.len;
+        RTree(nodes: r_nodes.push(nd0), root: new_root, max_entries: max_e, count: 1)
+    } else {
+        raw_box = aabb_to_raw(box);
+        path = loop {
+            initial .cur = r_root;
+            initial .pn: [int] = [];
+            initial .ps: [int] = [];
+            while !grn(r_nodes, .cur).is_leaf;
+            nd = grn(r_nodes, .cur);
+            slot = rt_choose_subtree(boxes_to_raw(nd.child_boxes), aabb_to_raw(nd.bounds), raw_box);
+            .pn' = .pn.push(.cur);
+            .ps' = .ps.push(slot);
+            .cur' = geom_gi(nd.child_ids, slot);
+        };
+        lf = grn(r_nodes, path.cur);
+        up0 = rt_put(r_nodes, true, lf.child_boxes.push(box), lf.child_ids.push(id), max_e);
+        bub = loop k {
+            initial .nodes = up0.nodes;
+            initial .lid = up0.lid;
+            initial .rid = up0.rid;
+            while k < path.pn.len;
+            pnd = grn(.nodes, geom_gi(path.pn, path.pn.len - 1 - k));
+            slot = geom_gi(path.ps, path.pn.len - 1 - k);
+            b1: [Aabb] = pnd.child_boxes.set(slot, grn(.nodes, .lid).bounds)
+                else #outOfBounds -> @sentinel pnd.child_boxes;
+            i1 = geom_si(pnd.child_ids, slot, .lid);
+            nb = if .rid >= 0 then b1.push(grn(.nodes, .rid).bounds) else b1;
+            ni = if .rid >= 0 then i1.push(.rid) else i1;
+            step = rt_put(.nodes, false, nb, ni, max_e);
+            .nodes' = step.nodes;
+            .lid' = step.lid;
+            .rid' = step.rid;
+        };
+        if bub.rid >= 0 {
+            (lb, rb) = (grn(bub.nodes, bub.lid).bounds, grn(bub.nodes, bub.rid).bounds);
+            nr = RTreeNode(
+                is_leaf: false,
+                bounds: aabb_union(lb, rb),
+                child_boxes: [lb, rb],
+                child_ids: [bub.lid, bub.rid],
+            );
+            new_root = bub.nodes.len;
+            RTree(nodes: bub.nodes.push(nr), root: new_root, max_entries: max_e, count: r_count + 1)
+        } else { RTree(nodes: bub.nodes, root: bub.lid, max_entries: max_e, count: r_count + 1) }
+    }
 };
 
 /// Returns all item IDs stored in [rt] whose AABBs intersect [query].
-rtree_query_aabb(rt: RTree, query: Aabb) -> [int] = if !aabb_is_valid(query) || rt.root < 0 { [] } else {
-    loop {
+rtree_query_aabb(rt: RTree, query: Aabb) -> [int] = if !aabb_is_valid(query)
+    || rt.root < 0
+    || rt.root >= rt.nodes.len { [] } else {
+    n_lim = rt.nodes.len;
+    loop steps {
         initial .stk = [rt.root];
         initial .hits: [int] = [];
-        while .stk.len > 0;
-        nd = grn(rt.nodes, geom_gi(.stk, .stk.len - 1));
-        ok = aabb_intersects(nd.bounds, query);
-        m = loop i {
-            initial .acc = if nd.is_leaf then .hits else geom_popi(.stk);
-            while ok && i < nd.child_boxes.len;
-            .acc' = if aabb_intersects(gb(nd.child_boxes, i), query) then .acc.push(
-                geom_gi(nd.child_ids, i),
-            ) else .acc;
-        }.acc;
-        .hits' = if ok && nd.is_leaf then m else .hits;
-        .stk' = if ok && !nd.is_leaf then m else geom_popi(.stk);
+        while .stk.len > 0 && steps < n_lim;
+        nid = geom_gi(.stk, .stk.len - 1);
+        sp = geom_popi(.stk);
+        if nid < 0 || nid >= n_lim {
+            .stk' = sp;
+        } else {
+            nd = grn(rt.nodes, nid);
+            ok = aabb_intersects(nd.bounds, query);
+            m = loop i {
+                initial .acc = if nd.is_leaf then .hits else sp;
+                while ok && i < nd.child_boxes.len;
+                .acc' = if aabb_intersects(gb(nd.child_boxes, i), query) then .acc.push(
+                    geom_gi(nd.child_ids, i),
+                ) else .acc;
+            }.acc;
+            .hits' = if ok && nd.is_leaf then m else .hits;
+            .stk' = if ok && !nd.is_leaf then m else sp;
+        }
     }.hits
 };
 
-/// Verifies R-Tree structural invariants: every reachable node encloses its children and respects capacity.
-rtree_validate_invariants(rt: RTree) -> bool = if rt.root < 0 { rt.count == 0 } else {
+/// Verifies R-Tree structural invariants: valid capacity, acyclic reachable nodes, enclosure, and count.
+rtree_validate_invariants(rt: RTree) -> bool = if rt.max_entries < 4 { false } else if rt.root < 0 {
+    rt.root == -1 && rt.count == 0
+} else if rt.root >= rt.nodes.len { false } else {
+    n_len = rt.nodes.len;
+    vis0 = loop i {
+        initial .v: [bool] = [];
+        while i < n_len;
+        .v' = .v.push(false);
+    }.v;
     res = loop {
         initial .stk = [rt.root];
-        initial .ok = true; initial .seen = 0; while .stk.len > 0 && .ok;
-        nd = grn(rt.nodes, geom_gi(.stk, .stk.len - 1));
-        enc_ok = loop i {
-            initial .g = nd.child_boxes.len == nd.child_ids.len && nd.child_boxes.len <= rt.max_entries
-                && aabb_is_valid(nd.bounds);
-            while i < nd.child_boxes.len && .g;
-            (entry_box, child) = (gb(nd.child_boxes, i), geom_gi(nd.child_ids, i));
-            .g' = aabb_is_valid(entry_box) && aabb_contains_box(nd.bounds, entry_box)
-                && (nd.is_leaf || child >= 0 && child < rt.nodes.len
-                    && aabb_contains_box(entry_box, grn(rt.nodes, child).bounds));
-        }.g;
-        (.ok', .seen') = (enc_ok, if enc_ok && nd.is_leaf then .seen + nd.child_ids.len else .seen);
-        .stk' = loop i {
-            initial .s = geom_popi(.stk); while enc_ok && !nd.is_leaf && i < nd.child_ids.len;
-            .s' = .s.push(geom_gi(nd.child_ids, i));
-        }.s;
+        initial .vis = vis0;
+        initial .ok = true;
+        initial .seen = 0;
+        while .stk.len > 0 && .ok;
+        nid = geom_gi(.stk, .stk.len - 1);
+        sp = geom_popi(.stk);
+        already = .vis[nid] else #outOfBounds -> @sentinel true;
+        if nid < 0 || nid >= n_len || already {
+            .ok' = false;
+            .stk' = sp;
+        } else {
+            .vis' = .vis.set(nid, true) else #outOfBounds -> @sentinel .vis;
+            nd = grn(rt.nodes, nid);
+            enc_ok = loop i {
+                initial .g = nd.child_boxes.len == nd.child_ids.len
+                    && nd.child_boxes.len > 0
+                    && nd.child_boxes.len <= rt.max_entries
+                    && aabb_is_valid(nd.bounds);
+                while i < nd.child_boxes.len && .g;
+                (entry_box, child) = (gb(nd.child_boxes, i), geom_gi(nd.child_ids, i));
+                .g' = aabb_is_valid(entry_box)
+                    && aabb_contains_box(nd.bounds, entry_box)
+                    && (nd.is_leaf
+                        || child >= 0
+                            && child < n_len
+                            && aabb_contains_box(entry_box, grn(rt.nodes, child).bounds));
+            }.g;
+            (.ok', .seen') = (enc_ok, if enc_ok && nd.is_leaf then .seen + nd.child_ids.len else .seen);
+            .stk' = loop i {
+                initial .s = sp;
+                while enc_ok && !nd.is_leaf && i < nd.child_ids.len;
+                .s' = .s.push(geom_gi(nd.child_ids, i));
+            }.s;
+        }
     };
     res.ok && res.seen == rt.count
 };

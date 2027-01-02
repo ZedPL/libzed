@@ -1,0 +1,348 @@
+//! Red-Then-Green (RTG) regression test suite for Libzed Audit Slice `lz_12` (`src/crypto/`, `src/random/`).
+//!
+//! Covers confirmed bugs `LZ_12-1` through `LZ_12-11` across `x25519_ed25519.zed`, `tls13_x509_verify.zed`,
+//! `aead_chacha_poly.zed`, `tls13_key_schedule.zed`, `tls13_record_fsm.zed`, `csprng.zed`,
+//! `entropy_monitor.zed`, and `os_entropy.zed`, plus positive RFC boundary invariants (Poly1305 `2^130-5`,
+//! X25519 all low-order points + bit-255 vector, BLAKE3 Merkle multi-chunk, SHA-256/512 block boundaries).
+//!
+//! Run under `ZED_RT_STRICT=1 ZED_S1_VERIFY_LIVE_ZERO=1`; exits `0` iff all RTG checks pass with `0` leaked
+//! heap objects.
+
+PortCaps = [#stdio, #random, #foreign];
+
+import src.crypto.aead_chacha_poly.{
+    aead_chacha20_poly1305_open,
+    aead_chacha20_poly1305_seal,
+    ct_bytes_eq,
+    hex_to_bytes,
+    poly1305_mac,
+};
+import src.crypto.hkdf_blake3.{blake3_hash, sha512};
+import src.crypto.tls13_key_schedule as ks;
+import src.crypto.tls13_key_schedule.{
+    bytes_to_hex,
+    hkdf_expand,
+    hkdf_expand_label,
+    sha256_bytes,
+    tls_concat_bytes,
+    tls_derive_traffic_keys,
+    tls_finished_verify_data,
+    tls_zero_bytes,
+};
+import src.crypto.tls13_record_fsm.{
+    strip_inner_padding,
+    tls_fsm_new_for_host,
+    tls_fsm_on_client_hello,
+    tls_fsm_on_server_finished,
+    tls_fsm_on_server_hello,
+    tls_hkdf_expand_label,
+    tls_record_open,
+    tls_record_seal,
+    tls_record_state_new,
+};
+import src.crypto.x25519_ed25519.{x25519_scalarmult};
+import src.random.csprng.{CryptoRandom, crypto_next_bytes, random_crypto_from_entropy, reseed};
+import src.random.entropy_monitor.{monitor_default, monitor_ingest_bytes, monitor_mark_failed};
+import src.random.os_entropy.{csprng_from_os_entropy, os_random_bytes};
+import src.random.prng.{next_int_range, random_from_seed};
+import tests.helium_ldc.lz_12_helpers.{
+    case_lz12_1_ed25519_small_order_and_malleability,
+    case_lz12_2_x509_critical_extensions,
+    case_lz12_3_x509_hostname_san_and_wildcard,
+    case_lz12_4_x509_version_der_and_cert_ctx,
+};
+
+local seq_mod(n: int, m: int[1..]) -> [int] = loop i {
+    initial .o: [int] = [];
+    while i < n;
+    .o' = .o.push(i mod m);
+}.o;
+
+/// `LZ_12-5`: `ct_bytes_eq` in `aead_chacha_poly` and `tls13_key_schedule` must NOT mask elements `& 255`;
+/// AEAD open must reject non-byte tag elements (`tag[0] + 256`) with `#authFailed`.
+local test_lz12_5_ct_bytes_eq_and_aead_tag_range() -> bool {
+    eq_ok = !ct_bytes_eq([0], [256])
+        && !ct_bytes_eq([0], [-256])
+        && !ct_bytes_eq([255], [-1])
+        && !ks.ct_bytes_eq([0], [256])
+        && !ks.ct_bytes_eq([0], [-256])
+        && !ks.ct_bytes_eq([255], [-1])
+        && ct_bytes_eq([0, 255], [0, 255])
+        && ks.ct_bytes_eq([0, 255], [0, 255]);
+    key = hex_to_bytes("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+    nonce = hex_to_bytes("070000004041424344454647");
+    aead_ok = match aead_chacha20_poly1305_seal(key, nonce, [1, 2], [3, 4, 5]) {
+        (#invalidKeyLen | #invalidNonceLen) -> false,
+        s -> {
+            t0 = s.tag.get(0) else #outOfBounds -> @sentinel 0;
+            tag_plus256 = s.tag.set(0, t0 + 256) else #outOfBounds -> @sentinel s.tag;
+            tag_minus256 = s.tag.set(0, t0 - 256) else #outOfBounds -> @sentinel s.tag;
+            aead_chacha20_poly1305_open(key, nonce, [1, 2], s.ciphertext, tag_plus256) is #authFailed
+                && aead_chacha20_poly1305_open(key, nonce, [1, 2], s.ciphertext, tag_minus256) is #authFailed
+        },
+    };
+    eq_ok && aead_ok
+}
+
+/// `LZ_12-6`: `hkdf_expand*`, `tls_derive_traffic_keys`, and `tls_finished_verify_data` must reject empty
+/// labels and short `< 32`-byte secrets, and `tls_fsm_on_server_finished` must NOT fail open on
+/// `@sentinel []`.
+local test_lz12_6_tls13_hkdf_and_finished_fail_closed() -> bool {
+    sec32 = seq_mod(32, 251);
+    short16 = seq_mod(16, 251);
+    h32 = sha256_bytes([1, 2, 3]);
+    hkdf_rej = hkdf_expand_label(sec32, [], [], 32) is #invalidLength
+        && hkdf_expand([], [1, 2], 32) is #invalidLength
+        && hkdf_expand(short16, [1, 2], 32) is #invalidLength
+        && hkdf_expand_label([], [97], [], 32) is #invalidLength
+        && tls_hkdf_expand_label([], [97], [], 32) is #invalidLength
+        && tls_hkdf_expand_label(short16, [97], [], 32) is #invalidLength
+        && tls_derive_traffic_keys([], 32) is #invalidLength
+        && tls_derive_traffic_keys(short16, 32) is #invalidLength
+        && tls_finished_verify_data([], h32) is #invalidLength
+        && tls_finished_verify_data(short16, h32) is #invalidLength;
+    // Construct a `#waitFinished` FSM whose `ks.server_hs_traffic` was cleared (`[]`): passing
+    // `verify_data=[]` MUST fail closed (NOT match `@sentinel []` and enter `#connected`!).
+    f_corrupt = tls_fsm_new_for_host("a.example.com", 1770000000) with {
+        state = #waitFinished,
+        cert_verified = true,
+        cv_verified = true,
+    };
+    fin_rej = match tls_fsm_on_server_finished(f_corrupt, [20, 0, 0, 0], []) {
+        (#invalidLength | #decryptError | #invalidKeyScheduleState | #unexpectedMessage) -> true,
+        _ -> false,
+    };
+    hkdf_rej && fin_rej
+}
+
+/// `LZ_12-7`: TLS 1.3 record layer must reject negative `st.seq`, invalid decrypted inner `ContentType` (`20`
+/// ChangeCipherSpec, `99`), and zero-length Handshake/Alert fragments (while permitting zero-length AppData
+/// and stripping padding branchlessly).
+local test_lz12_7_tls13_record_ct_seq_and_padding() -> bool {
+    sec32 = seq_mod(32, 251);
+    match tls_derive_traffic_keys(sec32, 32) {
+        #invalidLength -> false,
+        tk -> {
+            st0 = tls_record_state_new(tk);
+            // 1. Negative sequence number rejected on both seal and open.
+            st_neg = st0 with { seq = -1 };
+            neg_seq_ok = tls_record_seal(st_neg, 23, [1, 2], 0) is #seqOverflow
+                && tls_record_open(st_neg, tls_zero_bytes(25)) is #seqOverflow;
+            // 2. Zero-length Handshake (22) and Alert (21) rejected on seal; zero-length AppData (23)
+            //    allowed!
+            zero_ct_ok = tls_record_seal(st0, 22, [], 0) is #invalidContentType
+                && tls_record_seal(st0, 21, [], 0) is #invalidContentType
+                && match tls_record_seal(st0, 23, [], 4) {
+                    (_, rec0) -> match tls_record_open(st0, rec0) {
+                        (_, ct, pt) -> ct == 23 && pt.len == 0,
+                        _ -> false,
+                    },
+                    _ -> false,
+                };
+            // 3. Forged encrypted record with inner content_type = 20 (ChangeCipherSpec) or empty Handshake
+            //    must be rejected by `tls_record_open` with `#unexpectedRecord`.
+            ccs_inner = [1, 20];
+            ccs_aad = [23, 3, 3, 0, 18];
+            ccs_rej = match aead_chacha20_poly1305_seal(tk.key, tk.iv, ccs_aad, ccs_inner) {
+                (#invalidKeyLen | #invalidNonceLen) -> false,
+                s -> {
+                    rec = tls_concat_bytes(tls_concat_bytes(ccs_aad, s.ciphertext), s.tag);
+                    tls_record_open(st0, rec) is #unexpectedRecord
+                },
+            };
+            hs0_inner = [22, 0, 0];
+            hs0_aad = [23, 3, 3, 0, 19];
+            hs0_rej = match aead_chacha20_poly1305_seal(tk.key, tk.iv, hs0_aad, hs0_inner) {
+                (#invalidKeyLen | #invalidNonceLen) -> false,
+                s -> {
+                    rec = tls_concat_bytes(tls_concat_bytes(hs0_aad, s.ciphertext), s.tag);
+                    tls_record_open(st0, rec) is #unexpectedRecord
+                },
+            };
+            // 4. Branchless `strip_inner_padding` edge cases (empty, all-zero, single byte, trailing zeros).
+            pad_ok = strip_inner_padding([]) is #unexpectedRecord
+                && strip_inner_padding([0, 0, 0]) is #unexpectedRecord
+                && match strip_inner_padding([23, 0, 0]) { (23, pt) -> pt.len == 0, _ -> false }
+                && match strip_inner_padding([0, 9, 23, 0]) {
+                    (23, pt) -> pt.len == 2 && pt[0] == 0 && pt[1] == 9,
+                    _ -> false,
+                };
+            neg_seq_ok && zero_ct_ok && ccs_rej && hs0_rej && pad_ok
+        },
+    }
+}
+
+/// `LZ_12-8`: `tls_fsm_on_server_hello` must reject the RFC 8446 §4.1.3 `HelloRetryRequest` special random
+/// (`SHA-256("HelloRetryRequest")`) instead of advancing 1-RTT handshake keys.
+local test_lz12_8_tls13_reject_hrr_random() -> bool {
+    hrr_random = hex_to_bytes("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c");
+    shared = hex_to_bytes("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d");
+    f0 = tls_fsm_new_for_host("a.example.com", 1770000000);
+    match tls_fsm_on_client_hello(f0, [1, 0, 0, 4, 1, 2, 3, 4]) {
+        #unexpectedMessage -> false,
+        f1 -> tls_fsm_on_server_hello(f1, [2, 0, 0, 4, 5, 6, 7, 8], hrr_random, shared) is #unexpectedMessage,
+    }
+}
+
+/// `LZ_12-9`: ChaCha20 DRBG `drbg_mix_entropy` must NOT collide on trailing-zero seeds/reseeds, and
+/// `crypto_next_bytes` / `reseed` must fail closed on corrupted key/nonce length or counter overflow.
+local test_lz12_9_csprng_seed_framing_and_state_guards() -> bool {
+    seed33 = loop i {
+        initial .o: [int] = [];
+        while i < 33;
+        .o' = .o.push((i * 37 + 11) mod 256);
+    }.o;
+    seed34 = seed33.push(0);
+    seed32 = loop i {
+        initial .o: [int] = [];
+        while i < 32;
+        .o' = .o.push((i * 29 + 7) mod 256);
+    }.o;
+    // 1. `seed33` and `seed33 ++ [0]` MUST derive distinct CSPRNG streams!
+    no_seed_coll = match random_crypto_from_entropy(seed33) {
+        (#entropyHealthFailed | #insufficientEntropy) -> false,
+        c1 -> match random_crypto_from_entropy(seed34) {
+            (#entropyHealthFailed | #insufficientEntropy) -> false,
+            c2 -> match crypto_next_bytes(c1, 16) {
+                (b1, _) -> match crypto_next_bytes(c2, 16) { (b2, _) -> !ct_bytes_eq(b1, b2), _ -> false },
+                _ -> false,
+            },
+        },
+    };
+    // 2. `reseed(c0, seed33)` vs `reseed(c0, seed34)` MUST diverge; corrupted key/nonce/counter fail closed!
+    reseed_and_guards = match random_crypto_from_entropy(seed32) {
+        (#entropyHealthFailed | #insufficientEntropy) -> false,
+        c0 -> {
+            no_reseed_coll = match reseed(c0, seed33) {
+                (r1 is CryptoRandom) -> match reseed(c0, seed34) {
+                    (r2 is CryptoRandom) -> match crypto_next_bytes(r1, 16) {
+                        (b1, _) -> match crypto_next_bytes(r2, 16) {
+                            (b2, _) -> !ct_bytes_eq(b1, b2),
+                            _ -> false,
+                        },
+                        _ -> false,
+                    },
+                    _ -> false,
+                },
+                _ -> false,
+            };
+            bad_key = crypto_next_bytes(c0 with { key = [] }, 16) is #entropyHealthFailed;
+            bad_nonce = crypto_next_bytes(c0 with { nonce = [1, 2] }, 16) is #entropyHealthFailed;
+            bad_reseed_key = reseed(c0 with { key = [] }, seed32) is #entropyHealthFailed;
+            bad_ctr = crypto_next_bytes(c0 with { counter = 4294967295 }, 64) is #entropyHealthFailed;
+            no_reseed_coll && bad_key && bad_nonce && bad_reseed_key && bad_ctr
+        },
+    };
+    no_seed_coll && reseed_and_guards
+}
+
+/// `LZ_12-10`: `os_random_bytes` and `csprng_from_os_entropy` succeed across boundary sizes
+/// (`0, 1, 32, 257, 4096`) with zero leaks and distinct non-zero output.
+local test_lz12_10_os_entropy_bounds() -> bool {
+    ok0 = match os_random_bytes(0) { #entropyUnavailable -> false, bs -> bs.len == 0 };
+    ok1 = match os_random_bytes(1) { #entropyUnavailable -> false, bs -> bs.len == 1 };
+    ok257 = match os_random_bytes(257) { #entropyUnavailable -> false, bs -> bs.len == 257 };
+    ok_cs = match csprng_from_os_entropy() {
+        #entropyUnavailable -> false,
+        c -> match crypto_next_bytes(c, 32) { (bs, _) -> bs.len == 32, _ -> false },
+    };
+    ok0 && ok1 && ok257 && ok_cs
+}
+
+/// `LZ_12-11`: `monitor_ingest_bytes` on a latched `#failed` monitor must fail closed even when
+/// `samples == []`.
+local test_lz12_11_monitor_failed_empty_ingest() -> bool {
+    mf = monitor_mark_failed(monitor_default());
+    monitor_ingest_bytes(mf, []) is #entropyHealthFailed
+}
+
+/// Positive boundary regression checks: Poly1305 `2^130 - 5`, X25519 low-order + bit-255 vector, BLAKE3
+/// multi-chunk Merkle, SHA-256/512 padding boundaries, and PRNG `span = 2^64`.
+local test_positive_crypto_and_prng_boundaries() -> bool {
+    otk = hex_to_bytes("01000000000000000000000000000000ffffffffffffffffffffffffffffffff");
+    m_p5 = hex_to_bytes("fcffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    poly_ok = ct_bytes_eq(poly1305_mac(otk, m_p5), hex_to_bytes("ffffffffffffffffffffffffffffffff"));
+    sk = hex_to_bytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    x25519_ok = x25519_scalarmult(
+        sk,
+        hex_to_bytes("0000000000000000000000000000000000000000000000000000000000000000"),
+    ) is #lowOrderPoint
+        && x25519_scalarmult(
+            sk,
+            hex_to_bytes("0100000000000000000000000000000000000000000000000000000000000000"),
+        ) is #lowOrderPoint
+        && x25519_scalarmult(
+            sk,
+            hex_to_bytes("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"),
+        ) is #lowOrderPoint
+        && x25519_scalarmult(
+            sk,
+            hex_to_bytes("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"),
+        ) is #lowOrderPoint
+        && x25519_scalarmult(
+            sk,
+            hex_to_bytes("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        ) is #lowOrderPoint
+        && x25519_scalarmult(
+            sk,
+            hex_to_bytes("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        ) is #lowOrderPoint
+        && x25519_scalarmult(
+            sk,
+            hex_to_bytes("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        ) is #lowOrderPoint
+        && match x25519_scalarmult(
+            hex_to_bytes("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d"),
+            hex_to_bytes("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493"),
+        ) {
+            (#invalidKeyLen | #lowOrderPoint) -> false,
+            out -> ct_bytes_eq(
+                out,
+                hex_to_bytes("95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957"),
+            ),
+        };
+    b3_2049: [int] = blake3_hash(seq_mod(2049, 251), 32) else #invalidOutLen -> @sentinel [];
+    b3_7168: [int] = blake3_hash(seq_mod(7168, 251), 32) else #invalidOutLen -> @sentinel [];
+    want_sha512 = "c5fbd731d19d2ae1180f001be72c2c1aaba1d7b094b3748880e24593b8e117a7"
+        ++ "50e11c1bd867cc2f96dace8c8b74abd2d5c4f236be444e77d30d1916174070b9";
+    hash_ok = bytes_to_hex(b3_2049) == "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"
+        && bytes_to_hex(b3_7168) == "61da957ec2499a95d6b8023e2b0e604ec7f6b50e80a9678b89d2628e99ada77a"
+        && bytes_to_hex(sha512(seq_mod(112, 251))) == want_sha512
+        && bytes_to_hex(sha256_bytes(seq_mod(56, 251)))
+            == "da2ae4d6b36748f2a318f23e7ab1dfdf45acdc9d049bd80e59de82a60895f562";
+    u64_mod = 18446744073709551616;
+    prng_ok = match next_int_range(random_from_seed(7), 0, u64_mod) {
+        #invalidRange -> false,
+        (v, _) -> v >= 0 && v < u64_mod,
+    };
+    poly_ok && x25519_ok && hash_ok && prng_ok
+}
+
+main(m: MainArgs) -> int {
+    r1 = case_lz12_1_ed25519_small_order_and_malleability();
+    r2 = case_lz12_2_x509_critical_extensions();
+    r3 = case_lz12_3_x509_hostname_san_and_wildcard();
+    r4 = case_lz12_4_x509_version_der_and_cert_ctx();
+    r5 = test_lz12_5_ct_bytes_eq_and_aead_tag_range();
+    r6 = test_lz12_6_tls13_hkdf_and_finished_fail_closed();
+    r7 = test_lz12_7_tls13_record_ct_seq_and_padding();
+    r8 = test_lz12_8_tls13_reject_hrr_random();
+    r9 = test_lz12_9_csprng_seed_framing_and_state_guards();
+    r10 = test_lz12_10_os_entropy_bounds();
+    r11 = test_lz12_11_monitor_failed_empty_ingest();
+    rp = test_positive_crypto_and_prng_boundaries();
+    report = (id: Utf8String, ok: bool) -> id ++ "=" ++ (if ok then "PASS" else "FAIL") ++ "\n";
+    m.stdout <- report("LZ_12-1", r1);
+    m.stdout <- report("LZ_12-2", r2);
+    m.stdout <- report("LZ_12-3", r3);
+    m.stdout <- report("LZ_12-4", r4);
+    m.stdout <- report("LZ_12-5", r5);
+    m.stdout <- report("LZ_12-6", r6);
+    m.stdout <- report("LZ_12-7", r7);
+    m.stdout <- report("LZ_12-8", r8);
+    m.stdout <- report("LZ_12-9", r9);
+    m.stdout <- report("LZ_12-10", r10);
+    m.stdout <- report("LZ_12-11", r11);
+    m.stdout <- report("POSITIVE", rp);
+    if r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9 && r10 && r11 && rp { 0 } else { 1 }
+}

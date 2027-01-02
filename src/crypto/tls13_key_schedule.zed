@@ -1,6 +1,8 @@
 //! Pure-Zed `@cryptosafe` SHA-256, HMAC-SHA256, HKDF (RFC 5869), and TLS 1.3 Key Schedule (RFC 8446 §7.1).
 //! All secret-bearing derivations use constant-time bitwise logic and zero mutable globals.
 
+PortCaps = [];
+
 import src.core.ds.arrays.{fill_ints_raw};
 
 /// TLS 1.3 key schedule lifecycle stage.
@@ -110,18 +112,23 @@ TLS_LABELS = {
 };
 
 /// Bounds-checked read of [xs] at [i], defaulting to `0`.
+@cryptosafe
 local get_i(xs: [int], i: int) -> int = xs.get(i) else #outOfBounds -> @sentinel 0;
 
 /// Masks [x] to an unsigned 32-bit integer.
+@cryptosafe
 local u32(x: int) -> int = bitAnd(x, 4294967295);
 
 /// Constant-time 32-bit right rotation of [x] by [n] bits.
+@cryptosafe
 local rotr32(x: int, n: int[0..=31]) -> int = bitOr(shr(u32(x), n), u32(shl(u32(x), 32 - n)));
 
 /// Allocates an array of `n` zero bytes.
+@cryptosafe
 tls_zero_bytes(n: int) -> [int] = fill_ints_raw(n, 0);
 
 /// Concatenates byte arrays `a` and `b` (masking each appended byte to `0..=255`).
+@cryptosafe
 tls_concat_bytes(a: [int], b: [int]) -> [int] = loop {
     initial i = 0;
     initial .acc = a;
@@ -131,6 +138,7 @@ tls_concat_bytes(a: [int], b: [int]) -> [int] = loop {
 }.acc;
 
 /// Extracts `count` bytes from `xs` starting at `start` (zero-padded if out of bounds).
+@cryptosafe
 tls_slice_bytes(xs: [int], start: int, count: int) -> [int] = loop {
     initial i = 0;
     initial .acc: [int] = [];
@@ -140,8 +148,9 @@ tls_slice_bytes(xs: [int], start: int, count: int) -> [int] = loop {
 }.acc;
 
 /// Pads `msg` according to FIPS 180-4 §5.1.1 (append `0x80`, zero pad, 64-bit big-endian bit length).
+@cryptosafe
 local sha256_pad(msg: [int]) -> [int] {
-    bit_len = msg.len * 8;
+    bit_len = shl(msg.len, 3);
     with_80 = tls_concat_bytes(msg, [128]);
     rem = bitAnd(with_80.len, 63);
     pad_zeros = if rem <= 56 { 56 - rem } else { 120 - rem };
@@ -160,6 +169,7 @@ local sha256_pad(msg: [int]) -> [int] {
 }
 
 /// Expands one 64-byte block at `off` into the 64-word SHA-256 message schedule `W[0..63]`.
+@cryptosafe
 local sha256_schedule(buf: [int], off: int) -> [int] {
     w16 = loop {
         initial i = 0;
@@ -257,16 +267,14 @@ sha256_bytes(msg: [int]) -> [int] {
     }.out
 }
 
-/// Constant-time byte-slice equality (no early exit on mismatch).
+/// Constant-time byte-slice equality (no early exit on mismatch, no `& 255` truncation aliasing).
 @cryptosafe
 ct_bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
     loop {
         initial i = 0;
         initial .diff = 0;
         while i < a.len;
-        x = bitAnd(a[i], 255);
-        y = bitAnd(b[i], 255);
-        .diff' = bitOr(.diff, bitXor(x, y));
+        .diff' = bitOr(.diff, bitXor(a[i], b[i]));
         i' = i + 1;
     }.diff
         == 0
@@ -315,7 +323,7 @@ hkdf_extract(salt: [int], ikm: [int]) -> [int] {
 /// Internal unchecked RFC 5869 `HKDF-Expand` for validated `out_len` (`0..=8160`).
 @cryptosafe
 local hkdf_expand_raw(prk: [int], info: [int], out_len: int) -> [int] = if out_len == 0 { [] } else {
-    blocks = (out_len + 31) div 32;
+    blocks = shr(out_len + 31, 5);
     okm = loop {
         initial c = 1;
         initial .prev: [int] = [];
@@ -338,17 +346,25 @@ local hkdf_expand_label_raw(secret: [int], label: [int], context: [int], out_len
     hkdf_expand_raw(secret, info, out_len)
 }
 
-/// Computes RFC 5869 `HKDF-Expand(prk, info, out_len)` using SHA-256 (`0 <= out_len <= 8160`).
+/// Computes RFC 5869 `HKDF-Expand(prk, info, out_len)` using SHA-256 (`prk.len >= 32`,
+/// `0 <= out_len <= 8160`).
 @cryptosafe
 hkdf_expand(prk: [int], info: [int], out_len: int) -> [int] | #invalidLength {
-    if out_len < 0 || out_len > 8160 { #invalidLength } else { hkdf_expand_raw(prk, info, out_len) }
+    if prk.len < 32 || out_len < 0 || out_len > 8160 { #invalidLength } else {
+        hkdf_expand_raw(prk, info, out_len)
+    }
 }
 
 /// Computes RFC 8446 §7.1 `HKDF-Expand-Label(secret, label, context, out_len)`.
 @cryptosafe
 hkdf_expand_label(secret: [int], label: [int], context: [int], out_len: int) -> [int] | #invalidLength {
     full_label = tls_concat_bytes(TLS13_PREFIX, label);
-    if out_len < 0 || out_len > 8160 || full_label.len > 255 || context.len > 255 { #invalidLength } else {
+    if secret.len < 32
+        || label.len < 1
+        || out_len < 0
+        || out_len > 8160
+        || full_label.len > 255
+        || context.len > 255 { #invalidLength } else {
         hkdf_expand_label_raw(secret, label, context, out_len)
     }
 }
@@ -411,7 +427,7 @@ tls_ks_advance_master(ks: TlsKeySchedule, ch_sf_hash: [int]) -> TlsKeySchedule
 /// Derives AEAD traffic key (`key_len` bytes, typically 16 or 32) and 12-byte IV from `traffic_secret`.
 @cryptosafe
 tls_derive_traffic_keys(traffic_secret: [int], key_len: int) -> TlsTrafficKeys | #invalidLength {
-    if key_len != 16 && key_len != 32 { #invalidLength } else {
+    if traffic_secret.len != 32 || key_len != 16 && key_len != 32 { #invalidLength } else {
         k = hkdf_expand_label_raw(traffic_secret, TLS_LABELS[#key], [], key_len);
         iv = hkdf_expand_label_raw(traffic_secret, TLS_LABELS[#iv], [], 12);
         TlsTrafficKeys(key: k, iv:)
@@ -421,7 +437,7 @@ tls_derive_traffic_keys(traffic_secret: [int], key_len: int) -> TlsTrafficKeys |
 /// Computes RFC 8446 §4.4.4 `Finished.verify_data` from `base_key` and `transcript_hash`.
 @cryptosafe
 tls_finished_verify_data(base_key: [int], transcript_hash: [int]) -> [int] | #invalidLength {
-    if transcript_hash.len != 32 { #invalidLength } else {
+    if base_key.len != 32 || transcript_hash.len != 32 { #invalidLength } else {
         fin_key = hkdf_expand_label_raw(base_key, TLS_LABELS[#finished], [], 32);
         hmac_sha256(fin_key, transcript_hash)
     }

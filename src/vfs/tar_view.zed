@@ -8,10 +8,9 @@
 //!
 //! Pure, zero ambient capabilities (`PortCaps = []`).
 
-import src.codec.archive_base.{archive_trim_nul};
-import src.codec.crc.{codec_empty, codec_get_u8};
+import src.codec.crc.{codec_empty, codec_get_u8, codec_slice_bytes};
 import src.vfs.slice.{VfsSlice, vfs_normalize_vfs_path, vfs_path_hash, vfs_slice_from_bytes};
-import src.vfs.tar_view.header.{vt_block_zero, vt_parse_num, vt_parse_pax, vt_ustar_name, vt_verify_csum};
+import src.vfs.tar_view.header.{vt_block_zero, vt_parse_num, vt_parse_pax_ext, vt_ustar_name, vt_verify_csum};
 import src.vfs.zip_view.{VFS_FMT_TAR, VfsEntryRec, VfsMount, vfs_build_mount};
 
 /// POSIX/GNU/PAX TAR block size, metadata cap, typeflags, and scan error codes.
@@ -19,6 +18,7 @@ local TAR_C = {
     #blockBytes -> 512,
     #blockMask -> 511,
     #maxMetaBytes -> 1048576,
+    #flagLongLink -> 75,
     #flagLongName -> 76,
     #flagPax -> 120,
     #flagDir -> 53,
@@ -33,12 +33,36 @@ vfs_tar_header_valid(s: VfsSlice) -> bool = s.len >= TAR_C[#blockBytes]
     && !vt_block_zero(s.data, s.offset)
     && vt_verify_csum(s.data, s.offset);
 
+/// Strips only trailing NUL padding so embedded NUL smuggling survives into `vfs_normalize_vfs_path`.
+local vt_trim_trailing_nuls(data: [int], start: int, len: int) -> [int] {
+    end_len = loop {
+        initial .k = len;
+        while .k > 0 && codec_get_u8(data, start + .k - 1) == 0;
+        .k' = .k - 1;
+    }.k;
+    codec_slice_bytes(data, start, end_len)
+}
+
+/// Verifies all trailing bytes in `[start, end)` after a zero sentinel block are 512-byte aligned and zero,
+/// blocking single-vs-double zero-block TAR smuggling differentials.
+local vt_tail_is_zero_blocks(data: [int], start: int, end: int) -> bool = if start > end
+    || (end - start) mod TAR_C[#blockBytes] != 0 { false } else {
+    loop {
+        initial i = start;
+        initial .ok = true;
+        while i < end && .ok;
+        .ok' = codec_get_u8(data, i) == 0;
+        i' = i + 1;
+    }.ok
+};
+
 /// Incremental state machine threaded across 512-byte TAR header blocks during `vfs_mount_tar`. Tracks
 /// pending per-entry (`next_*`) and global (`glob_*`) GNU/PAX overrides (`-1` = unset).
 struct VtScan {
     pos: int,
     recs: [VfsEntryRec],
     next_path: [int],
+    next_link: [int],
     next_size: int,
     glob_path: [int],
     glob_size: int,
@@ -46,8 +70,8 @@ struct VtScan {
     err: int[0..=4],
 }
 
-/// Processes a GNU LongName (`'L' = 76`) or PAX extended header (`'x' = 120`, `'g' = 103`) block, updating
-/// pending next-entry or global overrides in `cur` and advancing past the 512-byte-padded metadata payload.
+/// Processes a GNU LongName (`'L' = 76`), GNU LongLink (`'K' = 75`), or PAX extended header (`'x' = 120`,
+/// `'g' = 103`) block, updating pending next-entry overrides and advancing past the 512-byte-padded payload.
 local vt_step_meta(cur: VtScan, s: VfsSlice, tf: int, hsz: int) -> VtScan {
     // Round metadata payload size up to the next 512-byte TAR block boundary.
     if hsz < 0 { cur with { err = 1 } } else {
@@ -57,12 +81,16 @@ local vt_step_meta(cur: VtScan, s: VfsSlice, tf: int, hsz: int) -> VtScan {
         if hsz > TAR_C[#maxMetaBytes] { cur with { err = 4 } } else if pad > s.len - ds {
             cur with { err = 1 }
         } else if tf == TAR_C[#flagLongName] {
-            // GNU `'L'` stores a non-empty NUL-terminated long path override for the next entry.
-            lp = archive_trim_nul(s.data, s.offset + ds, hsz);
+            // GNU `'L'` stores a non-empty long path override; strip trailing NUL padding only.
+            lp = vt_trim_trailing_nuls(s.data, s.offset + ds, hsz);
             if lp.len == 0 { cur with { err = 1 } } else { cur with { pos = ds + pad, next_path = lp } }
+        } else if tf == TAR_C[#flagLongLink] {
+            // GNU `'K'` stores a non-empty long link target override without clobbering `next_path`.
+            ll = vt_trim_trailing_nuls(s.data, s.offset + ds, hsz);
+            if ll.len == 0 { cur with { err = 1 } } else { cur with { pos = ds + pad, next_link = ll } }
         } else {
             // PAX `'x'` (per-entry) or `'g'` (global) key=value overrides.
-            match vt_parse_pax(s.data, s.offset + ds, hsz) {
+            match vt_parse_pax_ext(s.data, s.offset + ds, hsz) {
                 #badTar -> cur with { err = 1 },
                 px -> {
                     px_sz = px[1] else #none -> @sentinel -1;
@@ -71,6 +99,7 @@ local vt_step_meta(cur: VtScan, s: VfsSlice, tf: int, hsz: int) -> VtScan {
                             pos = ds + pad,
                             next_path = if px[0].len > 0 { px[0] } else { cur.next_path },
                             next_size = if px_sz >= 0 { px_sz } else { cur.next_size },
+                            next_link = if px[2].len > 0 { px[2] } else { cur.next_link },
                         }
                     } else {
                         // Global PAX `'g'`: validate record framing without poisoning subsequent entry
@@ -84,29 +113,42 @@ local vt_step_meta(cur: VtScan, s: VfsSlice, tf: int, hsz: int) -> VtScan {
 }
 
 /// Processes a regular TAR data or directory header block at `cur.pos`, resolving effective size and path
-/// from pending PAX/GNU overrides, enforcing fail-closed path normalization and `max_entries`, and recording
-/// a zero-copy `VfsEntryRec` pointing directly at `cur.pos + 512`.
+/// from pending PAX/GNU overrides, enforcing fail-closed path/link normalization and `max_entries`, and
+/// recording a zero-copy `VfsEntryRec` pointing directly at `cur.pos + 512`.
 local vt_step_entry(cur: VtScan, s: VfsSlice, abs: int, tf: int, hsz: int, max_entries: int) -> VtScan {
-    // Precedence: per-entry PAX override -> global PAX override -> classic header size field.
+    // Precedence: per-entry PAX override -> classic header size field.
     sz = if cur.next_size >= 0 { cur.next_size } else { hsz };
     if sz < 0 { cur with { err = 1 } } else {
         pad = (sz + TAR_C[#blockMask]) div TAR_C[#blockBytes] * TAR_C[#blockBytes];
         ds = cur.pos + TAR_C[#blockBytes];
         if pad > s.len - ds { cur with { err = 1 } } else {
-            // Precedence: GNU `'L'` / PAX `'x'` path -> PAX `'g'` path -> ustar header name.
+            // Precedence: GNU `'L'` / PAX `'x'` path -> ustar header name.
             raw_p = if cur.next_path.len > 0 { cur.next_path } else { vt_ustar_name(s.data, abs) };
-            // Typeflag `'5'` (`53`) or a trailing `'/'` (`47`) denotes a directory entry.
-            is_dir = tf == TAR_C[#flagDir]
-                || raw_p.len > 0 && codec_get_u8(raw_p, raw_p.len - 1) == TAR_C[#asciiSlash];
-            tp = if is_dir && raw_p.len > 1 && codec_get_u8(raw_p, raw_p.len - 1) == TAR_C[#asciiSlash] {
-                raw_p.slice(0, raw_p.len - 1)
-            } else { raw_p };
+            // Typeflag `'5'` (`53`) or a trailing `'/'`/`'\'` denotes a directory entry.
+            has_trail_sep = raw_p.len > 0 && codec_get_u8(raw_p, raw_p.len - 1) is int[47, 92];
+            is_dir = tf == TAR_C[#flagDir] || has_trail_sep;
+            tp = if is_dir && raw_p.len > 1 && has_trail_sep { raw_p.slice(0, raw_p.len - 1) } else { raw_p };
+            // For symlink (`'2'=50`) and hardlink (`'1'=49`), fail closed if target escapes container root.
+            bad_link = if tf is int[49, 50] {
+                raw_link = if cur.next_link.len > 0 { cur.next_link } else {
+                    vt_trim_trailing_nuls(s.data, abs + 157, 100)
+                };
+                raw_link.len > 0 && vfs_normalize_vfs_path(raw_link) is #unsafeArchivePath
+            } else { false };
             match vfs_normalize_vfs_path(tp) {
                 #unsafeArchivePath -> cur with { err = 3 },
-                norm -> if norm.len == 0 {
+                norm -> if bad_link { cur with { err = 3 } } else if is_dir && sz != 0 {
+                    // POSIX directory entries must carry zero payload bytes (blocks payload smuggling).
+                    cur with { err = 1 }
+                } else if norm.len == 0 {
                     // Ignore normalized root `./` directories; reject empty non-directory paths.
                     if is_dir {
-                        cur with { pos = ds + pad, next_path = codec_empty(), next_size = -1 }
+                        cur with {
+                            pos = ds + pad,
+                            next_path = codec_empty(),
+                            next_link = codec_empty(),
+                            next_size = -1,
+                        }
                     } else { cur with { err = 3 } }
                 } else if cur.recs.len >= max_entries { cur with { err = 4 } } else if tf is int[0, 48, 53] {
                     // Record regular files (`\0` / `'0'`) and directories (`'5'`) as stored zero-copy views.
@@ -127,11 +169,17 @@ local vt_step_entry(cur: VtScan, s: VfsSlice, abs: int, tf: int, hsz: int, max_e
                         pos = ds + pad,
                         recs = cur.recs.push(rec),
                         next_path = codec_empty(),
+                        next_link = codec_empty(),
                         next_size = -1,
                     }
                 } else {
                     // Skip non-file/non-directory TAR entry kinds while clearing per-entry overrides.
-                    cur with { pos = ds + pad, next_path = codec_empty(), next_size = -1 }
+                    cur with {
+                        pos = ds + pad,
+                        next_path = codec_empty(),
+                        next_link = codec_empty(),
+                        next_size = -1,
+                    }
                 },
             }
         }
@@ -141,7 +189,7 @@ local vt_step_entry(cur: VtScan, s: VfsSlice, abs: int, tf: int, hsz: int, max_e
 /// Advances `VtScan` by one 512-byte header block, validating EOF alignment, zero-block termination, dangling
 /// PAX/GNU metadata rejection, header checksums, and entry dispatch.
 local vt_step(cur: VtScan, s: VfsSlice, max_entries: int) -> VtScan {
-    has_dangling = cur.next_path.len > 0 || cur.next_size >= 0;
+    has_dangling = cur.next_path.len > 0 || cur.next_size >= 0 || cur.next_link.len > 0;
     if cur.pos == s.len {
         // Reject archives whose final PAX/GNU metadata header is not followed by an entry.
         if has_dangling { cur with { err = 1 } } else { cur with { done = true } }
@@ -149,16 +197,18 @@ local vt_step(cur: VtScan, s: VfsSlice, max_entries: int) -> VtScan {
         // Truncated trailing header block (< 512 bytes).
         cur with { err = 1 }
     } else if vt_block_zero(s.data, s.offset + cur.pos) {
-        // First all-zero 512-byte block terminates the TAR stream cleanly unless metadata dangles.
-        if has_dangling { cur with { err = 1 } } else { cur with { done = true } }
+        // First all-zero 512-byte block terminates TAR only when no metadata dangles and tail is all zero.
+        if has_dangling || !vt_tail_is_zero_blocks(s.data, s.offset + cur.pos + 512, s.offset + s.len) {
+            cur with { err = 1 }
+        } else { cur with { done = true } }
     } else if !vt_verify_csum(s.data, s.offset + cur.pos) { cur with { err = 2 } } else {
         abs = s.offset + cur.pos;
         match vt_parse_num(s.data, abs + 124, 12) {
             #badTar -> cur with { err = 1 },
             hsz -> {
                 tf = codec_get_u8(s.data, abs + 156);
-                // Dispatch GNU `'L'` (76) and PAX `'g'`/`'x'` (103/120) vs regular entry headers.
-                if tf is int[76, 103, 120] { vt_step_meta(cur, s, tf, hsz) } else {
+                // Dispatch GNU `'K'`/`'L'` (75/76) and PAX `'g'`/`'x'` (103/120) vs regular entry headers.
+                if tf is int[75, 76, 103, 120] { vt_step_meta(cur, s, tf, hsz) } else {
                     vt_step_entry(cur, s, abs, tf, hsz, max_entries)
                 }
             },
@@ -178,6 +228,7 @@ vfs_mount_tar(s: VfsSlice, max_entries: int) -> VfsMount
         pos: 0,
         recs: empty_r,
         next_path: codec_empty(),
+        next_link: codec_empty(),
         next_size: -1,
         glob_path: codec_empty(),
         glob_size: -1,

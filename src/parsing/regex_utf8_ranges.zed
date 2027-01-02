@@ -1,0 +1,413 @@
+//! RFC 3629 UTF-8 scalar codec, character-class scanner, non-ASCII interval algebra, and UTF-8 byte-range
+//! AST trie builder for `src.parsing.regex_ast_nfa` (`PortCaps = []`).
+
+PortCaps = [];
+
+import src.parsing.regex_char_class.{
+    RX_CH,
+    RX_CLS_C,
+    cls_empty,
+    cls_or,
+    cls_set,
+    cls_set_range,
+    cls_shorthand,
+    esc_char,
+    is_shorthand,
+};
+
+/// Internal AST node kind tags matching `RX_AST` and `AST_BYTE_RANGE` in `src.parsing.regex_ast_nfa`.
+local UTF8_AST_K = { #lit -> 1, #concat -> 4, #alt -> 5, #byteRange -> 10 };
+
+/// Internal flat AST array accumulator for UTF-8 trie emission.
+local struct AstBuf { kinds: [int], a0: [int], a1: [int], val: [int] }
+
+/// Reads integer at [i] from [xs] with fallback [d].
+local gi(xs: [int], i: int, d: int) -> int = xs[i] else #outOfBounds -> @sentinel d;
+
+/// Reads byte at [i] from UTF-8 string [s], or `-1` when out of bounds.
+local sb_at(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> @sentinel -1;
+
+/// Masks a 256-bit class bitset [bits] strictly to 7-bit ASCII bytes `0..=127` (zeroing words `4..7`).
+@docHidden
+cls_ascii_only(bits: [int]) -> [int] = [
+    gi(bits, 0, 0),
+    gi(bits, 1, 0),
+    gi(bits, 2, 0),
+    gi(bits, 3, 0),
+    0,
+    0,
+    0,
+    0,
+];
+
+/// Returns `true` iff any bit is set in 256-bit class bitset [bits].
+@docHidden
+cls_non_empty(bits: [int]) -> bool = loop i {
+    initial .any = false;
+    while i < RX_CLS_C[#clsWords] && !.any;
+    if gi(bits, i, 0) != 0 {
+        .any' = true;
+    }
+}.any;
+
+/// Returns `true` iff byte [b] is a valid RFC 3629 UTF-8 continuation byte (`0x80..=0xBF`).
+local is_utf8_cont(b: int) -> bool = b >= 128 && b <= 191;
+
+/// Decodes one valid RFC 3629 UTF-8 scalar at byte offset [p] in [pat], returning `(cp, next_p, ok)`.
+@docHidden
+decode_pat_scalar(pat: Utf8String, p: int) -> (int, int, bool) {
+    b0 = sb_at(pat, p);
+    if b0 < 0 { (-1, p, false) } else if b0 < 128 { (b0, p + 1, true) } else if b0 >= 194 && b0 <= 223 {
+        b1 = sb_at(pat, p + 1);
+        if is_utf8_cont(b1) { (bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, 63)), p + 2, true) } else {
+            (-1, p, false)
+        }
+    } else if b0 >= 224 && b0 <= 239 {
+        b1 = sb_at(pat, p + 1);
+        b2 = sb_at(pat, p + 2);
+        if is_utf8_cont(b1) && is_utf8_cont(b2) && !(b0 == 224 && b1 < 160) && !(b0 == 237 && b1 >= 160) {
+            cp = bitOr(bitOr(shl(bitAnd(b0, 15), 12), shl(bitAnd(b1, 63), 6)), bitAnd(b2, 63));
+            (cp, p + 3, true)
+        } else { (-1, p, false) }
+    } else if b0 >= 240 && b0 <= 244 {
+        b1 = sb_at(pat, p + 1);
+        b2 = sb_at(pat, p + 2);
+        b3 = sb_at(pat, p + 3);
+        if is_utf8_cont(b1)
+            && is_utf8_cont(b2)
+            && is_utf8_cont(b3)
+            && !(b0 == 240 && b1 < 144)
+            && !(b0 == 244 && b1 > 143) {
+            cp = bitOr(
+                bitOr(shl(bitAnd(b0, 7), 18), shl(bitAnd(b1, 63), 12)),
+                bitOr(shl(bitAnd(b2, 63), 6), bitAnd(b3, 63)),
+            );
+            (cp, p + 4, true)
+        } else { (-1, p, false) }
+    } else { (-1, p, false) }
+}
+
+/// Encodes a valid Unicode scalar [cp] into its exact UTF-8 bytes `[b0, ...]`.
+local encode_utf8_scalar(cp: int) -> [int] = if cp < 128 { [cp] } else if cp < 2048 {
+    [bitOr(192, shr(cp, 6)), bitOr(128, bitAnd(cp, 63))]
+} else if cp < 65536 {
+    [bitOr(224, shr(cp, 12)), bitOr(128, bitAnd(shr(cp, 6), 63)), bitOr(128, bitAnd(cp, 63))]
+} else {
+    [
+        bitOr(240, shr(cp, 18)),
+        bitOr(128, bitAnd(shr(cp, 12), 63)),
+        bitOr(128, bitAnd(shr(cp, 6), 63)),
+        bitOr(128, bitAnd(cp, 63)),
+    ]
+};
+
+/// Parses one scalar or shorthand item inside `[...]` starting at byte [p]. Returns
+/// `(scalar_or_shorthand_code, next_pos, is_shorthand, ok)`.
+local parse_class_scalar_item(pat: Utf8String, p: int) -> (int, int, bool, bool) {
+    b = sb_at(pat, p);
+    if b < 0 { (-1, p, false, false) } else if b == RX_CH[#backslash] {
+        nxt = sb_at(pat, p + 1);
+        if nxt < 0 { (-1, p + 1, false, false) } else if is_shorthand(nxt) {
+            (nxt, p + 2, true, true)
+        } else if nxt < 128 { (esc_char(nxt), p + 2, false, true) } else {
+            (cp, np, ok) = decode_pat_scalar(pat, p + 1);
+            (cp, np, false, ok)
+        }
+    } else {
+        (cp, np, ok) = decode_pat_scalar(pat, p);
+        (cp, np, false, ok)
+    }
+}
+
+/// Appends valid non-ASCII scalar range `[lo..=hi]` (`lo >= 128`) onto `(u_lo, u_hi)`, splitting out UTF-16
+/// surrogates (`0xD800..=0xDFFF`).
+local push_non_ascii_range(u_lo: [int], u_hi: [int], lo: int, hi: int) -> ([int], [int]) {
+    a = max(128, lo);
+    b = min(1114111, hi);
+    if a > b { (u_lo, u_hi) } else if b < 55296 || a > 57343 { (u_lo.push(a), u_hi.push(b)) } else {
+        (l1, h1) = if a < 55296 { (u_lo.push(a), u_hi.push(55295)) } else { (u_lo, u_hi) };
+        if b > 57343 { (l1.push(57344), h1.push(b)) } else { (l1, h1) }
+    }
+}
+
+/// Sorts and merges non-ASCII scalar ranges `(u_lo, u_hi)` in ascending order.
+@docHidden
+sort_merge_ranges(u_lo: [int], u_hi: [int]) -> ([int], [int]) {
+    n = u_lo.len;
+    if n <= 1 { (u_lo, u_hi) } else {
+        // Insertion sort by `lo` (a single character class has small `n`).
+        sorted = loop i {
+            initial .ls = u_lo;
+            initial .hs = u_hi;
+            while i < n;
+            kl = gi(.ls, i, 0);
+            kh = gi(.hs, i, 0);
+            sh = loop {
+                initial .j = i;
+                initial .al = .ls;
+                initial .ah = .hs;
+                while .j > 0 && gi(.al, .j - 1, 0) > kl;
+                pl = gi(.al, .j - 1, 0);
+                ph = gi(.ah, .j - 1, 0);
+                .al' = .al.set(.j, pl) else #outOfBounds -> @sentinel .al;
+                .ah' = .ah.set(.j, ph) else #outOfBounds -> @sentinel .ah;
+                .j' = .j - 1;
+            };
+            .ls' = sh.al.set(sh.j, kl) else #outOfBounds -> @sentinel sh.al;
+            .hs' = sh.ah.set(sh.j, kh) else #outOfBounds -> @sentinel sh.ah;
+        };
+        // Merge overlapping or adjacent intervals.
+        merged = loop i {
+            initial .ml: [int] = [gi(sorted.ls, 0, 0)];
+            initial .mh: [int] = [gi(sorted.hs, 0, 0)];
+            while i < n;
+            if i > 0 {
+                cl = gi(sorted.ls, i, 0);
+                ch = gi(sorted.hs, i, 0);
+                last_idx = .ml.len - 1;
+                prev_h = gi(.mh, last_idx, 0);
+                if cl <= prev_h + 1 {
+                    if ch > prev_h {
+                        .mh' = .mh.set(last_idx, ch) else #outOfBounds -> @sentinel .mh;
+                    }
+                } else {
+                    .ml' = .ml.push(cl);
+                    .mh' = .mh.push(ch);
+                }
+            }
+        };
+        (merged.ml, merged.mh)
+    }
+}
+
+/// Complements sorted disjoint non-ASCII ranges `(u_lo, u_hi)` within `[0x80..=0xD7FF]` and
+/// `[0xE000..=0x10FFFF]`.
+@docHidden
+complement_non_ascii_ranges(u_lo: [int], u_hi: [int]) -> ([int], [int]) {
+    s_lo = [128, 57344];
+    s_hi = [55295, 1114111];
+    r = loop seg {
+        initial .ol: [int] = [];
+        initial .oh: [int] = [];
+        while seg < 2;
+        dom_lo = gi(s_lo, seg, 0);
+        dom_hi = gi(s_hi, seg, 0);
+        sub = loop i {
+            initial .cur = dom_lo;
+            initial .al = .ol;
+            initial .ah = .oh;
+            while i < u_lo.len && .cur <= dom_hi;
+            rl = gi(u_lo, i, 0);
+            rh = gi(u_hi, i, 0);
+            if rh >= .cur && rl <= dom_hi {
+                if rl > .cur {
+                    .al' = .al.push(.cur);
+                    .ah' = .ah.push(rl - 1);
+                }
+                .cur' = rh + 1;
+            }
+        };
+        if sub.cur <= dom_hi {
+            .ol' = sub.al.push(sub.cur);
+            .oh' = sub.ah.push(dom_hi);
+        } else {
+            .ol' = sub.al;
+            .oh' = sub.ah;
+        }
+    };
+    (r.ol, r.oh)
+}
+
+/// Scans all items inside a `[...]` character class starting after `[` (and optional `^`) at byte [p1],
+/// returning `(end_pos, ascii_bits, u_lo, u_hi, all_non_ascii, count, ok)`.
+@docHidden
+scan_char_class_items(pat: Utf8String, p1: int) -> (int, [int], [int], [int], bool, int, bool) {
+    res = loop {
+        initial .p = p1;
+        initial .bits = cls_empty();
+        initial .u_lo: [int] = [];
+        initial .u_hi: [int] = [];
+        initial .all_non_ascii = false;
+        initial .count = 0;
+        initial .ok = true;
+        initial .done = false;
+        while !.done && .ok;
+        b = sb_at(pat, .p);
+        if b < 0 {
+            .ok' = false;
+        } else if b == RX_CH[#rbrack] && .count > 0 {
+            .p' = .p + 1;
+            .done' = true;
+        } else {
+            (ch, p_a, is_sh, item_ok) = parse_class_scalar_item(pat, .p);
+            if !item_ok {
+                .ok' = false;
+            } else if is_sh {
+                .bits' = cls_or(.bits, cls_ascii_only(cls_shorthand(ch)));
+                if ch == RX_CH[#upperD] || ch == RX_CH[#upperW] || ch == RX_CH[#upperS] {
+                    .all_non_ascii' = true;
+                }
+                .p' = p_a;
+                .count' = .count + 1;
+            } else if sb_at(pat, p_a) == RX_CH[#dash]
+                && sb_at(pat, p_a + 1) != RX_CH[#rbrack]
+                && sb_at(pat, p_a + 1) >= 0 {
+                (hi, p_b, hi_sh, hi_ok) = parse_class_scalar_item(pat, p_a + 1);
+                if !hi_ok || hi_sh || hi < ch {
+                    .ok' = false;
+                } else {
+                    if ch <= 127 {
+                        .bits' = cls_set_range(.bits, ch, min(hi, 127));
+                    }
+                    if hi >= 128 {
+                        (nl, nh) = push_non_ascii_range(.u_lo, .u_hi, ch, hi);
+                        .u_lo' = nl;
+                        .u_hi' = nh;
+                    }
+                    .p' = p_b;
+                    .count' = .count + 1;
+                }
+            } else {
+                if ch <= 127 {
+                    .bits' = cls_set(.bits, ch);
+                } else {
+                    (nl, nh) = push_non_ascii_range(.u_lo, .u_hi, ch, ch);
+                    .u_lo' = nl;
+                    .u_hi' = nh;
+                }
+                .p' = p_a;
+                .count' = .count + 1;
+            }
+        }
+    };
+    (res.p, res.bits, res.u_lo, res.u_hi, res.all_non_ascii, res.count, res.ok)
+}
+
+/// Appends one AST node `(k, x0, x1, v)` to [buf] and returns `(next_buf, node_id)`.
+local ast_push(buf: AstBuf, k: int, x0: int, x1: int, v: int) -> (AstBuf, int) {
+    id = buf.kinds.len;
+    (
+        AstBuf(
+            kinds: buf.kinds.push(k),
+            a0: buf.a0.push(x0),
+            a1: buf.a1.push(x1),
+            val: buf.val.push(v),
+        ),
+        id,
+    )
+}
+
+/// Combines optional existing AST node [acc] (`-1` when absent) with [rhs] via `#alt`.
+local ast_alt_opt(buf: AstBuf, acc: int, rhs: int) -> (AstBuf, int) = if acc < 0 { (buf, rhs) } else {
+    ast_push(buf, UTF8_AST_K[#alt], acc, rhs, 0)
+};
+
+/// Adds a single byte literal (`lo == hi`) or inclusive byte range (`lo < hi`) AST node.
+local ast_byte_range(buf: AstBuf, lo: int, hi: int) -> (AstBuf, int) = if lo == hi {
+    ast_push(buf, UTF8_AST_K[#lit], 0, 0, lo)
+} else { ast_push(buf, UTF8_AST_K[#byteRange], lo, hi, 0) };
+
+/// Returns `true` iff every byte in `bs[start..<total]` equals [want].
+local tail_all_eq(bs: [int], start: int, total: int, want: int) -> bool = loop k {
+    initial .ok = true;
+    while start + k < total && .ok;
+    if gi(bs, start + k, 0) != want {
+        .ok' = false;
+    }
+}.ok;
+
+/// Copies `bs[0..=off]` and fills `[off + 1..<total]` with [fill].
+local make_tail(bs: [int], off: int, total: int, fill: int) -> [int] = loop k {
+    initial .out: [int] = [];
+    while k < total;
+    .out' = .out.push(if k <= off then gi(bs, k, 0) else fill);
+}.out;
+
+/// Compiles an inclusive fixed-length UTF-8 byte range `[lo_b[off..], hi_b[off..]]` into exact `#lit` /
+/// `#byteRange` / `#concat` / `#alt` AST nodes.
+local utf8_bytes_range_emit(buf: AstBuf, lo_b: [int], hi_b: [int], off: int, total: int) -> (AstBuf, int) {
+    a0 = gi(lo_b, off, 0);
+    b0 = gi(hi_b, off, 0);
+    if off + 1 >= total { ast_byte_range(buf, a0, b0) } else if a0 == b0 {
+        (b1, nh) = ast_push(buf, UTF8_AST_K[#lit], 0, 0, a0);
+        (b2, nt) = utf8_bytes_range_emit(b1, lo_b, hi_b, off + 1, total);
+        ast_push(b2, UTF8_AST_K[#concat], nh, nt, 0)
+    } else {
+        lo_all_80 = tail_all_eq(lo_b, off + 1, total, 128);
+        hi_all_bf = tail_all_eq(hi_b, off + 1, total, 191);
+        (b_p, acc_p, mid_lo) = if !lo_all_80 {
+            max_tail = make_tail(lo_b, off, total, 191);
+            (b1, nh) = ast_push(buf, UTF8_AST_K[#lit], 0, 0, a0);
+            (b2, nt) = utf8_bytes_range_emit(b1, lo_b, max_tail, off + 1, total);
+            (b3, np) = ast_push(b2, UTF8_AST_K[#concat], nh, nt, 0);
+            (b3, np, a0 + 1)
+        } else { (buf, -1, a0) };
+        mid_hi = if !hi_all_bf then b0 - 1 else b0;
+        (b_m, acc_m) = if mid_lo <= mid_hi {
+            (b1, nh) = ast_byte_range(b_p, mid_lo, mid_hi);
+            chain = loop k {
+                initial .cur = b1;
+                initial .acc = nh;
+                while off + 1 + k < total;
+                (ba, nc) = ast_byte_range(.cur, 128, 191);
+                (bb, jn) = ast_push(ba, UTF8_AST_K[#concat], .acc, nc, 0);
+                .cur' = bb;
+                .acc' = jn;
+            };
+            ast_alt_opt(chain.cur, acc_p, chain.acc)
+        } else { (b_p, acc_p) };
+        if !hi_all_bf {
+            min_tail = make_tail(hi_b, off, total, 128);
+            (b1, nh) = ast_push(b_m, UTF8_AST_K[#lit], 0, 0, b0);
+            (b2, nt) = utf8_bytes_range_emit(b1, min_tail, hi_b, off + 1, total);
+            (b3, ns) = ast_push(b2, UTF8_AST_K[#concat], nh, nt, 0);
+            ast_alt_opt(b3, acc_m, ns)
+        } else { (b_m, acc_m) }
+    }
+}
+
+/// Compiles one inclusive non-ASCII Unicode scalar range `[lo..=hi]` split across 2/3/4-byte UTF-8 lengths.
+local emit_utf8_scalar_range_ast(buf: AstBuf, lo: int, hi: int) -> (AstBuf, int) {
+    b_lo = [128, 2048, 65536];
+    b_hi = [2047, 65535, 1114111];
+    r = loop i {
+        initial .cur = buf;
+        initial .acc = -1;
+        while i < 3;
+        s_lo = max(lo, gi(b_lo, i, 0));
+        s_hi = min(hi, gi(b_hi, i, 0));
+        if s_lo <= s_hi {
+            eb_lo = encode_utf8_scalar(s_lo);
+            eb_hi = encode_utf8_scalar(s_hi);
+            (b1, nr) = utf8_bytes_range_emit(.cur, eb_lo, eb_hi, 0, eb_lo.len);
+            (b2, merged) = ast_alt_opt(b1, .acc, nr);
+            .cur' = b2;
+            .acc' = merged;
+        }
+    };
+    (r.cur, r.acc)
+}
+
+/// Appends UTF-8 byte-range AST alternations for every non-ASCII scalar interval `(u_lo[i]..=u_hi[i])` onto
+/// `(kinds, a0, a1, val)` starting from optional accumulator node [acc0].
+@docHidden
+emit_utf8_scalar_ranges_ast(
+    kinds: [int],
+    a0: [int],
+    a1: [int],
+    val: [int],
+    acc0: int,
+    u_lo: [int],
+    u_hi: [int],
+) -> ([int], [int], [int], [int], int) {
+    built = loop i {
+        initial .cur = AstBuf(kinds:, a0:, a1:, val:);
+        initial .acc = acc0;
+        while i < u_lo.len;
+        (ba, nr) = emit_utf8_scalar_range_ast(.cur, gi(u_lo, i, 0), gi(u_hi, i, 0));
+        (bb, jn) = ast_alt_opt(ba, .acc, nr);
+        .cur' = bb;
+        .acc' = jn;
+    };
+    (built.cur.kinds, built.cur.a0, built.cur.a1, built.cur.val, built.acc)
+}

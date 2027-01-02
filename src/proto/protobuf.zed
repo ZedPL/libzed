@@ -111,10 +111,12 @@ pb_encode_varint_into(out: [int], val: int) -> [int] | #protoVarintOverflow {
     }
 }
 
-/// Decodes a base-128 varint (`<= 10` bytes, 10th byte `<= 1`) starting at [off] with 1-byte and 2-byte fast
-/// paths and hoisted length bound.
-pb_decode_varint(buf: [int], off: int) -> ProtoVarint | #protoTruncated | #protoVarintOverflow {
-    n = buf.len;
+/// Internal bounded base-128 varint decoder (`<= 10` bytes, 10th byte `<= 1`) strictly confined to
+/// `[off, min(end_off, buf.len))` with 1-byte and 2-byte fast paths.
+local pb_decode_varint_bounded(buf: [int], off: int, end_off: int) -> ProtoVarint
+    | #protoTruncated
+    | #protoVarintOverflow {
+    n = min(end_off, buf.len);
     if off < 0 || off >= n { #protoTruncated } else {
         b0 = pb_byte(buf, off);
         if b0 < PB_WIRE[#vCont] { ProtoVarint(value: b0, next_off: off + 1) } else if off + 1 >= n {
@@ -157,6 +159,12 @@ pb_decode_varint(buf: [int], off: int) -> ProtoVarint | #protoTruncated | #proto
         }
     }
 }
+
+/// Decodes a base-128 varint (`<= 10` bytes, 10th byte `<= 1`) starting at [off] with 1-byte and 2-byte fast
+/// paths and hoisted length bound.
+pb_decode_varint(buf: [int], off: int) -> ProtoVarint
+    | #protoTruncated
+    | #protoVarintOverflow = pb_decode_varint_bounded(buf, off, buf.len);
 
 /// Decodes a Protobuf wire tag at [off] with 1-byte fast path for fields `1..=15`.
 pb_decode_tag(buf: [int], off: int) -> ProtoTag
@@ -223,6 +231,41 @@ pb_count_packed_varints(buf: [int], start: int, end_off: int) -> int {
     }.cnt
 }
 
+/// Validated zero-alloc counter for packed varints in `buf[start..end_off]`, failing closed on truncated
+/// trailing continuation bytes (`#protoTruncated`) and `> 64`-bit varints (`#protoVarintOverflow`).
+local pb_count_packed_varints_checked(buf: [int], start: int, end_off: int) -> int
+    | #protoTruncated
+    | #protoVarintOverflow {
+    n = buf.len;
+    if start < 0 || end_off < start || end_off > n { #protoTruncated } else {
+        lp = loop {
+            initial i = start;
+            initial .cnt = 0;
+            initial .run = 0;
+            initial .ovf = false;
+            while i < end_off && !.ovf;
+            b = pb_byte(buf, i);
+            if b < PB_WIRE[#vCont] {
+                if .run == PB_WIRE[#vLastIdx] && b > 1 || .run >= PB_WIRE[#vMaxBytes] {
+                    .ovf' = true;
+                } else {
+                    .cnt' = .cnt + 1;
+                    .run' = 0;
+                }
+            } else {
+                nr = .run + 1;
+                if nr >= PB_WIRE[#vMaxBytes] {
+                    .ovf' = true;
+                } else {
+                    .run' = nr;
+                }
+            }
+            i' = i + 1;
+        };
+        if lp.ovf { #protoVarintOverflow } else if lp.run > 0 { #protoTruncated } else { lp.cnt }
+    }
+}
+
 /// Fused zero-copy decode-and-sum over packed varints in `buf[start..end_off]` with 1-byte and 2-byte fast
 /// paths and zero intermediate array or record allocations.
 pb_sum_packed_varints_fused(buf: [int], start: int, end_off: int) -> int
@@ -245,16 +288,14 @@ pb_sum_packed_varints_fused(buf: [int], start: int, end_off: int) -> int
                     .sum' = .sum + bitOr(bitAnd(b0, PB_WIRE[#vMask]), shl(b1, PB_WIRE[#vShift]));
                     p' = p + 2;
                 } else {
-                    match pb_decode_varint(buf, p) {
+                    match pb_decode_varint_bounded(buf, p, end_off) {
                         #protoTruncated -> {
                             .err' = 1;
                         },
                         #protoVarintOverflow -> {
                             .err' = 2;
                         },
-                        vi -> if vi.next_off > end_off {
-                            .err' = 1;
-                        } else {
+                        vi -> {
                             .sum' = .sum + vi.value;
                             p' = vi.next_off;
                         },
@@ -323,12 +364,20 @@ pb_scan_field_span(buf: [int], target_field: int, packed: bool) -> ProtoFieldSpa
                     #protoVarintOverflow -> {
                         .err' = 2;
                     },
-                    vw -> {
-                        .first' = if .first < 0 { vw.off } else { .first };
-                        .last_end' = vw.next_off;
-                        .recs' = .recs + 1;
-                        .elems' = .elems + pb_count_packed_varints(buf, vw.off, vw.next_off);
-                        p' = vw.next_off;
+                    vw -> match pb_count_packed_varints_checked(buf, vw.off, vw.next_off) {
+                        #protoTruncated -> {
+                            .err' = 1;
+                        },
+                        #protoVarintOverflow -> {
+                            .err' = 2;
+                        },
+                        cnt -> {
+                            .first' = if .first < 0 { vw.off } else { .first };
+                            .last_end' = vw.next_off;
+                            .recs' = .recs + 1;
+                            .elems' = .elems + cnt;
+                            p' = vw.next_off;
+                        },
                     },
                 }
             } else {

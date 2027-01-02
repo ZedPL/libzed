@@ -1,0 +1,177 @@
+//! Red-Then-Green (RTG) regression & hardware-PMU `1x -> 8x` scaling certification suite for `src/algo/`
+//! (`libzed` audit worker `lz_06`, Part 2: `peg`, `diff_patch`, `incremental`, negative control & corners).
+
+import src.algo.diff_patch.{
+    AlphaGraph,
+    PatchHunk,
+    alpha_graph_hash,
+    apply_patch_atomic,
+    compute_impact_cone,
+    patch_hash_bytes,
+    semantic_diff_snapshots,
+};
+import src.algo.diff_patch.kernels.{dp_edges_in_bounds};
+import src.algo.fixpoint.{scalar_from_range_mod, scalar_is_empty};
+import src.algo.graph.{
+    bourdoncle_wto,
+    compute_dominators_lt,
+    digraph_empty,
+    digraph_from_edges,
+    shortest_cycle,
+    tarjan_scc,
+    topo_sort,
+};
+import src.algo.incremental.{inc_dag_build, inc_eval_batch, inc_eval_wave_cutoff};
+import src.algo.incremental.wave.{inc_validate_dag_raw};
+import src.algo.peg.{
+    peg_check_well_formed,
+    peg_compile_rules,
+    peg_op_range,
+    peg_parse_left_rec,
+    peg_print_bijective,
+};
+import src.sys.pmu.{OsPmuPort, PMU_HW_INSTRUCTIONS, os_pmu_measure, os_pmu_port_new, pmu_cap_grant};
+
+/// Measures `work()` hardware retired instructions via Linux `PERF_COUNT_HW_INSTRUCTIONS`, returning
+/// `(ok, count, result, leak_free)`.
+local measure_insns(work: () -> int) -> (bool, int, int, int) {
+    port: OsPmuPort = os_pmu_port_new(pmu_cap_grant(), PMU_HW_INSTRUCTIONS);
+    match os_pmu_measure(port, work) {
+        #err(_) -> (false, 0, 0, -999),
+        #ok(r) -> (true, r.count, r.result, r.live_after - r.live_before),
+    }
+}
+
+/// Checks `1x -> 8x` scaling ratio `<= 9.5x` (`c8 * 10 <= c1 * 95`) with zero net live-object leaks
+/// (`live_after <= live_before`; at `-O0` an owned closure drops its captures inside `work()`).
+local check_nlogn_ratio(w1: () -> int, w8: () -> int, want1: int, want8: int) -> bool {
+    (ok1, c1, r1, d1) = measure_insns(w1);
+    (ok8, c8, r8, d8) = measure_insns(w8);
+    ok1 && ok8 && d1 <= 0 && d8 <= 0 && r1 == want1 && r8 == want8 && c1 > 0 && c8 * 10 <= c1 * 95
+}
+
+/// LZ_06-5 (P1): `peg_parse_left_rec` must not keep `memo` alive in `#invalidRule`/`#cycleDetected` error
+/// arms (`RC = 2` CoW storm), passing `1x -> 8x <= 9.5x` on `"1+1+...+1"` (`256 -> 2048` atoms).
+test_lz06_5_peg_left_rec_linear_scaling_no_cow() -> bool {
+    mk_inp = (n: int) -> loop {
+        initial i = 0;
+        initial .out: [int] = [];
+        while i < n;
+        .out' = if i == 0 { .out.push(49) } else { .out.push(43).push(49) };
+        i' = i + 1;
+    }.out;
+    inp1 = mk_inp(256);
+    inp8 = mk_inp(2048);
+    match peg_compile_rules([peg_op_range()], [48], [57]) {
+        #invalidGrammar -> false,
+        g -> {
+            wf = peg_check_well_formed(g);
+            scale_ok = check_nlogn_ratio(
+                () -> match peg_parse_left_rec(g, 0, 43, inp1) {
+                    #parseError -> -1,
+                    (ep, cnt) -> ep * 10000 + cnt,
+                },
+                () -> match peg_parse_left_rec(g, 0, 43, inp8) {
+                    #parseError -> -1,
+                    (ep, cnt) -> ep * 10000 + cnt,
+                },
+                511 * 10000 + 256,
+                4095 * 10000 + 2048,
+            );
+            wf && scale_ok
+        },
+    }
+}
+
+/// LZ_06-6 (P2): public kernels `dp_edges_in_bounds` and `inc_validate_dag_raw` must fail closed on
+/// mismatched parallel array lengths rather than ignoring trailing invalid entries.
+test_lz06_6_public_kernel_len_validation() -> bool {
+    dp_bad1 = !dp_edges_in_bounds(2, [], [99]);
+    dp_bad2 = !dp_edges_in_bounds(2, [0], [1, 99]);
+    dp_ok = dp_edges_in_bounds(2, [0], [1]);
+
+    inc_bad1 = !inc_validate_dag_raw(2, [], [99], [0, 1], [0, 0]);
+    inc_bad2 = !inc_validate_dag_raw(2, [0], [1], [0, 1, 9], [0, 0]);
+    inc_bad3 = !inc_validate_dag_raw(2, [0], [1], [0, 1], [0, 0, 0]);
+    inc_ok = inc_validate_dag_raw(2, [0], [1], [0, 1], [0, 0]);
+
+    dp_bad1 && dp_bad2 && dp_ok && inc_bad1 && inc_bad2 && inc_bad3 && inc_ok
+}
+
+/// Negative control (Rule 0.3) + corner cases (`0, 1, dup, reverse, max`, BigInt) across all 6 subsystems.
+test_lz06_negative_control_and_corners() -> bool {
+    // Negative control: intentional `O(n^2)` loop MUST be rejected by `check_nlogn_ratio` (~64x > 9.5x).
+    quad_work = (n: int) -> loop {
+        initial i = 0;
+        initial .s = 0;
+        while i < n;
+        .s' = loop {
+            initial j = 0;
+            initial .a = .s;
+            while j < n;
+            .a' = .a + 1;
+            j' = j + 1;
+        }.a;
+        i' = i + 1;
+    }.s;
+    (qok1, qc1, qr1, qd1) = measure_insns(() -> quad_work(128));
+    (qok8, qc8, qr8, qd8) = measure_insns(() -> quad_work(1024));
+    neg_ctrl_rejected = qok1
+        && qok8
+        && qd1 <= 0
+        && qd8 <= 0
+        && qr1 == 128 * 128
+        && qr8 == 1024 * 1024
+        && qc1 > 0
+        && qc8 * 10 > qc1 * 95;
+
+    // Corner cases: 0-node and 1-node graphs (with and without self-loop), reverse DAG topo sort, BigInt
+    // AlphaGraph constants, empty snapshots, empty/point patch hunks, and empty incremental DAG.
+    g0 = digraph_empty(0);
+    g1_sl = digraph_from_edges(1, [0], [0]);
+    g_rev = digraph_from_edges(4, [3, 2, 1], [2, 1, 0]);
+    graph_corners = compute_dominators_lt(g0, 0) == []
+        && compute_dominators_lt(g1_sl, 0) == [0]
+        && shortest_cycle(g1_sl) == [0]
+        && tarjan_scc(g1_sl).comp_count == 1
+        && bourdoncle_wto(g1_sl, 0).len == 2
+        && match topo_sort(g_rev) { #acyclic(o) -> o == [3, 2, 1, 0], #cyclic(_) -> false };
+
+    big = 1000000000000000000 * 1000000000;
+    ag1 = AlphaGraph(node_count: 1, op_tags: [1], const_vals: [-big], edge_src: [], edge_dst: []);
+    ag2 = AlphaGraph(node_count: 1, op_tags: [1], const_vals: [-big - 1], edge_src: [], edge_dst: []);
+    dp_corners = match alpha_graph_hash(ag1) {
+        #invalidGraph -> false,
+        d1 -> match alpha_graph_hash(ag2) { #invalidGraph -> false, d2 -> d1.words != d2.words },
+    }
+        && match semantic_diff_snapshots([], [], [], []) {
+            #unsortedSnapshot -> false,
+            sd -> sd.changed_ids == [],
+        }
+        && match compute_impact_cone(0, [], [], []) {
+            #invalidGraph -> false,
+            #cyclic -> false,
+            rep -> rep.affected_count == 0,
+        }
+        && match apply_patch_atomic(
+            [],
+            patch_hash_bytes([]),
+            [PatchHunk(start: 0, end: 0, replacement: [7])],
+        ) {
+            #staleHash -> false,
+            #overlapConflict -> false,
+            #outOfBounds -> false,
+            out -> out == [7],
+        };
+
+    inc_corners = match inc_dag_build(0, [], [], [], [], [], [], []) {
+        #invalidDag -> false,
+        #cyclic -> false,
+        d -> inc_eval_batch(d) == [] && inc_eval_wave_cutoff(d, 0, 1) is #invalidNode,
+    };
+
+    fp_corners = !scalar_is_empty(scalar_from_range_mod(-big, -big + 10, 0, 2));
+    peg_corners = peg_print_bijective([], 44) == [];
+
+    neg_ctrl_rejected && graph_corners && dp_corners && inc_corners && fp_corners && peg_corners
+}

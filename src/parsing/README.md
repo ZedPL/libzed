@@ -116,6 +116,7 @@ example_compiled_dfa(line: Utf8String) -> (bool, int) {
 | `dfa_is_match(dfa, text)` | `-> bool` — unanchored substring match in `O(n)`, `0 B` heap allocation |
 | `dfa_find(dfa, text)` | `-> (int, int) \| #noMatch` — leftmost-longest byte span `(start, end)` |
 | `nfa_is_match_full(nfa, text)` / `nfa_is_match(nfa, text)` | `-> bool` — lockstep Thompson NFA full-string / substring matchers |
+| `nfa_find(nfa, text)` | `-> (int, int) \| #noMatch` — linear-time `O(S * n)` lockstep Thompson NFA leftmost-longest search |
 | `regex_is_match_full(pattern, text)` / `regex_is_match(pattern, text)` | `-> bool \| #syntaxError \| #tooComplex` — compile + linear-time match with automatic NFA fallback |
 | `regex_find(pattern, text)` | `-> (int, int) \| #noMatch \| #syntaxError \| #tooComplex` — compile + leftmost-longest search |
 

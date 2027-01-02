@@ -10,18 +10,27 @@
 PortCaps = [];
 
 import src.collections.keyed_graph_backlinks.{
-    BacklinkSlot,
     GraphEntry,
     GraphKey,
     GraphVal,
     KeyedGraph,
-    OutSlot,
     kg_verify_invariants,
 };
 import src.collections.robin_hood.{RobinHoodMap, rh_insert, rh_with_capacity};
-import src.core.bytes_util.{push_u32_le, read_u32_le};
-import src.graph.types.{get_bool, get_int, set_bool};
-import src.sys.arch.os.text16.{utf8_bytes_to_str};
+import src.core.ds.{fill_ints};
+import src.graph.cyclic_arena_ffi.wire.{
+    append_bytes_from_str,
+    bytes_in_range,
+    decode_bls,
+    decode_outs,
+    decode_str_slice,
+    push_le32,
+    push_le32_4,
+    read_i64_pair,
+    read_le32,
+    validate_header,
+};
+import src.graph.types.{get_bool, get_int, set_bool, set_int};
 
 /// Wire header magic (`0x5A434731` = `"ZCG1"`), format version, and relocation flag.
 CAF_FMT = { #magic -> 1514358577, #version -> 1, #flagsReloc -> 1 };
@@ -105,31 +114,8 @@ local get_entry(g: KeyedGraph, k: int) -> GraphEntry = g.entries[k]
 /// Returns the UTF-8 byte length of `s`.
 local str_byte_len(s: Utf8String) -> int = s.bytes().len;
 
-/// Appends `v` as a 4-byte little-endian word to `buf`.
-local push_le32(buf: [int], v: int) -> [int] = push_u32_le(buf, if v < 0 then v + CAF_LE32[#wrap] else v);
-
-/// Appends four 32-bit little-endian words `(a, b, c, d)` to `buf`.
-local push_le32_4(buf: [int], a: int, b: int, c: int, d: int) -> [int] = push_le32(
-    push_le32(push_le32(push_le32(buf, a), b), c),
-    d,
-);
-
-/// Reads a signed 32-bit little-endian integer at byte offset `off` in `buf`.
-local read_le32(buf: [int], off: int) -> int {
-    u = read_u32_le(buf, off);
-    if u >= CAF_LE32[#signBit] { u - CAF_LE32[#wrap] } else { u }
-}
-
-/// Appends UTF-8 bytes of `s` to `pool`, returning `(next_pool, byte_len)`.
-local append_bytes_from_str(pool: [int], s: Utf8String) -> ([int], int) {
-    bs = s.bytes();
-    next = loop i {
-        initial .out = pool;
-        while i < bs.len;
-        .out' = .out.push(bs[i]);
-    }.out;
-    (next, bs.len)
-}
+/// Maps raw slot `s` through compaction table `smap` (identity when `smap` is empty).
+local map_slot(smap: [int], s: int) -> int = if smap.len == 0 { s } else { get_int(smap, s, s) };
 
 /// Computes exact byte length of a `ZCG1` single-arena buffer for [live_count] nodes, [edge_count] directed
 /// edges, and [str_bytes] UTF-8 string pool bytes.
@@ -140,7 +126,8 @@ cyclic_arena_byte_size(live_count: int, edge_count: int, str_bytes: int) -> int 
 
 /// Encodes node key `ek` into `(spool, tag, word_a, word_b)`.
 local encode_key_fields(spool: [int], str_off: int, ek: GraphKey) -> ([int], int, int, int) = if ek is int {
-    (spool, CAF_TAG[#intKey], ek, 0)
+    lo = ek mod CAF_LE32[#wrap];
+    (spool, CAF_TAG[#intKey], lo, (ek - lo) div CAF_LE32[#wrap])
 } else {
     k_off = str_off + spool.len;
     (sp1, k_len) = append_bytes_from_str(spool, ek);
@@ -149,7 +136,8 @@ local encode_key_fields(spool: [int], str_off: int, ek: GraphKey) -> ([int], int
 
 /// Encodes node value `ev` into `(spool, tag, word_a, word_b)`.
 local encode_val_fields(spool: [int], str_off: int, ev: GraphVal) -> ([int], int, int, int) = if ev is int {
-    (spool, CAF_TAG[#intVal], ev, 0)
+    lo = ev mod CAF_LE32[#wrap];
+    (spool, CAF_TAG[#intVal], lo, (ev - lo) div CAF_LE32[#wrap])
 } else {
     rem: Utf8String | bool = ev;
     if rem is Utf8String {
@@ -160,23 +148,21 @@ local encode_val_fields(spool: [int], str_off: int, ev: GraphVal) -> ([int], int
 };
 
 /// Appends 48-byte node descriptors for all live slots in `g`, returning `(buf, spool)`.
-local append_node_descs(g: KeyedGraph, cap: int, hdr: [int], out_off: int, bl_off: int, str_off: int) -> (
-    [int],
-    [int],
-) {
+local append_node_descs(g: KeyedGraph, raw_cap: int, smap: [int], hdr: [int], out_off: int, bl_off: int,
+    str_off: int) -> ([int], [int]) {
     st = loop k {
         initial .buf = hdr;
         initial .spool: [int] = [];
         initial .out_cur = out_off;
         initial .bl_cur = bl_off;
-        while k < cap;
+        while k < raw_cap;
         if get_bool(g.live, k, false) {
             e = get_entry(g, k);
             (sp1, kt, ka, kb) = encode_key_fields(.spool, str_off, e.key);
             (sp2, vt, va, vb) = encode_val_fields(sp1, str_off, e.value);
             ol = e.out_edges.len;
             bl = e.backlinks.len;
-            b1 = push_le32_4(push_le32_4(.buf, k, kt, ka, kb), vt, va, vb, .out_cur);
+            b1 = push_le32_4(push_le32_4(.buf, map_slot(smap, k), kt, ka, kb), vt, va, vb, .out_cur);
             .buf' = push_le32_4(b1, ol, .bl_cur, bl, 0);
             .spool' = sp2;
             .out_cur' = .out_cur + ol * CAF_SIZE[#edgeRec];
@@ -187,30 +173,31 @@ local append_node_descs(g: KeyedGraph, cap: int, hdr: [int], out_off: int, bl_of
 }
 
 /// Appends outgoing-edge records, backlink records, and the UTF-8 string pool to `init_buf`.
-local append_edge_and_str_pools(g: KeyedGraph, cap: int, init_buf: [int], spool: [int]) -> [int] {
+local append_edge_and_str_pools(g: KeyedGraph, raw_cap: int, smap: [int], init_buf: [int],
+    spool: [int]) -> [int] {
     with_out = loop k {
         initial .buf = init_buf;
-        while k < cap;
+        while k < raw_cap;
         if get_bool(g.live, k, false) {
             e = get_entry(g, k);
             .buf' = loop i {
                 initial .b = .buf;
                 while i < e.out_edges.len;
                 oe = e.out_edges[i];
-                .b' = push_le32(push_le32(.b, oe.target_slot), oe.bl_idx);
+                .b' = push_le32(push_le32(.b, map_slot(smap, oe.target_slot)), oe.bl_idx);
             }.b;
         }
     }.buf;
     with_bl = loop k {
         initial .buf = with_out;
-        while k < cap;
+        while k < raw_cap;
         if get_bool(g.live, k, false) {
             e = get_entry(g, k);
             .buf' = loop j {
                 initial .b = .buf;
                 while j < e.backlinks.len;
                 bl = e.backlinks[j];
-                .b' = push_le32(push_le32(.b, bl.owner_slot), bl.out_idx);
+                .b' = push_le32(push_le32(.b, map_slot(smap, bl.owner_slot)), bl.out_idx);
             }.b;
         }
     }.buf;
@@ -225,11 +212,11 @@ local append_edge_and_str_pools(g: KeyedGraph, cap: int, init_buf: [int], spool:
 /// (`ZCG1`) in strict `O(V + E + str_bytes)` time with zero escaping pointers.
 cyclic_arena_export(g: KeyedGraph) -> [int] {
     v_cnt = g.live_count;
-    cap = if v_cnt == 0 { 0 } else { g.entries.len };
+    raw_cap = if v_cnt == 0 { 0 } else { g.entries.len };
     e_cnt = g.edge_count;
     str_bytes = loop k {
         initial .total = 0;
-        while k < cap;
+        while k < raw_cap;
         if get_bool(g.live, k, false) {
             e = get_entry(g, k);
             ek = e.key;
@@ -243,19 +230,33 @@ cyclic_arena_export(g: KeyedGraph) -> [int] {
     out_off = nodes_off + v_cnt * CAF_SIZE[#nodeDesc];
     bl_off = out_off + e_cnt * CAF_SIZE[#edgeRec];
     str_off = bl_off + e_cnt * CAF_SIZE[#edgeRec];
+    total_bytes = str_off + str_bytes;
+    compact = raw_cap > total_bytes || raw_cap > CAF_SIZE[#maxCap];
+    cap = if compact { v_cnt } else { raw_cap };
+    smap = if !compact { [] } else {
+        loop k {
+            initial .mp = fill_ints(raw_cap, -1);
+            initial .nxt = 0;
+            while k < raw_cap;
+            if get_bool(g.live, k, false) {
+                .mp' = set_int(.mp, k, .nxt);
+                .nxt' = .nxt + 1;
+            }
+        }.mp
+    };
     h0 = push_le32_4([], CAF_FMT[#magic], CAF_FMT[#version], cap, v_cnt);
     h1 = push_le32_4(h0, e_cnt, nodes_off, out_off, bl_off);
-    h2 = push_le32_4(h1, str_off, str_bytes, str_off + str_bytes, CAF_FMT[#flagsReloc]);
+    h2 = push_le32_4(h1, str_off, str_bytes, total_bytes, CAF_FMT[#flagsReloc]);
     hdr = push_le32_4(h2, 0, 0, 0, 0);
-    (with_descs, spool) = append_node_descs(g, cap, hdr, out_off, bl_off, str_off);
-    append_edge_and_str_pools(g, cap, with_descs, spool)
+    (with_descs, spool) = append_node_descs(g, raw_cap, smap, hdr, out_off, bl_off, str_off);
+    append_edge_and_str_pools(g, raw_cap, smap, with_descs, spool)
 }
 
 /// Allocates a `#live` single-arena C-FFI handle for cyclic `KeyedGraph` [g] in `O(V + E)` time (zero heap
 /// cycles inside Zed's Perceus DAG).
 cyclic_arena_alloc(g: KeyedGraph, arena_id: int) -> CyclicArenaHandle {
     bytes = cyclic_arena_export(g);
-    cap = if g.live_count == 0 { 0 } else { g.entries.len };
+    cap = read_le32(bytes, CAF_HDR_OFF[#slotCap]);
     CyclicArenaHandle(
         arena_id:,
         state: #live,
@@ -281,100 +282,35 @@ cyclic_arena_bytes(h: CyclicArenaHandle) -> [int] | #useAfterFree = if h.state i
     #useAfterFree
 } else { h.bytes };
 
-/// Validates the 64-byte `ZCG1` header and section bounds of `buf`.
-local validate_header(buf: [int]) -> ArenaHeader | CyclicArenaError {
-    if buf.len < CAF_SIZE[#header] { #corruptArena } else {
-        mg = read_le32(buf, CAF_HDR_OFF[#magic]);
-        vr = read_le32(buf, CAF_HDR_OFF[#version]);
-        if mg != CAF_FMT[#magic] { #invalidMagic } else if vr != CAF_FMT[#version] {
-            #unsupportedVersion
-        } else {
-            sc = read_le32(buf, CAF_HDR_OFF[#slotCap]);
-            lc = read_le32(buf, CAF_HDR_OFF[#liveCount]);
-            ec = read_le32(buf, CAF_HDR_OFF[#edgeCount]);
-            no = read_le32(buf, CAF_HDR_OFF[#nodesOff]);
-            oo = read_le32(buf, CAF_HDR_OFF[#outOff]);
-            bo = read_le32(buf, CAF_HDR_OFF[#blOff]);
-            so = read_le32(buf, CAF_HDR_OFF[#strOff]);
-            sb = read_le32(buf, CAF_HDR_OFF[#strBytes]);
-            tb = read_le32(buf, CAF_HDR_OFF[#totalBytes]);
-            if sc < 0 || sc > CAF_SIZE[#maxCap] || sc > buf.len { #oomGuard } else {
-                ex = cyclic_arena_byte_size(lc, ec, sb);
-                bad_c = lc < 0 || ec < 0 || sb < 0 || lc > sc || lc == 0 && sc > 0;
-                bad_o = no != CAF_SIZE[#header] || oo != no + lc * CAF_SIZE[#nodeDesc];
-                bad_e = bo != oo + ec * CAF_SIZE[#edgeRec] || so != bo + ec * CAF_SIZE[#edgeRec];
-                if bad_c || bad_o || bad_e || tb != ex || buf.len != ex { #corruptArena } else {
-                    (sc, lc, ec, no, oo, bo, so, tb)
-                }
-            }
-        }
-    }
-}
-
 /// Inspects `(slot_cap, live_count, edge_count)` from a C-ABI arena header in `O(1)` time.
 cyclic_arena_header_counts(buf: [int]) -> (int, int, int) | CyclicArenaError {
     r = validate_header(buf);
     if r is CyclicArenaError { r } else { (r[0], r[1], r[2]) }
 }
 
-/// Decodes a bounds-checked UTF-8 string slice `[off, off + len)` within `[lo, hi)`.
-local decode_str_slice(buf: [int], off: int, len: int, lo: int, hi: int) -> Utf8String
-    | #corruptArena
-    | #invalidUtf8 {
-    if len < 0 || off < lo || off + len > hi { #corruptArena } else if len == 0 { "" } else {
-        slice = loop i {
-            initial .bs: [int] = [];
-            while i < len;
-            .bs' = .bs.push(get_int(buf, off + i, 0));
-        }.bs;
-        utf8_bytes_to_str(slice) else #badEncoding -> #invalidUtf8
-    }
-}
-
-/// Decodes `len` outgoing-edge records starting at `off` within `[lo, hi)`.
-local decode_outs(buf: [int], off: int, len: int, lo: int, hi: int) -> [OutSlot] | #corruptArena {
-    if len < 0 || off < lo || off + len * CAF_SIZE[#edgeRec] > hi { #corruptArena } else {
-        loop i {
-            initial .acc: [OutSlot] = [];
-            while i < len;
-            p = off + i * CAF_SIZE[#edgeRec];
-            .acc' = .acc.push(
-                OutSlot(target_slot: read_le32(buf, p), bl_idx: read_le32(buf, p + CAF_SIZE[#word])),
-            );
-        }.acc
-    }
-}
-
-/// Decodes `len` backlink records starting at `off` within `[lo, hi)`.
-local decode_bls(buf: [int], off: int, len: int, lo: int, hi: int) -> [BacklinkSlot] | #corruptArena {
-    if len < 0 || off < lo || off + len * CAF_SIZE[#edgeRec] > hi { #corruptArena } else {
-        loop i {
-            initial .acc: [BacklinkSlot] = [];
-            while i < len;
-            p = off + i * CAF_SIZE[#edgeRec];
-            .acc' = .acc.push(
-                BacklinkSlot(owner_slot: read_le32(buf, p), out_idx: read_le32(buf, p + CAF_SIZE[#word])),
-            );
-        }.acc
-    }
-}
-
 /// Decodes one 48-byte node descriptor at `pos` into `(slot, GraphEntry)`.
 local decode_node_entry(buf: [int], pos: int, hdr: ArenaHeader) -> (int, GraphEntry) | CyclicArenaError {
     slot = read_le32(buf, pos + CAF_NODE_OFF[#slot]);
-    if slot < 0 || slot >= hdr[0] { #corruptArena } else {
+    resv = read_le32(buf, pos + CAF_NODE_OFF[#reserved]);
+    if slot < 0 || slot >= hdr[0] || resv != 0 { #corruptArena } else {
         kt = read_le32(buf, pos + CAF_NODE_OFF[#keyTag]);
         ka = read_le32(buf, pos + CAF_NODE_OFF[#keyA]);
         kb = read_le32(buf, pos + CAF_NODE_OFF[#keyB]);
-        k_res = if kt == CAF_TAG[#intKey] { ka } else if kt == CAF_TAG[#strKey] {
-            decode_str_slice(buf, ka, kb, hdr[6], hdr[7])
-        } else { #corruptArena };
+        k_res = if kt == CAF_TAG[#intKey] {
+            read_i64_pair(buf, pos + CAF_NODE_OFF[#keyA], pos + CAF_NODE_OFF[#keyB])
+        } else if kt == CAF_TAG[#strKey] { decode_str_slice(buf, ka, kb, hdr[6], hdr[7]) } else {
+            #corruptArena
+        };
         if k_res is #corruptArena | #invalidUtf8 { k_res } else {
             vt = read_le32(buf, pos + CAF_NODE_OFF[#valTag]);
             va = read_le32(buf, pos + CAF_NODE_OFF[#valA]);
             vb = read_le32(buf, pos + CAF_NODE_OFF[#valB]);
-            v_res = if vt == CAF_TAG[#intVal] { va } else if vt == CAF_TAG[#boolVal] {
-                if va == 0 { false } else if va == 1 { true } else { #corruptArena }
+            v_res = if vt == CAF_TAG[#intVal] {
+                read_i64_pair(buf, pos + CAF_NODE_OFF[#valA], pos + CAF_NODE_OFF[#valB])
+            } else if vt == CAF_TAG[#boolVal] {
+                if vb != 0 { #corruptArena } else if va == 0 { false } else if va == 1 { true } else {
+                    #corruptArena
+                }
             } else if vt == CAF_TAG[#strVal] { decode_str_slice(buf, va, vb, hdr[6], hdr[7]) } else {
                 #corruptArena
             };
@@ -459,7 +395,9 @@ local decode_body(buf: [int], hdr: ArenaHeader) -> KeyedGraph | CyclicArenaError
 /// returning.
 cyclic_arena_import(buf: [int]) -> KeyedGraph | CyclicArenaError {
     res = validate_header(buf);
-    if res is CyclicArenaError { res } else { decode_body(buf, res) }
+    if res is CyclicArenaError { res } else if !bytes_in_range(buf, CAF_SIZE[#header], buf.len) {
+        #corruptArena
+    } else { decode_body(buf, res) }
 }
 
 /// Returns `true` iff [buf] is a valid, invariant-preserving `ZCG1` single-arena C-FFI graph buffer.

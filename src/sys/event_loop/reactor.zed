@@ -21,6 +21,7 @@ import src.sys.event_loop.reactor_ops.{
     el_make_data_rec,
     el_make_liveness_rec,
     el_outcome_pushed,
+    el_queue_head_is_seq,
 };
 import src.sys.event_loop.supervision.{KeepAliveRuntime, ReopenRuntime, ka_on_activity, liveness_allows};
 import src.sys.event_loop.types.{
@@ -128,35 +129,9 @@ el_new(config: LoopConfig, now_ms: int[0..], seed: int) -> EventLoop | EventLoop
 /// Records an opt-in `LivenessEvent` into `el` iff `slot.spec.liveness` subscribes to it.
 el_emit_liveness(el: EventLoop, slot: SourceSlot, ev: LivenessEvent) -> EventLoop {
     if !liveness_allows(slot.spec.liveness, ev) { el } else {
-        config = el.config;
-        now_ms = el.now_ms;
-        next_seq = el.next_seq;
-        seed = el.seed;
-        slots = el.slots;
-        heap = el.heap;
-        pressure = el.pressure;
-        timers = el.timers;
-        liveness_log = el.liveness_log;
-        replay_log = el.replay_log;
-        key_in_flight = el.key_in_flight;
-        stopped = el.stopped;
-        exit_code = el.exit_code;
-        rec = el_make_liveness_rec(now_ms, next_seq, slot.spec, slot.id);
-        EventLoop(
-            config:,
-            now_ms:,
-            next_seq: next_seq + 1,
-            seed:,
-            slots:,
-            heap: heap_push(heap, rec),
-            pressure:,
-            timers:,
-            liveness_log: liveness_log.push(ev),
-            replay_log:,
-            key_in_flight:,
-            stopped:,
-            exit_code:,
-        )
+        ns = el.next_seq;
+        rec = el_make_liveness_rec(el.now_ms, ns, slot.spec, slot.id);
+        el with { next_seq = ns + 1, heap = heap_push(el.heap, rec), liveness_log = el.liveness_log.push(ev) }
     }
 }
 
@@ -335,7 +310,8 @@ el_ingest_batch(el: EventLoop, arrivals: [BatchArrival]) -> EventLoop {
             while i < arrivals.len;
             a = arrivals[i];
             p = if a.source_idx < slots_len { get_slot(slots, a.source_idx).spec.priority } else { 0 };
-            .ids' = .ids.push(i);
+            // Pack `(source_idx, arrival_idx)` so ties break by `source_id asc`, then arrival order.
+            .ids' = .ids.push(a.source_idx * n + i);
             .prios' = .prios.push(p);
         };
         order = sort_ready_indices(prep.ids, prep.prios);
@@ -344,7 +320,7 @@ el_ingest_batch(el: EventLoop, arrivals: [BatchArrival]) -> EventLoop {
             initial .cur = el;
             initial per_src: int ->? int = Map();
             while k < order.len;
-            ai = order[k];
+            ai = order[k] mod n;
             a = arrivals[ai]
                 else #outOfBounds -> @sentinel BatchArrival(
                     source_idx: 0,
@@ -398,6 +374,19 @@ local el_pop_source_slot(slots: [SourceSlot], pressure: GlobalPressure, rec: Eve
     (el_set_slot(slots0, sid.raw, slot2), gp2, if resumed_ok then slot2 else #none)
 };
 
+/// Pops from `heap` until the head event is live in `slots` (skipping `#dropOldest`/`#coalesce` stale items).
+local el_pop_live_event(heap: ChronoHeap, slots: [SourceSlot]) -> (ChronoHeap, EventRecord | #empty) {
+    (hn, cand) = heap_pop(heap);
+    match cand {
+        #empty -> (hn, #empty),
+        rec -> if rec.is_liveness
+            || rec.stamp.source.raw >= slots.len
+            || el_queue_head_is_seq(get_slot(slots, rec.stamp.source.raw).queue, rec.stamp.seq) {
+            (hn, rec)
+        } else { el_pop_live_event(hn, slots) },
+    }
+}
+
 /// Pops the earliest `(at_ms, seq)` event from `el`, updating per-source/global hysteresis & replay log.
 el_next_event(el: EventLoop) -> (EventLoop, EventRecord | #empty) = if el.heap.size == 0 {
     (el, #empty)
@@ -415,7 +404,7 @@ el_next_event(el: EventLoop) -> (EventLoop, EventRecord | #empty) = if el.heap.s
     key_in_flight = el.key_in_flight;
     stopped = el.stopped;
     exit_code = el.exit_code;
-    (h2, ev) = heap_pop(heap);
+    (h2, ev) = el_pop_live_event(heap, slots);
     (slots2, pressure2, replay2, resumed_opt) = match ev {
         #empty -> (slots, pressure, replay_log, #none),
         rec -> {

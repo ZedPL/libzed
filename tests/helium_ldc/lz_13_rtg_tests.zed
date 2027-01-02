@@ -1,0 +1,473 @@
+//! Red-Then-Green (RTG) regression test suite for Libzed Audit Slice `lz_13` (`src/tensor/`, `src/linalg/`).
+//!
+//! Covers confirmed bugs `LZ_13-1` through `LZ_13-13` across
+//! `src/linalg/{core,ops,contract,linalg,qr,eigen,structured}.zed`
+//! (with `LZ_13-14` verified directly via `zedc check`/`zedc test` on `src/tensor/linalg_test.zed` and
+//! `src/tensor/tests/linalg_qr_eigen_extra_tests.zed`).
+//!
+//! Run under `ZED_RT_STRICT=1 ZED_S1_VERIFY_LIVE_ZERO=1`; exits `0` iff all RTG checks pass with `0` leaked
+//! heap objects.
+
+import src.core.ieee754_bits.{pow2_f64};
+import src.linalg.core.{
+    Tensor,
+    get_f64,
+    get_int,
+    is_symmetric_flat,
+    shapes_equal,
+    tensor_eye,
+    tensor_from_data,
+    tensor_index_offset,
+    tensor_slice,
+    tensor_transpose_2d,
+    tensor_zeros,
+};
+import src.linalg.ops.{tensor_add, tensor_map, tensor_tanh};
+import src.linalg.contract.{matmul_flat, tensor_matmul};
+import src.linalg.linalg.{
+    cholesky_factor,
+    cholesky_inv,
+    cholesky_solve,
+    lu_det,
+    lu_factor,
+    lu_inv,
+    lu_solve,
+    norm_inf,
+};
+import src.linalg.qr.{qr_solve};
+import src.linalg.eigen.{SvdResult, svd_jacobi};
+import src.linalg.structured as st;
+
+local mk(sh: [int], d: [f64]) -> Tensor = tensor_from_data(sh, d)
+    else #shapeMismatch -> @sentinel tensor_eye(1);
+
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+local check_orth_u(u: Tensor) -> f64 {
+    ut = tensor_transpose_2d(u) else #shapeMismatch -> @sentinel u;
+    utu = tensor_matmul(ut, u) else #shapeMismatch -> @sentinel u;
+    n = get_int(utu.shape, 0);
+    eye = tensor_eye(if n > 0 then n else 1);
+    match tensor_add(utu, tensor_map(eye, (x: f64) -> -x)) {
+        (diff is Tensor) -> norm_inf(diff),
+        _ -> 1.0 / 0.0,
+    }
+}
+
+/// `LZ_13-1`: `qr_solve` must fail closed (`#singularMatrix`) when `A` contains `NaN` or `+/-Inf`
+/// below the diagonal or in rows `>= n` of tall matrices, instead of silently skipping reflectors and
+/// returning a bogus finite vector.
+local test_lz13_1_qr_solve_nonfinite_matrix() -> bool {
+    nan = 0.0 / 0.0;
+    inf = 1.0 / 0.0;
+    b2 = mk([2], [1.0, 1.0]);
+    b3 = mk([3], [1.0, 1.0, 1.0]);
+    a_nan_sub = mk([2, 2], [1.0, 0.0, nan, 1.0]);
+    a_inf_sub = mk([2, 2], [1.0, 0.0, inf, 1.0]);
+    a_ninf_sub = mk([2, 2], [1.0, 0.0, -inf, 1.0]);
+    a_nan_tall = mk([3, 2], [1.0, 0.0, 0.0, 1.0, nan, 0.0]);
+    a_inf_tall = mk([3, 2], [1.0, 0.0, 0.0, 1.0, inf, 0.0]);
+    qr_solve(a_nan_sub, b2) is #singularMatrix
+        && qr_solve(a_inf_sub, b2) is #singularMatrix
+        && qr_solve(a_ninf_sub, b2) is #singularMatrix
+        && qr_solve(a_nan_tall, b3) is #singularMatrix
+        && qr_solve(a_inf_tall, b3) is #singularMatrix
+}
+
+/// `LZ_13-2`: `svd_jacobi` must scale column dot products in `svd_jacobi_sweep` so columns with norms
+/// below `1e-154` (e.g., mixed `1.0` and `1e-180` scales) do not underflow `bp*bp` to `0.0` and skip
+/// orthogonalization.
+local test_lz13_2_svd_mixed_extreme_scales() -> bool {
+    // Block-diagonal `[1.0]` and `1e-180 * [[1, 1], [0, 1]]`; exact singular values:
+    // `1.0`, `phi * 1e-180`, `(1/phi) * 1e-180`.
+    a3 = mk([3, 3], [1.0, 0.0, 0.0, 0.0, 1.0e-180, 1.0e-180, 0.0, 0.0, 1.0e-180]);
+    ok3 = match svd_jacobi(a3) {
+        (s is SvdResult) -> {
+            orth = check_orth_u(s.u);
+            s1_ref = 1.6180339887498949e-180;
+            s2_ref = 0.6180339887498949e-180;
+            orth < 1.0e-10
+                && close(get_f64(s.s, 0), 1.0, 1.0e-12)
+                && close(get_f64(s.s, 1) / s1_ref, 1.0, 1.0e-10)
+                && close(get_f64(s.s, 2) / s2_ref, 1.0, 1.0e-10)
+        },
+        _ -> false,
+    };
+    // 2x2 coupled scales `[[1.0, 1e-180], [0.0, 1e-180]]`: must yield orthonormal `U`.
+    a2 = mk([2, 2], [1.0, 1.0e-180, 0.0, 1.0e-180]);
+    ok2 = match svd_jacobi(a2) {
+        (s is SvdResult) -> check_orth_u(s.u) < 1.0e-10
+            && close(get_f64(s.s, 0), 1.0, 1.0e-12)
+            && close(get_f64(s.s, 1) / 1.0e-180, 1.0, 1.0e-10),
+        _ -> false,
+    };
+    ok3 && ok2
+}
+
+/// `LZ_13-3`: `svd_jacobi` must return an orthonormal `U` (`||U^T U - I||_inf < 1e-9`) and accurate
+/// reconstruction `U diag(S) Vt == A` even on rank-deficient matrices where roundoff leaves tiny
+/// `~1e-16` non-zero residual column norms.
+local test_lz13_3_svd_rank_deficient_orthogonality() -> bool {
+    a = mk([3, 3], [0.1, 0.3, 0.7, 0.2, 0.6, 1.4, 0.3, 0.9, 2.1]);
+    match svd_jacobi(a) {
+        (s is SvdResult) -> {
+            orth_u = check_orth_u(s.u);
+            vtt = tensor_transpose_2d(s.vt) else #shapeMismatch -> @sentinel s.vt;
+            orth_v = check_orth_u(vtt);
+            sig = mk(
+                [3, 3],
+                [
+                    get_f64(s.s, 0),
+                    0.0,
+                    0.0,
+                    0.0,
+                    get_f64(s.s, 1),
+                    0.0,
+                    0.0,
+                    0.0,
+                    get_f64(s.s, 2),
+                ],
+            );
+            us = tensor_matmul(s.u, sig) else #shapeMismatch -> @sentinel a;
+            recon = tensor_matmul(us, s.vt) else #shapeMismatch -> @sentinel a;
+            err = match tensor_add(recon, tensor_map(a, (x: f64) -> -x)) {
+                (d is Tensor) -> norm_inf(d),
+                _ -> 1.0 / 0.0,
+            };
+            orth_u < 1.0e-9 && orth_v < 1.0e-9 && err < 1.0e-12 && get_f64(s.s, 1) < 1.0e-14
+        },
+        _ -> false,
+    }
+}
+
+/// `LZ_13-4`: `lu_det`, `lu_solve`, `lu_inv`, and `cholesky_solve` must handle extreme-high (`1e308`),
+/// mixed-column/row (`1e-200` with `1e308`), and deep-subnormal (`2^-1074`) well-conditioned matrices
+/// without intermediate overflow/underflow corruption.
+local test_lz13_4_lu_cholesky_extreme_scales() -> bool {
+    inf = 1.0 / 0.0;
+    // 1e308 * [[1, 1], [1, -1]]: cond=1, det=-Inf, solve([1e308, 0]) = [0.5, 0.5],
+    // inv = 0.5e-308 * [[1, 1], [1, -1]]
+    a_big = mk([2, 2], [1.0e308, 1.0e308, 1.0e308, -1.0e308]);
+    d_big = lu_det(a_big) else #shapeMismatch -> @sentinel 0.0;
+    sol_big = match lu_solve(a_big, mk([2], [1.0e308, 0.0])) {
+        (x is Tensor) -> close(get_f64(x.data, 0), 0.5, 1.0e-12) && close(get_f64(x.data, 1), 0.5, 1.0e-12),
+        _ -> false,
+    };
+    inv_big = match lu_inv(a_big) {
+        (iv is Tensor) -> close(get_f64(iv.data, 0) * 1.0e308, 0.5, 1.0e-12)
+            && close(get_f64(iv.data, 3) * 1.0e308, -0.5, 1.0e-12),
+        _ -> false,
+    };
+    // Mixed column scales & mixed row scales: finite exact det = -2e108
+    a_col = mk([2, 2], [1.0e-200, 1.0e308, 1.0e-200, -1.0e308]);
+    a_row = mk([2, 2], [1.0e-200, 1.0e-200, 1.0e308, -1.0e308]);
+    d_col = lu_det(a_col) else #shapeMismatch -> @sentinel 0.0;
+    d_row = lu_det(a_row) else #shapeMismatch -> @sentinel 0.0;
+    // Deep subnormal `2^-1074 * [[3, 1], [1, 3]]`, `b = 2^-1074 * [2, 1]`, exact `x = [0.625, 0.125]`
+    s = pow2_f64(-1074);
+    a_sub = mk([2, 2], [3.0 * s, s, s, 3.0 * s]);
+    b_sub = mk([2], [2.0 * s, s]);
+    lu_sub = match lu_solve(a_sub, b_sub) {
+        (x is Tensor) -> close(get_f64(x.data, 0), 0.625, 1.0e-12)
+            && close(get_f64(x.data, 1), 0.125, 1.0e-12),
+        _ -> false,
+    };
+    chol_sub = match cholesky_solve(a_sub, b_sub) {
+        (x is Tensor) -> close(get_f64(x.data, 0), 0.625, 1.0e-12)
+            && close(get_f64(x.data, 1), 0.125, 1.0e-12),
+        _ -> false,
+    };
+    d_big == -inf
+        && sol_big
+        && inv_big
+        && close(d_col / (-2.0e108), 1.0, 1.0e-12)
+        && close(d_row / (-2.0e108), 1.0, 1.0e-12)
+        && lu_sub
+        && chol_sub
+}
+
+/// `LZ_13-5`: `lu_solve` and `cholesky_solve` must validate `a.shape[0] == b.shape[0]` BEFORE running
+/// factorization so dimension-mismatched singular/non-SPD inputs return `#shapeMismatch`.
+local test_lz13_5_solve_shape_checked_first() -> bool {
+    z22 = tensor_zeros([2, 2]) else #shapeMismatch -> @sentinel tensor_eye(2);
+    not_spd = mk([2, 2], [1.0, 2.0, 2.0, 1.0]);
+    v3 = mk([3], [1.0, 2.0, 3.0]);
+    lu_solve(z22, v3) is #shapeMismatch
+        && cholesky_solve(z22, v3) is #shapeMismatch
+        && cholesky_solve(not_spd, v3) is #shapeMismatch
+}
+
+/// `LZ_13-6`: `is_symmetric_flat` must reject `NaN`/`+/-Inf` on the diagonal and reject `NaN`/negative
+/// tolerance values.
+local test_lz13_6_is_symmetric_flat_nan() -> bool {
+    nan = 0.0 / 0.0;
+    inf = 1.0 / 0.0;
+    !is_symmetric_flat([nan, 0.0, 0.0, 1.0], 2, 1.0e-10)
+        && !is_symmetric_flat([inf, 0.0, 0.0, 1.0], 2, 1.0e-10)
+        && !is_symmetric_flat([1.0, 2.0, 0.0, 1.0], 2, nan)
+        && !is_symmetric_flat([1.0, 0.0, 0.0, 1.0], 2, -1.0)
+        && is_symmetric_flat([1.0, 2.0, 2.0, 3.0], 2, 1.0e-10)
+}
+
+/// `LZ_13-7`: `tensor_tanh` must avoid `1 - exp(-2x)` catastrophic cancellation across `[1e-8, 0.5)`
+/// while preserving signed zero, tiny values, `+/-Inf`, and `NaN`.
+local test_lz13_7_tensor_tanh_accuracy() -> bool {
+    nan = 0.0 / 0.0;
+    inf = 1.0 / 0.0;
+    xs = mk([8], [1.0e-8, 1.0e-7, -1.0e-7, 1.0e-4, 0.25, -0.0, inf, nan]);
+    ys = tensor_tanh(xs);
+    // Exact tanh(1e-7) = 1e-7 - (1e-7)^3/3 = 9.999999999999967e-8
+    y0 = get_f64(ys.data, 0);
+    y1 = get_f64(ys.data, 1);
+    y2 = get_f64(ys.data, 2);
+    y3 = get_f64(ys.data, 3);
+    y4 = get_f64(ys.data, 4);
+    y5 = get_f64(ys.data, 5);
+    y6 = get_f64(ys.data, 6);
+    y7 = get_f64(ys.data, 7);
+    close(y0 / 1.0e-8, 1.0, 1.0e-14)
+        && close(y1 / 1.0e-7, 1.0, 1.0e-14)
+        && close(y2 / (-1.0e-7), 1.0, 1.0e-14)
+        && close(y3, 0.00009999999966666667, 1.0e-19)
+        && close(y4, 0.24491866240370913, 1.0e-15)
+        && y5 == 0.0
+        && 1.0 / y5 < 0.0
+        && y6 == 1.0
+        && y7 != y7
+}
+
+/// `LZ_13-8`: Stride safety & canonical-stride hygiene in `tensor_index_offset`, `tensor_slice`,
+/// `broadcast_bin`, and `tensor_map`.
+local test_lz13_8_stride_safety_and_canonical_strides() -> bool {
+    bad_rank = Tensor(shape: [2], strides: [], offset: 0, data: [1.0, 2.0]);
+    bad_oob = Tensor(shape: [2], strides: [10], offset: 0, data: [1.0, 2.0]);
+    bad_neg = Tensor(shape: [2], strides: [-5], offset: 1, data: [1.0, 2.0]);
+    idx_ok = tensor_index_offset(bad_rank, [0]) is #shapeMismatch
+        && tensor_index_offset(bad_oob, [1]) is #outOfBounds
+        && tensor_index_offset(bad_neg, [1]) is #outOfBounds;
+    // Large step on `[2, 3]` along axis 0 (`old_stride == 3`): `new_len == 1`, must not overflow i64 stride.
+    m23 = mk([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    sl_ok = match tensor_slice(m23, 0, 0, 2, step: 9223372036854775807) {
+        (sl is Tensor) -> get_int(sl.shape, 0) == 1 && get_int(sl.strides, 0) == 3,
+        _ -> false,
+    };
+    // Fresh contiguous buffers from `tensor_map` and `tensor_add` must have canonical strides `[3, 1]`.
+    unit_d = Tensor(shape: [1, 3], strides: [99, 1], offset: 0, data: [1.0, 2.0, 3.0]);
+    mapped = tensor_map(unit_d, (x: f64) -> x + 1.0);
+    added = tensor_add(unit_d, unit_d) else (#shapeMismatch | #nonFinite) -> @sentinel unit_d;
+    canon_ok = shapes_equal(mapped.strides, [3, 1]) && shapes_equal(added.strides, [3, 1]);
+    idx_ok && sl_ok && canon_ok
+}
+
+/// `LZ_13-9`: `structured.solve` and `structured.inv` correctness on `N=32` diagonally dominant matrix
+/// (verified with `ZED_PROFILE_COW=1` for elimination of `O(N^2)` row CoW clones in `la_ebelow`).
+local test_lz13_9_structured_solve_inv_functional() -> bool {
+    n = 32;
+    rows = for r in 0..<n { for c in 0..<n { if r == c then 20.0 else 0.25 } };
+    rhs = for i in 0..<n { f64(i + 1) };
+    sol_ok = match st.solve(rows, rhs) {
+        (#singularMatrix | #dimensionMismatch) -> false,
+        x -> match st.matvec(rows, x) {
+            #dimensionMismatch -> false,
+            ax -> loop i {
+                initial .ok = ax.len == n;
+                while i < n && .ok;
+                if !close(get_f64(ax, i), get_f64(rhs, i), 1.0e-10) {
+                    .ok' = false;
+                }
+            }.ok,
+        },
+    };
+    inv_ok = match st.inv(rows) {
+        (#singularMatrix | #dimensionMismatch) -> false,
+        iv -> match st.matmul(rows, iv) {
+            #dimensionMismatch -> false,
+            prod -> loop r {
+                initial .ok = prod.len == n;
+                while r < n && .ok;
+                row = prod[r] else #outOfBounds -> @sentinel [];
+                .ok' = loop c {
+                    initial .rok = row.len == n;
+                    while c < n && .rok;
+                    want = if r == c then 1.0 else 0.0;
+                    if !close(get_f64(row, c), want, 1.0e-10) {
+                        .rok' = false;
+                    }
+                }.rok;
+            }.ok,
+        },
+    };
+    sol_ok && inv_ok
+}
+
+/// `LZ_13-10`: `structured.matmul` on `(UpperTriangular, UpperTriangular)` and
+/// `(LowerTriangular, LowerTriangular)` must validate `b` is square and ignore `b`'s inactive triangle.
+local test_lz13_10_structured_tri_matmul() -> bool {
+    ut_a = st.UpperTriangular(rows: [[1.0, 2.0], [999.0, 3.0]]);
+    ut_b = st.UpperTriangular(rows: [[4.0, 5.0], [888.0, 6.0]]);
+    ut_nonsq = st.UpperTriangular(rows: [[1.0, 2.0, 3.0], [0.0, 4.0, 5.0]]);
+    ut_ok = match st.matmul(ut_a, ut_b) {
+        #dimensionMismatch -> false,
+        p -> p.rows.len == 2
+            && close(get_f64(p.rows[0], 0), 4.0, 1.0e-12)
+            && close(get_f64(p.rows[0], 1), 17.0, 1.0e-12)
+            && close(get_f64(p.rows[1], 0), 0.0, 1.0e-12)
+            && close(get_f64(p.rows[1], 1), 18.0, 1.0e-12),
+    } && st.matmul(ut_a, ut_nonsq) is #dimensionMismatch;
+    lt_a = st.LowerTriangular(rows: [[1.0, 999.0], [2.0, 3.0]]);
+    lt_b = st.LowerTriangular(rows: [[4.0, 888.0], [5.0, 6.0]]);
+    lt_nonsq = st.LowerTriangular(rows: [[1.0, 0.0, 0.0], [2.0, 3.0, 0.0]]);
+    lt_ok = match st.matmul(lt_a, lt_b) {
+        #dimensionMismatch -> false,
+        p -> p.rows.len == 2
+            && close(get_f64(p.rows[0], 0), 4.0, 1.0e-12)
+            && close(get_f64(p.rows[0], 1), 0.0, 1.0e-12)
+            && close(get_f64(p.rows[1], 0), 23.0, 1.0e-12)
+            && close(get_f64(p.rows[1], 1), 18.0, 1.0e-12),
+    } && st.matmul(lt_a, lt_nonsq) is #dimensionMismatch;
+    ut_ok && lt_ok
+}
+
+/// `LZ_13-11`: `structured.det`, `structured.solve`, `structured.inv`, and `structured.cholesky` must
+/// handle tiny pivots, balanced extreme scales, `1e308` orthogonal matrices, and `2^-1074` subnormals
+/// without overflow/underflow corruption.
+local test_lz13_11_structured_gauss_and_det_scales() -> bool {
+    inf = 1.0 / 0.0;
+    d_tiny = st.det([[1.0, 0.0], [0.0, 1.0e-16]]) else #dimensionMismatch -> @sentinel -1.0;
+    bal_rows = [
+        [1.0e200, 0.0, 0.0, 0.0],
+        [0.0, 1.0e200, 0.0, 0.0],
+        [0.0, 0.0, 1.0e-200, 0.0],
+        [0.0, 0.0, 0.0, 1.0e-200],
+    ];
+    d_bal = st.det(bal_rows) else #dimensionMismatch -> @sentinel -1.0;
+    d_diag = st.det(st.Diagonal(diag: [1.0e200, 1.0e200, 1.0e-200, 1.0e-200]));
+    d_ut = st.det(st.UpperTriangular(rows: bal_rows)) else #dimensionMismatch -> @sentinel -1.0;
+    d_lt = st.det(st.LowerTriangular(rows: bal_rows)) else #dimensionMismatch -> @sentinel -1.0;
+    big_rows = [[1.0e308, 1.0e308], [1.0e308, -1.0e308]];
+    d_big = st.det(big_rows) else #dimensionMismatch -> @sentinel 0.0;
+    sol_big = match st.solve(big_rows, [1.0e308, 0.0]) {
+        (#singularMatrix | #dimensionMismatch) -> false,
+        x -> close(get_f64(x, 0), 0.5, 1.0e-12) && close(get_f64(x, 1), 0.5, 1.0e-12),
+    };
+    inv_big = match st.inv(big_rows) {
+        (#singularMatrix | #dimensionMismatch) -> false,
+        iv -> iv.len == 2
+            && close(get_f64(iv[0], 0) * 1.0e308, 0.5, 1.0e-12)
+            && close(get_f64(iv[1], 1) * 1.0e308, -0.5, 1.0e-12),
+    };
+    s = pow2_f64(-1074);
+    sub_rows = [[3.0 * s, s], [s, 3.0 * s]];
+    sol_sub = match st.solve(sub_rows, [2.0 * s, s]) {
+        (#singularMatrix | #dimensionMismatch) -> false,
+        x -> close(get_f64(x, 0), 0.625, 1.0e-12) && close(get_f64(x, 1), 0.125, 1.0e-12),
+    };
+    spd_sub = match st.solve(st.Spd(rows: sub_rows), [2.0 * s, s]) {
+        (#notPositiveDefinite | #dimensionMismatch) -> false,
+        x -> close(get_f64(x, 0), 0.625, 1.0e-12) && close(get_f64(x, 1), 0.125, 1.0e-12),
+    };
+    d_tiny == 1.0e-16
+        && close(d_bal, 1.0, 1.0e-12)
+        && close(d_diag, 1.0, 1.0e-12)
+        && close(d_ut, 1.0, 1.0e-12)
+        && close(d_lt, 1.0, 1.0e-12)
+        && d_big == -inf
+        && sol_big
+        && inv_big
+        && sol_sub
+        && spd_sub
+}
+
+/// `LZ_13-12`: `structured.solve` and `structured.inv` on `UpperTriangular`, `LowerTriangular`, and
+/// `Banded` must inspect only the active triangle / band and ignore dirty or `NaN` inactive entries.
+local test_lz13_12_structured_active_region_only() -> bool {
+    nan = 0.0 / 0.0;
+    lt_dirty = st.LowerTriangular(rows: [[1.0, 1.0e20], [2.0, 1.0]]);
+    ut_dirty = st.UpperTriangular(rows: [[1.0, 2.0], [1.0e20, 1.0]]);
+    ut_nan_inact = st.UpperTriangular(rows: [[1.0, 2.0], [nan, 1.0]]);
+    ut_nan_act = st.UpperTriangular(rows: [[1.0, nan], [0.0, 1.0]]);
+    band_dirty = st.Banded(
+        lower_bw: 1,
+        upper_bw: 1,
+        rows: [
+            [2.0, 1.0, 999.0, nan],
+            [1.0, 2.0, 1.0, 999.0],
+            [nan, 1.0, 2.0, 1.0],
+            [999.0, 999.0, 1.0, 2.0],
+        ],
+    );
+    lt_sol = match st.solve(lt_dirty, [1.0, 4.0]) {
+        (#singularMatrix | #dimensionMismatch) -> false,
+        x -> close(get_f64(x, 0), 1.0, 1.0e-12) && close(get_f64(x, 1), 2.0, 1.0e-12),
+    };
+    ut_sol = match st.solve(ut_dirty, [5.0, 2.0]) {
+        (#singularMatrix | #dimensionMismatch) -> false,
+        x -> close(get_f64(x, 0), 1.0, 1.0e-12) && close(get_f64(x, 1), 2.0, 1.0e-12),
+    };
+    ut_nan_ok = match st.solve(ut_nan_inact, [5.0, 2.0]) {
+        (#singularMatrix | #dimensionMismatch) -> false,
+        x -> close(get_f64(x, 0), 1.0, 1.0e-12) && close(get_f64(x, 1), 2.0, 1.0e-12),
+    } && st.solve(ut_nan_act, [5.0, 2.0]) is #singularMatrix;
+    lt_inv = match st.inv(lt_dirty) {
+        (#singularMatrix | #dimensionMismatch) -> false,
+        il -> il.rows.len == 2
+            && close(get_f64(il.rows[0], 1), 0.0, 1.0e-12)
+            && close(get_f64(il.rows[1], 0), -2.0, 1.0e-12),
+    };
+    ut_inv = match st.inv(ut_dirty) {
+        (#singularMatrix | #dimensionMismatch) -> false,
+        iu -> iu.rows.len == 2
+            && close(get_f64(iu.rows[0], 1), -2.0, 1.0e-12)
+            && close(get_f64(iu.rows[1], 0), 0.0, 1.0e-12),
+    };
+    band_sol = match st.solve(band_dirty, [3.0, 4.0, 4.0, 3.0]) {
+        (#singularMatrix | #dimensionMismatch) -> false,
+        x -> close(get_f64(x, 0), 1.0, 1.0e-10)
+            && close(get_f64(x, 1), 1.0, 1.0e-10)
+            && close(get_f64(x, 2), 1.0, 1.0e-10)
+            && close(get_f64(x, 3), 1.0, 1.0e-10),
+    };
+    lt_sol && ut_sol && ut_nan_ok && lt_inv && ut_inv && band_sol
+}
+
+/// `LZ_13-13`: `matmul_flat(a, b, m, 0, n)` with `m > 0, n > 0` must return `m * n` zeros rather than
+/// an empty buffer `[]`.
+local test_lz13_13_matmul_flat_zero_k() -> bool {
+    z = matmul_flat([], [], 2, 0, 3);
+    z.len == 6
+        && get_f64(z, 0) == 0.0
+        && get_f64(z, 5) == 0.0
+        && matmul_flat([], [], 0, 0, 3).len == 0
+        && matmul_flat([], [], 2, 0, 0).len == 0
+}
+
+main(m: MainArgs) -> int {
+    r1 = test_lz13_1_qr_solve_nonfinite_matrix();
+    r2 = test_lz13_2_svd_mixed_extreme_scales();
+    r3 = test_lz13_3_svd_rank_deficient_orthogonality();
+    r4 = test_lz13_4_lu_cholesky_extreme_scales();
+    r5 = test_lz13_5_solve_shape_checked_first();
+    r6 = test_lz13_6_is_symmetric_flat_nan();
+    r7 = test_lz13_7_tensor_tanh_accuracy();
+    r8 = test_lz13_8_stride_safety_and_canonical_strides();
+    r9 = test_lz13_9_structured_solve_inv_functional();
+    r10 = test_lz13_10_structured_tri_matmul();
+    r11 = test_lz13_11_structured_gauss_and_det_scales();
+    r12 = test_lz13_12_structured_active_region_only();
+    r13 = test_lz13_13_matmul_flat_zero_k();
+    report = (id: Utf8String, ok: bool) -> id ++ "=" ++ (if ok then "PASS" else "FAIL") ++ "\n";
+    m.stdout <- report("LZ_13-1", r1);
+    m.stdout <- report("LZ_13-2", r2);
+    m.stdout <- report("LZ_13-3", r3);
+    m.stdout <- report("LZ_13-4", r4);
+    m.stdout <- report("LZ_13-5", r5);
+    m.stdout <- report("LZ_13-6", r6);
+    m.stdout <- report("LZ_13-7", r7);
+    m.stdout <- report("LZ_13-8", r8);
+    m.stdout <- report("LZ_13-9", r9);
+    m.stdout <- report("LZ_13-10", r10);
+    m.stdout <- report("LZ_13-11", r11);
+    m.stdout <- report("LZ_13-12", r12);
+    m.stdout <- report("LZ_13-13", r13);
+    if r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9 && r10 && r11 && r12 && r13 { 0 } else { 1 }
+}

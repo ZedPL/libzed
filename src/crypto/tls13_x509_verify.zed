@@ -2,9 +2,26 @@
 //! Parses RFC 5280 / RFC 8410 DER X.509v3 certificates, verifies Ed25519 signatures via
 //! `src.crypto.x25519_ed25519`, checks validity & SAN/CN hostnames, and verifies RFC 8446 §4.4.3.
 
+PortCaps = [];
+
 import src.core.ds.arrays.{fill_ints_raw};
-import src.crypto.aead_chacha_poly.{ct_bytes_eq};
 import src.crypto.tls13_key_schedule.{tls_concat_bytes, tls_slice_bytes};
+import src.crypto.tls13_x509_der.{
+    b_at,
+    be16,
+    be24,
+    check_ed25519_alg_raw,
+    der_expect_raw,
+    der_int_minimal,
+    der_read_raw,
+    match_dns_pattern,
+    parse_spki_ed25519_raw,
+    parse_subject_cn_raw,
+    parse_tbs_tail_raw,
+    parse_validity_raw,
+    read_bit_string_raw,
+    str_to_bytes,
+};
 import src.crypto.x25519_ed25519.{ed25519_verify};
 
 /// Parsed ASN.1 DER TLV element bounds (`next < 0` is internal error sentinel).
@@ -18,6 +35,7 @@ struct X509Cert {
     not_after: int,
     subject_cn: [int],
     san_dns: [[int]],
+    san_present: bool,
     signature: [int],
 }
 
@@ -31,261 +49,11 @@ type X509Error = #badDer
     | #badCertificate
     | #badCertVerify;
 
-local OID_ED25519 = [43, 101, 112];
-
-local OID_COMMON_NAME = [85, 4, 3];
-
-local OID_SAN = [85, 29, 17];
-
-local BAD_TLV = DerTlv(tag: -1, raw_start: -1, val_start: -1, val_len: -1, next: -1);
-
-local b_at(bs: [int], i: int) -> int = bitAnd(bs.get(i) else #outOfBounds -> @sentinel 0, 255);
-
-local str_to_bytes(s: Utf8String) -> [int] {
-    raw = s.bytes();
-    loop i {
-        initial .out: [int] = [];
-        while i < raw.len;
-        .out' = .out.push(raw[i]);
-    }.out
-}
-
-local be24(bs: [int], p: int) -> int = bitOr(
-    shl(b_at(bs, p), 16),
-    bitOr(shl(b_at(bs, p + 1), 8), b_at(bs, p + 2)),
-);
-
-local be16(bs: [int], p: int) -> int = bitOr(shl(b_at(bs, p), 8), b_at(bs, p + 1));
-
-local der_read_raw(buf: [int], pos: int, limit: int) -> DerTlv {
-    if pos < 0 || limit > buf.len || pos + 2 > limit { BAD_TLV } else {
-        tag = b_at(buf, pos);
-        len0 = b_at(buf, pos + 1);
-        if len0 < 128 {
-            if pos + 2 + len0 > limit { BAD_TLV } else {
-                DerTlv(tag:, raw_start: pos, val_start: pos + 2, val_len: len0, next: pos + 2 + len0)
-            }
-        } else if len0 == 128 { BAD_TLV } else {
-            n_oct = bitAnd(len0, 127);
-            if n_oct > 4 || pos + 2 + n_oct > limit || b_at(buf, pos + 2) == 0 { BAD_TLV } else {
-                vlen = loop i {
-                    initial .acc = 0;
-                    while i < n_oct;
-                    .acc' = bitOr(shl(.acc, 8), b_at(buf, pos + 2 + i));
-                }.acc;
-                vs = pos + 2 + n_oct;
-                if vlen < 128 || vs + vlen > limit { BAD_TLV } else {
-                    DerTlv(tag:, raw_start: pos, val_start: vs, val_len: vlen, next: vs + vlen)
-                }
-            }
-        }
-    }
-}
-
 /// Parses one strict canonical ASN.1 DER TLV starting at [pos] within `[0..limit]`.
 der_read_tlv(buf: [int], pos: int, limit: int) -> DerTlv | #badDer {
     t = der_read_raw(buf, pos, limit);
-    if t.next < 0 { #badDer } else { t }
-}
-
-local der_expect_raw(buf: [int], pos: int, limit: int, expected_tag: int) -> DerTlv {
-    t = der_read_raw(buf, pos, limit);
-    if t.next < 0 || t.tag != expected_tag { BAD_TLV } else { t }
-}
-
-local check_ed25519_alg_raw(buf: [int], pos: int, limit: int) -> int {
-    seq = der_expect_raw(buf, pos, limit, 48);
-    oid = der_expect_raw(buf, seq.val_start, seq.next, 6);
-    if seq.next < 0 || oid.next < 0 { -1 } else if oid.next != seq.next
-        || !ct_bytes_eq(tls_slice_bytes(buf, oid.val_start, oid.val_len), OID_ED25519) { -2 } else {
-        seq.next
-    }
-}
-
-local read_bit_string_raw(buf: [int], pos: int, limit: int, expected_len: int) -> ([int], int) {
-    bs = der_expect_raw(buf, pos, limit, 3);
-    if bs.next < 0 || bs.val_len != expected_len + 1 || b_at(buf, bs.val_start) != 0 { ([], -1) } else {
-        (tls_slice_bytes(buf, bs.val_start + 1, expected_len), bs.next)
-    }
-}
-
-local parse_2d(buf: [int], pos: int) -> int {
-    d0 = b_at(buf, pos) - 48;
-    d1 = b_at(buf, pos + 1) - 48;
-    if d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 { -1 } else { d0 * 10 + d1 }
-}
-
-local civil_to_unix(y: int, m: int, d: int, hh: int, mm: int, ss: int) -> int {
-    ya = if m <= 2 { y - 1 } else { y };
-    era = if ya >= 0 { ya } else { ya - 399 } div 400;
-    yoe = ya - era * 400;
-    doy = (153 * if m > 2 { m - 3 } else { m + 9 } + 2) div 5 + d - 1;
-    doe = yoe * 365 + yoe div 4 - yoe div 100 + doy;
-    (era * 146097 + doe - 719468) * 86400 + hh * 3600 + mm * 60 + ss
-}
-
-local parse_asn1_time_raw(buf: [int], pos: int, limit: int) -> (int, int) {
-    tlv = der_read_raw(buf, pos, limit);
-    is_utc = tlv.next >= 0 && tlv.tag == 23 && tlv.val_len == 13 && b_at(buf, tlv.val_start + 12) == 90;
-    is_gen = tlv.next >= 0 && tlv.tag == 24 && tlv.val_len == 15 && b_at(buf, tlv.val_start + 14) == 90;
-    if !is_utc && !is_gen { (0, -1) } else {
-        off = if is_utc { tlv.val_start + 2 } else { tlv.val_start + 4 };
-        yy = parse_2d(buf, if is_utc { tlv.val_start } else { tlv.val_start + 2 });
-        cc = if is_utc { 0 } else { parse_2d(buf, tlv.val_start) };
-        year = if yy < 0 || cc < 0 { -1 } else if is_utc {
-            if yy >= 50 { 1900 + yy } else { 2000 + yy }
-        } else { cc * 100 + yy };
-        mo = parse_2d(buf, off);
-        dy = parse_2d(buf, off + 2);
-        hh = parse_2d(buf, off + 4);
-        mi = parse_2d(buf, off + 6);
-        ss = parse_2d(buf, off + 8);
-        leap = year mod 4 == 0 && year mod 100 != 0 || year mod 400 == 0;
-        mdays = if mo == 2 { if leap { 29 } else { 28 } } else if mo == 4 || mo == 6 || mo == 9 || mo == 11 {
-            30
-        } else { 31 };
-        ok = year >= 1970
-            && mo >= 1
-            && mo <= 12
-            && dy >= 1
-            && dy <= mdays
-            && hh >= 0
-            && hh <= 23
-            && mi >= 0
-            && mi <= 59
-            && ss >= 0
-            && ss <= 59;
-        if !ok { (0, -1) } else { (civil_to_unix(year, mo, dy, hh, mi, ss), tlv.next) }
-    }
-}
-
-local parse_validity_raw(buf: [int], pos: int, limit: int) -> (int, int, int) {
-    seq = der_expect_raw(buf, pos, limit, 48);
-    (nb, p1) = parse_asn1_time_raw(buf, seq.val_start, seq.next);
-    (na, p2) = parse_asn1_time_raw(buf, p1, seq.next);
-    if seq.next < 0 || p1 < 0 || p2 != seq.next || nb > na { (0, 0, -1) } else { (nb, na, seq.next) }
-}
-
-local parse_subject_cn_raw(buf: [int], start: int, end_pos: int) -> ([int], bool) {
-    res = loop {
-        initial p = start;
-        initial .cn: [int] = [];
-        initial .ok = true;
-        while p < end_pos && .ok;
-        rdn = der_expect_raw(buf, p, end_pos, 49);
-        if rdn.next < 0 {
-            .ok' = false;
-            p' = end_pos;
-        } else {
-            inner = loop {
-                initial q = rdn.val_start;
-                initial .found = .cn;
-                initial .qok = true;
-                while q < rdn.next && .qok;
-                atv = der_expect_raw(buf, q, rdn.next, 48);
-                oid = der_expect_raw(buf, atv.val_start, atv.next, 6);
-                val = der_read_raw(buf, oid.next, atv.next);
-                if atv.next < 0 || oid.next < 0 || val.next != atv.next {
-                    .qok' = false;
-                    q' = rdn.next;
-                } else {
-                    if ct_bytes_eq(tls_slice_bytes(buf, oid.val_start, oid.val_len), OID_COMMON_NAME) {
-                        .found' = tls_slice_bytes(buf, val.val_start, val.val_len);
-                    }
-                    q' = atv.next;
-                }
-            };
-            .cn' = inner.found;
-            .ok' = inner.qok;
-            p' = rdn.next;
-        }
-    };
-    (res.cn, res.ok)
-}
-
-local parse_san_dns_raw(buf: [int], start: int, end_pos: int) -> ([[int]], bool) {
-    seq = der_expect_raw(buf, start, end_pos, 48);
-    if seq.next != end_pos { ([], false) } else {
-        res = loop {
-            initial p = seq.val_start;
-            initial .dns: [[int]] = [];
-            initial .ok = true;
-            while p < seq.next && .ok;
-            gn = der_read_raw(buf, p, seq.next);
-            if gn.next < 0 {
-                .ok' = false;
-                p' = seq.next;
-            } else {
-                if gn.tag == 130 {
-                    .dns' = .dns.push(tls_slice_bytes(buf, gn.val_start, gn.val_len));
-                }
-                p' = gn.next;
-            }
-        };
-        (res.dns, res.ok)
-    }
-}
-
-local parse_extensions_san_raw(buf: [int], start: int, end_pos: int) -> ([[int]], bool) {
-    exts = der_expect_raw(buf, start, end_pos, 48);
-    if exts.next != end_pos { ([], false) } else {
-        res = loop {
-            initial p = exts.val_start;
-            initial .dns: [[int]] = [];
-            initial .ok = true;
-            while p < exts.next && .ok;
-            ext = der_expect_raw(buf, p, exts.next, 48);
-            oid = der_expect_raw(buf, ext.val_start, ext.next, 6);
-            nxt = der_read_raw(buf, oid.next, ext.next);
-            val_pos = if nxt.next < 0 { -1 } else if nxt.tag == 1 { nxt.next } else { oid.next };
-            oct = der_expect_raw(buf, val_pos, ext.next, 4);
-            if ext.next < 0 || oid.next < 0 || oct.next != ext.next {
-                .ok' = false;
-                p' = exts.next;
-            } else {
-                if ct_bytes_eq(tls_slice_bytes(buf, oid.val_start, oid.val_len), OID_SAN) {
-                    (names, sok) = parse_san_dns_raw(buf, oct.val_start, oct.next);
-                    .dns' = names;
-                    .ok' = sok;
-                }
-                p' = ext.next;
-            }
-        };
-        (res.dns, res.ok)
-    }
-}
-
-local parse_tbs_tail_raw(buf: [int], start: int, end_pos: int) -> ([[int]], bool) {
-    res = loop {
-        initial p = start;
-        initial .dns: [[int]] = [];
-        initial .ok = true;
-        while p < end_pos && .ok;
-        tlv = der_read_raw(buf, p, end_pos);
-        if tlv.next < 0 {
-            .ok' = false;
-            p' = end_pos;
-        } else if tlv.tag == 129 || tlv.tag == 130 {
-            p' = tlv.next;
-        } else if tlv.tag == 163 {
-            (names, eok) = parse_extensions_san_raw(buf, tlv.val_start, tlv.next);
-            .dns' = names;
-            .ok' = eok;
-            p' = tlv.next;
-        } else {
-            .ok' = false;
-            p' = end_pos;
-        }
-    };
-    (res.dns, res.ok)
-}
-
-local parse_spki_ed25519_raw(buf: [int], pos: int, limit: int) -> ([int], int) {
-    seq = der_expect_raw(buf, pos, limit, 48);
-    p1 = check_ed25519_alg_raw(buf, seq.val_start, seq.next);
-    (pk, p2) = read_bit_string_raw(buf, p1, seq.next, 32);
-    if seq.next < 0 { ([], -1) } else if p1 < 0 { ([], p1) } else if p2 != seq.next { ([], -1) } else {
-        (pk, seq.next)
+    if t.next < 0 { #badDer } else {
+        DerTlv(tag: t.tag, raw_start: t.raw_start, val_start: t.val_start, val_len: t.val_len, next: t.next)
     }
 }
 
@@ -299,7 +67,11 @@ x509_parse_der(der: [int]) -> X509Cert | #badDer | #unsupportedAlg {
         #unsupportedAlg
     } else if sig_pos < 0 || end_pos != outer.next { #badDer } else {
         v0 = der_read_raw(der, tbs.val_start, tbs.next);
-        p0 = if v0.next < 0 { -1 } else if v0.tag == 160 { v0.next } else { tbs.val_start };
+        (ver, p0) = if v0.next < 0 { (-1, -1) } else if v0.tag == 160 {
+            vi = der_expect_raw(der, v0.val_start, v0.next, 2);
+            vv = b_at(der, vi.val_start);
+            if vi.next != v0.next || vi.val_len != 1 || vv != 1 && vv != 2 { (-1, -1) } else { (vv, v0.next) }
+        } else { (0, tbs.val_start) };
         ser = der_expect_raw(der, p0, tbs.next, 2);
         iss_pos = check_ed25519_alg_raw(der, ser.next, tbs.next);
         iss = der_expect_raw(der, iss_pos, tbs.next, 48);
@@ -309,17 +81,19 @@ x509_parse_der(der: [int]) -> X509Cert | #badDer | #unsupportedAlg {
             parse_subject_cn_raw(der, subj.val_start, subj.next)
         };
         (pk, tail_pos) = parse_spki_ed25519_raw(der, subj.next, tbs.next);
-        (dns, tail_ok) = if tail_pos < 0 { ([], false) } else { parse_tbs_tail_raw(der, tail_pos, tbs.next) };
-        bad = ser.next < 0
-            || ser.val_len == 0
+        (dns, has_san, tail_st) = if tail_pos < 0 || ver < 0 { ([], false, -1) } else {
+            parse_tbs_tail_raw(der, tail_pos, tbs.next, ver)
+        };
+        bad = ver < 0
+            || !der_int_minimal(der, ser)
             || iss_pos < 0
             || iss.next < 0
             || subj_pos < 0
             || subj.next < 0
             || !cn_ok
             || tail_pos < 0
-            || !tail_ok;
-        if iss_pos == -2 || tail_pos == -2 { #unsupportedAlg } else if bad { #badDer } else {
+            || tail_st < 0;
+        if iss_pos == -2 || tail_pos == -2 || tail_st == -2 { #unsupportedAlg } else if bad { #badDer } else {
             X509Cert(
                 tbs_bytes: tls_slice_bytes(der, tbs.raw_start, tbs.next - tbs.raw_start),
                 pub_key: pk,
@@ -327,6 +101,7 @@ x509_parse_der(der: [int]) -> X509Cert | #badDer | #unsupportedAlg {
                 not_after: na,
                 subject_cn: cn,
                 san_dns: dns,
+                san_present: has_san,
                 signature: sig,
             )
         }
@@ -346,50 +121,11 @@ x509_check_validity(cert: X509Cert, now_unix_secs: int) -> #ok
     | #certExpired = if now_unix_secs < cert.not_before { #certNotYetValid } else if now_unix_secs
     > cert.not_after { #certExpired } else { #ok };
 
-local ascii_eq_ci(a: [int], a_off: int, b: [int], b_off: int, n: int) -> bool = loop i {
-    initial .eq = true;
-    while i < n && .eq;
-    x = b_at(a, a_off + i);
-    y = b_at(b, b_off + i);
-    .eq' = if x >= 65 && x <= 90 { x + 32 } else { x } == if y >= 65 && y <= 90 { y + 32 } else { y };
-}.eq;
-
-local match_dns_pattern(pat: [int], host: [int]) -> bool {
-    if pat.len == 0 || host.len == 0 { false } else if pat.len >= 4
-        && b_at(pat, 0) == 42
-        && b_at(pat, 1) == 46 {
-        scan = loop i {
-            initial .has_dot = false;
-            initial .has_star = false;
-            while i < pat.len;
-            ch = b_at(pat, i);
-            .has_dot' = .has_dot || i >= 2 && ch == 46;
-            .has_star' = .has_star || i >= 1 && ch == 42;
-        };
-        dot_pos = loop i {
-            initial .pos = -1;
-            while i < host.len && .pos < 0;
-            if b_at(host, i) == 46 {
-                .pos' = i;
-            }
-        }.pos;
-        if !scan.has_dot || scan.has_star || dot_pos < 1 || host.len - dot_pos != pat.len - 1 { false } else {
-            ascii_eq_ci(pat, 1, host, dot_pos, pat.len - 1)
-        }
-    } else {
-        has_star = loop i {
-            initial .s = false;
-            while i < pat.len && !.s;
-            .s' = b_at(pat, i) == 42;
-        }.s;
-        if has_star || pat.len != host.len { false } else { ascii_eq_ci(pat, 0, host, 0, pat.len) }
-    }
-}
-
-/// Enforces RFC 6125 hostname matching against SAN `dNSName` entries (falling back to Subject CN if no SAN).
+/// Enforces RFC 6125 hostname matching against SAN `dNSName` entries (never falling back to CN when SAN is
+/// present).
 x509_match_hostname(cert: X509Cert, expected_host: Utf8String) -> #ok | #hostnameMismatch {
     hb = str_to_bytes(expected_host);
-    if hb.len == 0 { #hostnameMismatch } else if cert.san_dns.len > 0 {
+    if hb.len == 0 { #hostnameMismatch } else if cert.san_present {
         matched = loop i {
             initial .ok = false;
             while i < cert.san_dns.len && !.ok;
@@ -455,13 +191,14 @@ tls13_parse_certificate_msg(msg_bytes: [int]) -> [[int]] | #badCertificate {
     }
 }
 
-/// Parses and verifies a TLS 1.3 `Certificate` handshake message (DER, Ed25519 sig, validity, hostname).
+/// Parses and verifies a TLS 1.3 server `Certificate` message (zero context, DER, Ed25519 sig, validity,
+/// hostname).
 tls13_verify_certificate_msg(
     msg_bytes: [int],
     expected_host: Utf8String,
     now_unix_secs: int,
     trusted_issuer_pub: [int],
-) -> X509Cert | X509Error {
+) -> X509Cert | X509Error = if msg_bytes.len < 8 || b_at(msg_bytes, 4) != 0 { #badCertificate } else {
     match tls13_parse_certificate_msg(msg_bytes) {
         #badCertificate -> #badCertificate,
         certs -> match x509_parse_der(certs.get(0) else #outOfBounds -> @sentinel []) {
@@ -482,7 +219,7 @@ tls13_verify_certificate_msg(
             },
         },
     }
-}
+};
 
 /// Parses and verifies an RFC 8446 §4.4.3 `CertificateVerify` handshake message (`msg_type = 15`, Ed25519).
 tls13_verify_cert_verify_msg(pub_key: [int], transcript_hash: [int], msg_bytes: [int]) -> #ok

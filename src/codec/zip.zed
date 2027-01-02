@@ -56,7 +56,8 @@ struct ZipIndex { data: [int], metas: [ZipEntryMeta], buckets: [int], mask: int 
 
 /// Builds an open-addressed power-of-2 bucket table (`cap >= max(16, 2 * metas.len)`) storing `1`-based entry
 /// indices (`0` = empty slot) so `zip_lookup_index` runs in expected `O(1)` time with zero heap allocations.
-local zip_build_hash_buckets(metas: [ZipEntryMeta]) -> ([int], int) {
+/// Fails closed with `#badZip` on duplicate normalized entry paths.
+local zip_build_hash_buckets(metas: [ZipEntryMeta]) -> ([int], int) | #badZip {
     // Double bucket capacity starting at 16 until load factor is strictly <= 50%.
     cap = loop {
         initial .c = 16;
@@ -65,22 +66,44 @@ local zip_build_hash_buckets(metas: [ZipEntryMeta]) -> ([int], int) {
     }.c;
     // Bitmask `cap - 1` replaces modulo division on power-of-2 table lengths.
     mask = cap - 1;
-    buckets = loop {
+    res = loop {
         initial i = 0;
         initial .b = codec_zeros(cap);
-        while i < metas.len;
+        initial .dup = false;
+        while i < metas.len && !.dup;
         m = metas[i];
-        // Linear probe to the first empty slot (`0`) wrapped modulo `cap` via `mask`.
-        slot = loop {
+        // Linear probe to the first empty slot (`0`), rejecting duplicate normalized paths fail-closed.
+        pr = loop {
             initial .s = bitAnd(m.path_hash, mask);
-            while (.b[.s] else #outOfBounds -> @sentinel 0) != 0;
-            .s' = bitAnd(.s + 1, mask);
-        }.s;
-        // Store `i + 1` so `0` uniquely denotes an unoccupied bucket slot.
-        .b' = codec_set_i(.b, slot, i + 1);
+            initial .found_dup = false;
+            initial done = false;
+            while !done && !.found_dup;
+            cur = .b[.s] else #outOfBounds -> @sentinel 0;
+            if cur == 0 {
+                done' = true;
+            } else {
+                prev_idx = cur - 1;
+                if prev_idx >= 0 && prev_idx < metas.len {
+                    pm = metas[prev_idx];
+                    if pm.path_hash == m.path_hash && codec_bytes_eq(pm.path, m.path) {
+                        .found_dup' = true;
+                    } else {
+                        .s' = bitAnd(.s + 1, mask);
+                    }
+                } else {
+                    .s' = bitAnd(.s + 1, mask);
+                }
+            }
+        };
+        if pr.found_dup {
+            .dup' = true;
+        } else {
+            // Store `i + 1` so `0` uniquely denotes an unoccupied bucket slot.
+            .b' = codec_set_i(.b, pr.s, i + 1);
+        }
         i' = i + 1;
-    }.b;
-    (buckets, mask)
+    };
+    if res.dup { #badZip } else { (res.b, mask) }
 }
 
 /// Parses one 46-byte Central Directory Header (`PK\x01\x02` = `33639248`) at offset `p` bounded by `cd_end`,
@@ -107,9 +130,10 @@ local zip_parse_cd_entry(data: [int], p: int, cd_end: int, tot_u: int, limits: A
     nlen = codec_u16_le(data, p + 28);
     elen = codec_u16_le(data, p + 30);
     clen = codec_u16_le(data, p + 32);
+    disk_start = codec_u16_le(data, p + 34);
     loff0 = codec_u32_le(data, p + 42);
-    if nlen + elen + clen > cd_end - (p + 46) {
-        // Reject Central Directory entries extending past the EOCD-declared CD span.
+    if nlen + elen + clen > cd_end - (p + 46) || disk_start != 0 {
+        // Reject Central Directory entries extending past CD span or referencing multi-disk splits.
         #badZip
     } else if bitAnd(flags, 65) != 0 {
         // Reject traditional PKWARE encryption (bit 0 = 1) and strong encryption (bit 6 = 64).
@@ -127,8 +151,10 @@ local zip_parse_cd_entry(data: [int], p: int, cd_end: int, tot_u: int, limits: A
                 // Trailing `'/'` (47) identifies a directory entry; strip trailing `'/'` for lookup.
                 is_dir = raw_p.len > 0 && codec_get_u8(raw_p, raw_p.len - 1) == ZIP_CONST[#slash];
                 clean_p = if is_dir && raw_p.len > 1 { raw_p.slice(0, raw_p.len - 1) } else { raw_p };
-                if !archive_validate_path(clean_p) {
-                    #unsafeArchivePath
+                if !archive_validate_path(clean_p) { #unsafeArchivePath } else if is_dir
+                    && (z64[0] != 0 || method == 0 && z64[1] != 0) {
+                    // Directory entries must carry zero uncompressed payload bytes.
+                    #badZip
                 } else if limits.max_uncompressed_bytes < 0
                     || z64[0] > limits.max_uncompressed_bytes - tot_u
                     || !archive_ratio_ok(z64[1], z64[0], limits.max_compression_ratio) {
@@ -155,8 +181,8 @@ local zip_parse_cd_entry(data: [int], p: int, cd_end: int, tot_u: int, limits: A
     }
 };
 
-/// Validates every non-directory entry's Local File Header span `[local_off, dstart + comp_size)` lies before
-/// `cd_off` and that all local spans are pairwise disjoint (blocks `42.zip` fanout bombs).
+/// Validates every entry's Local File Header span `[local_off, dstart + comp_size)` lies before `cd_off` and
+/// that all local spans are pairwise disjoint (blocks `42.zip` fanout bombs and directory LFH smuggling).
 local zip_validate_local_spans(data: [int], cd_off: int, metas: [ZipEntryMeta]) -> bool {
     sp = loop {
         initial i = 0;
@@ -165,21 +191,20 @@ local zip_validate_local_spans(data: [int], cd_off: int, metas: [ZipEntryMeta]) 
         initial .ok = true;
         while i < metas.len && .ok;
         m = metas[i];
-        if !m.is_dir {
-            if m.local_off < 0
-                || m.comp_size < 0
-                || m.uncomp_size < 0
-                || 30 > cd_off - m.local_off
-                || codec_u32_le(data, m.local_off) != ZIP_CONST[#lfhSig] {
+        if m.local_off < 0
+            || m.comp_size < 0
+            || m.uncomp_size < 0
+            || m.is_dir && (m.uncomp_size != 0 || m.method == 0 && m.comp_size != 0)
+            || 30 > cd_off - m.local_off
+            || codec_u32_le(data, m.local_off) != ZIP_CONST[#lfhSig] {
+            .ok' = false;
+        } else {
+            hlen = 30 + codec_u16_le(data, m.local_off + 26) + codec_u16_le(data, m.local_off + 28);
+            if hlen > cd_off - m.local_off || m.comp_size > cd_off - (m.local_off + hlen) {
                 .ok' = false;
             } else {
-                hlen = 30 + codec_u16_le(data, m.local_off + 26) + codec_u16_le(data, m.local_off + 28);
-                if hlen > cd_off - m.local_off || m.comp_size > cd_off - (m.local_off + hlen) {
-                    .ok' = false;
-                } else {
-                    .los' = .los.push(m.local_off);
-                    .his' = .his.push(m.local_off + hlen + m.comp_size);
-                }
+                .los' = .los.push(m.local_off);
+                .his' = .his.push(m.local_off + hlen + m.comp_size);
             }
         }
         i' = i + 1;
@@ -240,8 +265,10 @@ zip_open(data: [int], limits: ArchiveLimits) -> ZipIndex
             match st.err {
                 // Exact Central Directory byte-span match + disjoint local spans before `cd[0]`.
                 0 -> if st.p != cd_end || !zip_validate_local_spans(data, cd[0], st.metas) { #badZip } else {
-                    hm = zip_build_hash_buckets(st.metas);
-                    ZipIndex(data:, metas: st.metas, buckets: hm[0], mask: hm[1])
+                    match zip_build_hash_buckets(st.metas) {
+                        #badZip -> #badZip,
+                        hm -> ZipIndex(data:, metas: st.metas, buckets: hm[0], mask: hm[1]),
+                    }
                 },
                 2 -> #encryptedArchive,
                 3 -> #unsupportedMethod,
@@ -295,7 +322,10 @@ zip_lookup_index(zi: ZipIndex, path: [int]) -> int {
 local zip_extract_deflate(data: [int], dstart: int, m: ZipEntryMeta, limits: ArchiveLimits) -> [int]
     | #badZip
     | #corruptChecksum
-    | #limitExceeded {
+    | #limitExceeded = if !archive_ratio_ok(m.comp_size, m.uncomp_size, limits.max_compression_ratio) {
+    // Reject declared compression-ratio bombs before allocating or running inflate.
+    #limitExceeded
+} else {
     // Bound inflation at the tighter of declared `uncomp_size` and caller's remaining byte cap.
     cap = min(m.uncomp_size, limits.max_uncompressed_bytes);
     comp_slice = codec_slice_bytes(data, dstart, m.comp_size);
@@ -315,7 +345,7 @@ local zip_extract_deflate(data: [int], dstart: int, m: ZipEntryMeta, limits: Arc
             #limitExceeded
         } else { inf.bytes },
     }
-}
+};
 
 /// Extracts entry `idx` from opened `zi`, validating the Local File Header (`PK\x03\x04`), LFH encryption
 /// flags (bits 0 and 6), non-streaming LFH CRC consistency, exact byte bounds, Stored/DEFLATE decompression,
@@ -326,13 +356,10 @@ zip_extract_at(zi: ZipIndex, idx: int, limits: ArchiveLimits) -> [int]
     | #corruptChecksum
     | #limitExceeded = if idx < 0 || idx >= zi.metas.len { #badZip } else {
     m = zi.metas[idx];
-    if m.is_dir {
-        // Directories carry no file bytes and do not require reading a payload slice.
-        codec_empty()
-    } else if m.local_off < 0
+    if m.local_off < 0
         || 30 > zi.data.len - m.local_off
         || codec_u32_le(zi.data, m.local_off) != ZIP_CONST[#lfhSig] {
-        // Every non-directory entry must point to a valid 30-byte `PK\x03\x04` Local File Header.
+        // Every entry (file or directory) must point to a valid 30-byte `PK\x03\x04` Local File Header.
         #badZip
     } else {
         // Re-check encryption flags, compression method, and non-DD sizes/CRC on Local File Header.
@@ -355,14 +382,21 @@ zip_extract_at(zi: ZipIndex, idx: int, limits: ArchiveLimits) -> [int]
             ln = codec_u16_le(zi.data, m.local_off + 26);
             le = codec_u16_le(zi.data, m.local_off + 28);
             hlen = 30 + ln + le;
+            name_ok = if m.is_dir {
+                ln == m.path.len + 1
+                    && codec_get_u8(zi.data, m.local_off + 30 + m.path.len) == ZIP_CONST[#slash]
+                    && codec_bytes_eq(codec_slice_bytes(zi.data, m.local_off + 30, m.path.len), m.path)
+            } else {
+                ln == m.path.len && codec_bytes_eq(codec_slice_bytes(zi.data, m.local_off + 30, ln), m.path)
+            };
             if m.comp_size < 0
                 || m.uncomp_size < 0
+                || m.is_dir && (m.uncomp_size != 0 || m.method == 0 && m.comp_size != 0)
                 || hlen > zi.data.len - m.local_off
                 || m.comp_size > zi.data.len - (m.local_off + hlen)
-                || ln != m.path.len
-                || !codec_bytes_eq(codec_slice_bytes(zi.data, m.local_off + 30, ln), m.path) {
-                #badZip
-            } else if m.uncomp_size > limits.max_uncompressed_bytes { #limitExceeded } else if m.method == 0 {
+                || !name_ok { #badZip } else if m.uncomp_size > limits.max_uncompressed_bytes {
+                #limitExceeded
+            } else if m.is_dir { codec_empty() } else if m.method == 0 {
                 dstart = m.local_off + hlen;
                 // Stored (method 0): verify exact uncompressed length and IEEE CRC-32 directly.
                 raw = codec_slice_bytes(zi.data, dstart, m.comp_size);

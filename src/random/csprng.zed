@@ -7,6 +7,8 @@
 //! backtracking resistance, and fails closed with `#nonCryptoRng` whenever a seeded non-cryptographic
 //! `Random` (`mode: #seededPrng`) is passed to any cryptographic API.
 
+PortCaps = [];
+
 import src.crypto.aead_chacha_poly.{chacha20_block};
 import src.random.entropy_monitor.{
     EntropyConfig,
@@ -23,13 +25,14 @@ import src.random.entropy_monitor.{
 };
 import src.random.prng.{Random};
 
-/// ChaCha20 DRBG key, nonce, block, and word byte lengths.
+/// ChaCha20 DRBG key, nonce, block, counter-limit, and word byte lengths.
 local CSPRNG_CFG = {
     #keyBytes -> 32,
     #nonceBytes -> 12,
     #blockBytes -> 64,
     #u64Bytes -> 8,
     #byteMask -> 255,
+    #maxCounter -> 4294967296,
 };
 
 /// Cryptographically secure ChaCha20 DRBG backed by a continuous NIST SP 800-90B `EntropyMonitor`.
@@ -51,6 +54,7 @@ type CryptoRngError = #nonCryptoRng | #entropyHealthFailed | #insufficientEntrop
 // --- Internal Byte & ChaCha20 Sponge Helpers ---
 
 /// Allocates a zero-initialized byte slice of length [n].
+@cryptosafe
 local zero_bytes(n: int[0..]) -> [int] = loop i {
     initial .out: [int] = [];
     while i < n;
@@ -58,33 +62,55 @@ local zero_bytes(n: int[0..]) -> [int] = loop i {
 }.out;
 
 /// Safely reads byte [idx] from [bs] masked to `0..=255` (defaulting to `0` if out of bounds).
+@cryptosafe
 local get_byte(bs: [int], idx: int) -> int = bitAnd(
     bs.get(idx) else #outOfBounds -> @sentinel 0,
     CSPRNG_CFG[#byteMask],
 );
 
 /// Extracts [len] bytes starting at [start] from [src] as a fresh byte slice.
+@cryptosafe
 local slice_bytes(src: [int], start: int[0..], len: int[0..]) -> [int] = loop i {
     initial .out: [int] = [];
     while i < len;
     .out' = .out.push(get_byte(src, start + i));
 }.out;
 
-/// Mixes all bytes of [entropy] into `(cur_key, cur_nonce)` in 32-byte absorbed chunks via 20-round RFC 8439
-/// `chacha20_block` so every entropy bit diffuses across all 256 key bits and 96 nonce bits.
+/// Appends unambiguous `0x80 || le64(entropy.len)` domain framing to [entropy] so distinct-length seeds never
+/// collide under zero-padded 32-byte block absorption.
+@cryptosafe
+local frame_entropy(entropy: [int]) -> [int] {
+    base = loop i {
+        initial .acc: [int] = [];
+        while i < entropy.len;
+        .acc' = .acc.push(get_byte(entropy, i));
+    }.acc;
+    with_delim = base.push(128);
+    elen = entropy.len;
+    loop j {
+        initial .acc = with_delim;
+        while j < CSPRNG_CFG[#u64Bytes];
+        .acc' = .acc.push(bitAnd(shr(elen, shl(j, 3)), CSPRNG_CFG[#byteMask]));
+    }.acc
+}
+
+/// Mixes all framed bytes of [entropy] into `(cur_key, cur_nonce)` in 32-byte absorbed chunks via 20-round
+/// RFC 8439 `chacha20_block` so every entropy bit and length diffuses across all 256 key and 96 nonce bits.
+@cryptosafe
 local drbg_mix_entropy(cur_key: [int], cur_nonce: [int], entropy: [int]) -> ([int], [int]) {
     key_len = CSPRNG_CFG[#keyBytes];
     nonce_len = CSPRNG_CFG[#nonceBytes];
-    n_chunks = max(1, (entropy.len + key_len - 1) div key_len);
+    framed = frame_entropy(entropy);
+    n_chunks = max(1, shr(framed.len + key_len - 1, 5));
     st = loop c {
         initial .k = cur_key;
         initial .nc = cur_nonce;
         while c < n_chunks;
-        base = c * key_len;
+        base = shl(c, 5);
         mixed_k = loop i {
             initial .acc: [int] = [];
             while i < key_len;
-            eb = if base + i < entropy.len { get_byte(entropy, base + i) } else { 0 };
+            eb = if base + i < framed.len { get_byte(framed, base + i) } else { 0 };
             .acc' = .acc.push(bitXor(get_byte(.k, i), eb));
         }.acc;
         blk = chacha20_block(mixed_k, c + 1, .nc);
@@ -95,22 +121,25 @@ local drbg_mix_entropy(cur_key: [int], cur_nonce: [int], entropy: [int]) -> ([in
 }
 
 /// Assembles 8 little-endian bytes from [bs] into an exact unsigned 64-bit integer (`0 <= v < 2^64`).
+@cryptosafe
 local bytes_to_u64_le(bs: [int]) -> int = loop i {
     initial .acc = 0;
     while i < CSPRNG_CFG[#u64Bytes];
-    .acc' = bitOr(.acc, shl(get_byte(bs, i), i * 8));
+    .acc' = bitOr(.acc, shl(get_byte(bs, i), shl(i, 3)));
 }.acc;
 
 // --- Public CSPRNG Constructors, Reseeding & Output APIs ---
 
 /// Evaluates one raw 64-byte RFC 8439 ChaCha20 keystream block for [key], [counter], and [nonce] (exposed for
 /// RFC 8439 vector self-tests).
+@cryptosafe
 drbg_chacha20_block(key: [int], counter: int, nonce: [int]) -> [int] = chacha20_block(key, counter, nonce);
 
 /// Instantiates a `CryptoRandom` ChaCha20 DRBG from raw OS entropy [seed_bytes] under explicit [cfg].
 ///
 /// Feeds every seed byte through `EntropyMonitor` before mixing; fails closed with `#entropyHealthFailed` if
 /// RCT or APT trips, or `#insufficientEntropy` if `seed_bytes` supplies fewer than `cfg.min_entropy_bits`.
+@cryptosafe
 random_crypto_with_config(seed_bytes: [int], cfg: EntropyConfig) -> CryptoRandom | EntropyError {
     mon0 = monitor_new(cfg);
     match monitor_ingest_bytes(mon0, seed_bytes) {
@@ -128,6 +157,7 @@ random_crypto_with_config(seed_bytes: [int], cfg: EntropyConfig) -> CryptoRandom
 
 /// Instantiates a `CryptoRandom` ChaCha20 DRBG from raw OS entropy [seed_bytes] using default NIST SP 800-90B
 /// health thresholds (`>= 256` bits of healthy entropy).
+@cryptosafe
 random_crypto_from_entropy(seed_bytes: [int]) -> CryptoRandom | EntropyError = random_crypto_with_config(
     seed_bytes,
     entropy_config_default(),
@@ -135,57 +165,69 @@ random_crypto_from_entropy(seed_bytes: [int]) -> CryptoRandom | EntropyError = r
 
 /// Reseeds [rng] with [fresh_bytes] after validating them through continuous RCT/APT checks and resetting the
 /// reseed budget; rejects `#seededPrng` with `#nonCryptoRng`.
+@cryptosafe
 reseed(rng: AnyRandom, fresh_bytes: [int]) -> CryptoRandom | CryptoRngError = match rng {
     (prng is Random) -> {
         _ = prng;
         #nonCryptoRng
     },
-    (crng is CryptoRandom) -> match monitor_reseed(crng.monitor, fresh_bytes) {
-        #entropyHealthFailed -> #entropyHealthFailed,
-        #insufficientEntropy -> #insufficientEntropy,
-        next_mon -> {
-            (next_key, next_nonce) = drbg_mix_entropy(crng.key, crng.nonce, fresh_bytes);
-            CryptoRandom(key: next_key, nonce: next_nonce, counter: 1, monitor: next_mon)
-        },
+    (crng is CryptoRandom) -> if crng.key.len != CSPRNG_CFG[#keyBytes]
+        || crng.nonce.len != CSPRNG_CFG[#nonceBytes] { #entropyHealthFailed } else {
+        match monitor_reseed(crng.monitor, fresh_bytes) {
+            #entropyHealthFailed -> #entropyHealthFailed,
+            #insufficientEntropy -> #insufficientEntropy,
+            next_mon -> {
+                (next_key, next_nonce) = drbg_mix_entropy(crng.key, crng.nonce, fresh_bytes);
+                CryptoRandom(key: next_key, nonce: next_nonce, counter: 1, monitor: next_mon)
+            },
+        }
     },
 };
 
 /// Generates [n] cryptographically secure bytes from [rng], enforcing reseed limits and fast-key-erasure
 /// ratcheting; rejects `#seededPrng` with `#nonCryptoRng`.
+@cryptosafe
 crypto_next_bytes(rng: AnyRandom, n: int[0..]) -> ([int], CryptoRandom) | CryptoRngError = match rng {
     (prng is Random) -> {
         _ = prng;
         #nonCryptoRng
     },
-    (crng is CryptoRandom) -> match monitor_consume_bytes(crng.monitor, n) {
-        #entropyHealthFailed -> #entropyHealthFailed,
-        #insufficientEntropy -> #insufficientEntropy,
-        next_mon -> if n == 0 { ([], crng with { monitor = next_mon }) } else {
-            blk_sz = CSPRNG_CFG[#blockBytes];
-            n_blocks = (n + blk_sz - 1) div blk_sz;
-            out = loop blk_i {
-                initial .acc: [int] = [];
-                while blk_i < n_blocks;
-                ks = chacha20_block(crng.key, crng.counter + blk_i, crng.nonce);
-                rem = n - blk_i * blk_sz;
-                take = min(rem, blk_sz);
-                .acc' = loop j {
-                    initial .b = .acc;
-                    while j < take;
-                    .b' = .b.push(get_byte(ks, j));
-                }.b;
-            }.acc;
-            // Fast-key-erasure ratchet replaces `(key, nonce)` so prior outputs cannot be reconstructed.
-            ratchet = chacha20_block(crng.key, crng.counter + n_blocks, crng.nonce);
-            next_key = slice_bytes(ratchet, 0, CSPRNG_CFG[#keyBytes]);
-            next_nonce = slice_bytes(ratchet, CSPRNG_CFG[#keyBytes], CSPRNG_CFG[#nonceBytes]);
-            (out, CryptoRandom(key: next_key, nonce: next_nonce, counter: 1, monitor: next_mon))
-        },
+    (crng is CryptoRandom) -> if crng.key.len != CSPRNG_CFG[#keyBytes]
+        || crng.nonce.len != CSPRNG_CFG[#nonceBytes] { #entropyHealthFailed } else {
+        match monitor_consume_bytes(crng.monitor, n) {
+            #entropyHealthFailed -> #entropyHealthFailed,
+            #insufficientEntropy -> #insufficientEntropy,
+            next_mon -> if n == 0 { ([], crng with { monitor = next_mon }) } else {
+                blk_sz = CSPRNG_CFG[#blockBytes];
+                n_blocks = shr(n + blk_sz - 1, 6);
+                if crng.counter + n_blocks >= CSPRNG_CFG[#maxCounter] { #entropyHealthFailed } else {
+                    out = loop blk_i {
+                        initial .acc: [int] = [];
+                        while blk_i < n_blocks;
+                        ks = chacha20_block(crng.key, crng.counter + blk_i, crng.nonce);
+                        rem = n - shl(blk_i, 6);
+                        take = min(rem, blk_sz);
+                        .acc' = loop j {
+                            initial .b = .acc;
+                            while j < take;
+                            .b' = .b.push(get_byte(ks, j));
+                        }.b;
+                    }.acc;
+                    // Fast-key-erasure ratchet replaces `(key, nonce)` so prior outputs cannot be
+                    // reconstructed.
+                    ratchet = chacha20_block(crng.key, crng.counter + n_blocks, crng.nonce);
+                    next_key = slice_bytes(ratchet, 0, CSPRNG_CFG[#keyBytes]);
+                    next_nonce = slice_bytes(ratchet, CSPRNG_CFG[#keyBytes], CSPRNG_CFG[#nonceBytes]);
+                    (out, CryptoRandom(key: next_key, nonce: next_nonce, counter: 1, monitor: next_mon))
+                }
+            },
+        }
     },
 };
 
 /// Generates one cryptographically secure unsigned 64-bit integer from [rng]; rejects `#seededPrng` with
 /// `#nonCryptoRng`.
+@cryptosafe
 crypto_next_u64(rng: AnyRandom) -> (int, CryptoRandom) | CryptoRngError = match crypto_next_bytes(
     rng,
     CSPRNG_CFG[#u64Bytes],

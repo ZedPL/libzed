@@ -304,7 +304,7 @@ example_peg_inc_patch() -> bool {
 | `src/algo/diff_patch.zed` | Public facade | `PortCaps = []` | `AlphaGraph`, `SemanticDiff`, `ImpactReport`, `PatchHunk`, hashing, diffing, and atomic patching |
 | `src/algo/diff_patch/kernels.zed` | Internal kernel | `PortCaps = []` | Ascending snapshot merge, CSR impact-cone BFS, and slice-copying kernels |
 | `src/algo/algo_audit_test.zed` | Regression/audit tests | `PortCaps = []` | Adversarial negative controls for PEG star memoization, e-graph arity, Granger singleton, UTVPI, WTO |
-| `src/algo/bench_pmu.zed` | PMU scaling benchmarks | `PortCaps = []` | `1x -> 8x` scaling benchmark kernels (`bench_peg_run`, `bench_alloc_peg_star_memo`, `bench_o1_scalar_contains`) |
+| `tests/algo_bench_pmu.zed` | PMU scaling benchmarks | `PortCaps = []` | `1x -> 8x` scaling benchmark kernels (`bench_peg_run`, `bench_alloc_peg_star_memo`, `bench_o1_scalar_contains`) |
 | `src/algo/tests/graph_tests.zed` | Unit tests | `PortCaps = []` | Unit tests for `src.algo.graph`, `csr`, `topo`, and `cycle` |
 | `src/algo/tests/graph_dom_scc_tests.zed` | Unit tests | `PortCaps = []` | Unit tests for `src.algo.graph.dom` and `src.algo.graph.scc` |
 | `src/algo/tests/graph_dom_lt_tests.zed` | Unit tests | `PortCaps = []` | Differential parity & `LtForest` unit tests for `src.algo.graph.dom_lt` |
@@ -313,7 +313,7 @@ example_peg_inc_patch() -> bool {
 | `src/algo/tests/incremental_tests.zed` | Unit tests | `PortCaps = []` | Unit tests for `src.algo.incremental` and `src.algo.incremental.wave` |
 | `src/algo/tests/peg_tests.zed` | Unit tests | `PortCaps = []` | Unit tests for `src.algo.peg` and `src.algo.peg.vm` |
 | `src/algo/tests/diff_patch_tests.zed` | Unit tests | `PortCaps = []` | Unit tests for `src.algo.diff_patch` and `src.algo.diff_patch.kernels` |
-| `src/algo/tests/bench_pmu_tests.zed` | Smoke tests | `PortCaps = []` | Smoke and coverage tests for `src.algo.bench_pmu` |
+| `tests/algo_bench_pmu_tests.zed` | Smoke tests | `PortCaps = []` | Smoke and coverage tests for `tests.algo_bench_pmu` |
 
 ---
 
@@ -325,22 +325,24 @@ From the `libzed` repository root:
 # Type-check unit, audit, and benchmark suites
 zedc check src/algo/tests/graph_tests.zed
 zedc check src/algo/tests/graph_dom_scc_tests.zed
+zedc check src/algo/tests/graph_dom_lt_tests.zed
 zedc check src/algo/tests/fixpoint_tests.zed
 zedc check src/algo/tests/egraph_tests.zed
 zedc check src/algo/tests/incremental_tests.zed
 zedc check src/algo/tests/peg_tests.zed
 zedc check src/algo/tests/diff_patch_tests.zed
-zedc check src/algo/tests/bench_pmu_tests.zed
+zedc check tests/algo_bench_pmu_tests.zed
 zedc check src/algo/algo_audit_test.zed
 
 # Execute unit & audit test suites
 zedc test src/algo/tests/graph_tests.zed
 zedc test src/algo/tests/graph_dom_scc_tests.zed
+zedc test src/algo/tests/graph_dom_lt_tests.zed
 zedc test src/algo/tests/fixpoint_tests.zed
 zedc test src/algo/tests/egraph_tests.zed
 zedc test src/algo/tests/incremental_tests.zed
 zedc test src/algo/tests/peg_tests.zed
 zedc test src/algo/tests/diff_patch_tests.zed
-zedc test src/algo/tests/bench_pmu_tests.zed
+zedc test tests/algo_bench_pmu_tests.zed
 zedc test src/algo/algo_audit_test.zed
 ```

@@ -224,13 +224,16 @@ local vz_finish_entry(
     z64: (int, int, int),
 ) -> (VfsEntryRec, int, bool, int) | #badZip | #encryptedArchive | #unsafeArchivePath | #corruptChecksum {
     raw_p = codec_slice_bytes(s.data, abs + ZIP_C[#cdHdrLen], nlen);
-    // Trailing `/` (ASCII 47) marks a directory entry in PKZIP archives.
-    is_dir = raw_p.len > 0 && codec_get_u8(raw_p, raw_p.len - 1) == ZIP_C[#asciiSlash];
+    // Trailing `/` (47) or `\` (92) marks a directory entry (aligned with `vfs_normalize_vfs_path`).
+    is_dir = raw_p.len > 0 && codec_get_u8(raw_p, raw_p.len - 1) is int[47, 92];
     trim_p = if is_dir && raw_p.len > 1 { raw_p.slice(0, raw_p.len - 1) } else { raw_p };
     match vfs_normalize_vfs_path(trim_p) {
         #unsafeArchivePath -> #unsafeArchivePath,
-        norm -> if norm.len == 0 {
-            // Skip explicit `./` root directory entries; reject empty file names.
+        norm -> if is_dir && (z64[0] != 0 || method == 0 && z64[1] != 0) {
+            // Directory entries must carry zero payload bytes (blocks smuggled directory payloads).
+            #badZip
+        } else if norm.len == 0 {
+            // Skip explicit `./` or `.\` root directory entries; reject empty file names.
             if is_dir { (vfs_empty_entry_rec(), next_p, true, 0) } else { #unsafeArchivePath }
         } else if is_dir {
             // Directory entries carry zero payload bytes and never invoke LFH cross-verification.
@@ -253,27 +256,31 @@ local vz_finish_entry(
                 0,
             )
         } else {
-            // Regular files must pass LFH cross-check before recording their zero-copy offset.
+            // Regular files must pass LFH metadata & filename cross-check before recording zero-copy offset.
             doff = vz_verify_lfh(s, z64[2], method, flags, crc, z64[1], z64[0]);
             if doff is int {
-                (
-                    VfsEntryRec(
-                        path: norm,
-                        path_hash: vfs_path_hash(norm),
-                        is_dir: false,
-                        is_stored: method == 0,
-                        method:,
-                        flags:,
-                        crc32: crc,
-                        has_crc: true,
-                        data_offset: doff,
-                        comp_size: z64[1],
-                        uncomp_size: z64[0],
-                    ),
-                    next_p,
-                    false,
-                    z64[2],
-                )
+                ln = codec_u16_le(s.data, s.offset + z64[2] + 26);
+                lfh_name = codec_slice_bytes(s.data, s.offset + z64[2] + 30, ln);
+                if ln != raw_p.len || !codec_bytes_eq(lfh_name, raw_p) { #badZip } else {
+                    (
+                        VfsEntryRec(
+                            path: norm,
+                            path_hash: vfs_path_hash(norm),
+                            is_dir: false,
+                            is_stored: method == 0,
+                            method:,
+                            flags:,
+                            crc32: crc,
+                            has_crc: true,
+                            data_offset: doff,
+                            comp_size: z64[1],
+                            uncomp_size: z64[0],
+                        ),
+                        next_p,
+                        false,
+                        z64[2],
+                    )
+                }
             } else { doff }
         },
     }
@@ -294,7 +301,8 @@ local vz_parse_entry(s: VfsSlice, p: int, cd_end: int) -> (VfsEntryRec, int, boo
         #badZip
     } else {
         abs = s.offset + p;
-        // Decode fixed-offset Central Directory fields (flags, method, CRC, 32-bit sizes, lengths).
+        // Decode fixed-offset Central Directory fields (ver_made, flags, method, CRC, sizes, lengths, attrs).
+        ver_made = codec_u16_le(s.data, abs + 4);
         flags = codec_u16_le(s.data, abs + ZIP_C[#offFlags]);
         method = codec_u16_le(s.data, abs + ZIP_C[#offMethod]);
         crc = codec_u32_le(s.data, abs + ZIP_C[#offCrc]);
@@ -303,8 +311,14 @@ local vz_parse_entry(s: VfsSlice, p: int, cd_end: int) -> (VfsEntryRec, int, boo
         nlen = codec_u16_le(s.data, abs + ZIP_C[#offNameLen]);
         elen = codec_u16_le(s.data, abs + ZIP_C[#offExtraLen]);
         clen = codec_u16_le(s.data, abs + 32);
+        disk_start = codec_u16_le(s.data, abs + 34);
+        ext_attr = codec_u32_le(s.data, abs + 38);
         o0 = codec_u32_le(s.data, abs + 42);
-        if nlen + elen + clen > cd_end - (p + 46) { #badZip } else if bitAnd(flags, 65) != 0 {
+        is_unix_symlink = ver_made div 256 is int[3, 19] && bitAnd(ext_attr div 65536, 61440) == 40960;
+        if nlen + elen + clen > cd_end - (p + 46) || disk_start != 0 { #badZip } else if is_unix_symlink {
+            // Reject UNIX/macOS symbolic links (`S_IFLNK = 0o120000`) fail-closed to prevent symlink escape.
+            #unsafeArchivePath
+        } else if bitAnd(flags, 65) != 0 {
             // Reject classic PKZIP encryption (bit 0) and strong encryption (bit 6).
             #encryptedArchive
         } else if method is not int[0, 8] {

@@ -1,0 +1,400 @@
+//! Red-Then-Green (RTG) audit regression & certification suite for `libzed::graph` (`lz_04`,
+//! `PortCaps = []`).
+//!
+//! Covers:
+//! - `LZ_04-1`: `hopcroft_karp` long augmenting-path `O(E)` / zero-CoW regression (`flow_match.zed`).
+//! - `LZ_04-2`: `cyclic_arena_ffi` lossless 64-bit signed integer key/value round-trip
+//!   (`INT64_MIN..INT64_MAX` and keys colliding modulo `2^32`).
+//! - `LZ_04-3`: `cyclic_arena_ffi` lossless export/import/alloc on sparse `KeyedGraph`s with `entries.len >
+//!   total_bytes`.
+//! - `LZ_04-4`: `cyclic_arena_ffi` fail-closed wire validation (byte range `0..=255`, header `flags`/reserved
+//!   words, 8-byte edge-slice alignment, node `reserved`/`boolVal` padding).
+//! - Certification edge cases: huge weights (`> INF_DIST`, `> 2^63`), negative weights & negative-cycle
+//!   witnesses, zero-weight cycles, inconsistent admissible A* heuristics, Bourdoncle WTO feedback-vertex-set
+//!   invariant, parallel edges, self-loops, empty/singleton/disconnected termination, & undirected max-flow.
+
+PortCaps = [];
+
+import src.collections.keyed_graph_backlinks.{
+    KeyedGraph,
+    kg_add_edge,
+    kg_contains,
+    kg_edge_count,
+    kg_get,
+    kg_insert_node,
+    kg_len,
+    kg_new,
+    kg_remove_node,
+    kg_verify_invariants,
+};
+import src.graph.apsp.{apsp_dist, floyd_warshall, johnson_apsp};
+import src.graph.csr.{CsrGraph, csr_build, csr_unwrap_or_empty};
+import src.graph.cyclic_arena_ffi.{
+    CAF_HDR_OFF,
+    CAF_NODE_OFF,
+    CAF_SIZE,
+    CyclicArenaError,
+    cyclic_arena_alloc,
+    cyclic_arena_export,
+    cyclic_arena_header_counts,
+    cyclic_arena_import,
+    cyclic_arena_validate,
+};
+import src.graph.flow_match.{dinic_max_flow, hopcroft_karp};
+import src.graph.mst.{kruskal_mst, prim_mst};
+import src.graph.shortest_path.{
+    astar,
+    bellman_ford,
+    bellman_ford_negative_cycle,
+    dijkstra,
+    reconstruct_path,
+};
+import src.graph.types.{all_true, get_bool, get_int, set_int};
+import tests.helium_ldc.lz_04_helpers.{lz04_cert_parallel_flow_wto, lz04_cert_singleton_corners};
+
+local patch_le32(buf: [int], off: int, v: int) -> [int] {
+    u = v mod 4294967296;
+    b0 = set_int(buf, off, bitAnd(u, 255));
+    b1 = set_int(b0, off + 1, bitAnd(shr(u, 8), 255));
+    b2 = set_int(b1, off + 2, bitAnd(shr(u, 16), 255));
+    set_int(b2, off + 3, bitAnd(shr(u, 24), 255))
+}
+
+local run_hk_long_augmenting_path(n: int) -> int {
+    st = loop i {
+        initial .lu: [int] = [];
+        initial .rv: [int] = [];
+        while i < n;
+        if i + 1 < n {
+            .lu' = .lu.push(i).push(i);
+            .rv' = .rv.push(i + 1).push(i);
+        } else {
+            .lu' = .lu.push(i);
+            .rv' = .rv.push(i);
+        }
+    };
+    match hopcroft_karp(n, n, st.lu, st.rv) {
+        (#invalidNode | #emptyGraph) -> -1,
+        r -> r.size,
+    }
+}
+
+/// LZ_04-1: Exercises Hopcroft-Karp on a worst-case length-`N` augmenting path (verified `O(V + E)` zero-CoW
+/// via `ZED_PROFILE_COW=1` and `1x -> 8x` PMU scaling).
+test_lz04_1_hopcroft_karp_long_path() -> bool = run_hk_long_augmenting_path(100) == 100
+    && run_hk_long_augmenting_path(400) == 400;
+
+/// LZ_04-2: Verifies lossless 64-bit signed integer key & value round-trip (`INT64_MIN..=INT64_MAX`,
+/// 32-bit sign boundaries, and distinct keys colliding modulo `2^32`).
+test_lz04_2_cyclic_arena_int64_roundtrip() -> bool {
+    i32_max = 2147483647;
+    i32_ovf = 2147483648;
+    i32_min = -2147483648;
+    i32_udf = -2147483649;
+    big_pos = 5000000000;
+    big_neg = -5000000000;
+    i64_max = 9223372036854775807;
+    i64_min = -9223372036854775808;
+    two32 = 4294967296;
+    g0 = kg_new();
+    g1 = kg_insert_node(g0, 0, i64_max) else #duplicateKey -> @sentinel g0;
+    g2 = kg_insert_node(g1, two32, i64_min) else #duplicateKey -> @sentinel g1;
+    g3 = kg_insert_node(g2, big_pos, big_neg) else #duplicateKey -> @sentinel g2;
+    g4 = kg_insert_node(g3, big_neg, big_pos) else #duplicateKey -> @sentinel g3;
+    g5 = kg_insert_node(g4, i32_max, i32_min) else #duplicateKey -> @sentinel g4;
+    g6 = kg_insert_node(g5, i32_ovf, i32_udf) else #duplicateKey -> @sentinel g5;
+    g7 = kg_insert_node(g6, i64_max, -42) else #duplicateKey -> @sentinel g6;
+    g8 = kg_insert_node(g7, i64_min, 42) else #duplicateKey -> @sentinel g7;
+    g9 = kg_add_edge(g8, 0, two32) else (#notFound | #duplicateEdge) -> @sentinel g8;
+    g10 = kg_add_edge(g9, two32, i64_min) else (#notFound | #duplicateEdge) -> @sentinel g9;
+    g11 = kg_add_edge(g10, i64_min, 0) else (#notFound | #duplicateEdge) -> @sentinel g10;
+    buf = cyclic_arena_export(g11);
+    match cyclic_arena_import(buf) {
+        (im is KeyedGraph) -> {
+            all_true(
+                [
+                    kg_verify_invariants(im),
+                    kg_len(im) == 8,
+                    kg_edge_count(im) == 3,
+                    match kg_get(im, 0) { (x is int) -> x == i64_max, _ -> false },
+                    match kg_get(im, two32) { (x is int) -> x == i64_min, _ -> false },
+                    match kg_get(im, big_pos) { (x is int) -> x == big_neg, _ -> false },
+                    match kg_get(im, big_neg) { (x is int) -> x == big_pos, _ -> false },
+                    match kg_get(im, i32_max) { (x is int) -> x == i32_min, _ -> false },
+                    match kg_get(im, i32_ovf) { (x is int) -> x == i32_udf, _ -> false },
+                    match kg_get(im, i64_max) { (x is int) -> x == -42, _ -> false },
+                    match kg_get(im, i64_min) { (x is int) -> x == 42, _ -> false },
+                ],
+            )
+        },
+        _ -> false,
+    }
+}
+
+/// LZ_04-3: Verifies lossless round-trip and handle allocation on a sparse `KeyedGraph` where
+/// `g.entries.len > total_bytes` (250 inserted, 248 removed -> `raw_cap = 250 > 208 = total_bytes`, cycle +
+/// self-loop on remaining 2 nodes), while normal sparse graphs (`entries.len <= total_bytes`) retain exact
+/// `slot_cap`.
+test_lz04_3_cyclic_arena_sparse_compaction() -> bool {
+    g0 = loop i {
+        initial .g = kg_new();
+        while i < 250;
+        .g' = kg_insert_node(.g, i, i * 10 + 3) else #duplicateKey -> @sentinel .g;
+    }.g;
+    g1 = kg_add_edge(g0, 248, 249) else (#notFound | #duplicateEdge) -> @sentinel g0;
+    g2 = kg_add_edge(g1, 249, 248) else (#notFound | #duplicateEdge) -> @sentinel g1;
+    g3 = kg_add_edge(g2, 249, 249) else (#notFound | #duplicateEdge) -> @sentinel g2;
+    g4 = loop i {
+        initial .g = g3;
+        while i < 248;
+        .g' = kg_remove_node(.g, i) else #notFound -> @sentinel .g;
+    }.g;
+    h = cyclic_arena_alloc(g4, 9);
+    cnt = cyclic_arena_header_counts(h.bytes);
+    hdr_ok = if cnt is CyclicArenaError { false } else {
+        cnt[0] == h.slot_cap && cnt[0] == 2 && cnt[1] == 2 && cnt[2] == 3
+    };
+    rt_ok = cyclic_arena_validate(h.bytes)
+        && match cyclic_arena_import(h.bytes) {
+            (im is KeyedGraph) -> kg_verify_invariants(im)
+                && kg_len(im) == 2
+                && kg_edge_count(im) == 3
+                && !kg_contains(im, 0)
+                && match kg_get(im, 248) { (x is int) -> x == 2483, _ -> false }
+                && match kg_get(im, 249) { (x is int) -> x == 2493, _ -> false },
+            _ -> false,
+        };
+    // Also verify 1-node sparse case (`200` inserted, `199` removed -> `raw_cap = 200 > 112 = total_bytes`).
+    g1_sparse = kg_remove_node(g4, 248) else #notFound -> @sentinel g4;
+    one_ok = match cyclic_arena_import(cyclic_arena_export(g1_sparse)) {
+        (im is KeyedGraph) -> kg_verify_invariants(im)
+            && kg_len(im) == 1
+            && kg_edge_count(im) == 1
+            && match kg_get(im, 249) { (x is int) -> x == 2493, _ -> false },
+        _ -> false,
+    };
+    // Normal sparse graph (`entries.len = 3 <= total_bytes`) preserves `slot_cap = 3`.
+    s0 = kg_insert_node(kg_new(), 10, 1) else #duplicateKey -> @sentinel kg_new();
+    s1 = kg_insert_node(s0, 20, 2) else #duplicateKey -> @sentinel s0;
+    s2 = kg_insert_node(s1, 30, 3) else #duplicateKey -> @sentinel s1;
+    s3 = kg_remove_node(s2, 20) else #notFound -> @sentinel s2;
+    scnt = cyclic_arena_header_counts(cyclic_arena_export(s3));
+    preserve_ok = if scnt is CyclicArenaError { false } else { scnt[0] == 3 && scnt[1] == 2 };
+    hdr_ok && rt_ok && one_ok && preserve_ok
+}
+
+/// LZ_04-4: Verifies fail-closed rejection of non-byte buffer elements (`< 0`, `> 255`), bad header flags /
+/// reserved words, misaligned edge/backlink slice offsets, and non-zero node reserved/bool padding fields.
+test_lz04_4_cyclic_arena_strict_validation() -> bool {
+    g0 = kg_insert_node(kg_new(), 1, true) else #duplicateKey -> @sentinel kg_new();
+    g1 = kg_insert_node(g0, 2, 20) else #duplicateKey -> @sentinel g0;
+    g2 = kg_add_edge(g1, 1, 2) else (#notFound | #duplicateEdge) -> @sentinel g1;
+    g3 = kg_add_edge(g2, 2, 1) else (#notFound | #duplicateEdge) -> @sentinel g2;
+    buf = cyclic_arena_export(g3);
+    n0 = CAF_SIZE[#header];
+    out_off = n0 + 2 * CAF_SIZE[#nodeDesc];
+    bl_off = out_off + 2 * CAF_SIZE[#edgeRec];
+    all_true(
+        [
+            cyclic_arena_import(set_int(buf, 0, get_int(buf, 0, 0) + 256)) is #corruptArena,
+            cyclic_arena_import(set_int(buf, 1, -1)) is #corruptArena,
+            cyclic_arena_import(patch_le32(buf, CAF_HDR_OFF[#flags], 0)) is #corruptArena,
+            cyclic_arena_import(patch_le32(buf, CAF_HDR_OFF[#flags], 99)) is #corruptArena,
+            cyclic_arena_import(patch_le32(buf, 48, 1)) is #corruptArena,
+            cyclic_arena_import(patch_le32(buf, 60, 1)) is #corruptArena,
+            cyclic_arena_import(patch_le32(buf, n0 + CAF_NODE_OFF[#outOff], out_off + 1)) is #corruptArena,
+            cyclic_arena_import(patch_le32(buf, n0 + CAF_NODE_OFF[#blOff], bl_off + 4)) is #corruptArena,
+            cyclic_arena_import(patch_le32(buf, n0 + CAF_NODE_OFF[#reserved], 7)) is #corruptArena,
+            cyclic_arena_import(patch_le32(buf, n0 + CAF_NODE_OFF[#valB], 1)) is #corruptArena,
+        ],
+    )
+}
+
+local verify_neg_cycle_witness(g: CsrGraph, cyc: [int]) -> bool {
+    k = cyc.len;
+    if k == 0 { false } else {
+        st = loop i {
+            initial .ok = true;
+            initial .wsum = 0;
+            while i < k && .ok;
+            u = cyc[i];
+            v = get_int(cyc, (i + 1) mod k, -1);
+            if u < 0 || u >= g.node_count || v < 0 || v >= g.node_count {
+                .ok' = false;
+            } else {
+                lo = get_int(g.offsets, u, 0);
+                hi = get_int(g.offsets, u + 1, lo);
+                best = loop {
+                    initial ei = lo;
+                    initial .found = false;
+                    initial .bw = 0;
+                    while ei < hi;
+                    t = get_int(g.targets, ei, -1);
+                    w = get_int(g.weights, ei, 0);
+                    if t == v && (!.found || w < .bw) {
+                        .found' = true;
+                        .bw' = w;
+                    }
+                    ei' = ei + 1;
+                };
+                if !best.found {
+                    .ok' = false;
+                } else {
+                    .wsum' = .wsum + best.bw;
+                }
+            }
+        };
+        st.ok && st.wsum < 0
+    }
+}
+
+/// Certification: huge weights (`> INF_DIST` and `> 2^63` BigInt), zero-weight cycles, inconsistent
+/// admissible A* heuristic, and cyclic `reconstruct_path` termination.
+test_lz04_cert_weights_and_sssp_edges() -> bool {
+    big = 2000000000000000;
+    huge = 10000000000000000000;
+    g_d = csr_unwrap_or_empty(csr_build(3, [0, 1, 0], [1, 2, 2], [big, huge, big + huge + 5], true));
+    dj_big = match dijkstra(g_d, 0) {
+        (#invalidNode | #negativeCycle | #emptyGraph) -> false,
+        r -> get_bool(r.reachable, 2, false) && get_int(r.dist, 2, 0) == big + huge,
+    };
+    bf_big = match bellman_ford(g_d, 0) {
+        (#invalidNode | #negativeCycle | #emptyGraph) -> false,
+        r -> get_bool(r.reachable, 2, false) && get_int(r.dist, 2, 0) == big + huge,
+    };
+    fw_big = match floyd_warshall(g_d) {
+        (#negativeCycle | #emptyGraph) -> false,
+        r -> match apsp_dist(r, 0, 2) { (#invalidNode | #disconnected) -> false, d -> d == big + huge },
+    };
+    jn_big = match johnson_apsp(g_d) {
+        (#negativeCycle | #emptyGraph) -> false,
+        r -> match apsp_dist(r, 0, 2) { (#invalidNode | #disconnected) -> false, d -> d == big + huge },
+    };
+    g_u = csr_unwrap_or_empty(csr_build(3, [0, 1, 0], [1, 2, 2], [big, huge, big + huge + 5], false));
+    km_big = match kruskal_mst(g_u) {
+        (#disconnected | #emptyGraph) -> false,
+        r -> r.total_weight == big + huge,
+    };
+    pm_big = match prim_mst(g_u, 0) {
+        (#invalidNode | #disconnected | #emptyGraph) -> false,
+        r -> r.total_weight == big + huge,
+    };
+    fl_big = match dinic_max_flow(g_d, 0, 2) {
+        (#invalidNode | #emptyGraph) -> false,
+        r -> r.max_flow == big + big + huge + 5 && r.min_cut_capacity == r.max_flow,
+    };
+    // Zero-weight cycle termination in Dijkstra + A*
+    g_z = csr_unwrap_or_empty(csr_build(3, [0, 1, 1], [1, 0, 2], [0, 0, 7], true));
+    z_ok = match dijkstra(g_z, 0) {
+        (#invalidNode | #negativeCycle | #emptyGraph) -> false,
+        r -> get_int(r.dist, 2, -1) == 7,
+    };
+    // Admissible but inconsistent A* heuristic: h = [0, 0, 10, 0], optimal 0->2->1->3 = 12
+    g_inc = csr_unwrap_or_empty(csr_build(4, [0, 0, 2, 1], [1, 2, 1, 3], [5, 1, 1, 10], true));
+    as_inc = match astar(g_inc, 0, 3, [0, 0, 10, 0]) {
+        (#invalidNode | #negativeCycle | #disconnected | #emptyGraph) -> false,
+        r -> r[0] == 12 && r[1] == [0, 2, 1, 3],
+    };
+    // Cyclic corrupt parent table in `reconstruct_path` terminates fail-closed with `#disconnected`
+    rp_cyc = reconstruct_path([1, 0, -1], [true, true, true], 2, 1) is #disconnected;
+    all_true([dj_big, bf_big, fw_big, jn_big, km_big, pm_big, fl_big, z_ok, as_inc, rp_cyc])
+}
+
+/// Certification: 60-graph randomized negative-weight differential oracle (`bellman_ford` ==
+/// `bellman_ford_negative_cycle` + valid witness, `floyd_warshall` == `johnson_apsp`), plus negative MST &
+/// singleton negative self-loop.
+test_lz04_cert_negative_weights_oracle() -> bool {
+    g_self = csr_unwrap_or_empty(csr_build(1, [0], [0], [-1], true));
+    self_ok = bellman_ford(g_self, 0) is #negativeCycle
+        && floyd_warshall(g_self) is #negativeCycle
+        && johnson_apsp(g_self) is #negativeCycle
+        && match bellman_ford_negative_cycle(g_self, 0) {
+            (#invalidNode | #emptyGraph) -> false,
+            c -> verify_neg_cycle_witness(g_self, c),
+        };
+    g_nmst = csr_unwrap_or_empty(
+        csr_build(
+            5,
+            [0, 0, 1, 1, 2, 2, 3, 0, 2],
+            [1, 2, 2, 3, 3, 4, 4, 0, 3],
+            [-10, -5, -10, 0, -20, 7, -3, -999, -25],
+            false,
+        ),
+    );
+    nmst_ok = match kruskal_mst(g_nmst) {
+        (#disconnected | #emptyGraph) -> false,
+        km -> match prim_mst(g_nmst, 4) {
+            (#invalidNode | #disconnected | #emptyGraph) -> false,
+            pm -> km.total_weight == -48 && pm.total_weight == -48,
+        },
+    };
+    rand_ok = loop trial {
+        initial .ok = true;
+        initial seed = 1234567;
+        while trial < 60 && .ok;
+        n = 5 + (trial mod 4);
+        m = n * 2 + 2;
+        built = loop ei {
+            initial .s = seed;
+            initial .ss: [int] = [];
+            initial .ds: [int] = [];
+            initial .ws: [int] = [];
+            while ei < m;
+            s1 = (.s * 1103515245 + 12345) mod 2147483647;
+            u = s1 mod n;
+            s2 = (s1 * 1103515245 + 12345) mod 2147483647;
+            v = s2 mod n;
+            s3 = (s2 * 1103515245 + 12345) mod 2147483647;
+            w = (s3 mod 15) - 4;
+            .s' = s3;
+            .ss' = .ss.push(u);
+            .ds' = .ds.push(v);
+            .ws' = .ws.push(w);
+        };
+        seed' = built.s;
+        g = csr_unwrap_or_empty(csr_build(n, built.ss, built.ds, built.ws, true));
+        bf_is_neg = bellman_ford(g, 0) is #negativeCycle;
+        wit = bellman_ford_negative_cycle(g, 0) else (#invalidNode | #emptyGraph) -> @sentinel [];
+        bf_agree = if bf_is_neg { verify_neg_cycle_witness(g, wit) } else { wit.len == 0 };
+        fw = floyd_warshall(g);
+        jn = johnson_apsp(g);
+        apsp_agree = match fw {
+            #negativeCycle -> jn is #negativeCycle,
+            #emptyGraph -> false,
+            fwr -> match jn {
+                (#negativeCycle | #emptyGraph) -> false,
+                jnr -> loop u {
+                    initial .eq = true;
+                    while u < n && .eq;
+                    .eq' = loop v {
+                        initial .e2 = .eq;
+                        while v < n && .e2;
+                        d1 = apsp_dist(fwr, u, v) else (#invalidNode | #disconnected) -> @sentinel -999999;
+                        d2 = apsp_dist(jnr, u, v) else (#invalidNode | #disconnected) -> @sentinel -999999;
+                        .e2' = d1 == d2;
+                    }.e2;
+                }.eq,
+            },
+        };
+        .ok' = bf_agree && apsp_agree;
+    }.ok;
+    self_ok && nmst_ok && rand_ok
+}
+
+/// Certification: singleton, self-loop, parallel-edge, disconnected, undirected max-flow, and Bourdoncle WTO
+/// feedback-vertex-set invariant across connectivity, SCC/WTO/Kahn, centrality, flow, and community modules.
+test_lz04_cert_structural_and_network_corners() -> bool = lz04_cert_singleton_corners()
+    && lz04_cert_parallel_flow_wto();
+
+/// Standalone executable entrypoint for AOT (`-O0` / `-O3`) and Valgrind `0/0` verification.
+main() -> int = if all_true(
+    [
+        test_lz04_1_hopcroft_karp_long_path(),
+        test_lz04_2_cyclic_arena_int64_roundtrip(),
+        test_lz04_3_cyclic_arena_sparse_compaction(),
+        test_lz04_4_cyclic_arena_strict_validation(),
+        test_lz04_cert_weights_and_sssp_edges(),
+        test_lz04_cert_negative_weights_oracle(),
+        test_lz04_cert_structural_and_network_corners(),
+    ],
+) { 0 } else { 1 };

@@ -1,0 +1,331 @@
+//! Flat-arena array kernels for order-4 `BTree` (`libzed::collections::btree_ops`, `PortCaps = []`).
+//!
+//! Leaf internal submodule backing `src.collections.btree` with Perceus `RC == 1` in-place array updates.
+
+PortCaps = [];
+
+import src.core.ds.arrays.{get_int_raw, set_int_raw};
+
+/// Raw flat-arena result of allocating or recycling a B-Tree node slot.
+@docHidden
+struct BtAllocRaw {
+    node: int,
+    node_count: int,
+    free_head: int,
+    n_len: [int],
+    n_leaf: [int],
+    keys: [int],
+    vals: [int],
+    children: [int],
+}
+
+/// Raw flat-arena result of merging two sibling children and optionally collapsing the root.
+@docHidden
+struct BtMergeRaw {
+    root: int,
+    free_head: int,
+    n_len: [int],
+    keys: [int],
+    vals: [int],
+    children: [int],
+}
+
+local bt_push_n(xs: [int], n: int, val: int) -> [int] = loop i {
+    initial .acc = xs;
+    while i < n;
+    .acc' = .acc.push(val);
+}.acc;
+
+local bt_shift_kv_right(ks0: [int], vs0: [int], base: int, from: int, last: int) -> ([int], [int]) {
+    st = loop s {
+        initial .j = last;
+        initial .ks = ks0;
+        initial .vs = vs0;
+        while .j >= from;
+        .ks' = set_int_raw(.ks, base + .j + 1, get_int_raw(.ks, base + .j));
+        .vs' = set_int_raw(.vs, base + .j + 1, get_int_raw(.vs, base + .j));
+        .j' = .j - 1;
+    };
+    (st.ks, st.vs)
+}
+
+local bt_shift_kv_left(ks0: [int], vs0: [int], base: int, from: int, end_excl: int) -> ([int], [int]) {
+    st = loop s {
+        initial .j = from;
+        initial .ks = ks0;
+        initial .vs = vs0;
+        while .j < end_excl;
+        .ks' = set_int_raw(.ks, base + .j, get_int_raw(.ks, base + .j + 1));
+        .vs' = set_int_raw(.vs, base + .j, get_int_raw(.vs, base + .j + 1));
+        .j' = .j + 1;
+    };
+    (st.ks, st.vs)
+}
+
+local bt_shift_ch_right(ch0: [int], base: int, from: int, last: int) -> [int] = loop s {
+    initial .j = last;
+    initial .ch = ch0;
+    while .j >= from;
+    .ch' = set_int_raw(.ch, base + .j + 1, get_int_raw(.ch, base + .j));
+    .j' = .j - 1;
+}.ch;
+
+local bt_shift_ch_left(ch0: [int], base: int, from: int, end_excl: int) -> [int] = loop s {
+    initial .j = from;
+    initial .ch = ch0;
+    while .j < end_excl;
+    .ch' = set_int_raw(.ch, base + .j, get_int_raw(.ch, base + .j + 1));
+    .j' = .j + 1;
+}.ch;
+
+/// Returns the smallest slot `i in 0..n` in [node] with `key <= keys[node*7 + i]`.
+@docHidden
+bt_lower_bound_raw(n_len: [int], keys: [int], node: int, key: int) -> int {
+    n = get_int_raw(n_len, node);
+    base = node * 7;
+    loop step {
+        initial .lo = 0;
+        initial .hi = n;
+        while .lo < .hi;
+        mid = .lo + (.hi - .lo) div 2;
+        .lo' = if get_int_raw(keys, base + mid) < key then mid + 1 else .lo;
+        .hi' = if get_int_raw(keys, base + mid) < key then .hi else mid;
+    }.lo
+}
+
+/// Inserts `(key, val)` into leaf [nd] at slot [idx] (`n` existing keys) in-place under `RC == 1`.
+@docHidden
+bt_leaf_insert_arrays(
+    nl: [int],
+    ks: [int],
+    vs: [int],
+    nd: int,
+    idx: int,
+    n: int,
+    key: int,
+    val: int,
+) -> ([int], [int], [int]) {
+    (sh_ks, sh_vs) = bt_shift_kv_right(ks, vs, nd * 7, idx, n - 1);
+    (
+        set_int_raw(nl, nd, n + 1),
+        set_int_raw(sh_ks, nd * 7 + idx, key),
+        set_int_raw(sh_vs, nd * 7 + idx, val),
+    )
+}
+
+/// Deletes slot [idx] from leaf [nd] (`n` existing keys) in-place under `RC == 1`.
+@docHidden
+bt_leaf_delete_arrays(
+    nl: [int],
+    ks: [int],
+    vs: [int],
+    nd: int,
+    idx: int,
+    n: int,
+) -> ([int], [int], [int]) {
+    (sh_ks, sh_vs) = bt_shift_kv_left(ks, vs, nd * 7, idx, n - 1);
+    last = nd * 7 + n - 1;
+    (set_int_raw(nl, nd, n - 1), set_int_raw(sh_ks, last, 0), set_int_raw(sh_vs, last, 0))
+}
+
+/// Allocates or recycles one B-Tree node in the flat SoA arena arrays under `RC == 1`.
+@docHidden
+bt_alloc_arrays(
+    nl: [int],
+    lf: [int],
+    ks: [int],
+    vs: [int],
+    ch: [int],
+    node_count: int,
+    free_head: int,
+    leaf: int,
+) -> BtAllocRaw {
+    if free_head >= 0 {
+        nd = free_head;
+        next_fh = get_int_raw(ch, nd * 8);
+        ch1 = loop j {
+            initial .ch = ch;
+            while j < 8;
+            .ch' = set_int_raw(.ch, nd * 8 + j, -1);
+        }.ch;
+        BtAllocRaw(
+            node: nd,
+            node_count:,
+            free_head: next_fh,
+            n_len: set_int_raw(nl, nd, 0),
+            n_leaf: set_int_raw(lf, nd, leaf),
+            keys: ks,
+            vals: vs,
+            children: ch1,
+        )
+    } else {
+        nd = node_count;
+        BtAllocRaw(
+            node: nd,
+            node_count: nd + 1,
+            free_head: -1,
+            n_len: nl.push(0),
+            n_leaf: lf.push(leaf),
+            keys: bt_push_n(ks, 7, 0),
+            vals: bt_push_n(vs, 7, 0),
+            children: bt_push_n(ch, 8, -1),
+        )
+    }
+}
+
+/// Splits full [child] (`7` keys) into `(child, right)` (`3` keys each) and promotes median into [parent].
+@docHidden
+bt_split_arrays(
+    nl0: [int],
+    ks0: [int],
+    vs0: [int],
+    ch0: [int],
+    parent: int,
+    c_idx: int,
+    child: int,
+    right: int,
+    c_leaf: int,
+) -> ([int], [int], [int], [int]) {
+    med_k = get_int_raw(ks0, child * 7 + 3);
+    med_v = get_int_raw(vs0, child * 7 + 3);
+    cp_kv = loop j {
+        initial .ks = set_int_raw(ks0, child * 7 + 3, 0);
+        initial .vs = set_int_raw(vs0, child * 7 + 3, 0);
+        while j < 3;
+        src = child * 7 + 4 + j;
+        .ks' = set_int_raw(set_int_raw(.ks, right * 7 + j, get_int_raw(.ks, src)), src, 0);
+        .vs' = set_int_raw(set_int_raw(.vs, right * 7 + j, get_int_raw(.vs, src)), src, 0);
+    };
+    cp_ch = if c_leaf == 0 {
+        loop j {
+            initial .ch = ch0;
+            while j < 4;
+            src = child * 8 + 4 + j;
+            .ch' = set_int_raw(set_int_raw(.ch, right * 8 + j, get_int_raw(.ch, src)), src, -1);
+        }.ch
+    } else { ch0 };
+    p_len = get_int_raw(nl0, parent);
+    ch_done = set_int_raw(
+        bt_shift_ch_right(cp_ch, parent * 8, c_idx + 1, p_len),
+        parent * 8 + c_idx + 1,
+        right,
+    );
+    (sh_ks, sh_vs) = bt_shift_kv_right(cp_kv.ks, cp_kv.vs, parent * 7, c_idx, p_len - 1);
+    nl3 = set_int_raw(set_int_raw(set_int_raw(nl0, child, 3), right, 3), parent, p_len + 1);
+    (
+        nl3,
+        set_int_raw(sh_ks, parent * 7 + c_idx, med_k),
+        set_int_raw(sh_vs, parent * 7 + c_idx, med_v),
+        ch_done,
+    )
+}
+
+/// Merges [left] (`3` keys), separator `parent[c_idx]`, and [right] (`3` keys) into [left] in-place.
+@docHidden
+bt_merge_arrays(
+    nl0: [int],
+    ks0: [int],
+    vs0: [int],
+    ch0: [int],
+    root: int,
+    free_head: int,
+    parent: int,
+    c_idx: int,
+    left: int,
+    right: int,
+    l_leaf: int,
+) -> BtMergeRaw {
+    p_len = get_int_raw(nl0, parent);
+    ks1 = set_int_raw(ks0, left * 7 + 3, get_int_raw(ks0, parent * 7 + c_idx));
+    vs1 = set_int_raw(vs0, left * 7 + 3, get_int_raw(vs0, parent * 7 + c_idx));
+    cp_kv = loop j {
+        initial .ks = ks1;
+        initial .vs = vs1;
+        while j < 3;
+        src = right * 7 + j;
+        .ks' = set_int_raw(set_int_raw(.ks, left * 7 + 4 + j, get_int_raw(.ks, src)), src, 0);
+        .vs' = set_int_raw(set_int_raw(.vs, left * 7 + 4 + j, get_int_raw(.vs, src)), src, 0);
+    };
+    cp_ch = if l_leaf == 0 {
+        loop j {
+            initial .ch = ch0;
+            while j < 4;
+            src = right * 8 + j;
+            .ch' = set_int_raw(set_int_raw(.ch, left * 8 + 4 + j, get_int_raw(.ch, src)), src, -1);
+        }.ch
+    } else { ch0 };
+    (sh_ks, sh_vs) = bt_shift_kv_left(cp_kv.ks, cp_kv.vs, parent * 7, c_idx, p_len - 1);
+    p_last = parent * 7 + p_len - 1;
+    ks_fin = set_int_raw(sh_ks, p_last, 0);
+    vs_fin = set_int_raw(sh_vs, p_last, 0);
+    sh_ch = bt_shift_ch_left(cp_ch, parent * 8, c_idx + 1, p_len);
+    nl3 = set_int_raw(set_int_raw(set_int_raw(nl0, left, 7), parent, p_len - 1), right, 0);
+    ch1 = set_int_raw(sh_ch, right * 8, free_head);
+    collapse = parent == root && p_len - 1 == 0;
+    new_root = if collapse then left else root;
+    ch2 = if collapse then set_int_raw(ch1, parent * 8, right) else ch1;
+    fh2 = if collapse then parent else right;
+    BtMergeRaw(root: new_root, free_head: fh2, n_len: nl3, keys: ks_fin, vals: vs_fin, children: ch2)
+}
+
+/// Rotates one key/child from the left sibling of [child] through [parent] at `c_idx - 1`.
+@docHidden
+bt_borrow_left_arrays(
+    nl0: [int],
+    ks0: [int],
+    vs0: [int],
+    ch0: [int],
+    parent: int,
+    c_idx: int,
+    child: int,
+    c_leaf: int,
+) -> ([int], [int], [int], [int]) {
+    left = get_int_raw(ch0, parent * 8 + c_idx - 1);
+    l_len = get_int_raw(nl0, left);
+    c_len = get_int_raw(nl0, child);
+    (sh_ks, sh_vs) = bt_shift_kv_right(ks0, vs0, child * 7, 0, c_len - 1);
+    ks1 = set_int_raw(sh_ks, child * 7, get_int_raw(sh_ks, parent * 7 + c_idx - 1));
+    vs1 = set_int_raw(sh_vs, child * 7, get_int_raw(sh_vs, parent * 7 + c_idx - 1));
+    l_last = left * 7 + l_len - 1;
+    ks2 = set_int_raw(set_int_raw(ks1, parent * 7 + c_idx - 1, get_int_raw(ks1, l_last)), l_last, 0);
+    vs2 = set_int_raw(set_int_raw(vs1, parent * 7 + c_idx - 1, get_int_raw(vs1, l_last)), l_last, 0);
+    ch_done = if c_leaf == 0 {
+        moved_ch = get_int_raw(ch0, left * 8 + l_len);
+        sh_c = bt_shift_ch_right(ch0, child * 8, 0, c_len);
+        set_int_raw(set_int_raw(sh_c, child * 8, moved_ch), left * 8 + l_len, -1)
+    } else { ch0 };
+    nl2 = set_int_raw(set_int_raw(nl0, child, c_len + 1), left, l_len - 1);
+    (nl2, ks2, vs2, ch_done)
+}
+
+/// Rotates one key/child from the right sibling of [child] through [parent] at `c_idx`.
+@docHidden
+bt_borrow_right_arrays(
+    nl0: [int],
+    ks0: [int],
+    vs0: [int],
+    ch0: [int],
+    parent: int,
+    c_idx: int,
+    child: int,
+    c_leaf: int,
+) -> ([int], [int], [int], [int]) {
+    right = get_int_raw(ch0, parent * 8 + c_idx + 1);
+    r_len = get_int_raw(nl0, right);
+    c_len = get_int_raw(nl0, child);
+    ks1 = set_int_raw(ks0, child * 7 + c_len, get_int_raw(ks0, parent * 7 + c_idx));
+    vs1 = set_int_raw(vs0, child * 7 + c_len, get_int_raw(vs0, parent * 7 + c_idx));
+    ks2 = set_int_raw(ks1, parent * 7 + c_idx, get_int_raw(ks1, right * 7));
+    vs2 = set_int_raw(vs1, parent * 7 + c_idx, get_int_raw(vs1, right * 7));
+    (sh_ks, sh_vs) = bt_shift_kv_left(ks2, vs2, right * 7, 0, r_len - 1);
+    r_last = right * 7 + r_len - 1;
+    ks_fin = set_int_raw(sh_ks, r_last, 0);
+    vs_fin = set_int_raw(sh_vs, r_last, 0);
+    ch_done = if c_leaf == 0 {
+        moved_ch = get_int_raw(ch0, right * 8);
+        ch1 = set_int_raw(ch0, child * 8 + c_len + 1, moved_ch);
+        set_int_raw(bt_shift_ch_left(ch1, right * 8, 0, r_len), right * 8 + r_len, -1)
+    } else { ch0 };
+    nl2 = set_int_raw(set_int_raw(nl0, child, c_len + 1), right, r_len - 1);
+    (nl2, ks_fin, vs_fin, ch_done)
+}

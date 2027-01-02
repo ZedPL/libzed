@@ -1,0 +1,358 @@
+//! Red-Then-Green (RTG) regression & hardware-PMU `1x -> 8x` scaling certification suite for `src/algo/`
+//! (`libzed` audit worker `lz_06`, Part 1: `fixpoint`, `graph`, `egraph`).
+//!
+//! Covers `LZ_06-1` through `LZ_06-4` (see `lz_06_extra_rtg_tests.zed` for `LZ_06-5`, `LZ_06-6`, negative
+//! controls, and corner cases across all 6 subsystems).
+
+import src.algo.egraph.{
+    eg_add_node,
+    eg_extract_acyclic,
+    eg_new,
+    eg_op_add,
+    eg_op_const,
+    eg_op_var,
+    eg_rebuild,
+    eg_saturate_bounded,
+    eg_union,
+};
+import src.algo.fixpoint.{utvpi_add_unit_two_var, utvpi_check_int_feasible, utvpi_new};
+import src.algo.fixpoint.kernels.{utvpi_bellman_ford_raw, utvpi_int_feasible_raw};
+import src.algo.graph.{compute_dominators, compute_dominators_lt, digraph_from_edges};
+import src.algo.graph.csr.{get_int_in_bounds, set_int_in_bounds};
+import src.algo.graph.dom_lt.{lt_compress, lt_new};
+import src.sys.pmu.{OsPmuPort, PMU_HW_INSTRUCTIONS, os_pmu_measure, os_pmu_port_new, pmu_cap_grant};
+
+/// Deterministic LCG for brute-force differential tests.
+local rtg_lcg(s: int) -> int = (s * 1103515245 + 12345) mod 2147483647;
+
+/// Measures `work()` hardware retired instructions via Linux `PERF_COUNT_HW_INSTRUCTIONS`, returning
+/// `(ok, count, result, leak_free)`.
+local measure_insns(work: () -> int) -> (bool, int, int, int) {
+    port: OsPmuPort = os_pmu_port_new(pmu_cap_grant(), PMU_HW_INSTRUCTIONS);
+    match os_pmu_measure(port, work) {
+        #err(_) -> (false, 0, 0, -999),
+        #ok(r) -> (true, r.count, r.result, r.live_after - r.live_before),
+    }
+}
+
+/// Checks `1x -> 8x` scaling ratio `<= 9.5x` (`c8 * 10 <= c1 * 95`) with zero net live-object leaks
+/// (`live_after <= live_before`; at `-O0` an owned closure drops its captures inside `work()`).
+local check_nlogn_ratio(w1: () -> int, w8: () -> int, want1: int, want8: int) -> bool {
+    (ok1, c1, r1, d1) = measure_insns(w1);
+    (ok8, c8, r8, d8) = measure_insns(w8);
+    ok1 && ok8 && d1 <= 0 && d8 <= 0 && r1 == want1 && r8 == want8 && c1 > 0 && c8 * 10 <= c1 * 95
+}
+
+/// Builds a diamond+chain CFG of `n` nodes (`i -> i+1` and `i -> i+2`).
+local make_dag_edges(n: int) -> ([int], [int]) {
+    st = loop {
+        initial i = 0;
+        initial .ss: [int] = [];
+        initial .ds: [int] = [];
+        while i + 1 < n;
+        .ss' = if i + 2 < n { .ss.push(i).push(i) } else { .ss.push(i) };
+        .ds' = if i + 2 < n { .ds.push(i + 1).push(i + 2) } else { .ds.push(i + 1) };
+        i' = i + 1;
+    };
+    (st.ss, st.ds)
+}
+
+/// Builds a sequential 4-node-loop CFG of `n` nodes (`i -> i+1`, plus `4k+3 -> 4k+1`).
+local make_loop_edges(n: int) -> ([int], [int]) {
+    st = loop {
+        initial i = 0;
+        initial .ss: [int] = [];
+        initial .ds: [int] = [];
+        while i + 1 < n;
+        .ss' = .ss.push(i);
+        .ds' = .ds.push(i + 1);
+        i' = i + 1;
+    };
+    st2 = loop {
+        initial k = 0;
+        initial .ss = st.ss;
+        initial .ds = st.ds;
+        while k * 4 + 3 < n;
+        .ss' = .ss.push(k * 4 + 3);
+        .ds' = .ds.push(k * 4 + 1);
+        k' = k + 1;
+    };
+    (st2.ss, st2.ds)
+}
+
+/// Helper for `LZ_06-1`: fixed negative-odd unary tightening and infeasible negative-control systems.
+local lz06_1_utvpi_fixed_cases() -> bool {
+    // 1. `2*x <= -1` (tightens to `2*x <= -2`, i.e. `x <= -1`) && `-2*x <= 2` (`x >= -1`): sol `x = -1`.
+    g0 = utvpi_new(2);
+    g1 = utvpi_add_unit_two_var(g0, 0, 1, 0, 1, -1) else #invalidVar -> @sentinel g0;
+    w_neg1_ok = get_int_in_bounds(g1.weights, 0, 0) == -2;
+    g2 = utvpi_add_unit_two_var(g1, 0, -1, 0, -1, 2) else #invalidVar -> @sentinel g1;
+    sat_neg1 = match utvpi_check_int_feasible(g2, 16) {
+        #infeasible -> false,
+        #fuelExhausted -> false,
+        _ -> true,
+    };
+
+    // 2. `2*x <= -3` (tightens to `2*x <= -4`, i.e. `x <= -2`) && `-2*x <= 4` (`x >= -2`): sol `x = -2`.
+    h0 = utvpi_new(2);
+    h1 = utvpi_add_unit_two_var(h0, 0, 1, 0, 1, -3) else #invalidVar -> @sentinel h0;
+    w_neg3_ok = get_int_in_bounds(h1.weights, 0, 0) == -4;
+    h2 = utvpi_add_unit_two_var(h1, 0, -1, 0, -1, 4) else #invalidVar -> @sentinel h1;
+    sat_neg3 = match utvpi_check_int_feasible(h2, 16) {
+        #infeasible -> false,
+        #fuelExhausted -> false,
+        _ -> true,
+    };
+
+    // 3. `-2*x <= -1` (`x >= 1`) && `2*x <= 2` (`x <= 1`): sol `x = 1`.
+    k0 = utvpi_new(2);
+    k1 = utvpi_add_unit_two_var(k0, 0, -1, 0, -1, -1) else #invalidVar -> @sentinel k0;
+    w_neg_sign_ok = get_int_in_bounds(k1.weights, 0, 0) == -2;
+    k2 = utvpi_add_unit_two_var(k1, 0, 1, 0, 1, 2) else #invalidVar -> @sentinel k1;
+    sat_pos1 = match utvpi_check_int_feasible(k2, 16) {
+        #infeasible -> false,
+        #fuelExhausted -> false,
+        _ -> true,
+    };
+
+    // 4. Negative controls: genuinely infeasible unary systems MUST still return `#infeasible`.
+    inf_a = utvpi_add_unit_two_var(g1, 0, -1, 0, -1, 0) else #invalidVar -> @sentinel g1;
+    inf_a_ok = utvpi_check_int_feasible(inf_a, 16) is #infeasible;
+    p1 = utvpi_add_unit_two_var(g0, 0, 1, 0, 1, 1) else #invalidVar -> @sentinel g0;
+    w_pos1_ok = get_int_in_bounds(p1.weights, 0, -1) == 0;
+    inf_b = utvpi_add_unit_two_var(p1, 0, -1, 0, -1, -1) else #invalidVar -> @sentinel p1;
+    inf_b_ok = utvpi_check_int_feasible(inf_b, 16) is #infeasible;
+
+    w_neg1_ok
+        && sat_neg1
+        && w_neg3_ok
+        && sat_neg3
+        && w_neg_sign_ok
+        && sat_pos1
+        && inf_a_ok
+        && w_pos1_ok
+        && inf_b_ok
+}
+
+/// Brute-force integer feasibility oracle over `[-4..4]^2` for 4 two-variable UTVPI constraints.
+local lz06_1_bf_sat(xs: [int], sxs: [int], ys: [int], sys: [int], cs: [int]) -> bool = loop {
+    initial x0 = -4;
+    initial .found = false;
+    while x0 <= 4 && !.found;
+    .found' = loop {
+        initial x1 = -4;
+        initial .f = false;
+        while x1 <= 4 && !.f;
+        all_c = loop {
+            initial i = 0;
+            initial .cok = true;
+            while i < 4 && .cok;
+            xv = if get_int_in_bounds(xs, i, 0) == 0 { x0 } else { x1 };
+            yv = if get_int_in_bounds(ys, i, 0) == 0 { x0 } else { x1 };
+            lhs = get_int_in_bounds(sxs, i, 1) * xv + get_int_in_bounds(sys, i, 1) * yv;
+            if lhs > get_int_in_bounds(cs, i, 0) {
+                .cok' = false;
+            }
+            i' = i + 1;
+        }.cok;
+        if all_c {
+            .f' = true;
+        }
+        x1' = x1 + 1;
+    }.f;
+    x0' = x0 + 1;
+}.found;
+
+/// Runs one random 2-variable UTVPI differential trial against `lz06_1_bf_sat`, returning `(ok, next_seed)`.
+local lz06_1_oracle_trial(seed: int) -> (bool, int) {
+    gen = loop {
+        initial c = 0;
+        initial .sd = seed;
+        initial .g = utvpi_new(4);
+        initial .xs: [int] = [];
+        initial .sxs: [int] = [];
+        initial .ys: [int] = [];
+        initial .sys: [int] = [];
+        initial .cs: [int] = [];
+        while c < 4;
+        s1 = rtg_lcg(.sd);
+        s2 = rtg_lcg(s1);
+        s3 = rtg_lcg(s2);
+        s4 = rtg_lcg(s3);
+        s5 = rtg_lcg(s4);
+        vx = s1 mod 2;
+        sx = if s2 mod 2 == 0 { 1 } else { -1 };
+        vy = s3 mod 2;
+        sy = if s4 mod 2 == 0 { 1 } else { -1 };
+        rhs = s5 mod 11 - 5;
+        .g' = utvpi_add_unit_two_var(.g, vx, sx, vy, sy, rhs) else #invalidVar -> @sentinel .g;
+        .xs' = .xs.push(vx);
+        .sxs' = .sxs.push(sx);
+        .ys' = .ys.push(vy);
+        .sys' = .sys.push(sy);
+        .cs' = .cs.push(rhs);
+        .sd' = s5;
+        c' = c + 1;
+    };
+    gb1 = utvpi_add_unit_two_var(gen.g, 0, 1, 0, 1, 8) else #invalidVar -> @sentinel gen.g;
+    gb2 = utvpi_add_unit_two_var(gb1, 0, -1, 0, -1, 8) else #invalidVar -> @sentinel gb1;
+    gb3 = utvpi_add_unit_two_var(gb2, 1, 1, 1, 1, 8) else #invalidVar -> @sentinel gb2;
+    gb4 = utvpi_add_unit_two_var(gb3, 1, -1, 1, -1, 8) else #invalidVar -> @sentinel gb3;
+    bf_sat = lz06_1_bf_sat(gen.xs, gen.sxs, gen.ys, gen.sys, gen.cs);
+    got_sat = match utvpi_check_int_feasible(gb4, 16) {
+        #infeasible -> false,
+        #fuelExhausted -> false,
+        _ -> true,
+    };
+    (bf_sat == got_sat, gen.sd)
+}
+
+/// Differential brute-force oracle across 150 random 2-variable UTVPI systems over `[-4..4]^2`.
+local lz06_1_utvpi_random_oracle() -> bool = loop {
+    initial trial = 0;
+    initial seed = 98765;
+    initial .ok = true;
+    while trial < 150 && .ok;
+    (t_ok, nseed) = lz06_1_oracle_trial(seed);
+    if !t_ok {
+        .ok' = false;
+    }
+    seed' = nseed;
+    trial' = trial + 1;
+}.ok;
+
+/// LZ_06-1 (P0): `utvpi_add_unit_two_var` must tighten unary `2 * sx * x <= c` to `2 * floor(c / 2)` without
+/// double-subtracting under Zed's Euclidean `div` for negative odd `c`, and must match a brute-force integer
+/// oracle across 150 random 2-variable UTVPI systems.
+test_lz06_1_utvpi_neg_odd_unary_tightening() -> bool = lz06_1_utvpi_fixed_cases()
+    && lz06_1_utvpi_random_oracle();
+
+/// LZ_06-2 (P1): `utvpi_bellman_ford_raw` and `utvpi_int_feasible_raw` must skip out-of-bounds endpoints and
+/// guard mismatched edge-array lengths rather than spinning `.ch = true` into a spurious `#infeasible`.
+test_lz06_2_utvpi_bellman_ford_oob_and_len_guard() -> bool {
+    // OOB destination `99` with negative weight `-1` must not trigger spurious `#infeasible`.
+    oob_dst_ok = match utvpi_bellman_ford_raw(2, [0], [99], [-1], 8) {
+        #infeasible -> false,
+        #fuelExhausted -> false,
+        p -> p == [0, 0],
+    };
+    oob_src_ok = match utvpi_bellman_ford_raw(2, [-1], [1], [-1], 8) {
+        #infeasible -> false,
+        #fuelExhausted -> false,
+        p -> p == [0, 0],
+    };
+    // Shorter `dsts` / `weights` must not synthesize bogus `(1 -> 0, w=0)` or OOB relaxations.
+    short_arr_ok = match utvpi_bellman_ford_raw(2, [0, 1], [1], [-1], 8) {
+        #infeasible -> false,
+        #fuelExhausted -> false,
+        p -> p == [0, -1],
+    };
+    // `utvpi_int_feasible_raw` with an OOB edge must also stay feasible and not spin `utvpi_sssp`.
+    int_oob_ok = match utvpi_int_feasible_raw(4, [0], [99], [-1], 8) {
+        #infeasible -> false,
+        #fuelExhausted -> false,
+        p -> p.len == 4,
+    };
+    // Negative control: genuine in-bounds negative cycle `0 -> 1 (-1), 1 -> 0 (-1)` still fails
+    // `#infeasible`.
+    neg_cyc_ok = utvpi_bellman_ford_raw(2, [0, 1], [1, 0], [-1, -1], 8) is #infeasible;
+    oob_dst_ok && oob_src_ok && short_arr_ok && int_oob_ok && neg_cyc_ok
+}
+
+/// LZ_06-3 (P1): `compute_dominators_lt` and `lt_compress` must avoid `RC = 2` CoW stack pops and scale
+/// within `<= 9.5x` from `1x -> 8x` (`512 -> 4096` nodes) while matching `compute_dominators` bit-for-bit.
+test_lz06_3_dom_lt_linear_scaling_no_cow() -> bool {
+    (ss1, ds1) = make_dag_edges(512);
+    g1 = digraph_from_edges(512, ss1, ds1);
+    (ss8, ds8) = make_dag_edges(4096);
+    g8 = digraph_from_edges(4096, ss8, ds8);
+    dag_scale_ok = check_nlogn_ratio(
+        () -> compute_dominators_lt(g1, 0).len,
+        () -> compute_dominators_lt(g8, 0).len,
+        512,
+        4096,
+    );
+
+    (ls1, ld1) = make_loop_edges(512);
+    lg1 = digraph_from_edges(512, ls1, ld1);
+    (ls8, ld8) = make_loop_edges(4096);
+    lg8 = digraph_from_edges(4096, ls8, ld8);
+    loop_scale_ok = check_nlogn_ratio(
+        () -> compute_dominators_lt(lg1, 0).len,
+        () -> compute_dominators_lt(lg8, 0).len,
+        512,
+        4096,
+    );
+
+    // Direct `lt_compress` scaling on a deep ancestor chain (`128 -> 1024`) to ensure path walk is `O(L)`.
+    build_chain = (k: int) -> {
+        f0 = lt_new(k);
+        anc = loop {
+            initial i = 2;
+            initial .a = f0.ancestor;
+            while i <= k;
+            .a' = set_int_in_bounds(.a, i, i - 1);
+            i' = i + 1;
+        }.a;
+        f0 with { ancestor = anc }
+    };
+    fc1 = build_chain(128);
+    fc8 = build_chain(1024);
+    comp_scale_ok = check_nlogn_ratio(
+        () -> get_int_in_bounds(lt_compress(fc1, 128).ancestor, 128, -1),
+        () -> get_int_in_bounds(lt_compress(fc8, 1024).ancestor, 1024, -1),
+        1,
+        1,
+    );
+
+    // Exact differential parity against Cooper-Harvey-Kennedy on both DAG and loop CFGs.
+    parity_ok = compute_dominators_lt(g1, 0) == compute_dominators(g1, 0).idom
+        && compute_dominators_lt(lg1, 0) == compute_dominators(lg1, 0).idom;
+
+    dag_scale_ok && loop_scale_ok && comp_scale_ok && parity_ok
+}
+
+/// LZ_06-4 (P1): `eg_union` and `eg_saturate_bounded` must steal `eg.uf` in place (`RC = 1`) rather than
+/// CoW-cloning `parent`/`rank` on every merge, passing `1x -> 8x <= 9.5x` (`256 -> 2048` nodes).
+test_lz06_4_egraph_union_and_saturate_linear_scaling() -> bool {
+    run_unions = (n: int) -> {
+        eg0 = eg_new(n + 16);
+        b1 = loop {
+            initial i = 0;
+            initial .g = eg0;
+            while i < n;
+            .g' = eg_add_node(.g, eg_op_var(), -1, -1, i)[0];
+            i' = i + 1;
+        }.g;
+        b2 = loop {
+            initial i = 0;
+            initial .g = b1;
+            while i + 1 < n;
+            .g' = eg_union(.g, i, i + 1, 1)[0];
+            i' = i + 2;
+        }.g;
+        eg_rebuild(b2).pf_lhs.len
+    };
+    union_scale_ok = check_nlogn_ratio(() -> run_unions(256), () -> run_unions(2048), 128, 1024);
+
+    run_sat = (n: int) -> {
+        eg0 = eg_new(n * 3 + 16);
+        (eg1, c0) = eg_add_node(eg0, eg_op_const(), -1, -1, 0);
+        built = loop {
+            initial i = 0;
+            initial .g = eg1;
+            initial .last = c0;
+            while i < n;
+            (g1, v) = eg_add_node(.g, eg_op_var(), -1, -1, i);
+            (g2, a) = eg_add_node(g1, eg_op_add(), v, c0, 0);
+            .g' = g2;
+            .last' = a;
+            i' = i + 1;
+        };
+        sat = eg_saturate_bounded(built.g, 2);
+        match eg_extract_acyclic(sat, built.last, [1, 1, 5, 8, 2]) { #invalidClass -> -1, p -> p.best_cost }
+    };
+    sat_scale_ok = check_nlogn_ratio(() -> run_sat(256), () -> run_sat(2048), 1, 1);
+
+    union_scale_ok && sat_scale_ok
+}

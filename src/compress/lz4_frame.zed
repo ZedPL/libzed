@@ -54,11 +54,22 @@ LZ4_CFG = {
     #dictBytes -> 4,
     #verShift -> 6,
     #verMask -> 3,
+    #flgIndepBit -> 32,
     #flgBchkBit -> 16,
     #flgCsizeBit -> 8,
     #flgCchkBit -> 4,
     #flgResBit -> 2,
     #bdResMask -> 143,
+    #bdShift -> 4,
+    #bdMask -> 7,
+    #bdMinId -> 4,
+    #bdId5 -> 5,
+    #bdId6 -> 6,
+    #blkMax256k -> 262144,
+    #blkMax1m -> 1048576,
+    #blkMax4m -> 4194304,
+    #csizeOff -> 6,
+    #shift32 -> 32,
 };
 
 /// Closed failure union for LZ4 block and frame decoding.
@@ -128,7 +139,7 @@ lz4_compress_block(src: [int]) -> [int] {
             v = read_u32_le(src, .ip);
             h = bitAnd(shr(u32_wrap(v * LZ4_CFG[#xxhP1]), LZ4_CFG[#hashShift]), ht_sz - 1);
             cand = .ht[h] else #outOfBounds -> @sentinel -1;
-            .ht' = .ht.set(h, .ip) else #outOfBounds -> @sentinel .ht;
+            .ht' = if h >= 0 && h < .ht.len then .ht.set(h, .ip) else .ht;
             dist = .ip - cand;
             if cand >= 0 && dist > 0 && dist <= LZ4_CFG[#maxDist] && read_u32_le(src, cand) == v {
                 ml = loop {
@@ -143,7 +154,8 @@ lz4_compress_block(src: [int]) -> [int] {
                 .ip' = .ip + 1;
             }
         };
-        emit_lz4_tail(st.out, src, st.anchor, n)
+        fin_anchor = st.anchor;
+        emit_lz4_tail(st.out, src, fin_anchor, n)
     }
 }
 
@@ -168,70 +180,82 @@ local read_ext_len(src: [int], pos: int, base: int) -> (int, int) | #truncated =
     if st.trunc { #truncated } else { (st.acc, st.p) }
 };
 
-/// Decompresses one LZ4 block using streaming `RC == 1` `RingBuf`, returning `RingCopyOut`.
-lz4_decompress_block_stream(src: [int], ring_in: RingBuf, max_out: int) -> RingCopyOut | Lz4Error {
+/// Zero-allocation empty `RingBuf` sentinel assigned on error exit paths to preserve Perceus `RC == 1` move.
+local empty_ring() -> RingBuf = RingBuf(buf: [], mask: 0, pos: 0, filled: 0);
+
+/// Decodes one LZ4 sequence (literals + optional match) preserving Perceus `RC == 1` ownership.
+local lz4_decode_seq_step(
+    src: [int],
+    ip: int,
+    out: [int],
+    ring: RingBuf,
+    max_out: int,
+) -> (int, [int], RingBuf, bool) | Lz4Error {
     n = src.len;
+    tok = get_u8(src, ip);
+    match read_ext_len(src, ip + 1, shr(tok, LZ4_CFG[#nibbleShift])) {
+        #truncated -> #truncated,
+        (lit_len, p1) -> if p1 + lit_len > n { #truncated } else if out.len + lit_len > max_out {
+            #outputOverflow
+        } else {
+            match copy_literals_ring(out, ring, src, p1, lit_len) {
+                RingCopyOut(out: o1, ring: r1) -> {
+                    p2 = p1 + lit_len;
+                    if p2 == n {
+                        if bitAnd(tok, LZ4_CFG[#nibbleMask]) != 0 { #truncated } else { (p2, o1, r1, true) }
+                    } else if p2 + LZ4_CFG[#offsetBytes] > n { #truncated } else {
+                        dist = read_u16_le(src, p2);
+                        match read_ext_len(
+                            src,
+                            p2 + LZ4_CFG[#offsetBytes],
+                            bitAnd(tok, LZ4_CFG[#nibbleMask]),
+                        ) {
+                            #truncated -> #truncated,
+                            (ml_raw, p3) -> {
+                                ml = ml_raw + LZ4_CFG[#minMatch];
+                                if dist <= 0 { #corruptBlock } else if o1.len + ml > max_out {
+                                    #outputOverflow
+                                } else {
+                                    match copy_match_ring(o1, r1, dist, ml) {
+                                        #badOffset -> #corruptBlock,
+                                        RingCopyOut(out: o2, ring: r2) -> (p3, o2, r2, p3 >= n),
+                                    }
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Decompresses one LZ4 block using streaming `RC == 1` `RingBuf`, returning `RingCopyOut`.
+lz4_decompress_block_stream(src: [int], ring_in: RingBuf, max_out: int) -> RingCopyOut | Lz4Error = if max_out
+    < 0 { #outputOverflow } else {
     st = loop {
         initial .ip = 0;
         initial .out: [int] = [];
         initial .ring = ring_in;
-        initial .done = n == 0;
+        initial .done = src.len == 0;
         initial .err: Lz4Error | #ok = #ok;
         while !.done && .err is #ok;
-        tok = get_u8(src, .ip);
-        match read_ext_len(src, .ip + 1, shr(tok, LZ4_CFG[#nibbleShift])) {
-            #truncated -> {
-                .err' = #truncated;
+        match lz4_decode_seq_step(src, .ip, .out, .ring, max_out) {
+            (e is Lz4Error) -> {
+                .out' = [];
+                .ring' = empty_ring();
+                .err' = e;
             },
-            (lit_len, p1) -> if p1 + lit_len > n {
-                .err' = #truncated;
-            } else if .out.len + lit_len > max_out {
-                .err' = #outputOverflow;
-            } else {
-                c1 = copy_literals_ring(.out, .ring, src, p1, lit_len);
-                p2 = p1 + lit_len;
-                if p2 == n {
-                    .out' = c1.out;
-                    .ring' = c1.ring;
-                    .ip' = p2;
-                    .done' = true;
-                } else if p2 + LZ4_CFG[#offsetBytes] > n {
-                    .err' = #truncated;
-                } else {
-                    dist = read_u16_le(src, p2);
-                    match read_ext_len(src, p2 + LZ4_CFG[#offsetBytes], bitAnd(tok, LZ4_CFG[#nibbleMask])) {
-                        #truncated -> {
-                            .err' = #truncated;
-                        },
-                        (ml_raw, p3) -> {
-                            ml = ml_raw + LZ4_CFG[#minMatch];
-                            if dist <= 0 {
-                                .err' = #corruptBlock;
-                            } else if c1.out.len + ml > max_out {
-                                .err' = #outputOverflow;
-                            } else {
-                                match copy_match_ring(c1.out, c1.ring, dist, ml) {
-                                    #badOffset -> {
-                                        .err' = #corruptBlock;
-                                    },
-                                    c2 -> {
-                                        .out' = c2.out;
-                                        .ring' = c2.ring;
-                                        .ip' = p3;
-                                        if p3 >= n {
-                                            .done' = true;
-                                        }
-                                    },
-                                };
-                            }
-                        },
-                    };
-                }
+            (ip2, o2, r2, d2) -> {
+                .ip' = ip2;
+                .out' = o2;
+                .ring' = r2;
+                .done' = d2;
             },
         };
     };
     match st.err { #ok -> RingCopyOut(out: st.out, ring: st.ring), e -> e }
-}
+};
 
 /// Decompresses a standalone LZ4 block into `[int]` with `max_out` fail-closed cap.
 lz4_decompress_block(src: [int], max_out: int) -> [int] | Lz4Error = match lz4_decompress_block_stream(
@@ -266,91 +290,154 @@ lz4_encode_frame(src: [int]) -> [int] {
     push_u32_le(push_u32_le(body, 0), xxh32(src, 0))
 }
 
-/// Decodes and validates an official LZ4 Frame (magic, header checksum, streaming blocks, `EndMark`, and
-/// optional block/content XXH32 checksums).
-lz4_decode_frame(frame: [int], max_out: int) -> [int] | Lz4Error = if frame.len < LZ4_CFG[#minFrameBytes] {
-    #truncated
-} else if read_u32_le(frame, 0) != LZ4_CFG[#frameMagic] { #badMagic } else {
+/// Maps valid LZ4 Frame `BD` Block MaxSize ID (`4..=7`) to its byte ceiling (`64 KiB..=4 MiB`).
+local lz4_bd_max_block(bd_id: int) -> int = if bd_id == LZ4_CFG[#bdMinId] {
+    LZ4_CFG[#defaultBlockMax]
+} else if bd_id == LZ4_CFG[#bdId5] { LZ4_CFG[#blkMax256k] } else if bd_id == LZ4_CFG[#bdId6] {
+    LZ4_CFG[#blkMax1m]
+} else { LZ4_CFG[#blkMax4m] };
+
+/// Decodes and validates an official LZ4 Frame (magic, header checksum, `BD` block ceiling, optional
+/// `Content Size`, independent/dependent blocks, `EndMark`, and optional block/content XXH32 checksums).
+lz4_decode_frame(frame: [int], max_out: int) -> [int] | Lz4Error = if max_out < 0 {
+    #outputOverflow
+} else if frame.len < LZ4_CFG[#minFrameBytes] { #truncated } else if read_u32_le(frame, 0)
+    != LZ4_CFG[#frameMagic] { #badMagic } else {
     flg = get_u8(frame, LZ4_CFG[#offFlg]);
     bd = get_u8(frame, LZ4_CFG[#offBd]);
     ver = bitAnd(shr(flg, LZ4_CFG[#verShift]), LZ4_CFG[#verMask]);
+    b_indep = bitAnd(flg, LZ4_CFG[#flgIndepBit]) != 0;
     has_bchk = bitAnd(flg, LZ4_CFG[#flgBchkBit]) != 0;
     has_csize = bitAnd(flg, LZ4_CFG[#flgCsizeBit]) != 0;
     has_cchk = bitAnd(flg, LZ4_CFG[#flgCchkBit]) != 0;
     has_dict = bitAnd(flg, 1) != 0;
+    bd_id = bitAnd(shr(bd, LZ4_CFG[#bdShift]), LZ4_CFG[#bdMask]);
     hdr_end = LZ4_CFG[#hdrBaseBytes]
         + (if has_csize then LZ4_CFG[#csizeBytes] else 0)
         + (if has_dict then LZ4_CFG[#dictBytes] else 0);
     if ver != 1
         || bitAnd(flg, LZ4_CFG[#flgResBit]) != 0
         || bitAnd(bd, LZ4_CFG[#bdResMask]) != 0
+        || bd_id < LZ4_CFG[#bdMinId]
         || frame.len < hdr_end + 1 { #badHeader } else {
         hc_exp = bitAnd(
             shr(xxh32(frame.slice(LZ4_CFG[#offFlg], hdr_end), 0), LZ4_CFG[#hcShift]),
             LZ4_CFG[#byteMask],
         );
         if get_u8(frame, hdr_end) != hc_exp { #headerChecksumMismatch } else {
-            decode_frame_blocks(frame, hdr_end + 1, has_bchk, has_cchk, max_out)
+            csize = if has_csize {
+                read_u32_le(frame, LZ4_CFG[#csizeOff])
+                    + shl(read_u32_le(frame, LZ4_CFG[#csizeOff] + LZ4_CFG[#u32Bytes]), LZ4_CFG[#shift32])
+            } else { -1 };
+            if csize >= 0 && csize > max_out { #outputOverflow } else {
+                decode_frame_blocks(
+                    frame,
+                    hdr_end + 1,
+                    b_indep,
+                    has_bchk,
+                    has_cchk,
+                    lz4_bd_max_block(bd_id),
+                    csize,
+                    max_out,
+                )
+            }
         }
     }
 };
 
-/// Streams LZ4 frame data blocks until `EndMark` (`0x00000000`) and verifies optional XXH32 checksums.
-local decode_frame_blocks(frame: [int], start_pos: int, has_bchk: bool, has_cchk: bool, max_out: int) -> [int]
-    | Lz4Error {
-    st = loop {
-        initial .pos = start_pos;
-        initial .out: [int] = [];
-        initial .ring = ring_new(ring_cap_for(max_out, LZ4_CFG[#defaultRingCap]));
-        initial .done = false;
-        initial .err: Lz4Error | #ok = #ok;
-        while !.done && .err is #ok;
-        if .pos + LZ4_CFG[#u32Bytes] > frame.len {
-            .err' = #truncated;
-        } else {
-            raw_sz = read_u32_le(frame, .pos);
-            p_data = .pos + LZ4_CFG[#u32Bytes];
-            if raw_sz == 0 {
-                .pos' = p_data;
-                .done' = true;
-            } else {
-                is_uncomp = bitAnd(raw_sz, LZ4_CFG[#uncompFlag]) != 0;
-                bsz = bitAnd(raw_sz, LZ4_CFG[#uncompFlag] - 1);
-                b_end = p_data + bsz;
-                chk_end = b_end + (if has_bchk then LZ4_CFG[#u32Bytes] else 0);
-                if chk_end > frame.len {
-                    .err' = #truncated;
-                } else if has_bchk && read_u32_le(frame, b_end) != xxh32(frame.slice(p_data, b_end), 0) {
-                    .err' = #checksumMismatch;
-                } else if is_uncomp {
-                    if .out.len + bsz > max_out {
-                        .err' = #outputOverflow;
-                    } else {
-                        c1 = copy_literals_ring(.out, .ring, frame, p_data, bsz);
-                        .out' = c1.out;
-                        .ring' = c1.ring;
-                        .pos' = chk_end;
+/// Decodes one LZ4 frame data block (`EndMark` or compressed/uncompressed payload) with `RC == 1` ring move.
+local decode_one_frame_block(
+    frame: [int],
+    pos: int,
+    out: [int],
+    ring: RingBuf,
+    b_indep: bool,
+    has_bchk: bool,
+    blk_max: int,
+    csize: int,
+    eff_max: int,
+) -> (int, [int], RingBuf, bool) | Lz4Error = if pos + LZ4_CFG[#u32Bytes] > frame.len { #truncated } else {
+    raw_sz = read_u32_le(frame, pos);
+    p_data = pos + LZ4_CFG[#u32Bytes];
+    if raw_sz == 0 { (p_data, out, empty_ring(), true) } else {
+        is_uncomp = bitAnd(raw_sz, LZ4_CFG[#uncompFlag]) != 0;
+        bsz = bitAnd(raw_sz, LZ4_CFG[#uncompFlag] - 1);
+        b_end = p_data + bsz;
+        chk_end = b_end + (if has_bchk then LZ4_CFG[#u32Bytes] else 0);
+        if chk_end > frame.len { #truncated } else if bsz > blk_max { #corruptBlock } else if has_bchk
+            && read_u32_le(frame, b_end) != xxh32(frame.slice(p_data, b_end), 0) { #checksumMismatch } else {
+            r_in = if b_indep {
+                match ring {
+                    RingBuf(buf: r_buf, mask: r_mask, pos: _, filled: _) -> RingBuf(
+                        buf: r_buf,
+                        mask: r_mask,
+                        pos: 0,
+                        filled: 0,
+                    ),
+                }
+            } else { ring };
+            if is_uncomp {
+                if out.len + bsz > eff_max {
+                    if csize >= 0 { #corruptBlock } else { #outputOverflow }
+                } else if b_indep { (chk_end, push_slice(out, frame, p_data, b_end), r_in, false) } else {
+                    match copy_literals_ring(out, r_in, frame, p_data, bsz) {
+                        RingCopyOut(out: o1, ring: r1) -> (chk_end, o1, r1, false),
                     }
-                } else {
-                    match lz4_decompress_block_stream(frame.slice(p_data, b_end), .ring, max_out - .out.len) {
-                        RingCopyOut(out: blk, ring: r1) -> {
-                            .out' = push_slice(.out, blk, 0, blk.len);
-                            .ring' = r1;
-                            .pos' = chk_end;
-                        },
-                        e -> {
-                            .err' = e;
-                        },
-                    };
+                }
+            } else {
+                rem_out = eff_max - out.len;
+                match lz4_decompress_block_stream(frame.slice(p_data, b_end), r_in, min(rem_out, blk_max)) {
+                    RingCopyOut(out: blk, ring: r1) -> (chk_end, push_slice(out, blk, 0, blk.len), r1, false),
+                    #outputOverflow -> if csize >= 0 || blk_max < rem_out { #corruptBlock } else {
+                        #outputOverflow
+                    },
+                    e -> e,
                 }
             }
         }
+    }
+};
+
+/// Streams LZ4 frame data blocks until `EndMark` (`0x00000000`) and verifies `BD` block ceilings, block
+/// independence, optional `Content Size`, optional XXH32 checksums, and exact frame termination.
+local decode_frame_blocks(
+    frame: [int],
+    start_pos: int,
+    b_indep: bool,
+    has_bchk: bool,
+    has_cchk: bool,
+    blk_max: int,
+    csize: int,
+    max_out: int,
+) -> [int] | Lz4Error {
+    eff_max = if csize >= 0 { min(max_out, csize) } else { max_out };
+    st = loop {
+        initial .pos = start_pos;
+        initial .out: [int] = [];
+        initial .ring = ring_new(ring_cap_for(eff_max, LZ4_CFG[#defaultRingCap]));
+        initial .done = false;
+        initial .err: Lz4Error | #ok = #ok;
+        while !.done && .err is #ok;
+        match decode_one_frame_block(frame, .pos, .out, .ring, b_indep, has_bchk, blk_max, csize, eff_max) {
+            (e is Lz4Error) -> {
+                .out' = [];
+                .ring' = empty_ring();
+                .err' = e;
+            },
+            (p2, o2, r2, d2) -> {
+                .pos' = p2;
+                .out' = o2;
+                .ring' = r2;
+                .done' = d2;
+            },
+        };
     };
     match st.err {
-        #ok -> if has_cchk {
+        #ok -> if csize >= 0 && st.out.len != csize { #corruptBlock } else if has_cchk {
             if st.pos + LZ4_CFG[#u32Bytes] > frame.len { #truncated } else if read_u32_le(frame, st.pos)
-                != xxh32(st.out, 0) { #checksumMismatch } else { st.out }
-        } else { st.out },
+                != xxh32(st.out, 0) { #checksumMismatch } else if st.pos + LZ4_CFG[#u32Bytes]
+                != frame.len { #corruptBlock } else { st.out }
+        } else if st.pos != frame.len { #corruptBlock } else { st.out },
         e -> e,
     }
 }

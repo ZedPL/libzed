@@ -1,0 +1,318 @@
+//! Thompson lockstep NFA simulation, epsilon-closure, and byte equivalence-class refinement kernels for
+//! `src.parsing.regex_dfa_match` (`PortCaps = []`).
+
+PortCaps = [];
+
+import src.parsing.regex_ast_nfa.{RX_CFG, RX_NFA, RegexNfa, nfa_class_matches};
+import src.parsing.regex_char_class.{rx_bs_empty, rx_bs_has, rx_bs_set, rx_fill_i};
+
+/// Byte alphabet and sentinel state constants for Thompson NFA execution.
+local NFA_M = { #byte_count -> 256, #lf -> 10, #no_state -> -1 };
+
+/// Reads integer at [i] from [xs] with fallback [d].
+local gi(xs: [int], i: int, d: int) -> int = xs[i] else #outOfBounds -> @sentinel d;
+
+/// Writes [v] at [i] in [xs] preserving unique Perceus ownership.
+local si(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> @sentinel xs;
+
+/// Reads byte at [i] from UTF-8 string [s], or `-1` when out of bounds.
+local sb_at(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> @sentinel -1;
+
+/// Returns `true` iff NFA state [sid] accepts input byte [b].
+@docHidden
+nfa_state_matches_byte(nfa: RegexNfa, sid: int, b: int) -> bool {
+    k = gi(nfa.kinds, sid, NFA_M[#no_state]);
+    if k == RX_NFA[#lit] { gi(nfa.arg, sid, NFA_M[#no_state]) == b } else if k == RX_NFA[#any] {
+        b != NFA_M[#lf]
+    } else if k == RX_NFA[#class] {
+        nfa_class_matches(nfa.class_words, gi(nfa.arg, sid, NFA_M[#no_state]), b)
+    } else { false }
+}
+
+/// Compacts equivalence-class IDs in [cls_of] to contiguous `0..<new_ne` (`<= 256`) so dead IDs are
+/// reclaimed.
+local compact_ec(cls_of: [int], num_ec: int) -> ([int], int) {
+    comp = loop b {
+        initial .remap = rx_fill_i(num_ec, NFA_M[#no_state]);
+        initial .out = rx_fill_i(NFA_M[#byte_count], 0);
+        initial .ne = 0;
+        while b < NFA_M[#byte_count];
+        old = gi(cls_of, b, 0);
+        id = gi(.remap, old, NFA_M[#no_state]);
+        if id < 0 {
+            nid = .ne;
+            .remap' = si(.remap, old, nid);
+            .out' = si(.out, b, nid);
+            .ne' = nid + 1;
+        } else {
+            .out' = si(.out, b, id);
+        }
+    };
+    (comp.out, comp.ne)
+}
+
+/// Refines byte equivalence classes [cls_of] against the byte predicate of NFA state [sid], compacting IDs
+/// back into `0..<256` whenever splits occur so `num_ec` never exceeds `256`.
+local refine_ec(cls_of: [int], num_ec: int, nfa: RegexNfa, sid: int) -> ([int], int) {
+    r = loop b {
+        initial .co = cls_of;
+        initial .ne = num_ec;
+        initial .smap = rx_fill_i(num_ec, NFA_M[#no_state]);
+        while b < NFA_M[#byte_count];
+        if nfa_state_matches_byte(nfa, sid, b) {
+            old = gi(.co, b, 0);
+            mapped = gi(.smap, old, NFA_M[#no_state]);
+            if mapped < 0 {
+                .smap' = si(.smap, old, .ne);
+                .co' = si(.co, b, .ne);
+                .ne' = .ne + 1;
+            } else {
+                .co' = si(.co, b, mapped);
+            }
+        }
+    };
+    if r.ne > num_ec { compact_ec(r.co, r.ne) } else { (r.co, r.ne) }
+}
+
+/// Partition-refines all 256 byte values into minimal equivalence classes for [nfa] in `O(S * 256)`.
+@docHidden
+build_equiv_classes(nfa: RegexNfa) -> ([int], [int]) {
+    raw = loop s {
+        initial .co = rx_fill_i(NFA_M[#byte_count], 0);
+        initial .ne = 1;
+        while s < nfa.kinds.len && .ne < NFA_M[#byte_count];
+        k = gi(nfa.kinds, s, NFA_M[#no_state]);
+        if k == RX_NFA[#lit] || k == RX_NFA[#any] || k == RX_NFA[#class] {
+            (co1, ne1) = refine_ec(.co, .ne, nfa, s);
+            .co' = co1;
+            .ne' = ne1;
+        }
+    };
+    comp = loop b {
+        initial .remap = rx_fill_i(raw.ne, NFA_M[#no_state]);
+        initial .b2e = rx_fill_i(NFA_M[#byte_count], 0);
+        initial .reps: [int] = [];
+        while b < NFA_M[#byte_count];
+        old = gi(raw.co, b, 0);
+        id = gi(.remap, old, NFA_M[#no_state]);
+        if id < 0 {
+            nid = .reps.len;
+            .remap' = si(.remap, old, nid);
+            .b2e' = si(.b2e, b, nid);
+            .reps' = .reps.push(b);
+        } else {
+            .b2e' = si(.b2e, b, id);
+        }
+    };
+    (comp.b2e, comp.reps)
+}
+
+/// Computes the epsilon closure of [seeds] in [nfa] as a [words]-word bitset.
+@docHidden
+eps_closure(nfa: RegexNfa, seeds: [int], words: int) -> [int] {
+    init = loop i {
+        initial .bs = rx_fill_i(words, 0);
+        initial .stk: [int] = [];
+        while i < seeds.len;
+        s = gi(seeds, i, NFA_M[#no_state]);
+        if s >= 0 && !rx_bs_has(.bs, s) {
+            .bs' = rx_bs_set(.bs, s);
+            .stk' = .stk.push(s);
+        }
+    };
+    loop head {
+        initial .bs = init.bs;
+        initial .q = init.stk;
+        while head < .q.len;
+        s = gi(.q, head, NFA_M[#no_state]);
+        if gi(nfa.kinds, s, NFA_M[#no_state]) == RX_NFA[#split] {
+            o1 = gi(nfa.out1, s, NFA_M[#no_state]);
+            o2 = gi(nfa.out2, s, NFA_M[#no_state]);
+            (bs1, q1) = if o1 >= 0 && !rx_bs_has(.bs, o1) { (rx_bs_set(.bs, o1), .q.push(o1)) } else {
+                (.bs, .q)
+            };
+            (bs2, q2) = if o2 >= 0 && !rx_bs_has(bs1, o2) { (rx_bs_set(bs1, o2), q1.push(o2)) } else {
+                (bs1, q1)
+            };
+            .bs' = bs2;
+            .q' = q2;
+        }
+    }.bs
+}
+
+/// Advances NFA bitset [bs] by one input byte [b] and takes the epsilon closure.
+@docHidden
+nfa_step_byte(nfa: RegexNfa, bs: [int], b: int, words: int, add_start: bool) -> [int] {
+    seeds = loop s {
+        initial .out: [int] = if add_start then [nfa.start] else [];
+        while s < nfa.kinds.len;
+        if rx_bs_has(bs, s) && nfa_state_matches_byte(nfa, s, b) {
+            o1 = gi(nfa.out1, s, NFA_M[#no_state]);
+            if o1 >= 0 {
+                .out' = .out.push(o1);
+            }
+        }
+    }.out;
+    eps_closure(nfa, seeds, words)
+}
+
+/// Expands one seed `(seed_sid, seed_start)` through `#split` epsilon transitions into
+/// `(closed_list, closed_st)` without revisiting already-visited states.
+local nfa_eps_expand_one(
+    nfa: RegexNfa,
+    num_st: int,
+    seed_sid: int,
+    seed_start: int,
+    closed_list: [int],
+    closed_st: [int],
+) -> ([int], [int]) = if seed_sid < 0
+    || seed_sid >= num_st
+    || gi(closed_st, seed_sid, NFA_M[#no_state]) >= 0 { (closed_list, closed_st) } else {
+    q_start = closed_list.len;
+    cl0 = closed_list.push(seed_sid);
+    cs0 = si(closed_st, seed_sid, seed_start);
+    exp = loop {
+        initial head = q_start;
+        initial .cl = cl0;
+        initial .cs = cs0;
+        while head < .cl.len;
+        u = gi(.cl, head, NFA_M[#no_state]);
+        if gi(nfa.kinds, u, NFA_M[#no_state]) == RX_NFA[#split] {
+            o1 = gi(nfa.out1, u, NFA_M[#no_state]);
+            o2 = gi(nfa.out2, u, NFA_M[#no_state]);
+            (cl1, cs1) = if o1 >= 0 && o1 < num_st && gi(.cs, o1, NFA_M[#no_state]) < 0 {
+                (.cl.push(o1), si(.cs, o1, seed_start))
+            } else { (.cl, .cs) };
+            (cl2, cs2) = if o2 >= 0 && o2 < num_st && gi(cs1, o2, NFA_M[#no_state]) < 0 {
+                (cl1.push(o2), si(cs1, o2, seed_start))
+            } else { (cl1, cs1) };
+            .cl' = cl2;
+            .cs' = cs2;
+        }
+        head' = head + 1;
+    };
+    (exp.cl, exp.cs)
+};
+
+/// Advances active closed states [cl_all] by input byte [b], resetting touched slots in [cs_all] and
+/// [nxt_vis] in place so Perceus preserves `RC = 1` ownership across steps.
+local nfa_find_step(
+    nfa: RegexNfa,
+    num_st: int,
+    cl_all: [int],
+    cs_all: [int],
+    nxt_vis: [int],
+    bs1: int,
+    b: int,
+) -> ([int], [int], [int], [int]) {
+    step = loop idx {
+        initial .cs = cs_all;
+        initial .ns_s: [int] = [];
+        initial .ns_st: [int] = [];
+        initial .nvis = nxt_vis;
+        while idx < cl_all.len;
+        u = gi(cl_all, idx, NFA_M[#no_state]);
+        s0 = gi(.cs, u, NFA_M[#no_state]);
+        cs1 = si(.cs, u, NFA_M[#no_state]);
+        if s0 >= 0 && (bs1 < 0 || s0 <= bs1) && nfa_state_matches_byte(nfa, u, b) {
+            o1 = gi(nfa.out1, u, NFA_M[#no_state]);
+            if o1 >= 0 && o1 < num_st && gi(.nvis, o1, NFA_M[#no_state]) < 0 {
+                .cs' = cs1;
+                .ns_s' = .ns_s.push(o1);
+                .ns_st' = .ns_st.push(s0);
+                .nvis' = si(.nvis, o1, 1);
+            } else {
+                .cs' = cs1;
+            }
+        } else {
+            .cs' = cs1;
+        }
+    };
+    clean_vis = loop idx {
+        initial .nv = step.nvis;
+        while idx < step.ns_s.len;
+        .nv' = si(.nv, gi(step.ns_s, idx, 0), NFA_M[#no_state]);
+    }.nv;
+    (step.ns_s, step.ns_st, step.cs, clean_vis)
+}
+
+/// Executes lockstep Thompson NFA simulation over [text] in full or unanchored mode.
+@docHidden
+nfa_match_impl(nfa: RegexNfa, text: Utf8String, full: bool) -> bool {
+    words = (nfa.kinds.len + RX_CFG[#word_bits] - 1) div RX_CFG[#word_bits];
+    n = text.byte_len;
+    bs0 = eps_closure(nfa, [nfa.start], words);
+    r = loop i {
+        initial .bs = bs0;
+        initial .hit = !full && rx_bs_has(bs0, nfa.accept);
+        while i < n && !.hit && !(full && rx_bs_empty(.bs));
+        nxt = nfa_step_byte(nfa, .bs, sb_at(text, i), words, !full);
+        .bs' = nxt;
+        if !full && rx_bs_has(nxt, nfa.accept) {
+            .hit' = true;
+        }
+    };
+    if full then rx_bs_has(r.bs, nfa.accept) else r.hit
+}
+
+/// Finds the leftmost-longest match `(start, end)` of [nfa] in [text] in guaranteed linear time `O(S * n)`
+/// via sorted-start lockstep Thompson NFA simulation.
+@docHidden
+nfa_find_impl(nfa: RegexNfa, text: Utf8String) -> (int, int) | #noMatch {
+    num_st = nfa.kinds.len;
+    if num_st <= 0 || nfa.start < 0 || !nfa_match_impl(nfa, text, false) { #noMatch } else {
+        n = text.byte_len;
+        res = loop i {
+            initial .best_s = NFA_M[#no_state];
+            initial .best_e = NFA_M[#no_state];
+            initial .seeds_s: [int] = [];
+            initial .seeds_st: [int] = [];
+            initial .closed_st = rx_fill_i(num_st, NFA_M[#no_state]);
+            initial .nxt_vis = rx_fill_i(num_st, NFA_M[#no_state]);
+            initial .done = false;
+            while i <= n && !.done;
+            exp0 = loop idx {
+                initial .cl: [int] = [];
+                initial .cs = .closed_st;
+                while idx < .seeds_s.len;
+                s = gi(.seeds_s, idx, NFA_M[#no_state]);
+                s0 = gi(.seeds_st, idx, NFA_M[#no_state]);
+                if .best_s < 0 || s0 <= .best_s {
+                    (cl1, cs1) = nfa_eps_expand_one(nfa, num_st, s, s0, .cl, .cs);
+                    .cl' = cl1;
+                    .cs' = cs1;
+                }
+            };
+            (cl_all, cs_all) = if .best_s < 0 {
+                nfa_eps_expand_one(nfa, num_st, nfa.start, i, exp0.cl, exp0.cs)
+            } else { (exp0.cl, exp0.cs) };
+            sa = gi(cs_all, nfa.accept, NFA_M[#no_state]);
+            (bs1, be1) = if sa >= 0 && (.best_s < 0 || sa < .best_s || sa == .best_s && i > .best_e) {
+                (sa, i)
+            } else { (.best_s, .best_e) };
+            if i == n || cl_all.len == 0 {
+                .best_s' = bs1;
+                .best_e' = be1;
+                .closed_st' = cs_all;
+                .done' = true;
+            } else {
+                (ns_s, ns_st, cs_clean, vis_clean) = nfa_find_step(
+                    nfa,
+                    num_st,
+                    cl_all,
+                    cs_all,
+                    .nxt_vis,
+                    bs1,
+                    sb_at(text, i),
+                );
+                .best_s' = bs1;
+                .best_e' = be1;
+                .seeds_s' = ns_s;
+                .seeds_st' = ns_st;
+                .closed_st' = cs_clean;
+                .nxt_vis' = vis_clean;
+            }
+        };
+        if res.best_s >= 0 { (res.best_s, res.best_e) } else { #noMatch }
+    }
+}

@@ -1,0 +1,222 @@
+//! Flat-array slot, BFS traversal, and invariant verification kernels for `KeyedGraph`
+//! (`libzed.collections.keyed_graph_view`, `PortCaps = []`).
+//!
+//! Leaf internal submodule backing `keyed_graph_backlinks` with acyclic imports.
+
+PortCaps = [];
+
+import src.collections.robin_hood.{RobinHoodMap, rh_get};
+
+local BOOL_SCORE = { true -> 1, false -> 0 };
+
+local KG_NONE = -1;
+
+local EMPTY_PAIR = (-1, -1);
+
+/// Bounds-guarded boolean read returning `false` on out-of-bounds.
+@docHidden
+kg_get_bool(xs: [bool], i: int) -> bool = xs[i] else #outOfBounds -> @sentinel false;
+
+local set_bool(xs: [bool], i: int, v: bool) -> [bool] = xs.set(i, v) else #outOfBounds -> @sentinel xs;
+
+local get_i(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel KG_NONE;
+
+local get_iv(xs: [[int]], i: int) -> [int] = xs[i] else #outOfBounds -> @sentinel [];
+
+local get_pair(xs: [(int, int)], i: int) -> (int, int) = xs[i] else #outOfBounds -> @sentinel EMPTY_PAIR;
+
+local get_pv(xs: [[(int, int)]], i: int) -> [(int, int)] = xs[i] else #outOfBounds -> @sentinel [];
+
+/// Returns an empty placeholder `RobinHoodMap` used for Perceus `RC == 1` field stealing.
+@docHidden
+kg_empty_rh() -> RobinHoodMap = RobinHoodMap(keys: [], vals: [], psl: [], cap: 8, len: 0, mask: 7);
+
+/// Looks up [k] in the dual `int` / `Utf8String` keyspace index.
+@docHidden
+kg_index_get(
+    int_index: RobinHoodMap,
+    str_index: Map(Utf8String, int),
+    k: int | Utf8String,
+) -> int | #notFound = if k is int { rh_get(int_index, k) } else { str_index.get(k) };
+
+/// Resolves live dense slot for [k], returning `#notFound` if absent or dead.
+@docHidden
+kg_slot_of(
+    int_index: RobinHoodMap,
+    str_index: Map(Utf8String, int),
+    live: [bool],
+    k: int | Utf8String,
+) -> int | #notFound = match kg_index_get(int_index, str_index, k) {
+    #notFound -> #notFound,
+    s -> if kg_get_bool(live, s) { s } else { #notFound },
+};
+
+/// Checks in `O(1)` zero-alloc that raw intrusive handle fields match `(owner, target, out_i, bl_i)`.
+@docHidden
+kg_handles_match(
+    o_target: int,
+    o_bl: int,
+    b_owner: int,
+    b_out: int,
+    owner: int,
+    target: int,
+    out_i: int,
+    bl_i: int,
+) -> bool = BOOL_SCORE[o_target == target]
+    + BOOL_SCORE[o_bl == bl_i]
+    + BOOL_SCORE[b_owner == owner]
+    + BOOL_SCORE[b_out == out_i]
+    == 4;
+
+/// Allocates or recycles a dense slot from `(live, free_slots)`, returning `(live', free', slot, reused)`.
+@docHidden
+kg_alloc_slot(live: [bool], free_slots: [int], entries_len: int) -> ([bool], [int], int, bool) {
+    if free_slots.len > 0 {
+        (nfs, slot) = free_slots.pop() else #empty -> @sentinel (([], 0));
+        (set_bool(live, slot, true), nfs, slot, true)
+    } else { (live.push(true), free_slots, entries_len, false) }
+}
+
+/// Marks slot [su] dead and pushes it onto [free_slots] in-place under `RC == 1`.
+@docHidden
+kg_release_slot(live: [bool], free_slots: [int], su: int) -> ([bool], [int]) = (
+    set_bool(live, su, false),
+    free_slots.push(su),
+);
+
+/// Cycle-safe `O(V + E)` flat-array BFS from [start_slot] over [adj], returning visited slot indices.
+@docHidden
+kg_bfs_order(start_slot: int, cap: int, adj: [[int]]) -> [int] {
+    vis0 = loop i {
+        initial .vs: [bool] = [];
+        while i < cap;
+        .vs' = .vs.push(false);
+    }.vs;
+    loop {
+        initial .q: [int] = [start_slot];
+        initial .head = 0;
+        initial .vis = set_bool(vis0, start_slot, true);
+        initial .order: [int] = [];
+        while .head < .q.len;
+        cur = .q[.head];
+        nbrs = get_iv(adj, cur);
+        pushed = loop j {
+            initial .q_in = .q;
+            initial .v_in = .vis;
+            while j < nbrs.len;
+            t = get_i(nbrs, j);
+            if !kg_get_bool(.v_in, t) {
+                .q_in' = .q_in.push(t);
+                .v_in' = set_bool(.v_in, t, true);
+            }
+        };
+        .q' = pushed.q_in;
+        .vis' = pushed.v_in;
+        .order' = .order.push(cur);
+        .head' = .head + 1;
+    }.order
+}
+
+local verify_out_edges(
+    u: int,
+    mapped_u: int,
+    outs_u: [(int, int)],
+    bls: [[(int, int)]],
+    live: [bool],
+    cap: int,
+) -> int = loop i {
+    initial .err = BOOL_SCORE[mapped_u != u];
+    while i < outs_u.len;
+    (target, bl_idx) = get_pair(outs_u, i);
+    t_bls = get_pv(bls, target);
+    (b_owner, b_out) = get_pair(t_bls, bl_idx);
+    ok_s = BOOL_SCORE[target >= 0]
+        + BOOL_SCORE[target < cap]
+        + BOOL_SCORE[kg_get_bool(live, target)]
+        + BOOL_SCORE[bl_idx >= 0]
+        + BOOL_SCORE[bl_idx < t_bls.len]
+        + BOOL_SCORE[kg_handles_match(target, bl_idx, b_owner, b_out, u, target, i, bl_idx)];
+    .err' = .err + (6 - ok_s);
+}.err;
+
+local verify_backlinks(
+    u: int,
+    init_err: int,
+    bls_u: [(int, int)],
+    outs: [[(int, int)]],
+    live: [bool],
+    cap: int,
+) -> int = loop j {
+    initial .err = init_err;
+    while j < bls_u.len;
+    (owner, out_idx) = get_pair(bls_u, j);
+    o_outs = get_pv(outs, owner);
+    (o_target, o_bl) = get_pair(o_outs, out_idx);
+    ok_s = BOOL_SCORE[owner >= 0]
+        + BOOL_SCORE[owner < cap]
+        + BOOL_SCORE[kg_get_bool(live, owner)]
+        + BOOL_SCORE[out_idx >= 0]
+        + BOOL_SCORE[out_idx < o_outs.len]
+        + BOOL_SCORE[kg_handles_match(o_target, o_bl, owner, out_idx, owner, u, out_idx, j)];
+    .err' = .err + (6 - ok_s);
+}.err;
+
+local verify_freelist(
+    live: [bool],
+    free_slots: [int],
+    cap: int,
+    live_seen: int,
+    scan_bad: int,
+) -> bool = loop i {
+    initial .seen = live;
+    initial .ok = scan_bad == 0 && free_slots.len == cap - live_seen;
+    while i < free_slots.len && .ok;
+    slot = free_slots[i];
+    if slot < 0 || slot >= cap || kg_get_bool(.seen, slot) {
+        .ok' = false;
+    } else {
+        .seen' = set_bool(.seen, slot, true);
+    }
+}.ok;
+
+/// Verifies all structural, intrusive handle, bijection, and free-list invariants on flat graph arrays.
+@docHidden
+kg_verify_graph_invariants(
+    live: [bool],
+    free_slots: [int],
+    mapped: [int],
+    outs: [[(int, int)]],
+    bls: [[(int, int)]],
+    live_count: int,
+    edge_count: int,
+    index_count: int,
+) -> bool {
+    cap = outs.len;
+    scan = loop u {
+        initial .bad = BOOL_SCORE[live.len != cap];
+        initial .live_seen = 0;
+        initial .out_seen = 0;
+        initial .bl_seen = 0;
+        while u < cap;
+        outs_u = get_pv(outs, u);
+        bls_u = get_pv(bls, u);
+        if kg_get_bool(live, u) {
+            (.live_seen', .out_seen', .bl_seen') = (
+                .live_seen + 1,
+                .out_seen + outs_u.len,
+                .bl_seen + bls_u.len,
+            );
+            outs_bad = verify_out_edges(u, get_i(mapped, u), outs_u, bls, live, cap);
+            .bad' = .bad + verify_backlinks(u, outs_bad, bls_u, outs, live, cap);
+        } else {
+            .bad' = .bad + BOOL_SCORE[outs_u.len != 0] + BOOL_SCORE[bls_u.len != 0];
+        }
+    };
+    free_ok = verify_freelist(live, free_slots, cap, scan.live_seen, scan.bad);
+    total = BOOL_SCORE[free_ok]
+        + BOOL_SCORE[scan.live_seen == live_count]
+        + BOOL_SCORE[scan.out_seen == edge_count]
+        + BOOL_SCORE[scan.bl_seen == edge_count]
+        + BOOL_SCORE[index_count == live_count];
+    total == 5
+}

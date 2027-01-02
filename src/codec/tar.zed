@@ -14,7 +14,6 @@ import src.codec.archive_base.{
     ArchiveLimits,
     archive_empty_entries,
     archive_limits_default,
-    archive_trim_nul,
     archive_validate_path,
 };
 import src.codec.crc.{codec_append, codec_empty, codec_get_u8, codec_slice_bytes, codec_zeros};
@@ -62,6 +61,30 @@ struct TarScan {
     err: int[0..=4],
 }
 
+/// Strips only trailing NUL padding from a GNU `'L'` longname payload so embedded NUL smuggling survives into
+/// `archive_validate_path` and fails closed.
+local tar_trim_trailing_nuls(data: [int], start: int, len: int) -> [int] {
+    end_len = loop {
+        initial .k = len;
+        while .k > 0 && codec_get_u8(data, start + .k - 1) == 0;
+        .k' = .k - 1;
+    }.k;
+    codec_slice_bytes(data, start, end_len)
+}
+
+/// Verifies that all trailing bytes after a zero sentinel block are 512-byte aligned and strictly zero,
+/// blocking single-vs-double zero-block TAR smuggling differentials.
+local tar_tail_is_zero_blocks(data: [int], start: int) -> bool = if start > data.len
+    || (data.len - start) mod TAR_FLAG[#blockBytes] != 0 { false } else {
+    loop {
+        initial i = start;
+        initial .ok = true;
+        while i < data.len && .ok;
+        .ok' = codec_get_u8(data, i) == 0;
+        i' = i + 1;
+    }.ok
+};
+
 /// Processes a metadata extension block (`'L'` = 76 GNU longname, `'x'` = 120 PAX per-entry header, `'g'` =
 /// 103 PAX global header), updating pending overrides in `cur`.
 local tar_step_meta(cur: TarScan, data: [int], limits: ArchiveLimits, tflag: int, hdr_sz: int) -> TarScan {
@@ -71,8 +94,8 @@ local tar_step_meta(cur: TarScan, data: [int], limits: ArchiveLimits, tflag: int
         dstart = cur.pos + TAR_FLAG[#blockBytes];
         if hdr_sz > limits.max_uncompressed_bytes { cur with { err = 4 } } else if padded
             > data.len - dstart { cur with { err = 1 } } else if tflag == TAR_FLAG[#gnuLongName] {
-            // GNU `'L'` longname payload holds a non-empty NUL-terminated path for the next entry.
-            lp = archive_trim_nul(data, dstart, hdr_sz);
+            // GNU `'L'` longname payload holds a non-empty path with optional trailing NUL padding.
+            lp = tar_trim_trailing_nuls(data, dstart, hdr_sz);
             if lp.len == 0 { cur with { err = 1 } } else {
                 cur with { pos = dstart + padded, next_path = lp }
             }
@@ -113,8 +136,10 @@ local tar_step_entry(cur: TarScan, data: [int], limits: ArchiveLimits, tflag: in
             clean_p = if is_dir && raw_p.len > 1 && codec_get_u8(raw_p, raw_p.len - 1) == TAR_FLAG[#slash] {
                 raw_p.slice(0, raw_p.len - 1)
             } else { raw_p };
-            if !archive_validate_path(clean_p) { cur with { err = 3 } } else if cur.entries.len
-                >= limits.max_entry_count
+            if !archive_validate_path(clean_p) { cur with { err = 3 } } else if is_dir && sz != 0 {
+                // POSIX directory entries (`'5'`) must carry zero payload bytes.
+                cur with { err = 1 }
+            } else if cur.entries.len >= limits.max_entry_count
                 || limits.max_uncompressed_bytes < 0
                 || sz > limits.max_uncompressed_bytes - cur.total_bytes { cur with { err = 4 } } else if tflag
                 == TAR_FLAG[#regNul]
@@ -146,8 +171,12 @@ local tar_step(cur: TarScan, data: [int], limits: ArchiveLimits) -> TarScan = if
     // Non-empty trailing fragment shorter than one 512-byte TAR block fails closed.
     cur with { err = 1 }
 } else if tar_block_is_zero(data, cur.pos) {
-    // Zero sentinel block marks end-of-archive; reject dangling `L`/`x` metadata.
-    if cur.next_path.len > 0 || cur.next_size >= 0 { cur with { err = 1 } } else { cur with { done = true } }
+    // Zero sentinel block marks end-of-archive; reject dangling `L`/`x` metadata or non-zero/unaligned tails.
+    if cur.next_path.len > 0
+        || cur.next_size >= 0
+        || !tar_tail_is_zero_blocks(data, cur.pos + TAR_FLAG[#blockBytes]) { cur with { err = 1 } } else {
+        cur with { done = true }
+    }
 } else if !tar_verify_checksum(data, cur.pos) { cur with { err = 2 } } else {
     match tar_parse_octal(data, cur.pos + TAR_FLAG[#sizeOff], TAR_FLAG[#sizeLen]) {
         #badTar -> cur with { err = 1 },

@@ -208,7 +208,7 @@ local jacobi_rot_cols(b: [f64], v: [f64], m: int, n: int, p: int, q: int, c: f64
     (b2, v2)
 }
 
-/// Runs one cyclic one-sided Jacobi SVD sweep on `B [m, n]` and `V [n, n]`.
+/// Runs one cyclic one-sided Jacobi SVD sweep on `B [m, n]` and `V [n, n]` with per-column scaling.
 local svd_jacobi_sweep(b: [f64], v: [f64], m: int, n: int, tol: f64) -> ([f64], [f64], bool) {
     st = loop p {
         initial .cb = b;
@@ -221,29 +221,63 @@ local svd_jacobi_sweep(b: [f64], v: [f64], m: int, n: int, tol: f64) -> ([f64], 
             initial .ich = .changed;
             while q < n;
             if q > p {
-                dots = loop r {
-                    initial .app = 0.0;
-                    initial .aqq = 0.0;
-                    initial .apq = 0.0;
+                scales = loop r {
+                    initial .sp = 0.0;
+                    initial .sq = 0.0;
                     while r < m;
-                    bp = mat_get_flat(.ib, n, r, p);
-                    bq = mat_get_flat(.ib, n, r, q);
-                    .app' = .app + bp * bp;
-                    .aqq' = .aqq + bq * bq;
-                    .apq' = .apq + bp * bq;
+                    ap = fabs(mat_get_flat(.ib, n, r, p));
+                    aq = fabs(mat_get_flat(.ib, n, r, q));
+                    if ap != ap || ap > .sp {
+                        .sp' = ap;
+                    }
+                    if aq != aq || aq > .sq {
+                        .sq' = aq;
+                    }
                 };
-                denom = sqrt(dots.app) * sqrt(dots.aqq);
-                if denom > 0.0 && is_finite_f64(denom) && fabs(dots.apq) > tol * denom {
-                    tau = (dots.aqq - dots.app) / (2.0 * dots.apq);
-                    atau = fabs(tau);
-                    t = if atau > EIGEN_TOL[#tauOverflow] then 0.5 / tau else if tau >= 0.0 then 1.0
-                        / (tau + sqrt(1.0 + tau * tau)) else -1.0 / (-tau + sqrt(1.0 + tau * tau));
-                    c = 1.0 / sqrt(1.0 + t * t);
-                    s = t * c;
-                    (nb, nv) = jacobi_rot_cols(.ib, .iv, m, n, p, q, c, s);
-                    .ib' = nb;
-                    .iv' = nv;
-                    .ich' = true;
+                sp: f64 = scales.sp;
+                sq: f64 = scales.sq;
+                if sp > 0.0 && sq > 0.0 && is_finite_f64(sp) && is_finite_f64(sq) {
+                    dots = loop r {
+                        initial .app = 0.0;
+                        initial .aqq = 0.0;
+                        initial .apq = 0.0;
+                        while r < m;
+                        bp = mat_get_flat(.ib, n, r, p) / sp;
+                        bq = mat_get_flat(.ib, n, r, q) / sq;
+                        .app' = .app + bp * bp;
+                        .aqq' = .aqq + bq * bq;
+                        .apq' = .apq + bp * bq;
+                    };
+                    denom = sqrt(dots.app) * sqrt(dots.aqq);
+                    if denom > 0.0 && is_finite_f64(denom) && fabs(dots.apq) > tol * denom {
+                        (ratio, num) = if sp >= sq {
+                            r_s = sq / sp;
+                            (r_s, r_s * r_s * dots.aqq - dots.app)
+                        } else {
+                            r_s = sp / sq;
+                            (r_s, dots.aqq - r_s * r_s * dots.app)
+                        };
+                        den = 2.0 * ratio * dots.apq;
+                        if den != 0.0 {
+                            tau = num / den;
+                            atau = fabs(tau);
+                            t = if !is_finite_f64(tau) || atau > EIGEN_TOL[#tauOverflow] {
+                                (ratio * dots.apq) / num
+                            } else if tau >= 0.0 {
+                                1.0 / (tau + sqrt(1.0 + tau * tau))
+                            } else {
+                                -1.0 / (-tau + sqrt(1.0 + tau * tau))
+                            };
+                            if t != 0.0 && is_finite_f64(t) {
+                                c = 1.0 / sqrt(1.0 + t * t);
+                                s = t * c;
+                                (nb, nv) = jacobi_rot_cols(.ib, .iv, m, n, p, q, c, s);
+                                .ib' = nb;
+                                .iv' = nv;
+                                .ich' = true;
+                            }
+                        }
+                    }
                 }
             }
         };
@@ -302,6 +336,62 @@ local svd_complete_column(u: [f64], m: int, n: int, col: int) -> [f64] {
     }.buf
 }
 
+/// Re-orthonormalizes `u[:, col]` against `u[:, 0..col-1]` when a tiny rank-deficient residual column
+/// failed to orthogonalize during Jacobi sweeps, falling back to `svd_complete_column` if it collapses.
+local svd_orthonormalize_column(u: [f64], m: int, n: int, col: int) -> [f64] {
+    max_dot = loop k {
+        initial .md = 0.0;
+        while k < col;
+        dot = fabs(
+            loop r {
+                initial .v = 0.0;
+                while r < m;
+                .v' = .v + mat_get_flat(u, n, r, col) * mat_get_flat(u, n, r, k);
+            }.v,
+        );
+        if dot != dot || dot > .md {
+            .md' = dot;
+        }
+    }.md;
+    if is_finite_f64(max_dot) && max_dot <= EIGEN_TOL[#jacobiConv] { u } else {
+        orthogonal = loop pass {
+            initial .buf = u;
+            while pass < 2;
+            .buf' = loop k {
+                initial .work = .buf;
+                while k < col;
+                dot = loop r {
+                    initial .v = 0.0;
+                    while r < m;
+                    .v' = .v + mat_get_flat(.work, n, r, col) * mat_get_flat(.work, n, r, k);
+                }.v;
+                .work' = loop r {
+                    initial .next = .work;
+                    while r < m;
+                    x = mat_get_flat(.next, n, r, col) - dot * mat_get_flat(.next, n, r, k);
+                    .next' = mat_set_flat(.next, n, r, col, x);
+                }.next;
+            }.work;
+        }.buf;
+        length = norm_l2(Tensor(shape: [m], strides: [n], offset: col, data: orthogonal));
+        if is_finite_f64(length) && length > 1.0e-6 {
+            loop r {
+                initial .buf = orthogonal;
+                while r < m;
+                x = mat_get_flat(.buf, n, r, col);
+                .buf' = mat_set_flat(.buf, n, r, col, x / length);
+            }.buf
+        } else {
+            cleared = loop r {
+                initial .buf = orthogonal;
+                while r < m;
+                .buf' = mat_set_flat(.buf, n, r, col, 0.0);
+            }.buf;
+            svd_complete_column(cleared, m, n, col)
+        }
+    }
+}
+
 /// One-sided Jacobi SVD for tall/square `A [m, n]` (`m >= n`), returning `U [m, n]`, `S [n]`, `Vt [n, n]`.
 local svd_tall(a: Tensor) -> SvdResult {
     m = get_int(a.shape, 0);
@@ -345,8 +435,11 @@ local svd_tall(a: Tensor) -> SvdResult {
     u_buf = loop col {
         initial .buf = normalized;
         while col < n;
-        if get_f64(ss_scaled, col) == 0.0 {
+        sig = get_f64(ss_scaled, col);
+        if sig == 0.0 {
             .buf' = svd_complete_column(.buf, m, n, col);
+        } else if is_finite_f64(sig) && col > 0 {
+            .buf' = svd_orthonormalize_column(.buf, m, n, col);
         }
     }.buf;
     ss = if do_scale then scale_vec(ss_scaled, scale, false) else ss_scaled;
@@ -391,8 +484,7 @@ mat2_rotate_meters(rot: Mat2Rot, v: Vec2Meters) -> Vec2Meters = Vec2Meters(
 );
 
 /// Physical-unit-safe mechanical work `W = F . d` (`"N" * "m" -> "J"`).
-vec2_work_joules(force: Vec2Newtons, disp: Vec2Meters) -> f64 with units("J") = force.x * disp.x
-    + force.y * disp.y;
+vec2_work_joules(f: Vec2Newtons, d: Vec2Meters) -> f64 with units("J") = f.x * d.x + f.y * d.y;
 
 /// Physical-unit-safe average speed `v = |d| / t` (`"m" / "s" -> "m/s"`).
 vec2_speed_mps(disp: Vec2Meters, dt: f64 with units("s")) -> f64 with units("m/s") {

@@ -1,0 +1,457 @@
+//! Internal dense `[[f64]]`/`[f64]` equilibration, Gaussian elimination, determinant-product, and Cholesky
+//! kernels for `src.linalg.structured` (`PortCaps = []`, strict-IEEE `f64`).
+
+PortCaps = [];
+
+import src.core.ieee754_bits.{frexp_pos, pow2_f64};
+
+local type LaMat = [[f64]];
+
+local TOL = { #piv -> 1.0e-13, #sym -> 1.0e-10, #chol -> 1.0e-14 };
+
+/// Bounds-checked vector read returning `0.0` out of range.
+@docHidden
+la_g(v: [f64], i: int) -> f64 = if i >= 0 && i < v.len then v[i] else 0.0;
+
+/// Bounds-checked matrix row read returning `[]` out of range.
+@docHidden
+la_r(m: [[f64]], i: int) -> [f64] = if i >= 0 && i < m.len then m[i] else [];
+
+/// Bounds-checked matrix element read returning `0.0` out of range.
+@docHidden
+la_at(m: [[f64]], i: int, j: int) -> f64 = la_g(la_r(m, i), j);
+
+/// Returns `true` iff every row from [i] onward has length [c].
+@docHidden
+la_rect(m: [[f64]], c: int, i: int) -> bool = i >= m.len || la_r(m, i).len == c && la_rect(m, c, i + 1);
+
+/// Returns `true` iff [m] is a non-empty square matrix.
+@docHidden
+la_sq(m: [[f64]]) -> bool = m.len > 0 && la_rect(m, m.len, 0);
+
+local la_e(n: int, k: int) -> [f64] = for i in 0..<n { if i == k then 1.0 else 0.0 };
+
+local la_bad(s: f64) -> bool = s != s || s == 0.0 || s == 1.0 / 0.0;
+
+/// Vector infinity norm (`s == 0.0`) or scaled sum-of-squares (`s > 0.0`) over [v].
+@docHidden
+la_nv(v: [f64], s: f64, i: int, a: f64) -> f64 = if i >= v.len { a } else {
+    x = la_g(v, i);
+    t = if s > 0.0 then x / s else fabs(x);
+    y = if s > 0.0 then a + t * t else if t > a then t else a;
+    la_nv(v, s, i + 1, if s == 0.0 && (x != x || a != a) then 0.0 / 0.0 else y)
+};
+
+/// Matrix infinity norm (`s == 0.0`) or scaled Frobenius sum-of-squares (`s > 0.0`) over [m].
+@docHidden
+la_nm(m: [[f64]], s: f64, i: int, a: f64) -> f64 {
+    if i >= m.len then a else la_nm(m, s, i + 1, la_nv(la_r(m, i), s, 0, a))
+}
+
+/// Inner product of slices `a[k..<hi]` and `b[k..<hi]` accumulated onto [r].
+@docHidden
+la_dot(a: [f64], b: [f64], k: int, hi: int, r: f64) -> f64 {
+    if k >= hi then r else la_dot(a, b, k + 1, hi, r + la_g(a, k) * la_g(b, k))
+}
+
+local la_col(m: LaMat, c: int) -> [f64] = for i in 0..<m.len { la_at(m, i, c) };
+
+/// Transposes dense matrix [a].
+@docHidden
+la_transpose(a: [[f64]]) -> [[f64]] = if a.len == 0 then [] else for c in 0..<la_r(a, 0).len {
+    la_col(a, c)
+};
+
+local la_ts(m: LaMat, b: [f64], bw: int, tol: f64, i: int, x: [f64]) -> [f64] | #singularMatrix = if bw < 0
+    && i >= m.len
+    || bw >= 0 && i < 0 { x } else {
+    row = la_r(m, i);
+    d = la_g(row, i);
+    if fabs(d) <= tol || d != d { #singularMatrix } else {
+        lo = if bw < 0 then 0 else i + 1;
+        hi = if bw < 0 then i else if i + bw + 1 < m.len then i + bw + 1 else m.len;
+        v = (la_g(b, i) - la_dot(row, x, lo, hi, 0.0)) / d;
+        nx = if bw < 0 then x.push(v) else if i >= 0 && i < x.len then x.set(i, v) else [];
+        la_ts(m, b, bw, tol, if bw < 0 then i + 1 else i - 1, nx)
+    }
+};
+
+local la_is_fin(v: f64) -> bool = v - v == 0.0;
+
+/// Scales every element of vector [xs] by `2^exp` (dividing when [div_mode] is `true`).
+@docHidden
+la_scale_vec(xs: [f64], exp: int, div_mode: bool) -> [f64] = if exp == 0 { xs } else {
+    f = pow2_f64(exp);
+    for i in 0..<xs.len { if div_mode then xs[i] / f else xs[i] * f }
+};
+
+/// Scales every element of matrix [m] by `2^exp` (dividing when [div_mode] is `true`).
+@docHidden
+la_scale_mat(m: [[f64]], exp: int, div_mode: bool) -> [[f64]] = if exp == 0 { m } else {
+    for i in 0..<m.len { la_scale_vec(m[i], exp, div_mode) }
+};
+
+local la_tri_scale(m: LaMat, lower: bool) -> f64 = loop i {
+    initial .mx = 0.0;
+    while i < m.len;
+    row = la_r(m, i);
+    .mx' = loop j {
+        initial .m = .mx;
+        while j < row.len;
+        if (if lower then j <= i else j >= i) {
+            v = fabs(la_g(row, j));
+            if v != v || v > .m {
+                .m' = v;
+            }
+        }
+    }.m;
+}.mx;
+
+/// Masks square matrix [a] to lower bandwidth [lbw] and upper bandwidth [ubw].
+@docHidden
+la_mask_band(a: [[f64]], lbw: int, ubw: int) -> [[f64]] {
+    n = a.len;
+    for i in 0..<n {
+        row = la_r(a, i);
+        for j in 0..<n { if j >= i - lbw && j <= i + ubw then la_g(row, j) else 0.0 }
+    }
+}
+
+/// Computes overflow-safe product of diagonal entries [xs].
+@docHidden
+la_det_prod(xs: [f64]) -> f64 {
+    st = loop i {
+        initial .mant = 1.0;
+        initial .exp = 0;
+        initial .sign = 1.0;
+        initial .has_zero = false;
+        initial .has_inf = false;
+        initial .has_nan = false;
+        while i < xs.len && !.has_nan;
+        v = la_g(xs, i);
+        if v != v {
+            .has_nan' = true;
+        } else if v == 0.0 {
+            .has_zero' = true;
+        } else if !la_is_fin(v) {
+            .has_inf' = true;
+            if v < 0.0 {
+                .sign' = -.sign;
+            }
+        } else {
+            (e, sig) = frexp_pos(fabs(v));
+            signed_sig = if v < 0.0 then -sig else sig;
+            next = .mant * signed_sig;
+            carry = fabs(next) >= 2.0;
+            .mant' = if carry then next * 0.5 else next;
+            .exp' = .exp + e + if carry then 1 else 0;
+        }
+    };
+    if st.has_nan || st.has_zero && st.has_inf { 0.0 / 0.0 } else if st.has_inf {
+        (if st.mant < 0.0 then -st.sign else st.sign) * (1.0 / 0.0)
+    } else if st.has_zero { 0.0 } else if st.exp == -1075 {
+        (st.mant * 0.5) * pow2_f64(-1074)
+    } else { st.mant * pow2_f64(st.exp) }
+}
+
+local la_piv(m: LaMat, c: int, r: int, re: int, br: int, bv: f64) -> int = if r >= re { br } else {
+    v = fabs(la_at(m, r, c));
+    if bv == bv && (v != v || v > bv) { la_piv(m, c, r + 1, re, r, v) } else {
+        la_piv(m, c, r + 1, re, br, bv)
+    }
+};
+
+local la_axpy(c: [f64], p: [f64], f: f64, j: int, hi: int) -> [f64] = if j >= hi { c } else {
+    la_axpy(if j >= 0 && j < c.len then c.set(j, c[j] - f * la_g(p, j)) else c, p, f, j + 1, hi)
+};
+
+local la_ebelow(m: LaMat, k: int, n: int, re: int, cs: int, r: int) -> LaMat = if r >= re { m } else {
+    p = la_r(m, k);
+    ck = la_at(m, r, k);
+    if ck == 0.0 { la_ebelow(m, k, n, re, cs, r + 1) } else {
+        f = ck / la_g(p, k);
+        c = la_r(m, r);
+        m_det = if r >= 0 && r < m.len then m.set(r, []) else m;
+        hi = if cs >= n || k + cs + 1 >= n then c.len else k + cs + 1;
+        c1 = la_axpy(c, p, f, k, hi);
+        c2 = if hi < n && n >= 0 && n < c1.len then c1.set(n, c1[n] - f * la_g(p, n)) else c1;
+        la_ebelow(if r >= 0 && r < m_det.len then m_det.set(r, c2) else m_det, k, n, re, cs, r + 1)
+    }
+};
+
+local la_aug(a: LaMat, b: [f64]) -> LaMat {
+    n = a.len;
+    for i in 0..<n {
+        row = la_r(a, i);
+        if b.len == 0 {
+            for j in 0..<(2 * n) { if j < n then la_g(row, j) else if j - n == i then 1.0 else 0.0 }
+        } else {
+            for j in 0..<(n + 1) { if j < n then la_g(row, j) else la_g(b, i) }
+        }
+    }
+}
+
+local la_gauss(
+    m: LaMat,
+    k: int,
+    n: int,
+    rb: (int, int),
+    tol: f64,
+    mant: f64,
+    exp: int,
+) -> (LaMat, f64, int, bool) | #singularMatrix {
+    if k >= n { (m, mant, exp, true) } else {
+        re = if k + rb[0] < n then k + rb[0] else n;
+        pr = la_piv(m, k, k, re, k, -1.0);
+        pv = la_at(m, pr, k);
+        if !la_is_fin(pv) { (m, 0.0 / 0.0, 0, false) } else if fabs(pv) <= tol { #singularMatrix } else {
+            m1 = if pr == k { m } else {
+                (rk, rpr) = (la_r(m, k), la_r(m, pr));
+                t: LaMat = if k >= 0 && k < m.len then m.set(k, rpr) else [];
+                if pr >= 0 && pr < t.len then t.set(pr, rk) else []
+            };
+            m2 = la_ebelow(m1, k, n, re, rb[1], k + 1);
+            (pe, psig) = frexp_pos(fabs(pv));
+            sp = if (pv < 0.0) != (pr != k) then -psig else psig;
+            next = mant * sp;
+            carry = fabs(next) >= 2.0;
+            nm = if carry then next * 0.5 else next;
+            ne = exp + pe + if carry then 1 else 0;
+            la_gauss(m2, k + 1, n, rb, tol, nm, ne)
+        }
+    }
+}
+
+local la_row_maxes(a: LaMat) -> [f64] = for i in 0..<a.len { la_nv(a[i], 0.0, 0, 0.0) };
+
+local la_col_maxes(a: LaMat) -> [f64] {
+    n = a.len;
+    for c in 0..<n {
+        loop r {
+            initial .mx = 0.0;
+            while r < n;
+            v = fabs(la_at(a, r, c));
+            if v > .mx {
+                .mx' = v;
+            }
+        }.mx
+    }
+}
+
+local la_min_vec(xs: [f64]) -> f64 = if xs.len == 0 { 0.0 } else {
+    loop i {
+        initial .mn = xs[0];
+        while i < xs.len;
+        if xs[i] < .mn {
+            .mn' = xs[i];
+        }
+    }.mn
+};
+
+local la_scale_rows_pow2(a: LaMat) -> (LaMat, int, bool) {
+    rm = la_row_maxes(a);
+    st = loop i {
+        initial .ok = true;
+        initial .esum = 0;
+        initial .divs: [f64] = [];
+        while i < rm.len && .ok;
+        v = la_g(rm, i);
+        if v == 0.0 {
+            .ok' = false;
+        } else {
+            (e, _) = frexp_pos(v);
+            .esum' = .esum + e;
+            .divs' = .divs.push(pow2_f64(e));
+        }
+    };
+    if !st.ok { ([], 0, false) } else {
+        scaled = for i in 0..<a.len {
+            d = la_g(st.divs, i);
+            row = a[i];
+            for j in 0..<row.len { row[j] / d }
+        };
+        (scaled, st.esum, true)
+    }
+}
+
+local la_scale_cols_pow2(a: LaMat) -> (LaMat, int, bool) {
+    cm = la_col_maxes(a);
+    st = loop j {
+        initial .ok = true;
+        initial .esum = 0;
+        initial .divs: [f64] = [];
+        while j < cm.len && .ok;
+        v = la_g(cm, j);
+        if v == 0.0 {
+            .ok' = false;
+        } else {
+            (e, _) = frexp_pos(v);
+            .esum' = .esum + e;
+            .divs' = .divs.push(pow2_f64(e));
+        }
+    };
+    if !st.ok { ([], 0, false) } else {
+        scaled = for i in 0..<a.len {
+            row = a[i];
+            for j in 0..<row.len { row[j] / la_g(st.divs, j) }
+        };
+        (scaled, st.esum, true)
+    }
+}
+
+/// Computes determinant of dense square matrix [a] via exact power-of-2 equilibration and Gaussian
+/// elimination.
+@docHidden
+la_det_dense(a: [[f64]]) -> f64 | #dimensionMismatch {
+    if !la_sq(a) { #dimensionMismatch } else {
+        s = la_nm(a, 0.0, 0, 0.0);
+        if s != s || s == 1.0 / 0.0 { 0.0 / 0.0 } else if s == 0.0 { 0.0 } else {
+            min_r = la_min_vec(la_row_maxes(a));
+            min_c = la_min_vec(la_col_maxes(a));
+            if min_r == 0.0 || min_c == 0.0 { 0.0 } else {
+                (eq_m, eq_exp, eq_ok) = if min_r < min_c {
+                    (m1, e1, ok1) = la_scale_rows_pow2(a);
+                    if !ok1 { ([], 0, false) } else {
+                        (m2, e2, ok2) = la_scale_cols_pow2(m1);
+                        (m2, e1 + e2, ok2)
+                    }
+                } else {
+                    (m1, e1, ok1) = la_scale_cols_pow2(a);
+                    if !ok1 { ([], 0, false) } else {
+                        (m2, e2, ok2) = la_scale_rows_pow2(m1);
+                        (m2, e1 + e2, ok2)
+                    }
+                };
+                if !eq_ok { 0.0 } else {
+                    match la_gauss(eq_m, 0, a.len, (a.len, a.len), 0.0, 1.0, eq_exp) {
+                        #singularMatrix -> 0.0,
+                        res -> if !res[3] { 0.0 / 0.0 } else if res[2] == -1075 {
+                            (res[1] * 0.5) * pow2_f64(-1074)
+                        } else { res[1] * pow2_f64(res[2]) },
+                    }
+                }
+            }
+        }
+    }
+}
+
+local la_sym_ok(a: LaMat, i: int, j: int, tol: f64) -> bool = if i >= a.len { true } else if j >= a.len {
+    la_sym_ok(a, i + 1, i + 2, tol)
+} else {
+    d = la_at(a, i, j) - la_at(a, j, i);
+    if d != d || fabs(d) > tol then false else la_sym_ok(a, i, j + 1, tol)
+};
+
+local la_cr(a: LaMat, lp: LaMat, i: int, j: int, t: f64, r: [f64]) -> [f64] | #notPositiveDefinite {
+    if j >= a.len { r } else if j > i { la_cr(a, lp, i, j + 1, t, r.push(0.0)) } else if j == i {
+        ds = la_at(a, i, i) - la_dot(r, r, 0, i, 0.0);
+        if ds <= t || ds != ds { #notPositiveDefinite } else { la_cr(a, lp, i, j + 1, t, r.push(sqrt(ds))) }
+    } else {
+        lj = la_r(lp, j);
+        lij = (la_at(a, i, j) - la_dot(r, lj, 0, j, 0.0)) / la_g(lj, j);
+        la_cr(a, lp, i, j + 1, t, r.push(lij))
+    }
+}
+
+local la_chol(a: LaMat, i: int, t: f64, r: LaMat) -> LaMat | #notPositiveDefinite = if i >= a.len { r } else {
+    match la_cr(a, r, i, 0, t, []) {
+        #notPositiveDefinite -> #notPositiveDefinite,
+        row -> la_chol(a, i + 1, t, r.push(row)),
+    }
+};
+
+/// Power-of-2 scaled Cholesky factorization `A / 2^e2 = L L^T` over dense matrix [a].
+@docHidden
+la_chol_scaled(a: [[f64]]) -> ([[f64]], int) | #notPositiveDefinite | #dimensionMismatch {
+    if !la_sq(a) { #dimensionMismatch } else {
+        s = la_nm(a, 0.0, 0, 0.0);
+        if la_bad(s) { #notPositiveDefinite } else {
+            (se, _) = frexp_pos(s);
+            e2 = if se > 100 || se < -100 then (if se mod 2 == 0 then se else se - 1) else 0;
+            as_ = la_scale_mat(a, e2, true);
+            eff_s = if e2 != 0 then s / pow2_f64(e2) else s;
+            if !la_sym_ok(as_, 0, 1, TOL[#sym] * eff_s) { #notPositiveDefinite } else {
+                match la_chol(as_, 0, TOL[#chol] * eff_s, []) {
+                    #notPositiveDefinite -> #notPositiveDefinite,
+                    l -> (l, e2),
+                }
+            }
+        }
+    }
+}
+
+/// Solves a single right-hand side [e] against matrix [a] using solver kind [k].
+@docHidden
+la_sol1(
+    a: [[f64]],
+    aux: [[f64]],
+    e: [f64],
+    tol: f64,
+    k: #gauss | #upper | #lower | #chol | #gaussAug,
+    rb: (int, int),
+) -> [f64] | #singularMatrix {
+    n = a.len;
+    if tol < 0.0 {
+        s = if k == #lower { la_tri_scale(a, true) } else if k == #upper { la_tri_scale(a, false) } else {
+            la_nm(a, 0.0, 0, 0.0)
+        };
+        if la_bad(s) { #singularMatrix } else if k == #gauss {
+            (se, sig) = frexp_pos(s);
+            use_exp = if se > 100 || se < -100 then se else 0;
+            as_ = la_scale_mat(a, use_exp, true);
+            es_ = la_scale_vec(e, use_exp, true);
+            eff_s = if use_exp != 0 then sig else s;
+            la_sol1(as_, aux, es_, TOL[#piv] * eff_s, k, rb)
+        } else { la_sol1(a, aux, e, TOL[#piv] * s, k, rb) }
+    } else if k == #lower { la_ts(a, e, -1, tol, 0, []) } else if k == #upper {
+        la_ts(a, e, n, tol, n - 1, la_e(n, -1))
+    } else if k == #chol {
+        yf = la_ts(a, e, -1, tol, 0, []);
+        match yf { #singularMatrix -> #singularMatrix, y -> la_ts(aux, y, n, tol, n - 1, la_e(n, -1)) }
+    } else {
+        match la_gauss(la_aug(a, e), 0, n, rb, tol, 1.0, 0) {
+            #singularMatrix -> #singularMatrix,
+            r -> if !r[3] { #singularMatrix } else {
+                la_ts(r[0], la_col(r[0], n), rb[1], tol, n - 1, la_e(n, -1))
+            },
+        }
+    }
+}
+
+/// Computes matrix inverse column-by-column for [a] using solver kind [k].
+@docHidden
+la_invc(
+    a: [[f64]],
+    aux: [[f64]],
+    tol: f64,
+    k: #gauss | #upper | #lower | #chol | #gaussAug,
+    c: int,
+    r: [[f64]],
+) -> [[f64]] | #singularMatrix {
+    n = a.len;
+    if tol < 0.0 {
+        s = if k == #lower { la_tri_scale(a, true) } else if k == #upper { la_tri_scale(a, false) } else {
+            la_nm(a, 0.0, 0, 0.0)
+        };
+        if la_bad(s) { #singularMatrix } else if k == #gauss {
+            (se, sig) = frexp_pos(s);
+            use_exp = if se > 100 || se < -100 then se else 0;
+            as_ = la_scale_mat(a, use_exp, true);
+            eff_s = if use_exp != 0 then sig else s;
+            match la_invc(as_, aux, TOL[#piv] * eff_s, k, 0, []) {
+                #singularMatrix -> #singularMatrix,
+                inv_sc -> la_scale_mat(inv_sc, use_exp, true),
+            }
+        } else { la_invc(a, aux, TOL[#piv] * s, k, 0, []) }
+    } else if c >= n { la_transpose(r) } else if k == #gauss {
+        match la_gauss(la_aug(a, []), 0, n, (n, n), tol, 1.0, 0) {
+            #singularMatrix -> #singularMatrix,
+            g -> if !g[3] then #singularMatrix else la_invc(g[0], [], tol, #gaussAug, 0, []),
+        }
+    } else {
+        res = if k == #gaussAug { la_ts(a, la_col(a, n + c), n, tol, n - 1, la_e(n, -1)) } else {
+            la_sol1(a, aux, la_e(n, c), tol, k, (n, n))
+        };
+        match res { #singularMatrix -> #singularMatrix, x -> la_invc(a, aux, tol, k, c + 1, r.push(x)) }
+    }
+}

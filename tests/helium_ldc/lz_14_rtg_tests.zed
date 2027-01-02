@@ -1,0 +1,381 @@
+//! Red-Then-Green (RTG) regression test suite for Libzed Audit Slice `lz_14` (`src/proto/`, `src/compress/`).
+//!
+//! Covers confirmed bugs `LZ_14-1` through `LZ_14-16` across:
+//! - `src/compress/ring_xxh32.zed`
+//! - `src/compress/lz4_frame.zed`
+//! - `src/compress/zstd_tables.zed`
+//! - `src/compress/zstd_block.zed`
+//! - `src/proto/protobuf.zed`
+//! - `src/proto/json_rpc/framing.zed`
+//! - `src/proto/json_rpc/json_parser.zed`
+//! - `src/proto/parity_driver.zed` & `src/proto/tests/json_rpc_coverage_tests.zed`
+//!
+//! Run under `ZED_RT_STRICT=1 ZED_S1_VERIFY_LIVE_ZERO=1` via both `zedc test` and `zedc run`; exits `0` iff
+//! all RTG checks pass with `0` leaked heap objects.
+
+import src.compress.lz4_frame.{LZ4_CFG, lz4_decode_frame, lz4_decompress_block, lz4_encode_frame};
+import src.compress.ring_xxh32.{get_u8, push_u32_le, ring_new, ring_push};
+import src.compress.zstd_block.{
+    ZstdSeq,
+    zstd_decode_block_stream,
+    zstd_decode_frame,
+    zstd_encode_compressed_block,
+    zstd_encode_frame,
+    zstd_encode_raw_block,
+    zstd_encode_rle_block,
+    zstd_state_new,
+};
+import src.compress.zstd_tables.{ZSTD_CFG, zstd_push_block_header};
+import src.proto.parity_driver.{run_proto_parity};
+import tests.helium_ldc.lz_14_helpers.{
+    case_lz14_10_invalid_offset_fail_closed,
+    case_lz14_11_pb_scan_packed_varint_fail_closed,
+    case_lz14_12_pb_sum_packed_slice_isolation,
+    case_lz14_13_rpc_parse_headers_sep_bounds,
+    case_lz14_14_u64max_size_and_rc1_ring_paths,
+    case_lz14_15_json_deep_nesting_no_cow,
+    case_lz14_16_forged_small_declared_size_bomb_early_reject,
+    case_lz14_oracles_xxh32_ring_wrap_and_pb_bigint,
+    lz4_make_hdr,
+    push_u64_le_local,
+    repeat_byte,
+};
+
+/// `LZ_14-1`: `parity_driver.run_proto_parity()` must be callable from tests without `E_MAIN_NOT_CALLABLE`.
+@test
+test_lz14_1_parity_driver_callable() -> bool = run_proto_parity() == 1111;
+
+/// `LZ_14-2`: `lz4_decode_frame` must parse and enforce the 8-byte `C.Size` field (`FLG` bit 3): reject
+/// `C.Size > max_out` early with `#outputOverflow` and reject `C.Size != out.len` with `#corruptBlock`.
+@test
+test_lz14_2_lz4_content_size_validation() -> bool {
+    // FLG = 0x68 (ver=1, B.Indep=1, B.Chk=0, C.Size=1, C.Chk=0, Dict=0), BD = 0x40 (64 KiB).
+    // 1. Forged huge C.Size = 100_000_000 with max_out = 64 -> must fail closed early with #outputOverflow.
+    hdr_bomb = lz4_make_hdr(push_u64_le_local([0x68, 0x40], 100000000));
+    fr_bomb = push_u32_le(hdr_bomb, 0);
+    bomb_rej = lz4_decode_frame(fr_bomb, 64) is #outputOverflow;
+
+    // 2. Forged C.Size = 99 when actual uncompressed block is 4 bytes -> must fail with #corruptBlock.
+    hdr_mis = lz4_make_hdr(push_u64_le_local([0x68, 0x40], 99));
+    blk4 = [65, 66, 67, 68];
+    fr_mis = push_u32_le(push_u32_le(hdr_mis, bitOr(4, LZ4_CFG[#uncompFlag])).concat(blk4), 0);
+    mis_rej = lz4_decode_frame(fr_mis, 256) is #corruptBlock;
+
+    // 3. Positive control: exact C.Size = 4 with 4-byte block -> must succeed.
+    hdr_ok = lz4_make_hdr(push_u64_le_local([0x68, 0x40], 4));
+    fr_ok = push_u32_le(push_u32_le(hdr_ok, bitOr(4, LZ4_CFG[#uncompFlag])).concat(blk4), 0);
+    ok_dec = match lz4_decode_frame(fr_ok, 256) { (xs is [int]) -> xs.len == 4, _ -> false };
+
+    bomb_rej && mis_rej && ok_dec
+}
+
+/// `LZ_14-3`: `lz4_decode_frame` must reject reserved `BD` block-size IDs `0..3` (`#badHeader`) and
+/// enforce `BD`-declared `Block MaxSize` (`64 KiB`..`4 MiB`) on both raw and decompressed block sizes.
+@test
+test_lz14_3_lz4_bd_reserved_and_block_max_size() -> bool {
+    // 1. Reserved BD values 0x00, 0x10, 0x20, 0x30 (Block MaxSize IDs 0..3) -> #badHeader.
+    r0 = lz4_decode_frame(push_u32_le(lz4_make_hdr([0x60, 0x00]), 0), 64) is #badHeader;
+    r1 = lz4_decode_frame(push_u32_le(lz4_make_hdr([0x60, 0x10]), 0), 64) is #badHeader;
+    r2 = lz4_decode_frame(push_u32_le(lz4_make_hdr([0x60, 0x20]), 0), 64) is #badHeader;
+    r3 = lz4_decode_frame(push_u32_le(lz4_make_hdr([0x60, 0x30]), 0), 64) is #badHeader;
+
+    // 2. BD = 0x40 (64 KiB = 65536 max block size), max_out = 131072, but a tiny compressed LZ4 block
+    // expands to 70000 bytes (> 65536 BD limit!) -> must fail closed with #corruptBlock.
+    // Build a 1-literal + RLE match (dist=1, ml=69999) LZ4 block:
+    // ml_extra = 69999 - 4 = 69995 = 15 + 274 * 255 + 110.
+    // tok = 0x1F (1 literal, ml_extra >= 15), lit = [65], offset = [1, 0], ext = [255 x 274, 110].
+    ext_ml = repeat_byte(255, 274).push(110);
+    bomb_blk = [0x1F, 65, 1, 0].concat(ext_ml);
+    hdr_64k = lz4_make_hdr([0x60, 0x40]);
+    fr_over_bd = push_u32_le(push_u32_le(hdr_64k, bomb_blk.len).concat(bomb_blk), 0);
+    over_bd_rej = lz4_decode_frame(fr_over_bd, 131072) is #corruptBlock;
+
+    // 3. Same 70000-byte block under BD = 0x50 (256 KiB max block size) -> must succeed!
+    hdr_256k = lz4_make_hdr([0x60, 0x50]);
+    fr_256k = push_u32_le(push_u32_le(hdr_256k, bomb_blk.len).concat(bomb_blk), 0);
+    ok_256k = match lz4_decode_frame(fr_256k, 131072) {
+        (xs is [int]) -> xs.len == 70000 && get_u8(xs, 69999) == 65,
+        _ -> false,
+    };
+
+    r0 && r1 && r2 && r3 && over_bd_rej && ok_256k
+}
+
+/// `LZ_14-4`: `lz4_decode_frame` must enforce `FLG` bit 5 (`B.Indep`): independent blocks (`B.Indep = 1`)
+/// must NOT back-reference previous blocks (`#corruptBlock`), while dependent blocks (`B.Indep = 0`) may.
+@test
+test_lz14_4_lz4_block_independence_isolation() -> bool {
+    // Block 1: uncompressed "ABCD" (4 bytes).
+    // Block 2: compressed block with 0 literals, offset=4, ml=4 ([0x00, 4, 0]) referencing Block 1!
+    blk1 = [65, 66, 67, 68];
+    blk2 = [0x00, 4, 0];
+    // Independent frame (FLG = 0x60: ver=1, B.Indep=1, no checksums) -> Block 2 MUST fail with #corruptBlock!
+    hdr_indep = lz4_make_hdr([0x60, 0x40]);
+    fr_indep = push_u32_le(
+        push_u32_le(
+            push_u32_le(hdr_indep, bitOr(4, LZ4_CFG[#uncompFlag])).concat(blk1),
+            blk2.len,
+        )
+            .concat(blk2),
+        0,
+    );
+    indep_rej = lz4_decode_frame(fr_indep, 64) is #corruptBlock;
+
+    // Dependent frame (FLG = 0x40: ver=1, B.Indep=0, no checksums) -> Block 2 MUST succeed ("ABCDABCD")!
+    hdr_dep = lz4_make_hdr([0x40, 0x40]);
+    fr_dep = push_u32_le(
+        push_u32_le(
+            push_u32_le(hdr_dep, bitOr(4, LZ4_CFG[#uncompFlag])).concat(blk1),
+            blk2.len,
+        )
+            .concat(blk2),
+        0,
+    );
+    dep_ok = match lz4_decode_frame(fr_dep, 64) {
+        (xs is [int]) -> xs.len == 8 && get_u8(xs, 4) == 65 && get_u8(xs, 7) == 68,
+        _ -> false,
+    };
+
+    indep_rej && dep_ok
+}
+
+/// `LZ_14-5`: LZ4 fail-closed checks on truncated last sequence with non-zero match nibble, negative
+/// `max_out < 0`, and trailing garbage bytes after a frame.
+@test
+test_lz14_5_lz4_truncated_nibble_neg_cap_trailing() -> bool {
+    // 1. [0x15, 65] has lit_len=1 and match_len_nibble=5, truncated before the 2-byte offset -> #truncated.
+    trunc_nib1 = lz4_decompress_block([0x15, 65], 64) is #truncated;
+    trunc_nib2 = lz4_decompress_block([0x1F, 65], 64) is #truncated;
+    // 2. Negative max_out < 0 on empty block and empty frame -> #outputOverflow.
+    neg_blk = lz4_decompress_block([], -1) is #outputOverflow;
+    neg_fr = lz4_decode_frame(lz4_encode_frame([]), -1) is #outputOverflow;
+    // 3. Trailing garbage bytes after valid LZ4 frame -> #corruptBlock.
+    good_fr = lz4_encode_frame([65, 66, 67, 68]);
+    trail_rej = lz4_decode_frame(good_fr.concat([0xDE, 0xAD]), 64) is #corruptBlock;
+    trunc_nib1 && trunc_nib2 && neg_blk && neg_fr && trail_rej
+}
+
+/// `LZ_14-6`: `zstd_decode_frame` must parse and enforce RFC 8878 `Window_Descriptor`: reject forged huge
+/// windows (`> 128 MiB`) with `#badHeader`, enforce `Block_Maximum_Size = min(win, 128 KiB)` and `off <= win`
+/// on small windows, and support valid `> 64 KiB` windows (up to `128 KiB`).
+@test
+test_lz14_6_zstd_window_descriptor_enforcement() -> bool {
+    magic = push_u32_le([], ZSTD_CFG[#frameMagic]);
+    raw2 = zstd_encode_raw_block([65, 66], true);
+
+    // 1. Forged absurd Window_Descriptor = 0xFF (windowLog=41, ~3.75 TiB) -> #badHeader.
+    huge_wd_rej = zstd_decode_frame(magic.concat([0x00, 0xFF]).concat(raw2), 64) is #badHeader;
+    // Boundary: Window_Descriptor = 0x89 (128 MiB + 16 MiB = 144 MiB > 128 MiB) -> #badHeader.
+    over_128m_rej = zstd_decode_frame(magic.concat([0x00, 0x89]).concat(raw2), 64) is #badHeader;
+
+    // 2. Small Window_Descriptor = 0x00 (Window_Size = 1024): block of 2000 bytes exceeds
+    // Block_Maximum_Size = min(1024, 131072) = 1024 -> #corruptBlock.
+    rle_2000 = zstd_encode_rle_block(65, 2000, true);
+    small_wd_blk_rej = zstd_decode_frame(magic.concat([0x00, 0x00]).concat(rle_2000), 4096) is #corruptBlock;
+
+    // 3. Small Window_Descriptor = 0x01 (Window_Size = 1024 + 128 = 1152, non-pow2!):
+    // Block 1 (1000B) + Block 2 (1000B) = 2000B output, then Block 3 uses match offset 1500
+    // (1152 < 1500 <= 2000, inside pow2 ring cap 2048!) -> MUST reject with #badOffset!
+    b1 = zstd_encode_rle_block(65, 1000, false);
+    b2 = zstd_encode_rle_block(66, 1000, false);
+    b3 = zstd_encode_compressed_block(
+        [],
+        false,
+        [ZstdSeq(lit_len: 0, offset_val: 1503, match_len: 4)],
+        true,
+    );
+    small_wd_off_rej = zstd_decode_frame(
+        magic.concat([0x00, 0x01]).concat(b1).concat(b2).concat(b3),
+        4096,
+    ) is #badOffset;
+
+    // 4. Valid 128 KiB window (Window_Descriptor = 0x38 -> Window_Size = 131072):
+    // Emit 70000 bytes in Block 1 (raw/RLE), then reference offset 70000 (> 65536!) in Block 2 -> succeed!
+    big_b1 = zstd_encode_rle_block(77, 70000, false);
+    big_b2 = zstd_encode_compressed_block(
+        [],
+        false,
+        [ZstdSeq(lit_len: 0, offset_val: 70003, match_len: 4)],
+        true,
+    );
+    win_128k_ok = match zstd_decode_frame(magic.concat([0x00, 0x38]).concat(big_b1).concat(big_b2), 131072) {
+        (xs is [int]) -> xs.len == 70004 && get_u8(xs, 70003) == 77,
+        _ -> false,
+    };
+
+    // 5. zstd_encode_frame on a 20000-byte (> 16 KiB) block must round-trip cleanly with RFC-valid window!
+    src20k = repeat_byte(90, 20000);
+    fr20k = zstd_encode_frame(zstd_encode_raw_block(src20k, true), src20k);
+    enc_20k_ok = match zstd_decode_frame(fr20k, 32768) {
+        (xs is [int]) -> xs.len == 20000 && get_u8(xs, 19999) == 90,
+        _ -> false,
+    };
+
+    huge_wd_rej && over_128m_rej && small_wd_blk_rej && small_wd_off_rej && win_128k_ok && enc_20k_ok
+}
+
+/// `LZ_14-7`: Zstd `Compressed_Block` (`btype = 2`) must enforce RFC 8878 §3.1.1.2 `Block_Maximum_Size`
+/// (`128 KiB = 131072`) on regenerated literals and total decompressed block size even if `max_out > 131072`.
+@test
+test_lz14_7_zstd_compressed_block_max_decompressed_size() -> bool {
+    st0 = zstd_state_new(1024);
+
+    // 1. 5-byte RLE_Literals bomb: ltype=1, sfmt=3 (20-bit regen), regen = 200000 (0x30D40) > 131072!
+    // b0 = 1 | (3 << 2) | ((0x0 << 4)) = 0x0D; b1 = (200000 >> 4) & 0xFF = 0xD4; b2 = (200000 >> 12) = 0x30.
+    // Followed by lit byte 65 and n_seq = 0. Total compressed block payload = 5 bytes!
+    lit_bomb_payload = [0x0D, 0xD4, 0x30, 65, 0];
+    lit_bomb_blk = zstd_push_block_header([], true, 2, lit_bomb_payload.len).concat(lit_bomb_payload);
+    lit_bomb_rej = zstd_decode_block_stream(lit_bomb_blk, 0, st0, 262144) is #corruptBlock;
+
+    // 2. 12-byte RLE-sequences bomb after 4 history bytes in ring:
+    // n_seq = 5000 (2-byte: [147, 136]), modes = 84 (RLE), ll_c=0 (ll=0), of_c=0 (ov=1 -> rep2=4),
+    // ml_c=31 (ml=34, 0 extra bits) -> 5000 * 34 = 170000 bytes (> 131072 max block size!).
+    r4 = ring_push(ring_push(ring_push(ring_push(ring_new(1024), 65), 65), 65), 65);
+    st1 = st0 with { ring = r4 };
+    seq_bomb_payload = [0x00, 147, 136, 84, 0, 0, 31, 1];
+    seq_bomb_blk = zstd_push_block_header([], true, 2, seq_bomb_payload.len).concat(seq_bomb_payload);
+    seq_bomb_rej = zstd_decode_block_stream(seq_bomb_blk, 0, st1, 262144) is #corruptBlock;
+
+    lit_bomb_rej && seq_bomb_rej
+}
+
+/// `LZ_14-8`: Zstd fail-closed checks on unconsumed sequence bitstream bits, trailing bytes after
+/// `n_seq == 0`, negative `pos < 0` / `max_out < 0`, and trailing garbage bytes after a Zstd frame.
+@test
+test_lz14_8_zstd_unconsumed_bits_trailing_and_neg_bounds() -> bool {
+    st0 = zstd_state_new(64);
+
+    // 1. Unconsumed trailing bits in sequence reverse bitstream:
+    // 4 literals [65,66,67,68], 1 sequence (ll_c=1, of_c=0, ml_c=0 -> 0 extra bits needed!),
+    // bitstream [0xFF, 0x01] has 8 leftover unconsumed bits after reading 0 bits -> #corruptBlock!
+    extra_bits_pay = [0x20, 65, 66, 67, 68, 1, 84, 1, 0, 0, 0xFF, 0x01];
+    extra_bits_blk = zstd_push_block_header([], true, 2, extra_bits_pay.len).concat(extra_bits_pay);
+    extra_bits_rej = zstd_decode_block_stream(extra_bits_blk, 0, st0, 64) is #corruptBlock;
+
+    // 2. Trailing garbage bytes inside compressed block after n_seq == 0 -> #corruptBlock!
+    trail_nseq0_pay = [0x08, 65, 0, 0xDE, 0xAD];
+    trail_nseq0_blk = zstd_push_block_header([], true, 2, trail_nseq0_pay.len).concat(trail_nseq0_pay);
+    trail_nseq0_rej = zstd_decode_block_stream(trail_nseq0_blk, 0, st0, 64) is #corruptBlock;
+
+    // 3. Negative pos < 0 in zstd_decode_block_stream -> #truncated.
+    neg_pos_rej = zstd_decode_block_stream([1, 0, 0, 65], -5, st0, 64) is #truncated;
+
+    // 4. Negative max_out < 0 -> #outputOverflow.
+    empty_fr = zstd_encode_frame(zstd_encode_raw_block([], true), []);
+    neg_max_blk = zstd_decode_block_stream(zstd_encode_raw_block([], true), 0, st0, -1) is #outputOverflow;
+    neg_max_fr = zstd_decode_frame(empty_fr, -1) is #outputOverflow;
+
+    // 5. Trailing garbage bytes after a valid Zstd frame -> #corruptBlock.
+    good_fr = zstd_encode_frame(zstd_encode_raw_block([65, 66], true), [65, 66]);
+    trail_fr_rej = zstd_decode_frame(good_fr.concat([0xBA, 0xAD]), 64) is #corruptBlock;
+
+    extra_bits_rej && trail_nseq0_rej && neg_pos_rej && neg_max_blk && neg_max_fr && trail_fr_rej
+}
+
+/// `LZ_14-9`: `zstd_encode_compressed_block` must properly encode 2-byte (`128..32511`) sequence counts per
+/// RFC 8878 §3.1.1.3.2.1 instead of emitting a corrupt single byte, and fail closed on oversized literals.
+@test
+test_lz14_9_zstd_encode_128_plus_sequences() -> bool {
+    // Build 130 identical sequences (lit_len=1, offset_val=4 -> dist=1, match_len=3) -> 520 output bytes.
+    seqs = loop i {
+        initial .ss: [ZstdSeq] = [];
+        while i < 130;
+        .ss' = .ss.push(ZstdSeq(lit_len: 1, offset_val: 4, match_len: 3));
+    }.ss;
+    lits = repeat_byte(65, 130);
+    blk = zstd_encode_compressed_block(lits, false, seqs, true);
+    rt_130_ok = match zstd_decode_block_stream(blk, 0, zstd_state_new(1024), 4096) {
+        (true, out, _, _) -> out.len == 520 && get_u8(out, 0) == 65 && get_u8(out, 519) == 65,
+        _ -> false,
+    };
+    // Oversized lits (> 131072) with rle_lit=true must fail closed (reserved block -> #corruptBlock) rather
+    // than silently wrapping mod 2^20. Test with lits.len = 131073 -> must fail closed on decode!
+    big_lits = repeat_byte(65, 131073);
+    blk_big = zstd_encode_compressed_block(big_lits, true, [], true);
+    big_rej = zstd_decode_block_stream(blk_big, 0, zstd_state_new(1024), 262144) is #corruptBlock;
+
+    rt_130_ok && big_rej
+}
+
+@test
+test_lz14_10_invalid_offset_fail_closed() -> bool = case_lz14_10_invalid_offset_fail_closed();
+
+@test
+test_lz14_11_pb_scan_packed_varint_fail_closed() -> bool = case_lz14_11_pb_scan_packed_varint_fail_closed();
+
+@test
+test_lz14_12_pb_sum_packed_slice_isolation() -> bool = case_lz14_12_pb_sum_packed_slice_isolation();
+
+@test
+test_lz14_13_rpc_parse_headers_sep_bounds() -> bool = case_lz14_13_rpc_parse_headers_sep_bounds();
+
+@test
+test_lz14_oracles_xxh32_ring_wrap_and_pb_bigint() -> bool {
+    case_lz14_oracles_xxh32_ring_wrap_and_pb_bigint()
+}
+
+@test
+test_lz14_14_u64max_size_and_rc1_ring_paths() -> bool = case_lz14_14_u64max_size_and_rc1_ring_paths();
+
+@test
+test_lz14_15_json_deep_nesting_no_cow() -> bool = case_lz14_15_json_deep_nesting_no_cow();
+
+@test
+test_lz14_16_forged_small_declared_size_bomb_early_reject() -> bool {
+    case_lz14_16_forged_small_declared_size_bomb_early_reject()
+}
+
+main(m: MainArgs) -> int {
+    r1 = test_lz14_1_parity_driver_callable();
+    r2 = test_lz14_2_lz4_content_size_validation();
+    r3 = test_lz14_3_lz4_bd_reserved_and_block_max_size();
+    r4 = test_lz14_4_lz4_block_independence_isolation();
+    r5 = test_lz14_5_lz4_truncated_nibble_neg_cap_trailing();
+    r6 = test_lz14_6_zstd_window_descriptor_enforcement();
+    r7 = test_lz14_7_zstd_compressed_block_max_decompressed_size();
+    r8 = test_lz14_8_zstd_unconsumed_bits_trailing_and_neg_bounds();
+    r9 = test_lz14_9_zstd_encode_128_plus_sequences();
+    r10 = test_lz14_10_invalid_offset_fail_closed();
+    r11 = test_lz14_11_pb_scan_packed_varint_fail_closed();
+    r12 = test_lz14_12_pb_sum_packed_slice_isolation();
+    r13 = test_lz14_13_rpc_parse_headers_sep_bounds();
+    r14 = test_lz14_14_u64max_size_and_rc1_ring_paths();
+    r15 = test_lz14_15_json_deep_nesting_no_cow();
+    r16 = test_lz14_16_forged_small_declared_size_bomb_early_reject();
+    ro = test_lz14_oracles_xxh32_ring_wrap_and_pb_bigint();
+    report = (id: Utf8String, ok: bool) -> id ++ "=" ++ (if ok then "PASS" else "FAIL") ++ "\n";
+    m.stdout <- report("LZ_14-1", r1);
+    m.stdout <- report("LZ_14-2", r2);
+    m.stdout <- report("LZ_14-3", r3);
+    m.stdout <- report("LZ_14-4", r4);
+    m.stdout <- report("LZ_14-5", r5);
+    m.stdout <- report("LZ_14-6", r6);
+    m.stdout <- report("LZ_14-7", r7);
+    m.stdout <- report("LZ_14-8", r8);
+    m.stdout <- report("LZ_14-9", r9);
+    m.stdout <- report("LZ_14-10", r10);
+    m.stdout <- report("LZ_14-11", r11);
+    m.stdout <- report("LZ_14-12", r12);
+    m.stdout <- report("LZ_14-13", r13);
+    m.stdout <- report("LZ_14-14", r14);
+    m.stdout <- report("LZ_14-15", r15);
+    m.stdout <- report("LZ_14-16", r16);
+    m.stdout <- report("ORACLES", ro);
+    if r1
+        && r2
+        && r3
+        && r4
+        && r5
+        && r6
+        && r7
+        && r8
+        && r9
+        && r10
+        && r11
+        && r12
+        && r13
+        && r14
+        && r15
+        && r16
+        && ro { 0 } else { 1 }
+}

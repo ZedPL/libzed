@@ -1,0 +1,307 @@
+//! Red-Then-Green (RTG) audit regression suite for `libzed::net` (`src/net/`, Worker lz_05).
+//!
+//! Covers confirmed defects across HTTP/1.1 UTF-8 byte-vs-codepoint smuggling & framing,
+//! HTTP/2 HPACK RFC 7541 static/Huffman tables & RFC 9113 frame validation,
+//! QUIC v1 RFC 9000 frame decoding & ACK/stream bounds, WebSocket RFC 6455 UTF-8/close validation,
+//! DNS RFC 1035 label/compression bombs & QR/CLASS checks, URL/IPv6 authority validation,
+//! TLS 1.3 alert validation, and live partial send/recv, poll_wait_all & dual-stack connect.
+
+PortCaps = [#net, #foreign, #stdio, #clock, #log];
+
+import src.text.log.{os_clock_monotonic_ns, os_log_stdout_line};
+import src.crypto.tls13_key_schedule.{TlsTrafficKeys, tls_derive_traffic_keys};
+import src.crypto.tls13_record_fsm.{TLS_REC_CFG, tls_record_seal, tls_record_state_new};
+import src.net.http2_hpack.{hpack_decode_header_block, hpack_encode_int, hpack_table_new};
+import src.net.socket as sock;
+import src.net.socket_types.{
+    POLL_IN,
+    PollFd,
+    TcpListener,
+    TcpStream,
+    poll_fd_is_readable,
+    poll_fd_tcp_stream,
+};
+import src.net.socket_unix as su;
+import src.net.tls_stream.{tcp_send_all_u8, tls_stream_new, tls_stream_recv_app_data};
+import src.text.text.ascii.{ascii_repeat_str};
+import tests.helium_ldc.lz_05_helpers.{
+    case_lz05_01_http1_utf8_byte_slicing,
+    case_lz05_02_http1_smuggling_and_ctl_guards,
+    case_lz05_03_hpack_full_static_table,
+    case_lz05_04_hpack_full_huffman,
+    case_lz05_05_h2_frame_validation,
+    case_lz05_06_quic_frames_and_bounds,
+    case_lz05_07_ws_utf8_and_close_validation,
+    case_lz05_08_dns_bombs_and_wire_guards,
+    case_lz05_09_url_and_hostport_validation,
+};
+
+local mk_pat(n: int, seed: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    .out' = .out.push(bitAnd(i * 37 + seed, 255));
+}.out;
+
+local close_tcp_pair(lis: TcpListener, cli: TcpStream, srv: TcpStream) -> int {
+    _c1 = match sock.tcp_stream_close(cli) { _ -> 0 };
+    _c2 = match sock.tcp_stream_close(srv) { _ -> 0 };
+    _c3 = match sock.tcp_listener_close(lis) { _ -> 0 };
+    0
+}
+
+local open_tcp_loopback() -> (TcpListener, TcpStream, TcpStream) | #fail {
+    match sock.tcp_listener_bind("127.0.0.1:0") {
+        (lis is TcpListener) -> {
+            la = match sock.tcp_listener_local_addr(lis) { (s is Utf8String) -> s, _ -> "" };
+            match sock.tcp_stream_connect(la) {
+                (cli is TcpStream) -> match sock.tcp_listener_accept(lis) {
+                    (srv is TcpStream) -> {
+                        _ = match sock.tcp_stream_set_nodelay(cli, true) { _ -> 0 };
+                        _ = match sock.tcp_stream_set_nodelay(srv, true) { _ -> 0 };
+                        _ = match sock.tcp_stream_set_read_timeout(cli, 1000) { _ -> 0 };
+                        _ = match sock.tcp_stream_set_read_timeout(srv, 1000) { _ -> 0 };
+                        (lis, cli, srv)
+                    },
+                    _ -> {
+                        _ = match sock.tcp_stream_close(cli) { _ -> 0 };
+                        _ = match sock.tcp_listener_close(lis) { _ -> 0 };
+                        #fail
+                    },
+                },
+                _ -> {
+                    _ = match sock.tcp_listener_close(lis) { _ -> 0 };
+                    #fail
+                },
+            }
+        },
+        _ -> #fail,
+    }
+}
+
+/// LZ_05-10: Live partial send of multi-byte UTF-8 via unix_stream_send_all / fd_stream_send_all.
+local test_lz05_10_live_utf8_partial_send() -> bool {
+    // AF_UNIX stream socket buffer is ~212 KiB on Linux. Sending `"🚀" * 100000` (400,000 bytes,
+    // 100,000 codepoints) on a non-blocking socket writes ~212 KiB on step 0 (`0 < n < 400000`).
+    // Because buggy `fd_stream_send_all` passes byte offset `.sent` (~212,992) to codepoint-indexed
+    // `data.slice(.sent, total)`, `.sent >= len(data)` (100,000) produces `""`, causing `send(fd, "", 0)`
+    // to return `0` -> `#ioError` instead of `#timeout` (EAGAIN)!
+    sp = "/tmp/lz05_partial_utf8.sock";
+    match su.unix_listener_bind(sp) {
+        (lis is su.UnixListener) -> {
+            ok = match su.unix_stream_connect(sp) {
+                (cli is su.UnixStream) -> match su.unix_listener_accept(lis) {
+                    (srv is su.UnixStream) -> {
+                        _ = match su.unix_stream_set_nonblocking(cli, true) { _ -> 0 };
+                        _ = match su.unix_stream_set_nonblocking(srv, true) { _ -> 0 };
+                        payload = ascii_repeat_str("🚀", 100000); // 400,000 bytes, 100,000 codepoints
+                        sres = su.unix_stream_send_all(cli, payload);
+                        // On fixed byte-sliced send_all, step 1 tries sending remaining bytes and gets
+                        // #timeout (EAGAIN); on buggy codepoint-sliced send_all, step 1 slices "" -> err.
+                        ok_res = sres is #timeout || sres is int;
+                        _ = match su.unix_stream_close(srv) { _ -> 0 };
+                        _ = match su.unix_stream_close(cli) { _ -> 0 };
+                        ok_res
+                    },
+                    _ -> {
+                        _ = match su.unix_stream_close(cli) { _ -> 0 };
+                        false
+                    },
+                },
+                _ -> false,
+            };
+            _ = match su.unix_listener_close(lis) { _ -> 0 };
+            ok
+        },
+        _ -> false,
+    }
+}
+
+/// LZ_05-12: poll_wait_all must NOT block full timeout on idle fds[0] when fds[1] is already ready!
+local test_lz05_12_poll_wait_all_no_starvation() -> bool {
+    match open_tcp_loopback() {
+        (lis, cli, srv) -> {
+            _ = match sock.tcp_stream_send_all(srv, "x") { _ -> 0 };
+            // fds[0] = srv (POLL_IN -> idle), fds[1] = cli (POLL_IN -> ALREADY READY!).
+            t0 = os_clock_monotonic_ns() else _ -> @sentinel 0;
+            res = match su.poll_wait_all(
+                [poll_fd_tcp_stream(srv, POLL_IN), poll_fd_tcp_stream(cli, POLL_IN)],
+                250,
+            ) {
+                (ps is [PollFd]) -> ps.len == 2 && !poll_fd_is_readable(ps[0]) && poll_fd_is_readable(ps[1]),
+                _ -> false,
+            };
+            t1 = os_clock_monotonic_ns() else _ -> @sentinel 0;
+            elapsed_ms = (t1 - t0) div 1000000;
+            _ = close_tcp_pair(lis, cli, srv);
+            // Must return immediately (< 100ms), NOT sleep 250ms waiting on idle fds[0]!
+            res && elapsed_ms < 100
+        },
+        #fail -> false,
+    }
+}
+
+/// LZ_05-13: HPACK RFC 9113 §10.5.1 16 KiB decoded header-list size cap blocks amplification bombs.
+local test_lz05_13_hpack_16kib_bomb() -> bool {
+    // Insert one 2080-byte dynamic entry (1024-byte name + 1024-byte value + 32 overhead),
+    // then reference dynamic slot 62 (wire byte 0xBE) 16 times -> 33,280 decoded bytes (> 16384)!
+    name1k = loop i {
+        initial .out: [int] = [];
+        while i < 1024;
+        .out' = .out.push(97);
+    }.out;
+    val1k = loop i {
+        initial .out: [int] = [];
+        while i < 1024;
+        .out' = .out.push(98);
+    }.out;
+    // Literal Header Field with Incremental Indexing — New Name (0x40) + len(1024) + name + len(1024) + val
+    nlen = hpack_encode_int(1024, 7, 0);
+    vlen = hpack_encode_int(1024, 7, 0);
+    b0 = loop i {
+        initial .out: [int] = [0x40];
+        while i < nlen.len;
+        .out' = .out.push(nlen[i]);
+    }.out;
+    b1 = loop i {
+        initial .out = b0;
+        while i < name1k.len;
+        .out' = .out.push(name1k[i]);
+    }.out;
+    b2 = loop i {
+        initial .out = b1;
+        while i < vlen.len;
+        .out' = .out.push(vlen[i]);
+    }.out;
+    b3 = loop i {
+        initial .out = b2;
+        while i < val1k.len;
+        .out' = .out.push(val1k[i]);
+    }.out;
+    // Repeat indexed reference to slot 62 (0x80 | 62 = 0xBE = 190) 15 more times -> 16 * 2080 = 33,280 B!
+    bomb = loop i {
+        initial .out = b3;
+        while i < 15;
+        .out' = .out.push(190);
+    }.out;
+    res = hpack_decode_header_block(hpack_table_new(4096, 65536), bomb);
+    !res.ok && res.err == #headerLimitExceeded
+}
+
+/// LZ_05-14: tcp_stream_connect("localhost:<port>") must fall back to [::1] when only IPv6 listener is bound!
+local test_lz05_14_dualstack_localhost_fallback() -> bool {
+    match sock.tcp_listener_bind("[::1]:0") {
+        (lis is TcpListener) -> {
+            la = match sock.tcp_listener_local_addr(lis) { (s is Utf8String) -> s, _ -> "" };
+            // Extract port after "]:"
+            port = if la.startsWith("[::1]:") { la.slice(6, len(la)) } else { "" };
+            ok = if port.byte_len == 0 { false } else {
+                match sock.tcp_stream_connect("localhost:" ++ port) {
+                    (cli is TcpStream) -> {
+                        acc_ok = match sock.tcp_listener_accept(lis) {
+                            (srv is TcpStream) -> {
+                                _ = match sock.tcp_stream_close(srv) { _ -> 0 };
+                                true
+                            },
+                            _ -> false,
+                        };
+                        _ = match sock.tcp_stream_close(cli) { _ -> 0 };
+                        acc_ok
+                    },
+                    _ -> false,
+                }
+            };
+            _ = match sock.tcp_listener_close(lis) { _ -> 0 };
+            ok
+        },
+        // If host kernel disables IPv6 loopback, skip cleanly without false failure
+        _ -> true,
+    }
+}
+
+/// LZ_05-15: TLS 1.3 stream must reject malformed >2-byte alert or invalid alert level as #unexpectedRecord.
+local test_lz05_15_tls_stream_alert_strictness() -> bool {
+    c_sec = mk_pat(32, 41);
+    s_sec = mk_pat(32, 83);
+    match tls_derive_traffic_keys(c_sec, 32) {
+        (ck is TlsTrafficKeys) -> match tls_derive_traffic_keys(s_sec, 32) {
+            (sk is TlsTrafficKeys) -> {
+                ok_len3 = match open_tcp_loopback() {
+                    (lis, cli, srv) -> {
+                        s0 = tls_stream_new(srv, sk, ck);
+                        res = match tls_record_seal(
+                            tls_record_state_new(ck),
+                            TLS_REC_CFG[#ctAlert],
+                            [1, 0, 99],
+                            0,
+                        ) {
+                            (_nst, wire) -> {
+                                _ = match tcp_send_all_u8(cli, wire) { _ -> 0 };
+                                tls_stream_recv_app_data(s0) is #unexpectedRecord
+                            },
+                            _ -> false,
+                        };
+                        _ = close_tcp_pair(lis, cli, srv);
+                        res
+                    },
+                    #fail -> false,
+                };
+                ok_bad_lvl = match open_tcp_loopback() {
+                    (lis, cli, srv) -> {
+                        s0 = tls_stream_new(srv, sk, ck);
+                        res = match tls_record_seal(
+                            tls_record_state_new(ck),
+                            TLS_REC_CFG[#ctAlert],
+                            [99, 0],
+                            0,
+                        ) {
+                            (_nst, wire) -> {
+                                _ = match tcp_send_all_u8(cli, wire) { _ -> 0 };
+                                tls_stream_recv_app_data(s0) is #unexpectedRecord
+                            },
+                            _ -> false,
+                        };
+                        _ = close_tcp_pair(lis, cli, srv);
+                        res
+                    },
+                    #fail -> false,
+                };
+                ok_len3 && ok_bad_lvl
+            },
+            _ -> false,
+        },
+        _ -> false,
+    }
+}
+
+/// Runs each audit regression test and reports pass/fail status per ID.
+main(m: MainArgs) -> int {
+    r1 = case_lz05_01_http1_utf8_byte_slicing();
+    r2 = case_lz05_02_http1_smuggling_and_ctl_guards();
+    r3 = case_lz05_03_hpack_full_static_table();
+    r4 = case_lz05_04_hpack_full_huffman();
+    r5 = case_lz05_05_h2_frame_validation();
+    r6 = case_lz05_06_quic_frames_and_bounds();
+    r7 = case_lz05_07_ws_utf8_and_close_validation();
+    r8 = case_lz05_08_dns_bombs_and_wire_guards();
+    r9 = case_lz05_09_url_and_hostport_validation();
+    r10 = test_lz05_10_live_utf8_partial_send();
+    r12 = test_lz05_12_poll_wait_all_no_starvation();
+    r13 = test_lz05_13_hpack_16kib_bomb();
+    r14 = test_lz05_14_dualstack_localhost_fallback();
+    r15 = test_lz05_15_tls_stream_alert_strictness();
+    _ = os_log_stdout_line(m, "LZ_05-01 http1_utf8_byte_slicing: " ++ if r1 { "PASS" } else { "FAIL" });
+    _ = os_log_stdout_line(m, "LZ_05-02 http1_smuggling_and_ctl: " ++ if r2 { "PASS" } else { "FAIL" });
+    _ = os_log_stdout_line(m, "LZ_05-03 hpack_full_static_table: " ++ if r3 { "PASS" } else { "FAIL" });
+    _ = os_log_stdout_line(m, "LZ_05-04 hpack_full_huffman:      " ++ if r4 { "PASS" } else { "FAIL" });
+    _ = os_log_stdout_line(m, "LZ_05-05 h2_frame_validation:     " ++ if r5 { "PASS" } else { "FAIL" });
+    _ = os_log_stdout_line(m, "LZ_05-06 quic_frames_and_bounds:  " ++ if r6 { "PASS" } else { "FAIL" });
+    _ = os_log_stdout_line(m, "LZ_05-07 ws_utf8_and_close:       " ++ if r7 { "PASS" } else { "FAIL" });
+    _ = os_log_stdout_line(m, "LZ_05-08 dns_bombs_and_wire:      " ++ if r8 { "PASS" } else { "FAIL" });
+    _ = os_log_stdout_line(m, "LZ_05-09 url_and_hostport:        " ++ if r9 { "PASS" } else { "FAIL" });
+    _ = os_log_stdout_line(m, "LZ_05-10 live_utf8_partial_send:  " ++ if r10 { "PASS" } else { "FAIL" });
+    _ = os_log_stdout_line(m, "LZ_05-12 poll_wait_all:           " ++ if r12 { "PASS" } else { "FAIL" });
+    _ = os_log_stdout_line(m, "LZ_05-13 hpack_16kib_bomb:        " ++ if r13 { "PASS" } else { "FAIL" });
+    _ = os_log_stdout_line(m, "LZ_05-14 dualstack_localhost:     " ++ if r14 { "PASS" } else { "FAIL" });
+    _ = os_log_stdout_line(m, "LZ_05-15 tls_stream_alerts:       " ++ if r15 { "PASS" } else { "FAIL" });
+    if r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9 && r10 && r12 && r13 && r14 && r15 { 0 } else { 1 }
+}

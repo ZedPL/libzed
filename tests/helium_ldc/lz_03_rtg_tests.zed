@@ -1,0 +1,295 @@
+//! Red-Then-Green regression tests for Libzed Audit Worker `lz_03` (`src/codec/[n-z]*`, Part 1: ZIP & TAR).
+//!
+//! Covers confirmed bugs `LZ_03-1` through `LZ_03-7` in `src/codec/{zip,tar}` (see
+//! `lz_03_extra_rtg_tests.zed` for `LZ_03-8`..`LZ_03-12` covering RAR, XZ, VLI/VINT, and text boundaries):
+//! - `LZ_03-1`: Duplicate entry path rejection in `zip_open` / `zip_unpack`.
+//! - `LZ_03-2`: `zip_resolve_cd` OOB bounds, multi-disk ZIP64 bypass, ZIP64 disk validation, and
+//!   CD-overlaps-ZIP64-EOCD rejection.
+//! - `LZ_03-3`: ZIP directory LFH/span/size/encryption/filename validation and CD `disk_number_start`.
+//! - `LZ_03-4`: `zip_extract_deflate` pre-inflate compression-ratio enforcement.
+//! - `LZ_03-5`: `zip_pack_entry_fits` / `zip_pack_archive_fits` negative-input rejection.
+//! - `LZ_03-6`: TAR header OOB bounds (`tar_block_is_zero`, `tar_verify_checksum`), `tar_parse_octal`
+//!   trailing garbage after space, and `tar_make_header` >= 8 GiB GNU base-256 encoding.
+//! - `LZ_03-7`: TAR non-zero/unaligned tail after zero sentinel, GNU `'L'` embedded-NUL smuggling, and
+//!   directory non-zero size rejection.
+
+PortCaps = [];
+
+import src.codec.archive_base.{ArchiveEntry, ArchiveLimits, archive_limits_default};
+import src.codec.crc.{
+    codec_append,
+    codec_bytes_eq,
+    codec_empty,
+    codec_get_u8,
+    codec_push_u16_le,
+    codec_push_u32_le,
+    codec_set_i,
+    codec_zeros,
+};
+import src.codec.tar.{tar_pack_single, tar_unpack};
+import src.codec.tar.header.{
+    tar_block_is_zero,
+    tar_make_header,
+    tar_parse_octal,
+    tar_verify_checksum,
+    tar_write_bytes,
+    tar_write_octal,
+};
+import src.codec.zip.{zip_extract_at, zip_open, zip_pack, zip_pack_single, zip_unpack};
+import src.codec.zip.headers.{zip_build_eocd, zip_resolve_cd};
+import src.codec.zip.pack.{zip_pack_archive_fits, zip_pack_entry_fits};
+
+/// Helper pushing a 64-bit little-endian integer as `(lo, hi)` u32 halves.
+local push_u64_le(buf: [int], lo: int, hi: int) -> [int] = codec_push_u32_le(codec_push_u32_le(buf, lo), hi);
+
+/// Recomputes a valid 6-digit octal TAR header checksum at bytes `148..156`.
+local fix_tar_csum(hdr: [int]) -> [int] {
+    h0 = tar_write_bytes(hdr, 148, [32, 32, 32, 32, 32, 32, 32, 32], 8);
+    csum = loop i {
+        initial .s = 0;
+        while i < 512;
+        .s' = .s + codec_get_u8(h0, i);
+    }.s;
+    codec_set_i(tar_write_octal(h0, 148, 7, csum), 155, 32)
+}
+
+/// `LZ_03-1`: `zip_open` and `zip_unpack` must reject duplicate normalized entry paths fail-closed
+/// (`#badZip`), including file-file duplicates and file-dir (`"foo"` vs `"foo/"`) collisions.
+test_lz03_1_zip_duplicate_paths_rejected() -> bool {
+    lim = archive_limits_default();
+    // Two regular files with identical path `"a.txt"`.
+    dup_files = zip_pack(
+        [
+            ArchiveEntry(path: [97, 46, 116, 120, 116], data: [1, 2], is_dir: false),
+            ArchiveEntry(path: [97, 46, 116, 120, 116], data: [3, 4], is_dir: false),
+        ],
+        false,
+    )
+        else _ -> @sentinel codec_empty();
+    // File `"d"` and directory `"d/"` normalizing to identical path `"d"`.
+    dup_file_dir = zip_pack(
+        [
+            ArchiveEntry(path: [100], data: [1], is_dir: false),
+            ArchiveEntry(path: [100], data: [], is_dir: true),
+        ],
+        false,
+    )
+        else _ -> @sentinel codec_empty();
+    r1 = match zip_open(dup_files, lim) { #badZip -> true, _ -> false };
+    r2 = match zip_unpack(dup_files, lim) { #badZip -> true, _ -> false };
+    r3 = match zip_open(dup_file_dir, lim) { #badZip -> true, _ -> false };
+    dup_files.len > 0 && dup_file_dir.len > 0 && r1 && r2 && r3
+}
+
+/// `LZ_03-2`: `zip_resolve_cd` must fail closed on OOB `eocd`, sentinel disk/count fields without ZIP64,
+/// multi-disk ZIP64 Locator/EOCD fields, and Central Directories overlapping ZIP64 EOCD.
+test_lz03_2_zip_resolve_cd_hardening() -> bool {
+    eocd0 = zip_build_eocd(0, 0, 0);
+    // 1. OOB / negative `eocd` must return `#badZip` instead of `(0, 0, 0)`.
+    e_neg = match zip_resolve_cd(eocd0, -1) { #badZip -> true, _ -> false };
+    e_oob = match zip_resolve_cd(eocd0, 22) { #badZip -> true, _ -> false };
+    e_short = match zip_resolve_cd([1, 2, 3], 0) { #badZip -> true, _ -> false };
+    // 2. `disk_no = 0xFFFF` with non-sentinel `count32/sz32/off32` must not bypass ZIP64 resolution.
+    e_disk_sent = codec_set_i(codec_set_i(eocd0, 4, 255), 5, 255);
+    e_bypass = match zip_resolve_cd(e_disk_sent, 0) { #badZip -> true, _ -> false };
+    // Build a 56B ZIP64 EOCD at offset 0 + 20B Locator at 56 + 22B sentinel EOCD at 76.
+    s32 = 4294967295;
+    z64_eocd = codec_append(codec_push_u32_le(codec_empty(), 101075792), codec_zeros(52));
+    z64_loc = codec_push_u32_le(
+        push_u64_le(codec_push_u32_le(codec_push_u32_le(codec_empty(), 117853008), 0), 0, 0),
+        1,
+    );
+    z64_eocd32 = codec_push_u16_le(
+        codec_push_u32_le(
+            codec_push_u32_le(
+                codec_push_u16_le(
+                    codec_push_u16_le(
+                        codec_push_u16_le(
+                            codec_push_u16_le(codec_push_u32_le(codec_empty(), 101010256), 0),
+                            0,
+                        ),
+                        65535,
+                    ),
+                    65535,
+                ),
+                s32,
+            ),
+            s32,
+        ),
+        0,
+    );
+    z64_all = codec_append(codec_append(z64_eocd, z64_loc), z64_eocd32);
+    // 3. Multi-disk ZIP64 Locator (`total_disks = 2` at offset 56+16=72) must fail closed.
+    e_loc_disks = match zip_resolve_cd(codec_set_i(z64_all, 72, 2), 76) { #badZip -> true, _ -> false };
+    // 4. Multi-disk ZIP64 EOCD (`disk_no = 1` at offset 16) must fail closed.
+    e_eocd_disk = match zip_resolve_cd(codec_set_i(z64_all, 16, 1), 76) { #badZip -> true, _ -> false };
+    // 5. ZIP64 EOCD `disk_entries != total_entries` (offset 24 = 1 while offset 32 = 0) must fail closed.
+    e_eocd_cnt = match zip_resolve_cd(codec_set_i(z64_all, 24, 1), 76) { #badZip -> true, _ -> false };
+    // 6. Central Directory overlapping ZIP64 EOCD (`z64_off=0, cd_off=0, cd_sz=56` inside `0..56`) must fail!
+    e_cd_overlap = match zip_resolve_cd(codec_set_i(z64_all, 40, 56), 76) { #badZip -> true, _ -> false };
+    // Sanity: unmodified valid `z64_all` still succeeds.
+    ok_valid = match zip_resolve_cd(z64_all, 76) {
+        #badZip -> false,
+        r -> r[0] == 0 && r[1] == 0 && r[2] == 0,
+    };
+    e_neg
+        && e_oob
+        && e_short
+        && e_bypass
+        && e_loc_disks
+        && e_eocd_disk
+        && e_eocd_cnt
+        && e_cd_overlap
+        && ok_valid
+}
+
+/// `LZ_03-3`: ZIP directory entries must validate LFH/spans/size/encryption/filename, and CD entries with
+/// non-zero `disk_number_start` must fail closed.
+test_lz03_3_zip_dir_lfh_and_disk_start() -> bool {
+    lim = archive_limits_default();
+    // Single directory entry `"d/"`: LFH is 30 + 2 = 32 bytes (0..32), CD starts at 32 (48 bytes), EOCD
+    // at 80.
+    z_dir = zip_pack([ArchiveEntry(path: [100], data: [], is_dir: true)], false)
+        else _ -> @sentinel codec_empty();
+    // 1. Corrupt directory LFH signature (byte 0) -> `zip_open` must reject with `#badZip`.
+    e_bad_lfh = match zip_open(codec_set_i(z_dir, 0, 0), lim) { #badZip -> true, _ -> false };
+    // 2. Spoof directory LFH filename (`"d/"` -> `"x/"` at byte 30) -> `zip_unpack` must reject with
+    //    `#badZip`.
+    e_spoof_name = match zip_unpack(codec_set_i(z_dir, 30, 120), lim) { #badZip -> true, _ -> false };
+    // 3. Encrypted directory LFH flag (`lfh_flags = 1` at byte 6) -> `zip_unpack` must reject with
+    //    `#encryptedArchive`.
+    e_enc_dir = match zip_unpack(codec_set_i(z_dir, 6, 1), lim) { #encryptedArchive -> true, _ -> false };
+    // 4. Directory entry claiming non-zero `uncomp_size = 5` in CD (offset 32+24=56) -> `#badZip`.
+    e_dir_sz = match zip_open(codec_set_i(z_dir, 56, 5), lim) { #badZip -> true, _ -> false };
+    // 5. Regular file CD entry with non-zero `disk_number_start = 1` (offset 33+34=67) -> `#badZip`.
+    z_file = zip_pack_single([97], [1, 2], false) else _ -> @sentinel codec_empty();
+    e_disk_start = match zip_open(codec_set_i(z_file, 33 + 34, 1), lim) { #badZip -> true, _ -> false };
+    // Sanity: clean directory still unpacks cleanly.
+    ok_clean = match zip_unpack(z_dir, lim) {
+        #badZip -> false,
+        #encryptedArchive -> false,
+        #unsupportedMethod -> false,
+        #unsafeArchivePath -> false,
+        #corruptChecksum -> false,
+        #limitExceeded -> false,
+        es -> es.len == 1 && es[0].is_dir && codec_bytes_eq(es[0].path, [100]),
+    };
+    e_bad_lfh && e_spoof_name && e_enc_dir && e_dir_sz && e_disk_start && ok_clean
+}
+
+/// `LZ_03-4`: `zip_extract_at` on a DEFLATE entry with tighter `max_compression_ratio` must fail closed
+/// BEFORE inflating (proven by corrupting the compressed bytes: if ratio is checked first, returns
+/// `#limitExceeded`, whereas inflating first returns `#badZip`!).
+test_lz03_4_zip_extract_deflate_pre_ratio_check() -> bool {
+    lim = archive_limits_default();
+    zeros = codec_zeros(1024);
+    z_def = zip_pack_single([97], zeros, true) else _ -> @sentinel codec_empty();
+    match zip_open(z_def, lim) {
+        #badZip -> false,
+        #encryptedArchive -> false,
+        #unsupportedMethod -> false,
+        #unsafeArchivePath -> false,
+        #limitExceeded -> false,
+        zi -> {
+            // Corrupt first DEFLATE payload byte (offset 31): if `def_inflate` runs before ratio check, it
+            // returns `#badZip`; checking ratio up front fails closed immediately with `#limitExceeded`.
+            corrupted_zi = zi with { data = codec_set_i(zi.data, 31, 255) };
+            tight_ratio = ArchiveLimits(
+                max_uncompressed_bytes: 100000,
+                max_compression_ratio: 2,
+                max_entry_count: 10,
+            );
+            match zip_extract_at(corrupted_zi, 0, tight_ratio) { #limitExceeded -> true, _ -> false }
+        },
+    }
+}
+
+/// `LZ_03-5`: `zip_pack_entry_fits` and `zip_pack_archive_fits` must reject negative values.
+test_lz03_5_zip_pack_fits_rejects_negatives() -> bool {
+    !zip_pack_entry_fits(-1, 0, 0, 0)
+        && !zip_pack_entry_fits(0, -1, 0, 0)
+        && !zip_pack_entry_fits(0, 0, -1, 0)
+        && !zip_pack_entry_fits(0, 0, 0, -1)
+        && !zip_pack_archive_fits(-1, 0, 0)
+        && !zip_pack_archive_fits(0, -1, 0)
+        && !zip_pack_archive_fits(0, 0, -1)
+        && zip_pack_entry_fits(0, 0, 0, 0)
+        && zip_pack_archive_fits(0, 0, 0)
+}
+
+/// `LZ_03-6`: TAR header helpers must enforce 512-byte bounds (`tar_block_is_zero`, `tar_verify_checksum`),
+/// reject trailing non-padding garbage after space in `tar_parse_octal`, and preserve `>= 8 GiB` sizes in
+/// `tar_make_header` via GNU base-256 instead of silently wrapping to `0`.
+test_lz03_6_tar_header_bounds_octal_and_8gib() -> bool {
+    hdr = tar_make_header([97], [], 0, 48);
+    // 1. OOB/truncated buffers must NOT return `true` for `tar_block_is_zero` or `tar_verify_checksum`.
+    z_empty = !tar_block_is_zero([], 0);
+    z_short = !tar_block_is_zero(codec_zeros(511), 0);
+    z_neg = !tar_block_is_zero(codec_zeros(512), -1);
+    c_trunc = !tar_verify_checksum(hdr.slice(0, 265), 0);
+    c_neg = !tar_verify_checksum(hdr, -1);
+    // 2. Trailing garbage after space (`"12 34\0"`, `"12 X\0"`) must fail closed with `#badTar`.
+    o_sp_dig = match tar_parse_octal([49, 50, 32, 51, 52, 0], 0, 6) { #badTar -> true, _ -> false };
+    o_sp_chr = match tar_parse_octal([49, 50, 32, 88, 0], 0, 5) { #badTar -> true, _ -> false };
+    o_valid_sp_nul = match tar_parse_octal([49, 50, 0, 32], 0, 4) { #badTar -> false, v -> v == 10 };
+    // 3. `tar_make_header` for `sz = 8589934592` (`8^11 = 8 GiB`) must round-trip via `tar_parse_octal`, not
+    //    wrap to `0`, and its header checksum must validate!
+    sz_8g = 8589934592;
+    h_8g = tar_make_header([97], [], sz_8g, 48);
+    rt_8g = tar_verify_checksum(h_8g, 0)
+        && match tar_parse_octal(h_8g, 124, 12) { #badTar -> false, v -> v == sz_8g };
+    // `sz = 4503599627370495` (`2^52 - 1`) also round-trips cleanly.
+    sz_max = 4503599627370495;
+    h_max = tar_make_header([97], [], sz_max, 48);
+    rt_max = tar_verify_checksum(h_max, 0)
+        && match tar_parse_octal(h_max, 124, 12) { #badTar -> false, v -> v == sz_max };
+    z_empty
+        && z_short
+        && z_neg
+        && c_trunc
+        && c_neg
+        && o_sp_dig
+        && o_sp_chr
+        && o_valid_sp_nul
+        && rt_8g
+        && rt_max
+}
+
+/// `LZ_03-7`: `tar_unpack` must reject non-zero / unaligned trailing data after a zero sentinel block, reject
+/// GNU `'L'` longnames with embedded NUL smuggling (`"safe\0../evil\0"`), and reject directory entries with
+/// non-zero payload size.
+test_lz03_7_tar_zero_tail_longname_nul_and_dir_size() -> bool {
+    lim = archive_limits_default();
+    f1 = codec_append(tar_make_header([97], [], 1, 48), codec_append([65], codec_zeros(511)));
+    f2 = codec_append(tar_make_header([98], [], 1, 48), codec_append([66], codec_zeros(511)));
+    // 1. Single zero block followed by smuggled second entry (`[f1][512 zeros][f2][1024 zeros]`).
+    smuggled = codec_append(codec_append(codec_append(f1, codec_zeros(512)), f2), codec_zeros(1024));
+    e_smug = match tar_unpack(smuggled, lim) { #badTar -> true, _ -> false };
+    // 2. Zero block followed by unaligned trailing zero byte (`513` zero bytes).
+    unaligned_tail = codec_append(f1, codec_zeros(513));
+    e_unalign = match tar_unpack(unaligned_tail, lim) { #badTar -> true, _ -> false };
+    // 3. GNU `'L'` longname containing embedded NUL (`"safe\0../x\0"`, 10 bytes) -> `#unsafeArchivePath`.
+    ln_payload = [115, 97, 102, 101, 0, 46, 46, 47, 120, 0];
+    ln_blk = codec_append(
+        tar_make_header([46, 47, 46, 47, 64, 76], [], ln_payload.len, 76),
+        codec_append(ln_payload, codec_zeros(512 - ln_payload.len)),
+    );
+    arc_ln = codec_append(codec_append(ln_blk, f1), codec_zeros(1024));
+    e_ln_nul = match tar_unpack(arc_ln, lim) { #unsafeArchivePath -> true, _ -> false };
+    // 4. Directory entry (`tflag == 53`) with non-zero size (`sz = 5`) -> `#badTar`.
+    dir_nz = codec_append(
+        tar_make_header([100, 47], [], 5, 53),
+        codec_append([1, 2, 3, 4, 5], codec_zeros(507 + 1024)),
+    );
+    e_dir_nz = match tar_unpack(dir_nz, lim) { #badTar -> true, _ -> false };
+    // Sanity: valid packed tar with extra 10 KiB zero blocking padding still unpacks cleanly.
+    valid_tar = tar_pack_single([97], [65]) else _ -> @sentinel codec_empty();
+    ok_pad = match tar_unpack(codec_append(valid_tar, codec_zeros(2048)), lim) {
+        #badTar -> false,
+        #corruptChecksum -> false,
+        #unsafeArchivePath -> false,
+        #limitExceeded -> false,
+        es -> es.len == 1 && codec_bytes_eq(es[0].data, [65]),
+    };
+    e_smug && e_unalign && e_ln_nul && e_dir_nz && ok_pad
+}

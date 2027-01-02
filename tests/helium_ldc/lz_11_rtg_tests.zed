@@ -1,0 +1,368 @@
+//! Red-Then-Green (RTG) regression test suite for Libzed Audit Slice `lz_11` (`src/text/`, `src/parsing/`).
+//!
+//! Covers confirmed bugs `LZ_11-1` through `LZ_11-8` across:
+//! - `src/parsing/regex_dfa_match.zed` (`dfa_find` O(N^2) ReDoS, `regex_find` NFA fallback, `refine_ec`
+//!   O(S^2))
+//! - `src/parsing/regex_ast_nfa.zed` (multi-byte UTF-8 literals/quantifiers/wildcards/char classes)
+//! - `src/parsing/regex_char_class.zed` (`cls_set_range` unbounded loop DoS)
+//! - `src/text/diag/fix_plan.zed` (`diag_sweep_conflicts` multi-edit ghost displacement)
+//! - `src/text/line_index.zed` (`fast_line_col` / `fast_line_col_utf16_bytes` cross-line snap & invalid
+//!   UTF-16 width)
+//! - `src/text/text/utf8_slices.zed` (`line_starts_build` bare CR `\r` parity with `FastLineIndex`)
+//!
+//! Run under `ZED_RT_STRICT=1 ZED_S1_VERIFY_LIVE_ZERO=1`; exits `0` iff all RTG checks pass with `0` leaked
+//! heap objects.
+
+import src.core.brand.{byte_off, file_idx};
+import src.parsing.regex_char_class.{cls_empty, cls_matches, cls_set_range};
+import src.parsing.regex_dfa_match.{
+    dfa_find,
+    regex_compile_dfa,
+    regex_find,
+    regex_is_match,
+    regex_is_match_full,
+};
+import src.text.diag.{DiagDoc, RepairOption, TextEdit, build_fix_plan, diag_bag_new, diag_bag_push};
+import src.text.diag.fix_plan.{diag_sweep_conflicts};
+import src.text.line_index.{
+    fast_line_byte_range,
+    fast_line_col,
+    fast_line_col_byte,
+    fast_line_col_utf16,
+    fast_line_col_utf16_bytes,
+    fast_line_count,
+    fast_line_index_from_bytes,
+    fast_line_index_new,
+};
+import src.text.log.{os_clock_monotonic_ns};
+import src.text.text.{
+    LineCol,
+    int_to_dec,
+    line_index_build,
+    line_index_col_at,
+    line_index_line_count,
+    repeat_str,
+    span_new,
+};
+import src.text.unicode_case.{fold_scalars, unicode_to_lower, utf8_decode_scalars};
+
+local now_ns() -> int = match os_clock_monotonic_ns() {
+    #permissionDenied -> 0,
+    #intOverflow -> 0,
+    #ioError -> 0,
+    #timeout -> 0,
+    v -> v,
+};
+
+/// `LZ_11-1`: `dfa_find` must run in guaranteed linear time `O(n)` (`1x -> 8x <= 12x`, vs `~64x` O(N^2)) on
+/// ReDoS inputs `(a+)+b` against `"a"^N + "cab"`, while preserving exact leftmost-longest semantics.
+test_lz11_1_dfa_find_linear_redos_immune() -> bool {
+    match regex_compile_dfa("(a+)+b") {
+        (#syntaxError | #tooComplex | #dfaStateLimit) -> false,
+        dfa -> {
+            tx1 = repeat_str("a", 500) ++ "cab";
+            tx8 = repeat_str("a", 4000) ++ "cab";
+            // Warmup
+            _ = match dfa_find(dfa, tx1) { _ -> 0 };
+            s1 = loop tr {
+                initial .ok = true;
+                initial .best = -1;
+                while tr < 3;
+                t0 = now_ns();
+                r = dfa_find(dfa, tx1);
+                dt = max(1, now_ns() - t0);
+                .ok' = .ok && match r { (s, e) -> s == 501 && e == 503, _ -> false };
+                .best' = if .best < 0 || dt < .best { dt } else { .best };
+            };
+            s8 = loop tr {
+                initial .ok = true;
+                initial .best = -1;
+                while tr < 3;
+                t0 = now_ns();
+                r = dfa_find(dfa, tx8);
+                dt = max(1, now_ns() - t0);
+                .ok' = .ok && match r { (s, e) -> s == 4001 && e == 4003, _ -> false };
+                .best' = if .best < 0 || dt < .best { dt } else { .best };
+            };
+            d1 = s1.best;
+            d8 = s8.best;
+            ok_spans = s1.ok && s8.ok;
+            // Linear `O(n)` must stay well below quadratic `~64x` (require `<= 15x` allowing wall-clock
+            // jitter).
+            linear_ok = d8 * 10 <= d1 * 150;
+            // Verify leftmost-longest precedence on overlapping alternatives.
+            lml_ok = match regex_find("abc|b", "abc") { (s, e) -> s == 0 && e == 3, _ -> false }
+                && match regex_find("a|ab", "ab") { (s, e) -> s == 0 && e == 2, _ -> false }
+                && match regex_find("a+b|c", "aaac") { (s, e) -> s == 3 && e == 4, _ -> false }
+                && match regex_find("a*b", "aab") { (s, e) -> s == 0 && e == 3, _ -> false }
+                && match regex_find("a*", "bbb") { (s, e) -> s == 0 && e == 0, _ -> false }
+                && match regex_find("a*", "") { (s, e) -> s == 0 && e == 0, _ -> false };
+            ok_spans && linear_ok && lml_ok
+        },
+    }
+}
+
+/// `LZ_11-2`: Multi-byte UTF-8 literals, quantifiers, character classes, wildcards `.`, and negated classes
+/// must match whole Unicode scalars and never split multi-byte UTF-8 characters mid-codepoint.
+test_lz11_2_regex_utf8_multibyte_scalars() -> bool {
+    q_ok = (regex_is_match_full("é+", "éé") else (#syntaxError | #tooComplex) -> @sentinel false)
+        && (regex_is_match_full("é?", "") else (#syntaxError | #tooComplex) -> @sentinel false)
+        && (regex_is_match_full("é*", "") else (#syntaxError | #tooComplex) -> @sentinel false)
+        && (regex_is_match_full("😀{2}", "😀😀") else (#syntaxError | #tooComplex) -> @sentinel false)
+        && !(regex_is_match_full("é+", "éa") else (#syntaxError | #tooComplex) -> @sentinel true);
+    cls_ok = (regex_is_match_full("[é]", "é") else (#syntaxError | #tooComplex) -> @sentinel false)
+        && !(regex_is_match("[é]", "à") else (#syntaxError | #tooComplex) -> @sentinel true)
+        && (regex_is_match_full("[é-ë]+", "éêë") else (#syntaxError | #tooComplex) -> @sentinel false)
+        && !(regex_is_match("[é-ë]", "à") else (#syntaxError | #tooComplex) -> @sentinel true)
+        && (regex_is_match_full("[^é]", "à") else (#syntaxError | #tooComplex) -> @sentinel false)
+        && !(regex_is_match("[^é]", "é") else (#syntaxError | #tooComplex) -> @sentinel true);
+    dot_ok = (regex_is_match_full(".", "é") else (#syntaxError | #tooComplex) -> @sentinel false)
+        && (regex_is_match_full(".", "€") else (#syntaxError | #tooComplex) -> @sentinel false)
+        && (regex_is_match_full(".", "😀") else (#syntaxError | #tooComplex) -> @sentinel false)
+        && !(regex_is_match_full(".", "\n") else (#syntaxError | #tooComplex) -> @sentinel true)
+        && match regex_find(".", "é") { (s, e) -> s == 0 && e == 2, _ -> false }
+        && match regex_find(".", "😀") { (s, e) -> s == 0 && e == 4, _ -> false };
+    neg_ok = (regex_is_match_full("[^0-9]", "€") else (#syntaxError | #tooComplex) -> @sentinel false)
+        && match regex_find("[^0-9]", "€") { (s, e) -> s == 0 && e == 3, _ -> false }
+        && (regex_is_match_full("\\D", "é") else (#syntaxError | #tooComplex) -> @sentinel false)
+        && match regex_find("\\D", "é") { (s, e) -> s == 0 && e == 2, _ -> false }
+        && (regex_is_match_full("\\S{4}", "café") else (#syntaxError | #tooComplex) -> @sentinel false);
+    q_ok && cls_ok && dot_ok && neg_ok
+}
+
+/// `LZ_11-3`: `regex_find` must fall back to linear-time Thompson NFA search on `#dfaStateLimit` (matching
+/// `regex_is_match` / `regex_is_match_full` and `src/parsing/README.md`) instead of failing with
+/// `#tooComplex`.
+test_lz11_3_regex_find_nfa_fallback_on_dfa_limit() -> bool {
+    blowup = "[ab]*a[ab]{9}";
+    dfa_hit = match regex_compile_dfa(blowup) { #dfaStateLimit -> true, _ -> false };
+    hit1 = match regex_find(blowup, "baaaaaaaaaa") { (s, e) -> s == 0 && e == 11, _ -> false };
+    hit2 = match regex_find(blowup, "zzzabbbbbbbbbzzz") { (s, e) -> s == 3 && e == 13, _ -> false };
+    miss = match regex_find(blowup, "bbbbbbbbbbb") { #noMatch -> true, _ -> false };
+    dfa_hit && hit1 && hit2 && miss
+}
+
+/// `LZ_11-4`: `diag_sweep_conflicts` / `build_fix_plan` must not let a later-rejected multi-edit repair leave
+/// ghost displacements that kill completely disjoint valid repairs in other files or earlier ranges.
+test_lz11_4_fix_plan_no_ghost_displacement() -> bool {
+    // C0: f0 [0,5) + f1 [5,10); C1: f0 [0,5); C2: f1 [0,10). C2 wins f1 -> rejects C0 -> C1 (f0) has ZERO
+    // conflicts with C2 (f1) and must be admitted!
+    sw = diag_sweep_conflicts(3, [0, 1, 0, 1], [0, 5, 0, 0], [5, 10, 5, 10], [0, 0, 1, 2]);
+    sw_ok = !(sw[0] else #outOfBounds -> @sentinel true)
+        && (sw[1] else #outOfBounds -> @sentinel false)
+        && (sw[2] else #outOfBounds -> @sentinel false);
+    // Same-file multi-edit ghost: C0: [0,5) + [20,30); C1: [0,5); C2: [15,25).
+    sw_same = diag_sweep_conflicts(3, [0, 0, 0, 0], [0, 20, 0, 15], [5, 30, 5, 25], [0, 0, 1, 2]);
+    same_ok = !(sw_same[0] else #outOfBounds -> @sentinel true)
+        && (sw_same[1] else #outOfBounds -> @sentinel false)
+        && (sw_same[2] else #outOfBounds -> @sentinel false);
+    // End-to-end via `build_fix_plan`.
+    sp_f0 = span_new(file_idx(0), 0, 5);
+    sp_f1_lo = span_new(file_idx(1), 0, 10);
+    sp_f1_hi = span_new(file_idx(1), 5, 10);
+    d0 = DiagDoc(
+        code: "E0",
+        severity: #error,
+        title: "multi",
+        primary_span: sp_f0,
+        labels: [],
+        notes: [],
+        repairs: [
+            RepairOption(
+                title: "m0",
+                safety: #machineSafe,
+                edits: [TextEdit(span: sp_f0, replacement: "a"), TextEdit(span: sp_f1_hi, replacement: "b")],
+            ),
+        ],
+    );
+    d1 = DiagDoc(
+        code: "E1",
+        severity: #error,
+        title: "f0",
+        primary_span: sp_f0,
+        labels: [],
+        notes: [],
+        repairs: [
+            RepairOption(title: "m1", safety: #machineSafe, edits: [TextEdit(span: sp_f0, replacement: "c")]),
+        ],
+    );
+    d2 = DiagDoc(
+        code: "E2",
+        severity: #error,
+        title: "f1",
+        primary_span: sp_f1_lo,
+        labels: [],
+        notes: [],
+        repairs: [
+            RepairOption(
+                title: "m2",
+                safety: #machineSafe,
+                edits: [TextEdit(span: sp_f1_lo, replacement: "d")],
+            ),
+        ],
+    );
+    plan = build_fix_plan(
+        diag_bag_push(diag_bag_push(diag_bag_push(diag_bag_new(), d0), d1), d2),
+        #machineSafe,
+    );
+    plan_ok = plan.entries.len == 2 && plan.skipped_overlapping == 1;
+    sw_ok && same_ok && plan_ok
+}
+
+/// `LZ_11-5`: `FastLineIndex` must never snap backward across a newline on invalid continuation bytes, and
+/// `fast_line_col_utf16_bytes` must only count valid RFC 3629 4-byte scalars (`U+10000..=U+10FFFF`) as 2
+/// UTF-16 code units (never invalid `0xF5..=0xFF`, overlong, `> U+10FFFF`, or truncated 4-byte leads).
+test_lz11_5_fast_line_index_invalid_utf8_safety() -> bool {
+    // Lone continuation byte 0x80 immediately after '\n' at offset 2 (start of line 2).
+    bad_cont = Bytes(65, 10, 128, 66);
+    fli_bc = fast_line_index_from_bytes(bad_cont);
+    lc_bc = fast_line_col(fli_bc, byte_off(2));
+    lc16_bc = fast_line_col_utf16_bytes(fli_bc, bad_cont, byte_off(2));
+    no_cross_line = lc_bc.line == 2 && lc_bc.col == 1 && lc16_bc.line == 2 && lc16_bc.col == 1;
+    // Invalid byte 0xFF (255) and truncated 4-byte lead [240, 159] must count as 1 UTF-16 unit, not 2.
+    bad_ff = Bytes(65, 255, 66);
+    fli_ff = fast_line_index_from_bytes(bad_ff);
+    lc16_ff = fast_line_col_utf16_bytes(fli_ff, bad_ff, byte_off(2));
+    trunc4 = Bytes(65, 240, 159);
+    fli_t4 = fast_line_index_from_bytes(trunc4);
+    lc16_t4 = fast_line_col_utf16_bytes(fli_t4, trunc4, byte_off(3));
+    // Overlong 4-byte [240, 128, 128, 128] and >U+10FFFF [244, 144, 128, 128] are NOT valid astral pairs.
+    over4 = Bytes(65, 240, 128, 128, 128, 66);
+    fli_o4 = fast_line_index_from_bytes(over4);
+    lc16_o4 = fast_line_col_utf16_bytes(fli_o4, over4, byte_off(5));
+    hi4 = Bytes(65, 244, 144, 128, 128, 66);
+    fli_h4 = fast_line_index_from_bytes(hi4);
+    lc16_h4 = fast_line_col_utf16_bytes(fli_h4, hi4, byte_off(5));
+    // Valid astral 4-byte emoji still counts as 2 UTF-16 units (including across 128-byte block boundary).
+    pad = repeat_str("x", 126);
+    cross_src = pad ++ "😀b";
+    fli_cr = fast_line_index_new(cross_src);
+    lc16_cr = fast_line_col_utf16(fli_cr, cross_src, byte_off(130));
+    no_cross_line
+        && lc16_ff.line == 1
+        && lc16_ff.col == 3
+        && lc16_t4.line == 1
+        && lc16_t4.col == 3
+        && lc16_o4.line == 1
+        && lc16_o4.col == 3
+        && lc16_h4.line == 1
+        && lc16_h4.col == 3
+        && lc16_cr.line == 1
+        && lc16_cr.col == 129
+}
+
+/// `LZ_11-6`: `LineIndex` (`src/text/text.zed`) must recognize bare `\r`, `\r\n`, and `\n` identically to
+/// `FastLineIndex` and `normalize_newlines_u8`, plus handle BOM and EOF-without-NL cleanly.
+test_lz11_6_line_index_crlf_cr_bom_eof_parity() -> bool {
+    // BOM + "a\rb\r\nc\r" (4 lines: [0, 5, 8, 10])
+    raw = [239, 187, 191, 97, 13, 98, 13, 10, 99, 13];
+    li = line_index_build(raw);
+    fli = fast_line_index_from_bytes(Bytes(239, 187, 191, 97, 13, 98, 13, 10, 99, 13));
+    cnt_ok = line_index_line_count(li) == 4 && fast_line_count(fli) == 4;
+    // Check byte 3 ('a'), byte 5 ('b'), byte 8 ('c'), byte 10 (EOF after trailing '\r').
+    lc_a = line_index_col_at(li, raw, 3);
+    lc_b = line_index_col_at(li, raw, 5);
+    lc_c = line_index_col_at(li, raw, 8);
+    lc_eof = line_index_col_at(li, raw, 10);
+    // EOF without trailing NL: "a\rb" (2 lines, byte 3 -> line 2 col 2).
+    no_nl = [97, 13, 98];
+    li2 = line_index_build(no_nl);
+    lc2_eof = line_index_col_at(li2, no_nl, 3);
+    cnt_ok
+        && lc_a.line == 1
+        && lc_a.col == 2
+        && lc_b.line == 2
+        && lc_b.col == 1
+        && lc_c.line == 3
+        && lc_c.col == 1
+        && lc_eof.line == 4
+        && lc_eof.col == 1
+        && line_index_line_count(li2) == 2
+        && lc2_eof.line == 2
+        && lc2_eof.col == 2
+}
+
+/// `LZ_11-7`: `build_equiv_classes` / `refine_ec` must compact equivalence class IDs (`<= 256`) so repeated
+/// byte-matching NFA states do not cause `O(S^2 * 256)` compilation blowup.
+test_lz11_7_refine_ec_bounded_linear_compile() -> bool {
+    // Prefix with unsatisfiable `[^\d\D]` so DFA subset construction finishes in 1 state, isolating
+    // `build_equiv_classes` / `refine_ec` over 80 distinct classes + 32 vs 256 repeated `[!-~]` states, plus
+    // a trailing `\u{0001}` literal (82nd class) proving refinement does not stop early.
+    b80 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%&-_=+:;,<>~`/";
+    tail = from_codepoint(1);
+    p1 = "[^\\d\\D]" ++ b80 ++ "[!-~]{32}" ++ tail;
+    p8 = "[^\\d\\D]" ++ b80 ++ "[!-~]{64}[!-~]{64}[!-~]{64}[!-~]{64}" ++ tail;
+    // Warmup
+    _ = match regex_compile_dfa(p1) { _ -> 0 };
+    t0 = now_ns();
+    ok1 = match regex_compile_dfa(p1) {
+        (#syntaxError | #tooComplex | #dfaStateLimit) -> false,
+        d -> d.num_ec == 82,
+    };
+    t1 = now_ns();
+    ok8 = match regex_compile_dfa(p8) {
+        (#syntaxError | #tooComplex | #dfaStateLimit) -> false,
+        d -> d.num_ec == 82,
+    };
+    t2 = now_ns();
+    d1 = max(1, t1 - t0);
+    d8 = max(1, t2 - t1);
+    // Without compaction, `num_ec` grows to ~20,561 (~60x work on 8x repeats); with compaction, ratio is ~3x
+    // (<= 12x).
+    ok1 && ok8 && d8 * 10 <= d1 * 120
+}
+
+/// `LZ_11-8`: `cls_set_range` must clamp `[lo, hi]` to `[0, 255]` so extreme bounds execute in `O(1)`
+/// (`<= 256` steps) instead of looping `hi - lo + 1` times.
+test_lz11_8_cls_set_range_clamped_o1() -> bool {
+    // Warmup
+    _ = cls_set_range(cls_empty(), 0, 255);
+    t0 = now_ns();
+    b_ref = cls_set_range(cls_empty(), 0, 255);
+    t1 = now_ns();
+    b_wide = cls_set_range(cls_empty(), -500000, 500000);
+    t2 = now_ns();
+    d_ref = max(1, t1 - t0);
+    d_wide = max(1, t2 - t1);
+    all_set = cls_matches(b_ref, 0, 0)
+        && cls_matches(b_wide, 0, 0)
+        && cls_matches(b_wide, 0, 127)
+        && cls_matches(b_wide, 0, 255);
+    // With clamping, both execute 256 steps (~1x); without clamping, `b_wide` runs 1,000,001 steps (~4000x).
+    all_set && d_wide <= d_ref * 20 + 100000
+}
+
+/// Sanity & phase-change checks for Unicode 18.0.0 case table (`U+0130`, astral 4-byte, 18.0.0 additions).
+test_lz11_unicode_case_boundaries() -> bool {
+    // ASCII, Latin-1, Greek, Cyrillic, U+0130, 4-byte Deseret U+10400, Adlam U+1E900, Unicode 18.0.0 U+1DF40.
+    unicode_to_lower(65) == 97
+        && unicode_to_lower(304) == 105
+        && fold_scalars("İ_A_Ω_𐐀_𞤀") == [105, 775, 97, 969, 66600, 125218]
+        && unicode_to_lower(122688) == 122689
+        && unicode_to_lower(-1) == -1
+        && unicode_to_lower(1114111) == 1114111
+        && utf8_decode_scalars("Aé€😀") == [65, 233, 8364, 128512]
+}
+
+main(m: MainArgs) -> int {
+    r1 = test_lz11_1_dfa_find_linear_redos_immune();
+    r2 = test_lz11_2_regex_utf8_multibyte_scalars();
+    r3 = test_lz11_3_regex_find_nfa_fallback_on_dfa_limit();
+    r4 = test_lz11_4_fix_plan_no_ghost_displacement();
+    r5 = test_lz11_5_fast_line_index_invalid_utf8_safety();
+    r6 = test_lz11_6_line_index_crlf_cr_bom_eof_parity();
+    r7 = test_lz11_7_refine_ec_bounded_linear_compile();
+    r8 = test_lz11_8_cls_set_range_clamped_o1();
+    r9 = test_lz11_unicode_case_boundaries();
+    report = (id: Utf8String, ok: bool) -> id ++ "=" ++ (if ok then "PASS" else "FAIL") ++ "\n";
+    m.stdout <- report("LZ_11-1", r1);
+    m.stdout <- report("LZ_11-2", r2);
+    m.stdout <- report("LZ_11-3", r3);
+    m.stdout <- report("LZ_11-4", r4);
+    m.stdout <- report("LZ_11-5", r5);
+    m.stdout <- report("LZ_11-6", r6);
+    m.stdout <- report("LZ_11-7", r7);
+    m.stdout <- report("LZ_11-8", r8);
+    m.stdout <- report("LZ_11-UC", r9);
+    if r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9 { 0 } else { 1 }
+}

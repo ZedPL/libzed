@@ -272,89 +272,87 @@ par_any_quad(
     pred(a) || pred(b) || pred(c) || pred(d)
 } else { (pred(a) ||| pred(b)) ||| (pred(c) ||| pred(d)) };
 
-/// Evaluates `pred` sequentially over `xs` with early exit on `false` (`0 B` allocation).
-local slice_all_seq(xs: [int], pred: int -> bool) -> bool = loop i {
+/// Evaluates `pred` sequentially over `xs[start..<end]` with early exit on `false` (`0 B` allocation).
+local range_all_seq(xs: [int], start: int, end: int, pred: int -> bool) -> bool = loop {
+    initial i = start;
     initial .ok = true;
-    while i < xs.len && .ok;
+    while i < end && i < xs.len && .ok;
     .ok' = pred(xs[i]);
+    i' = i + 1;
 }.ok;
 
-/// Evaluates `pred` sequentially over `xs` with early exit on `true` (`0 B` allocation).
-local slice_any_seq(xs: [int], pred: int -> bool) -> bool = loop i {
+/// Evaluates `pred` sequentially over `xs[start..<end]` with early exit on `true` (`0 B` allocation).
+local range_any_seq(xs: [int], start: int, end: int, pred: int -> bool) -> bool = loop {
+    initial i = start;
     initial .hit = false;
-    while i < xs.len && !.hit;
+    while i < end && i < xs.len && !.hit;
     .hit' = pred(xs[i]);
+    i' = i + 1;
 }.hit;
 
-/// Reduces a boolean chunk array via balanced pairwise `&&&` (`is_and = true`) or `|||` (`is_and = false`).
-local reduce_bool_par(bs: [bool], is_and: bool) -> bool {
-    fin = loop {
-        initial .cur = bs;
-        while .cur.len > 1;
-        .cur' = loop {
-            initial i = 0;
-            initial .nxt: [bool] = [];
-            while i < .cur.len;
-            a = .cur[i];
-            combined = if i + 1 < .cur.len {
-                if is_and { a &&& .cur[i + 1] } else { a ||| .cur[i + 1] }
-            } else { a };
-            .nxt' = .nxt.push(combined);
-            i' = i + 2;
-        }.nxt;
-    }.cur;
-    fin[0] else #outOfBounds -> @sentinel is_and
-}
+/// Evaluates `pred` over `chunks[lo..<hi]` directly via balanced recursive `&&&` (`0 B` slice copy, true
+/// cross-chunk short-circuiting).
+local eval_chunks_tree_all(
+    xs: [int],
+    chunks: [ChunkSpan],
+    lo: int,
+    hi: int,
+    pred: int -> bool,
+) -> bool = if lo >= hi { true } else if lo + 1 == hi {
+    c = chunks[lo] else #outOfBounds -> @sentinel ChunkSpan(worker: 0, start: 0, end: 0);
+    range_all_seq(xs, c.start, c.end, pred)
+} else {
+    mid = lo + (hi - lo) div 2;
+    eval_chunks_tree_all(xs, chunks, lo, mid, pred) &&& eval_chunks_tree_all(xs, chunks, mid, hi, pred)
+};
 
-/// Reduces a boolean chunk array via balanced pairwise `&&&` (`O(W)` work, `O(log W)` depth).
-local reduce_bool_par_and(bs: [bool]) -> bool = reduce_bool_par(bs, true);
+/// Evaluates `pred` over `chunks[lo..<hi]` directly via balanced recursive `|||` (`0 B` slice copy, true
+/// cross-chunk short-circuiting).
+local eval_chunks_tree_any(
+    xs: [int],
+    chunks: [ChunkSpan],
+    lo: int,
+    hi: int,
+    pred: int -> bool,
+) -> bool = if lo >= hi { false } else if lo + 1 == hi {
+    c = chunks[lo] else #outOfBounds -> @sentinel ChunkSpan(worker: 0, start: 0, end: 0);
+    range_any_seq(xs, c.start, c.end, pred)
+} else {
+    mid = lo + (hi - lo) div 2;
+    eval_chunks_tree_any(xs, chunks, lo, mid, pred) ||| eval_chunks_tree_any(xs, chunks, mid, hi, pred)
+};
 
-/// Reduces a boolean chunk array via balanced pairwise `|||` (`O(W)` work, `O(log W)` depth).
-local reduce_bool_par_or(bs: [bool]) -> bool = reduce_bool_par(bs, false);
-
-/// Evaluates `pred` across `partition_chunks(xs.len, workers)` and merges chunk flags via `&&&`.
+/// Evaluates `pred` across `partition_chunks(xs.len, workers)` via zero-copy balanced `&&&` dispatch.
 local eval_chunks_all(xs: [int], pred: int -> bool, workers: int) -> bool {
     chunks = partition_chunks(xs.len, workers);
-    flags = loop i {
-        initial .out: [bool] = [];
-        while i < chunks.len;
-        c = chunks[i];
-        .out' = .out.push(slice_all_seq(xs.slice(c.start, c.end), pred));
-    }.out;
-    reduce_bool_par_and(flags)
+    eval_chunks_tree_all(xs, chunks, 0, chunks.len, pred)
 }
 
-/// Evaluates `pred` across `partition_chunks(xs.len, workers)` and merges chunk flags via `|||`.
+/// Evaluates `pred` across `partition_chunks(xs.len, workers)` via zero-copy balanced `|||` dispatch.
 local eval_chunks_any(xs: [int], pred: int -> bool, workers: int) -> bool {
     chunks = partition_chunks(xs.len, workers);
-    flags = loop i {
-        initial .out: [bool] = [];
-        while i < chunks.len;
-        c = chunks[i];
-        .out' = .out.push(slice_any_seq(xs.slice(c.start, c.end), pred));
-    }.out;
-    reduce_bool_par_or(flags)
+    eval_chunks_tree_any(xs, chunks, 0, chunks.len, pred)
 }
 
 /// Cost-guarded chunked parallel `all` over `xs`: falls back to sequential scan when `choose_fork_mode`
-/// returns `#inline`, otherwise partitions into `partition_chunks` and merges chunk flags via `&&&`.
+/// returns `#inline`, otherwise partitions into `partition_chunks` and evaluates chunk subtrees via `&&&`.
 par_all_slice(xs: [int], pred: int -> bool, workers: int, est_per_item_us: int) -> bool = if xs.len == 0 {
     true
 } else if choose_fork_mode(
     xs.len * max(0, est_per_item_us),
     PARALLEL_CFG[#defaultTauForkUs],
     workers,
-) is #inline { slice_all_seq(xs, pred) } else { eval_chunks_all(xs, pred, workers) };
+) is #inline { range_all_seq(xs, 0, xs.len, pred) } else { eval_chunks_all(xs, pred, workers) };
 
 /// Cost-guarded chunked parallel `any` over `xs`: falls back to sequential scan when `choose_fork_mode`
-/// returns `#inline`, otherwise partitions into `partition_chunks` and merges chunk flags via `|||`.
+/// returns `#inline`, otherwise partitions into `partition_chunks` and evaluates chunk subtrees via `|||`.
 par_any_slice(xs: [int], pred: int -> bool, workers: int, est_per_item_us: int) -> bool = if xs.len == 0 {
     false
 } else if choose_fork_mode(
     xs.len * max(0, est_per_item_us),
     PARALLEL_CFG[#defaultTauForkUs],
     workers,
-) is #inline { slice_any_seq(xs, pred) } else { eval_chunks_any(xs, pred, workers) };
+) is #inline { range_any_seq(xs, 0, xs.len, pred) } else { eval_chunks_any(xs, pred, workers) };
 
 /// Sums `xs` deterministically (`O(N)` work, `0 B` allocation, exact `1-core == N-core`).
 par_chunk_reduce_add(xs: [int], _workers: int) -> int = reduce_tree_add(xs);

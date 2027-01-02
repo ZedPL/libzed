@@ -1,0 +1,431 @@
+//! Flat-buffer equilibration, triangular-solve, LU, and Cholesky numerical kernels for `src.linalg.linalg`
+//! (`PortCaps = []`, strict-IEEE `f64`).
+
+PortCaps = [];
+
+import src.core.ds.arrays.{iota_ints_raw, zeros_f64_raw};
+import src.core.ieee754_bits.{frexp_pos, pow2_f64};
+import src.linalg.core.{
+    Tensor,
+    get_f64,
+    get_int,
+    is_finite_f64,
+    is_symmetric_flat,
+    mat_get_flat,
+    mat_set_flat,
+    set_f64,
+    set_int,
+};
+
+/// Computes active-triangle infinity norm (`lower = true` scans `j <= i`, else `j >= i`), propagating `NaN`.
+local tri_scale(buf: [f64], n: int, lower: bool) -> f64 = loop i {
+    initial .mx = 0.0;
+    while i < n;
+    .mx' = loop j {
+        initial .m = .mx;
+        while j < n;
+        active = if lower then j <= i else j >= i;
+        if active {
+            v = fabs(mat_get_flat(buf, n, i, j));
+            if v != v || v > .m {
+                .m' = v;
+            }
+        }
+    }.m;
+}.mx;
+
+/// Returns `true` iff scalar pivot [diag] fails the relative singularity cutoff for active scale [scale].
+local is_singular_pivot(diag: f64, scale: f64, rel_tol: f64) -> bool = !is_finite_f64(diag)
+    || diag == 0.0
+    || fabs(diag) <= scale && fabs(diag) / scale <= rel_tol;
+
+/// Solves lower-triangular flat system `L x = b` via forward substitution with relative cutoff [rel_tol].
+@docHidden
+solve_lower_buf(l_buf: [f64], b_buf: [f64], n: int, rel_tol: f64) -> [f64] | #singularMatrix {
+    scale = tri_scale(l_buf, n, true);
+    if !is_finite_f64(scale) || scale == 0.0 { #singularMatrix } else {
+        st = loop i {
+            initial .x: [f64] = [];
+            initial .ok = true;
+            while i < n && .ok;
+            diag = mat_get_flat(l_buf, n, i, i);
+            if is_singular_pivot(diag, scale, rel_tol) {
+                .ok' = false;
+            } else {
+                dot = loop j {
+                    initial .s = 0.0;
+                    while j < i;
+                    .s' = .s + mat_get_flat(l_buf, n, i, j) * get_f64(.x, j);
+                }.s;
+                .x' = .x.push((get_f64(b_buf, i) - dot) / diag);
+            }
+        };
+        if !st.ok { #singularMatrix } else { st.x }
+    }
+}
+
+/// Solves upper-triangular flat system `U x = b` via backward substitution with relative cutoff [rel_tol].
+@docHidden
+solve_upper_buf(u_buf: [f64], b_buf: [f64], n: int, rel_tol: f64) -> [f64] | #singularMatrix {
+    scale = tri_scale(u_buf, n, false);
+    if !is_finite_f64(scale) || scale == 0.0 { #singularMatrix } else {
+        st = loop step {
+            initial .x = zeros_f64_raw(n);
+            initial .ok = true;
+            while step < n && .ok;
+            i = n - 1 - step;
+            diag = mat_get_flat(u_buf, n, i, i);
+            if is_singular_pivot(diag, scale, rel_tol) {
+                .ok' = false;
+            } else {
+                dot = loop j {
+                    initial .s = 0.0;
+                    while j < n - 1 - i;
+                    col = i + 1 + j;
+                    .s' = .s + mat_get_flat(u_buf, n, i, col) * get_f64(.x, col);
+                }.s;
+                .x' = set_f64(.x, i, (get_f64(b_buf, i) - dot) / diag);
+            }
+        };
+        if !st.ok { #singularMatrix } else { st.x }
+    }
+}
+
+/// Swaps rows [r1] and [r2] of a flat `[n, cols]` buffer across columns `[0..cols)`.
+local swap_rows(buf: [f64], cols: int, r1: int, r2: int) -> [f64] = if r1 == r2 { buf } else {
+    loop c {
+        initial .cur = buf;
+        while c < cols;
+        v1 = mat_get_flat(.cur, cols, r1, c);
+        v2 = mat_get_flat(.cur, cols, r2, c);
+        .cur' = mat_set_flat(mat_set_flat(.cur, cols, r1, c, v2), cols, r2, c, v1);
+    }.cur
+};
+
+/// Finds pivot row in `[k..n)` maximizing `|buf[r, k]|`, returning `(best_row, best_abs_val)`.
+@docHidden
+find_pivot_row_flat_k(buf: [f64], n: int, k: int) -> (int, f64) {
+    st = loop r {
+        initial .best_r = k;
+        initial .best_v = fabs(mat_get_flat(buf, n, k, k));
+        while r < n;
+        v = if r > k { fabs(mat_get_flat(buf, n, r, k)) } else { -1.0 };
+        if .best_v == .best_v && (v != v || v > .best_v) {
+            .best_r' = r;
+            .best_v' = v;
+        }
+    };
+    (st.best_r, st.best_v)
+}
+
+/// Eliminates column [k] below the diagonal in combined LU buffer [work].
+local lu_elim_col(work: [f64], n: int, k: int, piv: f64) -> [f64] = loop r {
+    initial .cur = work;
+    while r < n;
+    if r > k {
+        mult = mat_get_flat(.cur, n, r, k) / piv;
+        cur1 = mat_set_flat(.cur, n, r, k, mult);
+        .cur' = loop c {
+            initial .w = cur1;
+            while c < n;
+            if c > k {
+                nv = mat_get_flat(.w, n, r, c) - mult * mat_get_flat(.w, n, k, c);
+                .w' = mat_set_flat(.w, n, r, c, nv);
+            }
+        }.w;
+    }
+}.cur;
+
+/// Splits packed LU buffer [work] into explicit unit-lower `L` and upper `U` tensors.
+local lu_split_raw(work: [f64], n: int) -> (Tensor, Tensor) {
+    res = loop r {
+        initial .lb: [f64] = [];
+        initial .ub: [f64] = [];
+        while r < n;
+        row = loop c {
+            initial .rl = .lb;
+            initial .ru = .ub;
+            while c < n;
+            v = mat_get_flat(work, n, r, c);
+            .rl' = .rl.push(if r == c then 1.0 else if r > c then v else 0.0);
+            .ru' = .ru.push(if r <= c then v else 0.0);
+        };
+        .lb' = row.rl;
+        .ub' = row.ru;
+    };
+    (
+        Tensor(shape: [n, n], strides: [n, 1], offset: 0, data: res.lb),
+        Tensor(shape: [n, n], strides: [n, 1], offset: 0, data: res.ub),
+    )
+}
+
+/// Scales every element of flat buffer [xs] by `x / pow2_f64(exp)` (or `*` when `div_mode == false`).
+@docHidden
+scale_pow2_buf(xs: [f64], exp: int, div_mode: bool) -> [f64] = if exp == 0 { xs } else {
+    f = pow2_f64(exp);
+    loop i {
+        initial .out: [f64] = [];
+        while i < xs.len;
+        v = get_f64(xs, i);
+        .out' = .out.push(if div_mode then v / f else v * f);
+    }.out
+};
+
+/// Factors contiguous flat `[n, n]` buffer [work] with absolute pivot cutoff [tol], returning
+/// `(l, u, perm, sign)`.
+@docHidden
+lu_factor_buf_raw(work: [f64], n: int, tol: f64) -> (Tensor, Tensor, [int], f64) | #singularMatrix {
+    st = loop k {
+        initial .work = work;
+        initial .perm = iota_ints_raw(n);
+        initial .sign = 1.0;
+        initial .ok = true;
+        while k < n && .ok;
+        (pr, _) = find_pivot_row_flat_k(.work, n, k);
+        pv = mat_get_flat(.work, n, pr, k);
+        if !is_finite_f64(pv) || fabs(pv) <= tol {
+            .ok' = false;
+        } else {
+            swapped = swap_rows(.work, n, k, pr);
+            if pr != k {
+                pk = get_int(.perm, k);
+                pp = get_int(.perm, pr);
+                .perm' = set_int(set_int(.perm, k, pp), pr, pk);
+                .sign' = -.sign;
+            }
+            .work' = lu_elim_col(swapped, n, k, pv);
+        }
+    };
+    if !st.ok { #singularMatrix } else {
+        (l_mat, u_mat) = lu_split_raw(st.work, n);
+        (l_mat, u_mat, st.perm, st.sign)
+    }
+}
+
+/// Forward-substitutes unit-lower `L y = pb` over flat `[n, n]` buffer [l_buf].
+@docHidden
+forward_sub_unit(l_buf: [f64], pb: [f64], n: int) -> [f64] = loop i {
+    initial .y: [f64] = [];
+    while i < n;
+    dot = loop j {
+        initial .s = 0.0;
+        while j < i;
+        .s' = .s + mat_get_flat(l_buf, n, i, j) * get_f64(.y, j);
+    }.s;
+    .y' = .y.push(get_f64(pb, i) - dot);
+}.y;
+
+/// Computes row-wise infinity norms `max_c |buf[r, c]|` for flat `[n, n]` matrix [buf].
+local row_maxes_flat(buf: [f64], n: int) -> [f64] = loop r {
+    initial .out: [f64] = [];
+    while r < n;
+    rm = loop c {
+        initial .mx = 0.0;
+        while c < n;
+        v = fabs(mat_get_flat(buf, n, r, c));
+        if v > .mx {
+            .mx' = v;
+        }
+    }.mx;
+    .out' = .out.push(rm);
+}.out;
+
+/// Computes column-wise infinity norms `max_r |buf[r, c]|` for flat `[n, n]` matrix [buf].
+local col_maxes_flat(buf: [f64], n: int) -> [f64] = loop c {
+    initial .out: [f64] = [];
+    while c < n;
+    cm = loop r {
+        initial .mx = 0.0;
+        while r < n;
+        v = fabs(mat_get_flat(buf, n, r, c));
+        if v > .mx {
+            .mx' = v;
+        }
+    }.mx;
+    .out' = .out.push(cm);
+}.out;
+
+/// Exact power-of-2 row scaling `D_r^{-1} A`, returning `(scaled_buf, sum_of_row_exps, all_nonzero)`.
+local scale_rows_pow2_flat(buf: [f64], n: int) -> ([f64], int, bool) {
+    rmax = row_maxes_flat(buf, n);
+    st = loop r {
+        initial .ok = true;
+        initial .exp_sum = 0;
+        initial .divs: [f64] = [];
+        while r < n && .ok;
+        m = get_f64(rmax, r);
+        if m == 0.0 {
+            .ok' = false;
+        } else {
+            (e, _) = frexp_pos(m);
+            .exp_sum' = .exp_sum + e;
+            .divs' = .divs.push(pow2_f64(e));
+        }
+    };
+    if !st.ok { ([], 0, false) } else {
+        scaled = loop idx {
+            initial .out: [f64] = [];
+            while n > 0 && idx < n * n;
+            r = idx div n;
+            .out' = .out.push(get_f64(buf, idx) / get_f64(st.divs, r));
+        }.out;
+        (scaled, st.exp_sum, true)
+    }
+}
+
+/// Exact power-of-2 column scaling `A D_c^{-1}`, returning `(scaled_buf, sum_of_col_exps, all_nonzero)`.
+local scale_cols_pow2_flat(buf: [f64], n: int) -> ([f64], int, bool) {
+    cmax = col_maxes_flat(buf, n);
+    st = loop c {
+        initial .ok = true;
+        initial .exp_sum = 0;
+        initial .divs: [f64] = [];
+        while c < n && .ok;
+        m = get_f64(cmax, c);
+        if m == 0.0 {
+            .ok' = false;
+        } else {
+            (e, _) = frexp_pos(m);
+            .exp_sum' = .exp_sum + e;
+            .divs' = .divs.push(pow2_f64(e));
+        }
+    };
+    if !st.ok { ([], 0, false) } else {
+        scaled = loop idx {
+            initial .out: [f64] = [];
+            while n > 0 && idx < n * n;
+            c = idx mod n;
+            .out' = .out.push(get_f64(buf, idx) / get_f64(st.divs, c));
+        }.out;
+        (scaled, st.exp_sum, true)
+    }
+}
+
+/// Returns minimum entry of non-empty positive [xs] (or `0.0` if empty).
+local min_f64_vec(xs: [f64]) -> f64 = if xs.len == 0 { 0.0 } else {
+    loop i {
+        initial .mn = get_f64(xs, 0);
+        while i < xs.len;
+        v = get_f64(xs, i);
+        if v < .mn {
+            .mn' = v;
+        }
+    }.mn
+};
+
+/// Two-sided bit-exact power-of-2 equilibration of flat `[n, n]` matrix [buf], returning
+/// `(eq_buf, total_exp, all_nonzero)`.
+@docHidden
+equilibrate_flat(buf: [f64], n: int) -> ([f64], int, bool) {
+    min_r = min_f64_vec(row_maxes_flat(buf, n));
+    min_c = min_f64_vec(col_maxes_flat(buf, n));
+    if min_r == 0.0 || min_c == 0.0 { ([], 0, false) } else if min_r < min_c {
+        (b1, e1, ok1) = scale_rows_pow2_flat(buf, n);
+        if !ok1 { ([], 0, false) } else {
+            (b2, e2, ok2) = scale_cols_pow2_flat(b1, n);
+            (b2, e1 + e2, ok2)
+        }
+    } else {
+        (b1, e1, ok1) = scale_cols_pow2_flat(buf, n);
+        if !ok1 { ([], 0, false) } else {
+            (b2, e2, ok2) = scale_rows_pow2_flat(b1, n);
+            (b2, e1 + e2, ok2)
+        }
+    }
+}
+
+/// Evaluates `sign * 2^eq_exp * prod_i U[i, i]` over flat `[n, n]` buffer [u_buf] without intermediate
+/// overflow or subnormal rounding loss.
+@docHidden
+lu_det_product(u_buf: [f64], n: int, sign: f64, eq_exp: int) -> f64 {
+    product = loop i {
+        initial .mantissa = sign;
+        initial .exponent = eq_exp;
+        while i < n;
+        pivot = mat_get_flat(u_buf, n, i, i);
+        (exp, sig) = frexp_pos(fabs(pivot));
+        signed_sig = if pivot < 0.0 then -sig else sig;
+        next = .mantissa * signed_sig;
+        carry = fabs(next) >= 2.0;
+        .mantissa' = if carry then next * 0.5 else next;
+        .exponent' = .exponent + exp + if carry then 1 else 0;
+    };
+    // Keep half-ULP information for rounding at the smallest subnormal.
+    if product.exponent == -1075 { (product.mantissa * 0.5) * pow2_f64(-1074) } else {
+        product.mantissa * pow2_f64(product.exponent)
+    }
+}
+
+/// Power-of-2 scaled Cholesky factorization `A / 2^e2 = L_s L_s^T` over flat `[n, n]` buffer [ac_data] with
+/// precomputed infinity norm [scale] and relative symmetry/Cholesky cutoffs [sym_tol], [chol_tol].
+@docHidden
+cholesky_factor_scaled_buf(ac_data: [f64], n: int, scale: f64, sym_tol: f64, chol_tol: f64) -> (Tensor, int)
+    | #notPositiveDefinite {
+    if !is_finite_f64(scale) || scale == 0.0 { #notPositiveDefinite } else {
+        (se, _) = frexp_pos(scale);
+        e2 = if se > 100 || se < -100 then (if se mod 2 == 0 then se else se - 1) else 0;
+        abuf = scale_pow2_buf(ac_data, e2, true);
+        eff_scale = if e2 != 0 then scale / pow2_f64(e2) else scale;
+        if !is_symmetric_flat(abuf, n, sym_tol * eff_scale) { #notPositiveDefinite } else {
+            tol = chol_tol * eff_scale;
+            st = loop i {
+                initial .lbuf = zeros_f64_raw(n * n);
+                initial .ok = true;
+                while i < n && .ok;
+                row_st = loop j {
+                    initial .cur = .lbuf;
+                    initial .rok = true;
+                    while j <= i && .rok;
+                    dot = loop k {
+                        initial .s = 0.0;
+                        while k < j;
+                        .s' = .s + mat_get_flat(.cur, n, i, k) * mat_get_flat(.cur, n, j, k);
+                    }.s;
+                    if j == i {
+                        diag = mat_get_flat(abuf, n, i, i) - dot;
+                        if !is_finite_f64(diag) || diag <= tol {
+                            .rok' = false;
+                        } else {
+                            .cur' = mat_set_flat(.cur, n, i, i, sqrt(diag));
+                        }
+                    } else {
+                        ljj = mat_get_flat(.cur, n, j, j);
+                        .cur' = mat_set_flat(.cur, n, i, j, (mat_get_flat(abuf, n, i, j) - dot) / ljj);
+                    }
+                };
+                .lbuf' = row_st.cur;
+                .ok' = row_st.rok;
+            };
+            if !st.ok { #notPositiveDefinite } else {
+                (Tensor(shape: [n, n], strides: [n, 1], offset: 0, data: st.lbuf), e2)
+            }
+        }
+    }
+}
+
+/// Forward-substitutes `L y = b` and back-substitutes `L^T x = y` for verified Cholesky factor [l_buf].
+@docHidden
+cholesky_solve_buf(l_buf: [f64], b_buf: [f64], n: int) -> [f64] {
+    y = loop i {
+        initial .out: [f64] = [];
+        while i < n;
+        dot = loop j {
+            initial .s = 0.0;
+            while j < i;
+            .s' = .s + mat_get_flat(l_buf, n, i, j) * get_f64(.out, j);
+        }.s;
+        .out' = .out.push((get_f64(b_buf, i) - dot) / mat_get_flat(l_buf, n, i, i));
+    }.out;
+    loop step {
+        initial .x = zeros_f64_raw(n);
+        while step < n;
+        i = n - 1 - step;
+        dot = loop j {
+            initial .s = 0.0;
+            while j < n - 1 - i;
+            col = i + 1 + j;
+            .s' = .s + mat_get_flat(l_buf, n, col, i) * get_f64(.x, col);
+        }.s;
+        .x' = set_f64(.x, i, (get_f64(y, i) - dot) / mat_get_flat(l_buf, n, i, i));
+    }.x
+}

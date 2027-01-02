@@ -1,0 +1,247 @@
+//! Flat-array Thompson NFA emission from parsed regex AST arenas for `src.parsing.regex_ast_nfa`
+//! (`PortCaps = []`).
+
+PortCaps = [];
+
+import src.parsing.regex_char_class.{cls_empty, cls_set_range};
+
+/// Closed NFA emission status atoms.
+local type EmitErr = #ok | #tooComplex;
+
+/// Geometry and state-budget constants matching `RX_CFG` in `src.parsing.regex_ast_nfa`.
+local EMIT_CFG = { #max_states -> 1024, #cls_words -> 8 };
+
+/// AST node kind tags matching `RX_AST` and internal UTF-8 range tags in `src.parsing.regex_ast_nfa`.
+local EMIT_AST = {
+    #empty -> 0,
+    #lit -> 1,
+    #any -> 2,
+    #class -> 3,
+    #concat -> 4,
+    #alt -> 5,
+    #star -> 6,
+    #plus -> 7,
+    #opt -> 8,
+    #repeat -> 9,
+    #byteRange -> 10,
+    #utf8NonAscii -> 11,
+};
+
+/// NFA state kind tags matching `RX_NFA` in `src.parsing.regex_ast_nfa`.
+local EMIT_NFA = { #match -> 0, #split -> 1, #lit -> 2, #any -> 3, #class -> 4 };
+
+/// Read-only view of flat AST arrays during NFA lowering.
+local struct AstView { kinds: [int], a0: [int], a1: [int], val: [int] }
+
+/// Internal Thompson NFA builder state carrying flat transition arrays, deduplicated class bitsets, and
+/// fail-closed status.
+local struct NfaSt { kinds: [int], out1: [int], out2: [int], arg: [int], class_words: [int], err: EmitErr }
+
+/// Reads integer at [i] from [xs] with fallback [d].
+local gi(xs: [int], i: int, d: int) -> int = xs[i] else #outOfBounds -> @sentinel d;
+
+/// Appends one Thompson NFA state to [ns], failing closed with `#tooComplex` at `#max_states`.
+local nfa_add(ns: NfaSt, k: int, o1: int, o2: int, arg: int) -> (NfaSt, int) = if ns.err != #ok
+    || ns.kinds.len >= EMIT_CFG[#max_states] { (ns with { err = #tooComplex }, -1) } else {
+    id = ns.kinds.len;
+    ns1 = ns with {
+        kinds = ns.kinds.push(k),
+        out1 = ns.out1.push(o1),
+        out2 = ns.out2.push(o2),
+        arg = ns.arg.push(arg),
+    };
+    (ns1, id)
+};
+
+/// Patches outgoing epsilon/transition edges `(o1, o2)` on NFA state [sid] in place.
+local nfa_patch(ns: NfaSt, sid: int, o1: int, o2: int) -> NfaSt = if ns.err != #ok { ns } else {
+    no1 = ns.out1.set(sid, o1) else #outOfBounds -> @sentinel ns.out1;
+    no2 = ns.out2.set(sid, o2) else #outOfBounds -> @sentinel ns.out2;
+    ns with { out1 = no1, out2 = no2 }
+};
+
+/// Emits a Thompson NFA fragment for `*` or `+` repetition of [child].
+local emit_star_or_plus(ast: AstView, child: int, ns: NfaSt, is_plus: bool) -> (NfaSt, int, int) {
+    (n1, s1, e1) = emit_ast(ast, child, ns);
+    (n2, sp) = nfa_add(n1, EMIT_NFA[#split], s1, -1, 0);
+    (n3, fin) = nfa_add(n2, EMIT_NFA[#split], -1, -1, 0);
+    n4 = nfa_patch(nfa_patch(n3, sp, s1, fin), e1, sp, -1);
+    (n4, if is_plus then s1 else sp, fin)
+}
+
+/// Emits a Thompson NFA fragment for optional `?` quantification of [child].
+local emit_opt(ast: AstView, child: int, ns: NfaSt) -> (NfaSt, int, int) {
+    (ns1, s1, e1) = emit_ast(ast, child, ns);
+    (ns2, sp) = nfa_add(ns1, EMIT_NFA[#split], s1, -1, 0);
+    (ns3, fin) = nfa_add(ns2, EMIT_NFA[#split], -1, -1, 0);
+    ns4 = nfa_patch(nfa_patch(ns3, sp, s1, fin), e1, fin, -1);
+    (ns4, sp, fin)
+}
+
+/// Emits a Thompson NFA fragment for bounded repetition `{lo}`, `{lo,}`, or `{lo,hi}` of [child].
+local emit_repeat(ast: AstView, child: int, lo: int, hi: int, ns: NfaSt) -> (NfaSt, int, int) {
+    req = loop i {
+        initial .cur = ns;
+        initial .s0 = -1;
+        initial .e0 = -1;
+        while i < lo && .cur.err == #ok;
+        (n1, sc, ec) = emit_ast(ast, child, .cur);
+        .cur' = if .s0 < 0 then n1 else nfa_patch(n1, .e0, sc, -1);
+        .s0' = if .s0 < 0 then sc else .s0;
+        .e0' = ec;
+    };
+    if req.cur.err != #ok { (req.cur, -1, -1) } else if hi < 0 {
+        (n1, sp, fin) = emit_star_or_plus(ast, child, req.cur, false);
+        if req.s0 < 0 { (n1, sp, fin) } else { (nfa_patch(n1, req.e0, sp, -1), req.s0, fin) }
+    } else {
+        opt_cnt = hi - lo;
+        opt_r = loop j {
+            initial .cur = req.cur;
+            initial .s0 = req.s0;
+            initial .e0 = req.e0;
+            while j < opt_cnt && .cur.err == #ok;
+            (n1, sc, ec) = emit_opt(ast, child, .cur);
+            .cur' = if .s0 < 0 then n1 else nfa_patch(n1, .e0, sc, -1);
+            .s0' = if .s0 < 0 then sc else .s0;
+            .e0' = ec;
+        };
+        if opt_r.s0 < 0 {
+            (n1, st_id) = nfa_add(opt_r.cur, EMIT_NFA[#split], -1, -1, 0);
+            (n1, st_id, st_id)
+        } else { (opt_r.cur, opt_r.s0, opt_r.e0) }
+    }
+}
+
+/// Interns a 256-bit byte-class bitset [bits] into `ns.class_words` (reusing identical existing classes) and
+/// returns `(next_ns, cid)`.
+local nfa_intern_class(ns: NfaSt, bits: [int]) -> (NfaSt, int) = if ns.err != #ok { (ns, -1) } else {
+    num_cls = ns.class_words.len div EMIT_CFG[#cls_words];
+    found = loop c {
+        initial .hit = -1;
+        while c < num_cls && .hit < 0;
+        base = c * EMIT_CFG[#cls_words];
+        eq = loop w {
+            initial .ok = true;
+            while w < EMIT_CFG[#cls_words] && .ok;
+            if gi(ns.class_words, base + w, -1) != gi(bits, w, -2) {
+                .ok' = false;
+            }
+        }.ok;
+        if eq {
+            .hit' = c;
+        }
+    }.hit;
+    if found >= 0 { (ns, found) } else {
+        cw = loop w {
+            initial .out = ns.class_words;
+            while w < EMIT_CFG[#cls_words];
+            .out' = .out.push(gi(bits, w, 0));
+        }.out;
+        (ns with { class_words = cw }, num_cls)
+    }
+};
+
+/// Emits one NFA state matching inclusive byte range `[lo..=hi]` transitioning to [target].
+local nfa_add_br(ns: NfaSt, lo: int, hi: int, target: int) -> (NfaSt, int) = if lo == hi {
+    nfa_add(ns, EMIT_NFA[#lit], target, -1, lo)
+} else {
+    (n1, cid) = nfa_intern_class(ns, cls_set_range(cls_empty(), lo, hi));
+    nfa_add(n1, EMIT_NFA[#class], target, -1, cid)
+};
+
+/// Emits the compact RFC 3629 UTF-8 non-ASCII scalar automaton (`U+0080..=U+D7FF`, `U+E000..=U+10FFFF`)
+/// sharing a 3-state continuation chain (`c3 -> c2 -> c1 -> fin`).
+local emit_utf8_non_ascii(ns: NfaSt) -> (NfaSt, int, int) {
+    (n0, fin) = nfa_add(ns, EMIT_NFA[#split], -1, -1, 0);
+    (n1, c1) = nfa_add_br(n0, 128, 191, fin);
+    (n2, c2) = nfa_add_br(n1, 128, 191, c1);
+    (n3, c3) = nfa_add_br(n2, 128, 191, c2);
+    // 2-byte: [C2..DF] [80..BF]
+    (n4, b2) = nfa_add_br(n3, 194, 223, c1);
+    // 3-byte: E0 [A0..BF] [80..BF] | [E1..EC, EE..EF] [80..BF]^2 | ED [80..9F] [80..BF]
+    (n5, e0_b) = nfa_add_br(n4, 160, 191, c1);
+    (n6, e0) = nfa_add(n5, EMIT_NFA[#lit], e0_b, -1, 224);
+    emid_bits = cls_set_range(cls_set_range(cls_empty(), 225, 236), 238, 239);
+    (n7a, emid_cid) = nfa_intern_class(n6, emid_bits);
+    (n7, emid) = nfa_add(n7a, EMIT_NFA[#class], c2, -1, emid_cid);
+    (n8, ed_b) = nfa_add_br(n7, 128, 159, c1);
+    (n9, ed) = nfa_add(n8, EMIT_NFA[#lit], ed_b, -1, 237);
+    // 4-byte: F0 [90..BF] [80..BF]^2 | [F1..F3] [80..BF]^3 | F4 [80..8F] [80..BF]^2
+    (n10, f0_b) = nfa_add_br(n9, 144, 191, c2);
+    (n11, f0) = nfa_add(n10, EMIT_NFA[#lit], f0_b, -1, 240);
+    (n12, fmid) = nfa_add_br(n11, 241, 243, c3);
+    (n13, f4_b) = nfa_add_br(n12, 128, 143, c2);
+    (n14, f4) = nfa_add(n13, EMIT_NFA[#lit], f4_b, -1, 244);
+    // Join all 7 lead branches via binary split tree.
+    (n15, s_e01) = nfa_add(n14, EMIT_NFA[#split], e0, emid, 0);
+    (n16, s_3) = nfa_add(n15, EMIT_NFA[#split], s_e01, ed, 0);
+    (n17, s_f01) = nfa_add(n16, EMIT_NFA[#split], f0, fmid, 0);
+    (n18, s_4) = nfa_add(n17, EMIT_NFA[#split], s_f01, f4, 0);
+    (n19, s_34) = nfa_add(n18, EMIT_NFA[#split], s_3, s_4, 0);
+    (n20, s_all) = nfa_add(n19, EMIT_NFA[#split], b2, s_34, 0);
+    (n20, s_all, fin)
+}
+
+/// Recursively lowers AST node [nid] into a Thompson NFA fragment `(next_ns, start, end)`.
+local emit_ast(ast: AstView, nid: int, ns: NfaSt) -> (NfaSt, int, int) {
+    if ns.err != #ok { (ns, -1, -1) } else {
+        k = gi(ast.kinds, nid, -1);
+        a0 = gi(ast.a0, nid, 0);
+        a1 = gi(ast.a1, nid, 0);
+        v = gi(ast.val, nid, 0);
+        if k == EMIT_AST[#empty] {
+            (n1, s) = nfa_add(ns, EMIT_NFA[#split], -1, -1, 0);
+            (n1, s, s)
+        } else if k == EMIT_AST[#lit] || k == EMIT_AST[#class] {
+            nk = if k == EMIT_AST[#lit] then EMIT_NFA[#lit] else EMIT_NFA[#class];
+            (n1, s) = nfa_add(ns, nk, -1, -1, v);
+            (n2, e) = nfa_add(n1, EMIT_NFA[#split], -1, -1, 0);
+            (nfa_patch(n2, s, e, -1), s, e)
+        } else if k == EMIT_AST[#any] {
+            // Wildcard `.`: any ASCII byte != `\n` OR any valid RFC 3629 non-ASCII UTF-8 scalar.
+            asc_bits = cls_set_range(cls_set_range(cls_empty(), 0, 9), 11, 127);
+            (n0, asc_cid) = nfa_intern_class(ns, asc_bits);
+            (n1, s_u, fin) = emit_utf8_non_ascii(n0);
+            (n2, s_a) = nfa_add(n1, EMIT_NFA[#class], fin, -1, asc_cid);
+            (n3, sp) = nfa_add(n2, EMIT_NFA[#split], s_a, s_u, 0);
+            (n3, sp, fin)
+        } else if k == EMIT_AST[#byteRange] {
+            (n1, e) = nfa_add(ns, EMIT_NFA[#split], -1, -1, 0);
+            (n2, s) = nfa_add_br(n1, a0, a1, e);
+            (n2, s, e)
+        } else if k == EMIT_AST[#utf8NonAscii] { emit_utf8_non_ascii(ns) } else if k == EMIT_AST[#concat] {
+            (n1, s1, e1) = emit_ast(ast, a0, ns);
+            (n2, s2, e2) = emit_ast(ast, a1, n1);
+            (nfa_patch(n2, e1, s2, -1), s1, e2)
+        } else if k == EMIT_AST[#alt] {
+            (n1, s1, e1) = emit_ast(ast, a0, ns);
+            (n2, s2, e2) = emit_ast(ast, a1, n1);
+            (n3, sp) = nfa_add(n2, EMIT_NFA[#split], s1, s2, 0);
+            (n4, fin) = nfa_add(n3, EMIT_NFA[#split], -1, -1, 0);
+            (nfa_patch(nfa_patch(n4, e1, fin, -1), e2, fin, -1), sp, fin)
+        } else if k == EMIT_AST[#star] || k == EMIT_AST[#plus] {
+            emit_star_or_plus(ast, a0, ns, k == EMIT_AST[#plus])
+        } else if k == EMIT_AST[#opt] { emit_opt(ast, a0, ns) } else { emit_repeat(ast, a0, a1, v, ns) }
+    }
+}
+
+/// Lowers flat AST arena arrays `(kinds, a0, a1, val, class_words, root)` into raw Thompson NFA arrays
+/// `(kinds, out1, out2, arg, class_words, start, accept)`, or `#tooComplex` on state-budget overflow.
+@docHidden
+nfa_emit_from_ast_raw(
+    kinds: [int],
+    a0: [int],
+    a1: [int],
+    val: [int],
+    class_words: [int],
+    root: int,
+) -> ([int], [int], [int], [int], [int], int, int) | #tooComplex {
+    ast = AstView(kinds:, a0:, a1:, val:);
+    ns0 = NfaSt(kinds: [], out1: [], out2: [], arg: [], class_words:, err: #ok);
+    (ns1, s0, e0) = emit_ast(ast, root, ns0);
+    (ns2, acc) = nfa_add(ns1, EMIT_NFA[#match], -1, -1, 0);
+    ns3 = nfa_patch(ns2, e0, acc, -1);
+    if ns3.err != #ok { #tooComplex } else {
+        (ns3.kinds, ns3.out1, ns3.out2, ns3.arg, ns3.class_words, s0, acc)
+    }
+}

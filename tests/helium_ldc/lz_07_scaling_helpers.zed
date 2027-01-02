@@ -1,0 +1,301 @@
+//! Hardware-PMU (`PMU_HW_INSTRUCTIONS`) `1x -> 8x` Perceus `RC = 1` scaling measurement helpers for `LZ_07-6`
+//! (`tests.helium_ldc.lz_07_rtg_tests`, `PortCaps = [#clock, #pmu, #foreign]`).
+//!
+//! Measures retired hardware instructions via `os_pmu_measure` for both the small (`1x`) and large (`8x`)
+//! runs (falling back to 3-trial wall-clock minimum only if hardware PMU is unavailable), ensuring `< 20x`
+//! determinism under arbitrary host CPU load while failing closed on any `O(N^2)` (~64x) CoW regression.
+
+PortCaps = [#clock, #pmu, #foreign];
+
+import src.core.brand.{SymIdx, sym_idx};
+import src.core.ds.{
+    UndoLog,
+    bitset_clear,
+    bitset_count,
+    bitset_new,
+    bitset_set,
+    int_arena_new,
+    int_arena_push,
+    int_arena_set,
+    uf_components,
+    uf_find,
+    uf_new,
+    uf_union,
+    undo_mark,
+    undo_record,
+    undo_rollback,
+};
+import src.core.intern.{
+    StringInterner,
+    interner_intern,
+    interner_new,
+    spelling_insert,
+    spelling_new,
+    sym_map_get,
+    sym_map_new,
+    sym_map_set,
+    sym_set_insert,
+    sym_set_len,
+    sym_set_new,
+    sym_set_remove,
+};
+import src.core.intern.avl.{AvlArena, avl_arena_new, avl_in_order, avl_insert, avl_none, avl_remove};
+import src.sys.pmu.{PMU_HW_INSTRUCTIONS, os_pmu_measure, os_pmu_port_new, pmu_cap_grant};
+
+/// Monotonic wall-clock timestamp in nanoseconds (fallback when hardware PMU is unavailable).
+local tns() -> int = now() else _ -> @sentinel 0;
+
+/// Widens any `int` for string conversion.
+local i2s(x: int) -> Utf8String = Utf8String(x);
+
+/// Measures `work()` (returning `1` on pass, `0` on fail) via hardware `PMU_HW_INSTRUCTIONS` when available,
+/// falling back to `min_of_3` monotonic nanoseconds otherwise.
+local measure_work(work: () -> int) -> (bool, int) {
+    port = os_pmu_port_new(pmu_cap_grant(), PMU_HW_INSTRUCTIONS);
+    match os_pmu_measure(port, work) {
+        #ok(r) -> (r.result == 1, max(1, r.count)),
+        _ -> {
+            st = loop tr {
+                initial .ok = true;
+                initial .best = -1;
+                while tr < 3;
+                t0 = tns();
+                res = work();
+                dt = max(1, tns() - t0);
+                .ok' = .ok && res == 1;
+                .best' = if .best < 0 || dt < .best { dt } else { .best };
+            };
+            (st.ok, st.best)
+        },
+    }
+}
+
+/// Evaluates `1x -> 8x` scaling ratio for `f`, requiring `c_hi < max(1, c_lo) * 20`.
+local ratio_min3(f: int -> bool, n_lo: int, n_hi: int) -> (bool, int) {
+    (ok_lo, c_lo) = measure_work(() -> if f(n_lo) { 1 } else { 0 });
+    (ok_hi, c_hi) = measure_work(() -> if f(n_hi) { 1 } else { 0 });
+    (ok_lo && ok_hi && c_hi < max(1, c_lo) * 20, c_hi div max(1, c_lo))
+}
+
+/// 1. BitSet `1x -> 8x` (`500 -> 4000` words) linear scaling (`< 20x`; quadratic was ~56x).
+local lz07_6_measure_bitset() -> (bool, int) {
+    run = (n: int) -> {
+        b = loop i {
+            initial .b = bitset_new(n * 60);
+            while i < n;
+            .b' = bitset_clear(bitset_set(.b, i * 60 + 1), i * 60 + 1);
+        }.b;
+        bitset_count(b) == 0
+    };
+    ratio_min3(run, 500, 4000)
+}
+
+/// 2. SymMap `1x -> 8x` (`500 -> 4000` sets) linear scaling (`< 20x`; quadratic was ~59x).
+local lz07_6_measure_sym_map() -> (bool, int) {
+    run = (n: int) -> {
+        m = loop i {
+            initial .m = sym_map_new(n);
+            while i < n;
+            .m' = sym_map_set(.m, sym_idx(i), i * 3);
+        }.m;
+        v = sym_map_get(m, sym_idx(n - 1)) else #notFound -> @sentinel -1;
+        v == (n - 1) * 3
+    };
+    ratio_min3(run, 500, 4000)
+}
+
+/// 3. SymSet `1x -> 8x` (`500 -> 4000` insert+remove) linear scaling (`< 20x`).
+local lz07_6_measure_sym_set() -> (bool, int) {
+    run = (n: int) -> {
+        s = loop i {
+            initial .s = sym_set_new(n * 60);
+            while i < n;
+            .s' = sym_set_remove(sym_set_insert(.s, sym_idx(i * 60 + 1)), sym_idx(i * 60 + 1));
+        }.s;
+        sym_set_len(s) == 0
+    };
+    ratio_min3(run, 500, 4000)
+}
+
+/// Helper inserting `n` pre-interned symbols into a fresh `AvlArena`.
+local lz07_6_avl_insert_n(it: StringInterner, syms: [SymIdx], n: int) -> (AvlArena, int) {
+    res = loop i {
+        initial .a = avl_arena_new();
+        initial .r = avl_none();
+        while i < n;
+        (a2, r2, _) = avl_insert(.a, it, .r, syms[i]);
+        .a' = a2;
+        .r' = r2;
+    };
+    (res.a, res.r)
+}
+
+/// Verifies `AvlArena` insert+remove correctness (`400` inserted, `200` deleted -> `free_count == 200`).
+local lz07_6_avl_del_ok(it: StringInterner, syms: [SymIdx]) -> bool {
+    (a_lo, r_lo) = lz07_6_avl_insert_n(it, syms, 400);
+    avl_del = loop i {
+        initial .a = a_lo;
+        initial .r = r_lo;
+        while i < 200;
+        (a2, r2, _) = avl_remove(.a, it, .r, syms[i]);
+        .a' = a2;
+        .r' = r2;
+    };
+    avl_in_order(avl_del.a, avl_del.r).len == 200 && avl_del.a.free_count == 200
+}
+
+/// 4. AvlArena insert+remove correctness + `O(N log N)` scaling (`400 -> 3200`, `min_of_3`).
+local lz07_6_measure_avl() -> (bool, int) {
+    built_hi = loop i {
+        initial .it = interner_new();
+        initial .syms: [SymIdx] = [];
+        while i < 3200;
+        (it2, s) = interner_intern(.it, "k_" ++ i2s(i * 2654435761 mod 1000003));
+        .it' = it2;
+        .syms' = .syms.push(s);
+    };
+    it_hi = built_hi.it;
+    syms_hi = built_hi.syms;
+    (ok_lo, c_lo) = measure_work(
+        () -> {
+            (a, r) = lz07_6_avl_insert_n(it_hi, syms_hi, 400);
+            if avl_in_order(a, r).len == 400 { 1 } else { 0 }
+        },
+    );
+    (ok_hi, c_hi) = measure_work(
+        () -> {
+            (a, r) = lz07_6_avl_insert_n(it_hi, syms_hi, 3200);
+            if avl_in_order(a, r).len == 3200 { 1 } else { 0 }
+        },
+    );
+    del_ok = lz07_6_avl_del_ok(it_hi, syms_hi);
+    (ok_lo && ok_hi && del_ok && c_hi < max(1, c_lo) * 20, c_hi div max(1, c_lo))
+}
+
+/// Builds a depth-`n` `UndoLog` fixture for rollback trials.
+local lz07_6_undo_build(n: int) -> UndoLog = loop i {
+    initial .l = UndoLog(entries: []);
+    while i < n;
+    .l' = undo_record(.l, 0, i);
+}.l;
+
+/// Runs `n` mark/record/rollback trial iterations at depth `n` on an owned `UndoLog`.
+local lz07_6_undo_trials(base: UndoLog, n: int) -> (UndoLog, [int]) {
+    u = loop i {
+        initial .l = base;
+        initial .t = [0, 1, 2];
+        while i < n;
+        mk = undo_mark(.l);
+        l1 = undo_record(.l, 0, 99);
+        (l2, t2x) = undo_rollback(l1, .t, mk);
+        .l' = l2;
+        .t' = t2x;
+    };
+    (u.l, u.t)
+}
+
+/// Verifies `UndoLog` LIFO multi-edit rollback semantics.
+local lz07_6_undo_lifo_ok() -> bool {
+    lg0 = UndoLog(entries: []);
+    mk0 = undo_mark(lg0);
+    lg1 = undo_record(lg0, 1, 10);
+    mk1 = undo_mark(lg1);
+    lg2 = undo_record(undo_record(lg1, 1, 20), 99, 777);
+    (lg_mid, tbl_mid) = undo_rollback(lg2, [0, 30, 0], mk1);
+    (lg_end, tbl_end) = undo_rollback(lg_mid, tbl_mid, mk0);
+    lg_mid.entries.len == 1
+        && (tbl_mid[1] else #outOfBounds -> @sentinel -1) == 20
+        && lg_end.entries.len == 0
+        && (tbl_end[1] else #outOfBounds -> @sentinel -1) == 10
+}
+
+/// 5. UndoLog LIFO correctness + `O(edits)` scaling (`400 -> 3200` trials at depth `N`, `min_of_3`).
+local lz07_6_measure_undo() -> (bool, int) {
+    lifo_ok = lz07_6_undo_lifo_ok();
+    base_lo = lz07_6_undo_build(400);
+    base_hi = lz07_6_undo_build(3200);
+    (ok_lo, c_lo) = measure_work(
+        () -> {
+            (l_fin, t_fin) = lz07_6_undo_trials(base_lo, 400);
+            if l_fin.entries.len == 400 && (t_fin[0] else #outOfBounds -> @sentinel -1) == 99 { 1 } else { 0 }
+        },
+    );
+    (ok_hi, c_hi) = measure_work(
+        () -> {
+            (l_fin, t_fin) = lz07_6_undo_trials(base_hi, 3200);
+            if l_fin.entries.len == 3200 && (t_fin[0] else #outOfBounds -> @sentinel -1) == 99 {
+                1
+            } else { 0 }
+        },
+    );
+    (lifo_ok && ok_lo && ok_hi && c_hi < max(1, c_lo) * 20, c_hi div max(1, c_lo))
+}
+
+/// 6. SpellingIndex insert scaling: `250 -> 2000` words must scale linearly (`< 20x`, `min_of_3`).
+local lz07_6_measure_spelling() -> (bool, int) {
+    run = (n: int) -> {
+        sp = loop i {
+            initial .sp = spelling_new();
+            while i < n;
+            w = [97 + i mod 26, 97 + i div 26 mod 26, 97 + i div 676 mod 26];
+            .sp' = spelling_insert(.sp, sym_idx(i), w);
+        }.sp;
+        sp.entries.len == n
+    };
+    ratio_min3(run, 250, 2000)
+}
+
+/// 7. UnionFind union+find scaling: `500 -> 4000` elements must scale linearly (`< 20x`, PMU).
+local lz07_6_uf_work(n: int) -> int {
+    u = loop i {
+        initial .u = uf_new(n);
+        while i < n - 1;
+        (u1, _) = uf_union(.u, i, i + 1);
+        (u2, _) = uf_find(u1, 0);
+        .u' = u2;
+    }.u;
+    if uf_components(u) == 1 { 1 } else { 0 }
+}
+
+local lz07_6_measure_uf() -> (bool, int) {
+    (ok_lo, c_lo) = measure_work(() -> lz07_6_uf_work(500));
+    (ok_hi, c_hi) = measure_work(() -> lz07_6_uf_work(4000));
+    (ok_lo && ok_hi && c_hi < max(1, c_lo) * 20, c_hi div max(1, c_lo))
+}
+
+/// 8. IntArena push+set scaling: `500 -> 4000` elements must scale linearly (`< 20x`, `min_of_3`).
+local lz07_6_measure_int_arena() -> (bool, int) {
+    run = (n: int) -> {
+        a = loop i {
+            initial .a = int_arena_new();
+            while i < n;
+            (a1, id) = int_arena_push(.a, i);
+            .a' = int_arena_set(a1, id, i * 2) else #outOfBounds -> @sentinel int_arena_new();
+        }.a;
+        a.items.len == n
+    };
+    ratio_min3(run, 500, 4000)
+}
+
+/// Returns `(all_ok, bs_r, sm_r, ss_r, avl_r, undo_r, sp_r, uf_r, ia_r)` for 1x->8x scaling.
+lz07_6_measure() -> (bool, int, int, int, int, int, int, int, int) {
+    (bs_ok, bs_r) = lz07_6_measure_bitset();
+    (sm_ok, sm_r) = lz07_6_measure_sym_map();
+    (ss_ok, ss_r) = lz07_6_measure_sym_set();
+    (avl_ok, avl_r) = lz07_6_measure_avl();
+    (undo_ok, undo_r) = lz07_6_measure_undo();
+    (sp_ok, sp_r) = lz07_6_measure_spelling();
+    (uf_ok, uf_r) = lz07_6_measure_uf();
+    (ia_ok, ia_r) = lz07_6_measure_int_arena();
+    (
+        bs_ok && sm_ok && ss_ok && avl_ok && undo_ok && sp_ok && uf_ok && ia_ok,
+        bs_r,
+        sm_r,
+        ss_r,
+        avl_r,
+        undo_r,
+        sp_r,
+        uf_r,
+        ia_r,
+    )
+}

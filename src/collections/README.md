@@ -245,12 +245,12 @@ example_unique_arena() -> (bool, int, int) {
 | `src/collections/interval_set.zed` | Canonical sorted disjoint `IntIntervalSet` with `O(log k)` membership and `O(n + m)` sweep-line set algebra (`PortCaps = []`) |
 | `src/collections/tests/containers_prelude_tests.zed` | Unit, property, Perceus CoW, and negative-control suite for `bimap_dyn`, `btree`, `btree_scan`, `deque`, and `interval_set` |
 | `src/collections/tests/containers_d19_rtg_tests.zed` | Regression suite for `bimap_dyn` and `btree`/`btree_scan` structural and reachability invariants |
-| `src/collections/bench_pmu.zed` | Hardware-PMU `1x -> 8x` scaling benchmarks for `robin_hood` and `signal_deadline` |
-| `src/collections/keyed_graph_backlinks_bench.zed` | Hardware-PMU `1x -> 8x` scaling benchmarks for `KeyedGraph` `RC == 1` churn and COW snapshots |
-| `src/collections/parity_driver.zed` | 4-way differential parity driver (`main() -> int`, returns `11111` on pass) |
+| `tests/collections_bench_pmu.zed` | Hardware-PMU `1x -> 8x` scaling benchmarks for `robin_hood` and `signal_deadline` |
+| `tests/collections_keyed_graph_backlinks_bench.zed` | Hardware-PMU `1x -> 8x` scaling benchmarks for `KeyedGraph` `RC == 1` churn and COW snapshots |
+| `tests/collections_parity_driver.zed` | 4-way differential parity driver (`main() -> int`, returns `11111` on pass) |
 | `src/collections/robin_hood_test.zed` | Unit, 5,000-op randomized oracle, resize, and hash-collision tests for `robin_hood.zed` |
 | `src/collections/keyed_graph_backlinks_test.zed` | Backlink totality, COW snapshot, 1,500-op randomized churn, and negative-control tests |
-| `src/collections/tests/collections_cover_tests.zed` | Comprehensive coverage suite (`main() -> int`) across all Robin Hood variants, `KeyedGraph`, benches, and parity |
+| `tests/collections_cover_tests.zed` | Comprehensive coverage suite (`main() -> int`) across all Robin Hood variants, `KeyedGraph`, benches, and parity |
 | `src/collections/tests/unique_arena_tests.zed` | ABA protection, `#corruptFreelist`, 1,000-element DSU, and cyclic Tarjan SCC test suite (`main() -> int`) |
 | `src/collections/tests/fast_map_tests.zed` | Unit & growth/tombstone-compaction tests for `FastHashMap` and `FastHashSet` (`PortCaps = []`) |
 
@@ -264,20 +264,20 @@ From the `libzed` repository root:
 # Type-check all test suites and drivers
 zedc check src/collections/robin_hood_test.zed
 zedc check src/collections/keyed_graph_backlinks_test.zed
-zedc check src/collections/tests/collections_cover_tests.zed
+zedc check tests/collections_cover_tests.zed
 zedc check src/collections/tests/unique_arena_tests.zed
-zedc check src/collections/parity_driver.zed
+zedc check tests/collections_parity_driver.zed
 
 # Run test suites
 zedc test src/collections/robin_hood_test.zed
 zedc test src/collections/keyed_graph_backlinks_test.zed
-zedc run src/collections/tests/collections_cover_tests.zed
+zedc run tests/collections_cover_tests.zed
 zedc run src/collections/tests/unique_arena_tests.zed
 
 # Run the deterministic 4-way parity driver
-zedc run src/collections/parity_driver.zed
+zedc run tests/collections_parity_driver.zed
 
 # Run Hardware-PMU 1x -> 8x scaling benchmarks (Linux with perf counters)
-ZED_BENCH_REQUIRE_PMU=1 zedc bench --require-pmu src/collections/bench_pmu.zed
-ZED_BENCH_REQUIRE_PMU=1 zedc bench --require-pmu src/collections/keyed_graph_backlinks_bench.zed
+ZED_BENCH_REQUIRE_PMU=1 zedc bench --require-pmu tests/collections_bench_pmu.zed
+ZED_BENCH_REQUIRE_PMU=1 zedc bench --require-pmu tests/collections_keyed_graph_backlinks_bench.zed
 ```

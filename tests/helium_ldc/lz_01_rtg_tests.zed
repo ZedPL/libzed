@@ -1,0 +1,393 @@
+//! Red-Then-Green (RTG) audit regression suite for `lz_01` (`src/sys/[n-z]*`).
+//!
+//! Covers confirmed bugs across `src.sys.proc_rt`, `src.sys.qsbr_epoch`, `src.sys.pmu`, `src.sys.parallel`,
+//! plus overflow/drift/monotonicity verification for `src.sys.timer` and `src.sys.signal_deadline`. Run with
+//! `ZED_RT_STRICT=1 ZED_S1_VERIFY_LIVE_ZERO=1 zedc run tests/helium_ldc/lz_01_rtg_tests.zed`.
+
+import src.sys.parallel.{par_all_slice, par_any_slice};
+import src.sys.pmu.{
+    OsPmuHandle,
+    PMU_HW_INSTRUCTIONS,
+    os_pmu_close,
+    os_pmu_measure,
+    os_pmu_open,
+    os_pmu_port_new,
+    os_pmu_start,
+    pmu_cap_grant,
+};
+import src.sys.proc.{OsProcResult, os_proc_run, proc_cap_allow_program, proc_cap_new, proc_spec_new};
+import src.sys.qsbr_epoch.{
+    qsbr_active_worker_count,
+    qsbr_advance_wave,
+    qsbr_drain_quantum,
+    qsbr_drain_quantum_ids,
+    qsbr_grace_barrier,
+    qsbr_new,
+    qsbr_retire,
+    qsbr_worker_enter,
+    qsbr_worker_park,
+    qsbr_worker_quiesce,
+};
+import src.sys.signal_deadline.deadline.{MAX_NS, seconds_to_ns};
+import src.sys.timer.{
+    duration_add,
+    duration_from_secs,
+    mach_scale_ns,
+    os_monotonic_now_ns,
+    os_timer_now,
+    os_timer_port_new,
+    qpc_scale_ns,
+    to_ms,
+    to_us,
+};
+import src.text.log.{os_log_stdout_line};
+
+local log_case(m: MainArgs, name: Utf8String, ok: bool, detail: Utf8String) -> bool {
+    tag = if ok { "PASS" } else { "FAIL" };
+    _ = os_log_stdout_line(m, "[" ++ tag ++ "] " ++ name ++ ": " ++ detail);
+    ok
+}
+
+/// LZ_01-1 (P0): `timeout_ms = 0` must NEVER bypass `ProcCap.max_timeout_ms` into an infinite wait.
+local test_lz01_1_proc_timeout_zero(m: MainArgs) -> bool {
+    cap = proc_cap_allow_program(proc_cap_new(100, false), "/bin/sleep");
+    sp = proc_spec_new("/bin/sleep", ["1"], "/tmp") with { timeout_ms = 0 };
+    t0 = os_monotonic_now_ns();
+    res = os_proc_run(cap, sp);
+    el_ms = (os_monotonic_now_ns() - t0) div 1_000_000;
+    ok = res is #timeout && el_ms < 500;
+    st = match res {
+        #timeout -> "timeout",
+        (r is OsProcResult) -> "ok_exit=" ++ int_to_dec(r.exit_code),
+        _ -> "other_err",
+    };
+    log_case(m, "LZ_01-1 proc_timeout_zero", ok, "res=" ++ st ++ " elapsed_ms=" ++ int_to_dec(el_ms))
+}
+
+/// LZ_01-2 (P0): child closing stdout & stderr before sleeping must STILL be killed at `timeout_ms`.
+local test_lz01_2_proc_closed_stdio_timeout(m: MainArgs) -> bool {
+    cap = proc_cap_allow_program(proc_cap_new(5000, false), "/bin/sh");
+    sp = proc_spec_new("/bin/sh", ["-c", "exec 1>&- 2>&-; /bin/sleep 1"], "/tmp") with { timeout_ms = 100 };
+    t0 = os_monotonic_now_ns();
+    res = os_proc_run(cap, sp);
+    el_ms = (os_monotonic_now_ns() - t0) div 1_000_000;
+    ok = res is #timeout && el_ms < 600;
+    st = match res {
+        #timeout -> "timeout",
+        (r is OsProcResult) -> "ok_exit=" ++ int_to_dec(r.exit_code),
+        _ -> "other_err",
+    };
+    log_case(m, "LZ_01-2 proc_closed_stdio_timeout", ok, "res=" ++ st ++ " elapsed_ms=" ++ int_to_dec(el_ms))
+}
+
+/// LZ_01-3 (P1): continuous fast stdout spam must not pin `read_fd_nb` past `timeout_ms`.
+local test_lz01_3_proc_continuous_spam_timeout(m: MainArgs) -> bool {
+    cap = proc_cap_allow_program(proc_cap_new(5000, false), "/usr/bin/yes");
+    big = loop i {
+        initial .s = "0123456789abcdef";
+        while i < 8;
+        .s' = .s ++ .s;
+    }.s;
+    sp = proc_spec_new("/usr/bin/yes", [big], "/tmp") with { timeout_ms = 100 };
+    t0 = os_monotonic_now_ns();
+    res = os_proc_run(cap, sp);
+    el_ms = (os_monotonic_now_ns() - t0) div 1_000_000;
+    ok = res is #timeout && el_ms < 300;
+    st = match res {
+        #timeout -> "timeout",
+        (r is OsProcResult) -> "ok_exit=" ++ int_to_dec(r.exit_code),
+        _ -> "other_err",
+    };
+    log_case(m, "LZ_01-3 proc_spam_timeout", ok, "res=" ++ st ++ " elapsed_ms=" ++ int_to_dec(el_ms))
+}
+
+/// LZ_01-4 (P1): valid multi-byte UTF-8 exceeding 64 KiB cap must trim cleanly at a codepoint boundary
+/// instead of returning `#invalidUtf8`, while truly invalid UTF-8 still fails with `#invalidUtf8`.
+local test_lz01_4_proc_utf8_64k_boundary(m: MainArgs) -> bool {
+    cap = proc_cap_allow_program(proc_cap_new(5000, false), "/bin/sh");
+    sp_valid = proc_spec_new(
+        "/bin/sh",
+        ["-c", "i=0; while [ $i -lt 22000 ]; do printf '\\342\\202\\254'; i=$((i+1)); done"],
+        "/tmp",
+    ) with {
+        timeout_ms = 2000,
+    };
+    r_valid = os_proc_run(cap, sp_valid);
+    valid_ok = match r_valid {
+        (r is OsProcResult) -> r.exit_code == 0 && r.stdout.byte_len == 65535,
+        _ -> false,
+    };
+    sp_bad = proc_spec_new("/bin/sh", ["-c", "printf '\\377\\376'"], "/tmp") with { timeout_ms = 1000 };
+    bad_ok = os_proc_run(cap, sp_bad) is #invalidUtf8;
+    detail = match r_valid {
+        #invalidUtf8 -> "valid=invalidUtf8",
+        (r is OsProcResult) -> "valid_len=" ++ int_to_dec(r.stdout.byte_len),
+        _ -> "valid=other",
+    }
+        ++ " bad_rejected="
+        ++ if bad_ok { "1" } else { "0" };
+    log_case(m, "LZ_01-4 proc_utf8_64k", valid_ok && bad_ok, detail)
+}
+
+/// LZ_01-5 (P1): executing a directory must fail `#permissionDenied`, relative `program` must resolve in
+/// `cwd`, and child stdin must receive EOF rather than blocking on parent TTY.
+local test_lz01_5_proc_dir_rel_cwd_stdin(m: MainArgs) -> bool {
+    cap_dir = proc_cap_allow_program(proc_cap_new(2000, false), "/tmp");
+    r_dir = os_proc_run(cap_dir, proc_spec_new("/tmp", [], "/tmp") with { timeout_ms = 500 });
+    dir_ok = r_dir is #permissionDenied;
+
+    cap_sh = proc_cap_allow_program(proc_cap_new(2000, false), "/bin/sh");
+    setup_cmd = "printf '#!/bin/sh\\necho rel-ok\\n' > /tmp/_lz01_rel_rtg.sh"
+        ++ " && /bin/chmod +x /tmp/_lz01_rel_rtg.sh";
+    setup_ok = os_proc_run(
+        cap_sh,
+        proc_spec_new("/bin/sh", ["-c", setup_cmd], "/tmp") with { timeout_ms = 1000 },
+    ) is OsProcResult;
+    cap_rel = proc_cap_allow_program(proc_cap_new(2000, false), "./_lz01_rel_rtg.sh");
+    r_rel = os_proc_run(cap_rel, proc_spec_new("./_lz01_rel_rtg.sh", [], "/tmp") with { timeout_ms = 1000 });
+    clean_ok = os_proc_run(
+        cap_sh,
+        proc_spec_new("/bin/sh", ["-c", "/bin/rm -f /tmp/_lz01_rel_rtg.sh"], "/tmp") with {
+            timeout_ms = 1000,
+        },
+    ) is OsProcResult;
+    rel_ok = setup_ok
+        && clean_ok
+        && match r_rel { (r is OsProcResult) -> r.exit_code == 0 && r.stdout == "rel-ok\n", _ -> false };
+
+    cap_cat = proc_cap_allow_program(proc_cap_new(2000, false), "/bin/cat");
+    r_cat = os_proc_run(cap_cat, proc_spec_new("/bin/cat", [], "/tmp") with { timeout_ms = 500 });
+    cat_ok = match r_cat { (r is OsProcResult) -> r.exit_code == 0 && r.stdout == "", _ -> false };
+
+    d_s = match r_dir {
+        #permissionDenied -> "permissionDenied",
+        (r is OsProcResult) -> "exit=" ++ int_to_dec(r.exit_code),
+        _ -> "other",
+    };
+    r_s = match r_rel {
+        #notFound -> "notFound",
+        (r is OsProcResult) -> "exit=" ++ int_to_dec(r.exit_code),
+        _ -> "other",
+    };
+    log_case(
+        m,
+        "LZ_01-5 proc_dir_rel_stdin",
+        dir_ok && rel_ok && cat_ok,
+        "dir=" ++ d_s ++ " rel=" ++ r_s ++ " stdin_eof=" ++ if cat_ok { "1" } else { "0" },
+    )
+}
+
+/// LZ_01-6 (P0): `qsbr_grace_barrier` with all workers parked must NOT leave `global_epoch <= safe_epoch`
+/// (which caused epoch-ABA premature reclamation / UAF for subsequent active readers!).
+local test_lz01_6_qsbr_epoch_aba_uaf(m: MainArgs) -> bool {
+    // Case A: barrier while all parked -> worker 0 enters -> retire 4242 -> MUST NOT drain!
+    d0 = qsbr_grace_barrier(qsbr_new(2));
+    d1 = qsbr_worker_enter(d0, 0);
+    d2 = qsbr_retire(d1, 4242, 64);
+    dr_imm = qsbr_drain_quantum_ids(d2, 4);
+    // Even after another barrier while worker 0 is still active in that wave, MUST NOT drain!
+    d3 = qsbr_grace_barrier(dr_imm.domain);
+    dr_bar = qsbr_drain_quantum_ids(d3, 4);
+    // After wave advance + worker 0 quiesce + barrier, MUST drain [4242]!
+    d4 = qsbr_grace_barrier(qsbr_worker_quiesce(qsbr_advance_wave(dr_bar.domain), 0));
+    dr_ok = qsbr_drain_quantum_ids(d4, 4);
+
+    // Case B: park all -> retire 88 -> barrier -> 88 drains -> worker 0 enters -> retire 99 -> 99 protected!
+    b0 = qsbr_worker_park(dr_ok.domain, 0);
+    b1 = qsbr_grace_barrier(qsbr_retire(b0, 88, 128));
+    b_dr88 = qsbr_drain_quantum_ids(b1, 4);
+    b2 = qsbr_retire(qsbr_worker_enter(b_dr88.domain, 0), 99, 64);
+    b_dr99_bad = qsbr_drain_quantum_ids(b2, 4);
+
+    ok = qsbr_active_worker_count(d2) == 1
+        && dr_imm.drained_count == 0
+        && dr_bar.drained_count == 0
+        && dr_ok.drained_count == 1
+        && dr_ok.drained_ids == [4242]
+        && b_dr88.drained_count == 1
+        && b_dr88.drained_ids == [88]
+        && b_dr99_bad.drained_count == 0;
+    log_case(
+        m,
+        "LZ_01-6 qsbr_epoch_aba_uaf",
+        ok,
+        "imm="
+            ++ int_to_dec(dr_imm.drained_count)
+            ++ " bar="
+            ++ int_to_dec(dr_bar.drained_count)
+            ++ " after="
+            ++ int_to_dec(dr_ok.drained_count)
+            ++ " b99="
+            ++ int_to_dec(b_dr99_bad.drained_count),
+    )
+}
+
+local qsbr_workload(n: int) -> int {
+    d0 = qsbr_worker_enter(qsbr_worker_enter(qsbr_new(2), 0), 1);
+    d1 = loop i {
+        initial .dom = d0;
+        while i < n;
+        .dom' = qsbr_retire(.dom, i, 64);
+    }.dom;
+    d2 = qsbr_grace_barrier(qsbr_worker_quiesce(qsbr_worker_quiesce(qsbr_advance_wave(d1), 0), 1));
+    st = qsbr_drain_quantum(d2, n);
+    st.drained_count
+}
+
+/// LZ_01-7 (P1): `qsbr_retire` + `qsbr_drain_quantum` must scale linearly `1x -> 8x <= 9.5x` (no O(N^2) CoW).
+local test_lz01_7_qsbr_linear_scaling(m: MainArgs) -> bool {
+    port = os_pmu_port_new(pmu_cap_grant(), PMU_HW_INSTRUCTIONS);
+    r1 = os_pmu_measure(port, () -> qsbr_workload(500));
+    r8 = os_pmu_measure(port, () -> qsbr_workload(4000));
+    (mode, w1, w8, res_ok) = match r1 {
+        #ok(m1) -> match r8 {
+            #ok(m8) -> ("pmu_insns", m1.count, m8.count, m1.result == 500 && m8.result == 4000),
+            _ -> ("fallback", 0, 0, false),
+        },
+        _ -> ("fallback", 0, 0, false),
+    };
+    (used_mode, c1, c8, ok_res) = if mode == "pmu_insns" && w1 > 0 && w8 > 0 { (mode, w1, w8, res_ok) } else {
+        t0 = os_monotonic_now_ns();
+        a1 = qsbr_workload(500);
+        t1 = os_monotonic_now_ns();
+        a8 = qsbr_workload(4000);
+        t2 = os_monotonic_now_ns();
+        ("mono_ns", max(1, t1 - t0), max(1, t2 - t1), a1 == 500 && a8 == 4000)
+    };
+    ratio_x10 = c8 * 10 div max(1, c1);
+    ok = ok_res && ratio_x10 <= 95;
+    log_case(
+        m,
+        "LZ_01-7 qsbr_linear_1x_8x",
+        ok,
+        used_mode
+            ++ " 500="
+            ++ int_to_dec(c1)
+            ++ " 4k="
+            ++ int_to_dec(c8)
+            ++ " ratio_x10="
+            ++ int_to_dec(ratio_x10),
+    )
+}
+
+local pmu_busy() -> int = loop i {
+    initial .s = 0;
+    while i < 2000000;
+    .s' = .s + i;
+}.s;
+
+/// LZ_01-8 (P1): live hardware PMU multiplexing (`-2` from `s1_pmu_stop_read`) must return
+/// `#err(#pmuMultiplexed)` rather than misclassifying as `#err(#pmuUnavailable)`.
+local test_lz01_8_pmu_multiplexed_error(m: MainArgs) -> bool {
+    cap = pmu_cap_grant();
+    p2 = os_pmu_port_new(cap, 2);
+    p3 = os_pmu_port_new(cap, 3);
+    p4 = os_pmu_port_new(cap, 4);
+    p5 = os_pmu_port_new(cap, 5);
+    hs = loop i {
+        initial .out: [OsPmuHandle] = [];
+        while i < 16;
+        pt = if i mod 4 == 0 { p2 } else if i mod 4 == 1 { p3 } else if i mod 4 == 2 { p4 } else { p5 };
+        match os_pmu_open(pt) {
+            #pmuUnavailable -> {},
+            h -> {
+                _ = os_pmu_start(pt, h) else #pmuUnavailable -> @sentinel #ok;
+                .out' = .out.push(h);
+            },
+        };
+    }.out;
+    mr = os_pmu_measure(p2, pmu_busy);
+    _ = loop i {
+        while i < hs.len;
+        _ = os_pmu_close(p2, hs[i]) else #pmuUnavailable -> @sentinel #ok;
+    };
+    ok = if hs.len < 12 {
+        // Environment denies perf_event_open (`perf_event_paranoid >= 2`); cannot induce live multiplexing.
+        mr is #err(#pmuUnavailable)
+    } else { mr is #err(#pmuMultiplexed) };
+    mr_s = match mr {
+        #ok(r) -> "ok(" ++ int_to_dec(r.count) ++ ")",
+        #err(#pmuUnavailable) -> "pmuUnavailable",
+        #err(#pmuMultiplexed) -> "pmuMultiplexed",
+    };
+    log_case(m, "LZ_01-8 pmu_live_multiplexed", ok, "open=" ++ int_to_dec(hs.len) ++ " res=" ++ mr_s)
+}
+
+local slow_spin(x: int) -> bool {
+    acc = loop i {
+        initial .s = x;
+        while i < 80000;
+        .s' = (.s * 1103515245 + 12345) mod 2147483647;
+    }.s;
+    acc >= 0
+}
+
+local pred_fail_first(x: int) -> bool = if x == 1 { false } else { slow_spin(x) };
+
+local pred_hit_first(x: int) -> bool = if x == 1 { true } else { !slow_spin(x) };
+
+/// LZ_01-9 (P1): `par_all_slice` / `par_any_slice` must short-circuit across chunks via `&&&`/`|||` without
+/// evaluating all remaining chunks serially or copying every slice.
+local test_lz01_9_par_slice_short_circuit(m: MainArgs) -> bool {
+    xs = loop i {
+        initial .out: [int] = [];
+        while i < 200;
+        .out' = .out.push(i + 1);
+    }.out;
+    t0 = os_monotonic_now_ns();
+    r_all = par_all_slice(xs, pred_fail_first, 4, 100);
+    t1 = os_monotonic_now_ns();
+    r_any = par_any_slice(xs, pred_hit_first, 4, 100);
+    t2 = os_monotonic_now_ns();
+    ms_all = (t1 - t0) div 1_000_000;
+    ms_any = (t2 - t1) div 1_000_000;
+    ok = !r_all && r_any && ms_all < 15 && ms_any < 15;
+    log_case(
+        m,
+        "LZ_01-9 par_slice_short_circuit",
+        ok,
+        "all_ms=" ++ int_to_dec(ms_all) ++ " any_ms=" ++ int_to_dec(ms_any),
+    )
+}
+
+/// Timer & deadline overflow/drift certification (BigInt > 2^63, IEEE-754 specials, live monotonicity).
+local test_lz01_timer_deadline_controls(m: MainArgs) -> bool {
+    d_huge = duration_from_secs(10_000_000_000);
+    d_2x = duration_add(d_huge, d_huge);
+    ok_dur = to_ms(d_2x) == 20_000_000_000_000 && to_us(d_2x) == 20_000_000_000_000_000;
+    t_huge = max(0, shl(1, 63) + 123456789);
+    f_huge = max(1, shl(1, 60) + 7);
+    ok_qpc = qpc_scale_ns(t_huge, f_huge) == t_huge * 1_000_000_000 div f_huge;
+    ok_mach = mach_scale_ns(t_huge, 1_000_000_000, 24_000_000) == t_huge * 1_000_000_000 div 24_000_000;
+    ok_flt = seconds_to_ns(1.0 / 0.0 with units("s")) == MAX_NS
+        && seconds_to_ns(-1.0 / 0.0 with units("s")) == 0
+        && seconds_to_ns(0.0 / 0.0 with units("s")) == 0
+        && seconds_to_ns(1.0e-300 with units("s")) == 0
+        && seconds_to_ns(1.0e-9 with units("s")) == 1;
+    ok_mono = loop i {
+        initial .p = os_timer_port_new();
+        initial .prev = 0;
+        initial .ok = true;
+        while i < 1000;
+        (inst, p2) = os_timer_now(.p);
+        .ok' = .ok && inst.ns >= .prev;
+        .prev' = inst.ns;
+        .p' = p2;
+    }.ok;
+    ok = ok_dur && ok_qpc && ok_mach && ok_flt && ok_mono;
+    log_case(m, "LZ_01-timer_deadline_controls", ok, "all_controls=" ++ if ok { "1" } else { "0" })
+}
+
+main(m: MainArgs) -> int {
+    r1 = test_lz01_1_proc_timeout_zero(m);
+    r2 = test_lz01_2_proc_closed_stdio_timeout(m);
+    r3 = test_lz01_3_proc_continuous_spam_timeout(m);
+    r4 = test_lz01_4_proc_utf8_64k_boundary(m);
+    r5 = test_lz01_5_proc_dir_rel_cwd_stdin(m);
+    r6 = test_lz01_6_qsbr_epoch_aba_uaf(m);
+    r7 = test_lz01_7_qsbr_linear_scaling(m);
+    r8 = test_lz01_8_pmu_multiplexed_error(m);
+    r9 = test_lz01_9_par_slice_short_circuit(m);
+    rt = test_lz01_timer_deadline_controls(m);
+    if r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9 && rt { 0 } else { 1 }
+}

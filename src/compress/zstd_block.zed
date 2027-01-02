@@ -8,16 +8,21 @@
 
 import src.compress.ring_xxh32.{
     RingBuf,
+    RingCopyOut,
     copy_literals_ring,
-    copy_match_ring,
     get_u8,
     push_slice,
     push_u32_le,
     read_u32_le,
     ring_cap_for,
     ring_new,
-    ring_push,
     xxh32,
+};
+import src.compress.zstd_kernels.{
+    zstd_decode_literals_kernel,
+    zstd_decode_sequences_kernel,
+    zstd_parse_frame_hdr,
+    zstd_rle_fill_ring,
 };
 import src.compress.zstd_tables.{
     RevBitReader,
@@ -33,7 +38,6 @@ import src.compress.zstd_tables.{
     zstd_ml_base_core,
     zstd_ml_bits_core,
     zstd_push_block_header,
-    zstd_resolve_repeat_offset,
 };
 
 /// Closed failure union for Zstd block and frame decoding.
@@ -102,7 +106,11 @@ zstd_encode_rle_block(byte_val: int, count: int, last: bool) -> [int] = zstd_pus
 ).push(bitAnd(byte_val, ZSTD_CFG[#byteMask]));
 
 /// Encodes an RFC 8878 Compressed block (`block_type = 2`) using Raw/RLE literals and RLE-mode sequences.
-zstd_encode_compressed_block(lits: [int], rle_lit: bool, seqs: [ZstdSeq], last: bool) -> [int] {
+zstd_encode_compressed_block(lits: [int], rle_lit: bool, seqs: [ZstdSeq], last: bool) -> [int] = if lits.len
+    > ZSTD_CFG[#maxBlockSize]
+    || seqs.len > ZSTD_CFG[#seqMaxCount] {
+    zstd_push_block_header([], last, ZSTD_CFG[#blkReserved], 0)
+} else {
     ltype = if rle_lit && lits.len > 0 { 1 } else { 0 };
     is_3b = lits.len >= 4096;
     sfmt = if is_3b { 3 } else { 1 };
@@ -122,251 +130,161 @@ zstd_encode_compressed_block(lits: [int], rle_lit: bool, seqs: [ZstdSeq], last: 
         ll_c = zstd_find_ll_code(s0.lit_len);
         ml_c = zstd_find_ml_code(s0.match_len);
         of_c = max(0, zstd_floor_log2(max(1, s0.offset_val)));
-        ll_nb = zstd_ll_bits(ll_c);
-        ml_nb = zstd_ml_bits(ml_c);
-        ll_b = zstd_ll_base(ll_c);
-        ml_b = zstd_ml_base(ml_c);
-        of_b = shl(1, of_c);
-        bw = loop k {
-            initial .vs: [int] = [];
-            initial .ws: [int] = [];
-            initial .ok = true;
-            while k < seqs.len && .ok;
-            sidx = seqs.len - 1 - k;
-            si = seqs[sidx] else #outOfBounds -> @sentinel s0;
-            dl = si.lit_len - ll_b;
-            dm = si.match_len - ml_b;
-            dof = si.offset_val - of_b;
-            if dl < 0 || dl >= shl(1, ll_nb) || dm < 0 || dm >= shl(1, ml_nb) || dof < 0
-                || dof >= shl(1, of_c) {
-                .ok' = false;
-            } else {
-                .vs' = .vs.push(dl).push(dm).push(dof);
-                .ws' = .ws.push(ll_nb).push(ml_nb).push(of_c);
+        if of_c > ZSTD_CFG[#ofCodeMax] { [] } else {
+            ll_nb = zstd_ll_bits(ll_c);
+            ml_nb = zstd_ml_bits(ml_c);
+            ll_b = zstd_ll_base(ll_c);
+            ml_b = zstd_ml_base(ml_c);
+            of_b = shl(1, of_c);
+            bw = loop k {
+                initial .vs: [int] = [];
+                initial .ws: [int] = [];
+                initial .ok = true;
+                while k < seqs.len && .ok;
+                sidx = seqs.len - 1 - k;
+                si = seqs[sidx] else #outOfBounds -> @sentinel s0;
+                dl = si.lit_len - ll_b;
+                dm = si.match_len - ml_b;
+                dof = si.offset_val - of_b;
+                if dl < 0 || dl >= shl(1, ll_nb) || dm < 0 || dm >= shl(1, ml_nb) || dof < 0
+                    || dof >= shl(1, of_c) {
+                    .ok' = false;
+                } else {
+                    .vs' = .vs.push(dl).push(dm).push(dof);
+                    .ws' = .ws.push(ll_nb).push(ml_nb).push(of_c);
+                }
+            };
+            if !bw.ok { [] } else {
+                bits = rev_write_bits(bw.vs, bw.ws);
+                p0 = if seqs.len < ZSTD_CFG[#seq1ByteMax] { lit_hdr.push(seqs.len) } else if seqs.len
+                    < ZSTD_CFG[#seq3ByteBias] {
+                    lit_hdr
+                        .push(ZSTD_CFG[#seq1ByteMax] + shr(seqs.len, ZSTD_CFG[#shift8]))
+                        .push(bitAnd(seqs.len, ZSTD_CFG[#byteMask]))
+                } else {
+                    rem = seqs.len - ZSTD_CFG[#seq3ByteBias];
+                    lit_hdr
+                        .push(ZSTD_CFG[#seq2ByteMax])
+                        .push(bitAnd(rem, ZSTD_CFG[#byteMask]))
+                        .push(bitAnd(shr(rem, ZSTD_CFG[#shift8]), ZSTD_CFG[#byteMask]))
+                };
+                p1 = p0.push(ZSTD_CFG[#rleModesByte]).push(ll_c).push(of_c).push(ml_c);
+                push_slice(p1, bits, 0, bits.len)
             }
-        };
-        if !bw.ok { [] } else {
-            bits = rev_write_bits(bw.vs, bw.ws);
-            p1 = lit_hdr.push(seqs.len).push(ZSTD_CFG[#rleModesByte]).push(ll_c).push(of_c).push(ml_c);
-            push_slice(p1, bits, 0, bits.len)
         }
     };
-    if seqs.len > 0 && payload.len == 0 {
+    if payload.len > ZSTD_CFG[#maxBlockSize] || seqs.len > 0 && payload.len == 0 {
         zstd_push_block_header([], last, ZSTD_CFG[#blkReserved], 0)
     } else {
         push_slice(zstd_push_block_header([], last, ZSTD_CFG[#blkComp], payload.len), payload, 0, payload.len)
     }
+};
+
+/// Zero-allocation empty `ZstdState` sentinel assigned on error exit paths to preserve Perceus `RC == 1`.
+local empty_zstd_state() -> ZstdState = ZstdState(
+    ring: RingBuf(buf: [], mask: 0, pos: 0, filled: 0),
+    rep1: 1,
+    rep2: 4,
+    rep3: 8,
+);
+
+/// Decodes one RFC 8878 Compressed block payload (`src[p_data .. p_data + bsz]`).
+local decode_compressed_block(
+    src: [int],
+    p_data: int,
+    bsz: int,
+    last: bool,
+    state_in: ZstdState,
+    max_out: int,
+    blk_max: int,
+    max_off: int,
+) -> (bool, [int], ZstdState, int) | ZstdError {
+    eff_cap = min(max_out, blk_max);
+    match zstd_decode_literals_kernel(src, p_data, p_data + bsz, eff_cap) {
+        #truncated -> #truncated,
+        #badLitHeader -> #badLitHeader,
+        #outputOverflow -> if blk_max < max_out { #corruptBlock } else { #outputOverflow },
+        (lits, p_seq) -> match state_in {
+            ZstdState(ring: r0, rep1:, rep2:, rep3:) -> match zstd_decode_sequences_kernel(
+                src,
+                p_seq,
+                p_data + bsz,
+                lits,
+                r0,
+                (rep1, rep2, rep3),
+                eff_cap,
+                max_off,
+            ) {
+                #corruptBlock -> #corruptBlock,
+                #truncated -> #truncated,
+                #badSequence -> #badSequence,
+                #outputOverflow -> if blk_max < max_out { #corruptBlock } else { #outputOverflow },
+                #badOffset -> #badOffset,
+                (out, r1, n1, n2, n3) -> (
+                    last,
+                    out,
+                    ZstdState(ring: r1, rep1: n1, rep2: n2, rep3: n3),
+                    p_data + bsz,
+                ),
+            },
+        },
+    }
 }
 
-/// Decodes a `Raw_Literals_Block` (`0`) or `RLE_Literals_Block` (`1`) starting at [pos].
-local decode_literals_section(src: [int], pos: int, end: int, max_out: int) -> ([int], int)
-    | #truncated
-    | #badLitHeader
-    | #outputOverflow = if pos >= end { #truncated } else {
-    b0 = get_u8(src, pos);
-    ltype = bitAnd(b0, ZSTD_CFG[#litTypeMask]);
-    sfmt = bitAnd(shr(b0, ZSTD_CFG[#litFmtShift]), ZSTD_CFG[#litTypeMask]);
-    if ltype > 1 { #badLitHeader } else {
-        hdr = if sfmt == 0 || sfmt == ZSTD_CFG[#litFmt2ByteAlt] {
-            (shr(b0, ZSTD_CFG[#litFmt1ByteShift]), pos + 1)
-        } else if sfmt == ZSTD_CFG[#litFmt2Byte] {
-            if pos + ZSTD_CFG[#litHdr2Bytes] > end { (-1, pos) } else {
-                (
-                    bitOr(
-                        shr(b0, ZSTD_CFG[#litSizeShift]),
-                        shl(get_u8(src, pos + 1), ZSTD_CFG[#litSizeShift]),
-                    ),
-                    pos + ZSTD_CFG[#litHdr2Bytes],
-                )
-            }
-        } else if pos + ZSTD_CFG[#litHdr3Bytes] > end { (-1, pos) } else {
-            (
-                bitOr(
-                    bitOr(
-                        shr(b0, ZSTD_CFG[#litSizeShift]),
-                        shl(get_u8(src, pos + 1), ZSTD_CFG[#litSizeShift]),
-                    ),
-                    shl(get_u8(src, pos + ZSTD_CFG[#litHdr2Bytes]), ZSTD_CFG[#shift12]),
-                ),
-                pos + ZSTD_CFG[#litHdr3Bytes],
-            )
-        };
-        regen = hdr[0];
-        p1 = hdr[1];
-        if regen < 0 { #truncated } else if regen > max_out { #outputOverflow } else if ltype == 0 {
-            if p1 + regen > end { #truncated } else { (src.slice(p1, p1 + regen), p1 + regen) }
-        } else if p1 + 1 > end { #truncated } else {
-            bv = get_u8(src, p1);
-            lits = loop i {
-                initial .o: [int] = [];
-                while i < regen;
-                .o' = .o.push(bv);
-            }.o;
-            (lits, p1 + 1)
-        }
-    }
-};
-
-/// Executes one decoded Zstd sequence `(ll, ov, ml)` directly through `RC == 1` [ZstdState].
-local exec_sequence(
-    out: [int],
-    st: ZstdState,
-    lits: [int],
-    lit_pos: int,
-    ll: int,
-    ov: int,
-    ml: int,
-    max_out: int,
-) -> ([int], ZstdState, int) | #badSequence | #outputOverflow | #badOffset = if lit_pos + ll > lits.len {
-    #badSequence
-} else if out.len + ll + ml > max_out { #outputOverflow } else {
-    c0 = copy_literals_ring(out, st.ring, lits, lit_pos, ll);
-    match zstd_resolve_repeat_offset(ov, ll, st.rep1, st.rep2, st.rep3) {
-        #badOffset -> #badOffset,
-        (off, r1, r2, r3) -> match copy_match_ring(c0.out, c0.ring, off, ml) {
-            #badOffset -> #badOffset,
-            c1 -> (c1.out, ZstdState(ring: c1.ring, rep1: r1, rep2: r2, rep3: r3), lit_pos + ll),
-        },
-    }
-};
-
-/// Reads one `(of_ex, ml_ex, ll_ex, next_br)` extra-bits triple from the reverse bitstream.
-local read_rle_triple(br: RevBitReader, of_c: int, ml_nb: int, ll_nb: int) -> (int, int, int, RevBitReader)
-    | #truncated = match rev_read_bits(br, of_c) {
-    #truncated -> #truncated,
-    (of_ex, br1) -> match rev_read_bits(br1, ml_nb) {
-        #truncated -> #truncated,
-        (ml_ex, br2) -> match rev_read_bits(br2, ll_nb) {
-            #truncated -> #truncated,
-            (ll_ex, br3) -> (of_ex, ml_ex, ll_ex, br3),
-        },
-    },
-};
-
-/// Streams `n_seq` RLE-mode sequences from `bit_slice` into `(out, ZstdState)` plus trailing literals.
-local run_rle_sequences(
-    bit_slice: [int],
-    n_seq: int,
-    ll_c: int,
-    of_c: int,
-    ml_c: int,
-    lits: [int],
-    state_in: ZstdState,
-    max_out: int,
-) -> ([int], ZstdState)
-    | #corruptBlock
-    | #truncated
-    | #badSequence
-    | #outputOverflow
-    | #badOffset = match rev_reader_init(bit_slice) {
-    #corruptBlock -> #corruptBlock,
-    br0 -> {
-        ll_b = zstd_ll_base(ll_c);
-        ll_nb = zstd_ll_bits(ll_c);
-        ml_b = zstd_ml_base(ml_c);
-        ml_nb = zstd_ml_bits(ml_c);
-        of_b = shl(1, max(0, of_c));
-        st = loop s {
-            initial .br = br0;
-            initial .out: [int] = [];
-            initial .zst = state_in;
-            initial .lp = 0;
-            initial .err: #ok | #truncated | #badSequence | #outputOverflow | #badOffset = #ok;
-            while s < n_seq && .err is #ok;
-            match read_rle_triple(.br, of_c, ml_nb, ll_nb) {
-                #truncated -> {
-                    .err' = #truncated;
-                },
-                (of_ex, ml_ex, ll_ex, br3) -> match exec_sequence(
-                    .out,
-                    .zst,
-                    lits,
-                    .lp,
-                    ll_b + ll_ex,
-                    of_b + of_ex,
-                    ml_b + ml_ex,
-                    max_out,
-                ) {
-                    #badSequence -> {
-                        .err' = #badSequence;
-                    },
-                    #outputOverflow -> {
-                        .err' = #outputOverflow;
-                    },
-                    #badOffset -> {
-                        .err' = #badOffset;
-                    },
-                    (o1, z1, lp1) -> {
-                        .br' = br3;
-                        .out' = o1;
-                        .zst' = z1;
-                        .lp' = lp1;
-                    },
-                },
-            };
-        };
-        match st.err {
-            #ok -> if st.out.len + (lits.len - st.lp) > max_out { #outputOverflow } else {
-                cf = copy_literals_ring(st.out, st.zst.ring, lits, st.lp, lits.len - st.lp);
-                (cf.out, st.zst with { ring = cf.ring })
-            },
-            e -> e,
-        }
-    },
-};
-
-/// Decodes and executes the sequences section of an RFC 8878 Compressed block.
-local decode_sequences_section(
+/// Internal bounded Zstd block decoder enforcing `blk_max = min(Window_Size, 128 KiB)` and `max_off`.
+local decode_block_bounded(
     src: [int],
     pos: int,
-    end: int,
-    lits: [int],
     state_in: ZstdState,
     max_out: int,
-) -> ([int], ZstdState) | #corruptBlock | #truncated | #badSequence | #outputOverflow | #badOffset = if pos
-    >= end { #truncated } else {
-    b0 = get_u8(src, pos);
-    nh = if b0 < ZSTD_CFG[#seq1ByteMax] { (b0, pos + 1) } else if b0 < ZSTD_CFG[#seq2ByteMax] {
-        if pos + ZSTD_CFG[#litHdr2Bytes] > end { (-1, pos) } else {
-            (
-                shl(b0 - ZSTD_CFG[#seq1ByteMax], ZSTD_CFG[#shift8]) + get_u8(src, pos + 1),
-                pos + ZSTD_CFG[#litHdr2Bytes],
-            )
+    blk_max: int,
+    max_off: int,
+) -> (bool, [int], ZstdState, int) | ZstdError = if max_out < 0 { #outputOverflow } else if pos < 0
+    || pos + ZSTD_CFG[#blkHdrBytes] > src.len { #truncated } else {
+    h24 = bitOr(
+        bitOr(get_u8(src, pos), shl(get_u8(src, pos + 1), ZSTD_CFG[#shift8])),
+        shl(get_u8(src, pos + ZSTD_CFG[#litHdr2Bytes]), ZSTD_CFG[#shift16]),
+    );
+    last = bitAnd(h24, 1) == 1;
+    btype = bitAnd(shr(h24, 1), ZSTD_CFG[#blkTypeMask]);
+    bsz = shr(h24, ZSTD_CFG[#blkSizeShift]);
+    p_data = pos + ZSTD_CFG[#blkHdrBytes];
+    if bsz > blk_max || btype == ZSTD_CFG[#blkReserved] { #corruptBlock } else if btype
+        == ZSTD_CFG[#blkRaw] {
+        if p_data + bsz > src.len { #truncated } else if bsz > max_out { #outputOverflow } else {
+            match state_in {
+                ZstdState(ring: r0, rep1:, rep2:, rep3:) -> match copy_literals_ring(
+                    [],
+                    r0,
+                    src,
+                    p_data,
+                    bsz,
+                ) {
+                    RingCopyOut(out: o1, ring: r1) -> (
+                        last,
+                        o1,
+                        ZstdState(ring: r1, rep1:, rep2:, rep3:),
+                        p_data + bsz,
+                    ),
+                },
+            }
         }
-    } else if pos + ZSTD_CFG[#litHdr3Bytes] > end { (-1, pos) } else {
-        (
-            get_u8(src, pos + 1)
-                + shl(get_u8(src, pos + ZSTD_CFG[#litHdr2Bytes]), ZSTD_CFG[#shift8])
-                + ZSTD_CFG[#seq3ByteBias],
-            pos + ZSTD_CFG[#litHdr3Bytes],
-        )
-    };
-    n_seq = nh[0];
-    p1 = nh[1];
-    if n_seq < 0 { #truncated } else if n_seq == 0 {
-        if lits.len > max_out { #outputOverflow } else {
-            c1 = copy_literals_ring([], state_in.ring, lits, 0, lits.len);
-            (c1.out, state_in with { ring = c1.ring })
+    } else if btype == ZSTD_CFG[#blkRle] {
+        if p_data + 1 > src.len { #truncated } else if bsz > max_out { #outputOverflow } else {
+            bv = get_u8(src, p_data);
+            match state_in {
+                ZstdState(ring: r0, rep1:, rep2:, rep3:) -> match zstd_rle_fill_ring(r0, bv, bsz) {
+                    RingCopyOut(out: o1, ring: r1) -> (
+                        last,
+                        o1,
+                        ZstdState(ring: r1, rep1:, rep2:, rep3:),
+                        p_data + 1,
+                    ),
+                },
+            }
         }
-    } else if p1 + ZSTD_CFG[#seqRleHdrBytes] > end { #truncated } else if get_u8(src, p1)
-        != ZSTD_CFG[#rleModesByte] { #badSequence } else {
-        ll_c = get_u8(src, p1 + 1);
-        of_c = get_u8(src, p1 + ZSTD_CFG[#seqOffOf]);
-        ml_c = get_u8(src, p1 + ZSTD_CFG[#seqOffMl]);
-        if ll_c >= ZSTD_CFG[#llCodeCount] || ml_c >= ZSTD_CFG[#mlCodeCount] || of_c > ZSTD_CFG[#ofCodeMax] {
-            #badSequence
-        } else {
-            run_rle_sequences(
-                src.slice(p1 + ZSTD_CFG[#seqRleHdrBytes], end),
-                n_seq,
-                ll_c,
-                of_c,
-                ml_c,
-                lits,
-                state_in,
-                max_out,
-            )
-        }
+    } else if p_data + bsz > src.len { #truncated } else {
+        decode_compressed_block(src, p_data, bsz, last, state_in, max_out, blk_max, max_off)
     }
 };
 
@@ -377,56 +295,14 @@ zstd_decode_block_stream(src: [int], pos: int, state_in: ZstdState, max_out: int
     ZstdState,
     int,
 )
-    | ZstdError = if pos + ZSTD_CFG[#blkHdrBytes] > src.len { #truncated } else {
-    h24 = bitOr(
-        bitOr(get_u8(src, pos), shl(get_u8(src, pos + 1), ZSTD_CFG[#shift8])),
-        shl(get_u8(src, pos + ZSTD_CFG[#litHdr2Bytes]), ZSTD_CFG[#shift16]),
-    );
-    last = bitAnd(h24, 1) == 1;
-    btype = bitAnd(shr(h24, 1), ZSTD_CFG[#blkTypeMask]);
-    bsz = shr(h24, ZSTD_CFG[#blkSizeShift]);
-    p_data = pos + ZSTD_CFG[#blkHdrBytes];
-    if bsz > ZSTD_CFG[#maxBlockSize] || btype == ZSTD_CFG[#blkReserved] { #corruptBlock } else if btype
-        == ZSTD_CFG[#blkRaw] {
-        if p_data + bsz > src.len { #truncated } else if bsz > max_out { #outputOverflow } else {
-            c1 = copy_literals_ring([], state_in.ring, src, p_data, bsz);
-            (last, c1.out, state_in with { ring = c1.ring }, p_data + bsz)
-        }
-    } else if btype == ZSTD_CFG[#blkRle] {
-        if p_data + 1 > src.len { #truncated } else if bsz > max_out { #outputOverflow } else {
-            bv = get_u8(src, p_data);
-            ls = loop k {
-                initial .o: [int] = [];
-                initial .r = state_in.ring;
-                while k < bsz;
-                .o' = .o.push(bv);
-                .r' = ring_push(.r, bv);
-            };
-            (last, ls.o, state_in with { ring = ls.r }, p_data + 1)
-        }
-    } else if p_data + bsz > src.len { #truncated } else {
-        match decode_literals_section(src, p_data, p_data + bsz, max_out) {
-            #truncated -> #truncated,
-            #badLitHeader -> #badLitHeader,
-            #outputOverflow -> #outputOverflow,
-            (lits, p_seq) -> match decode_sequences_section(
-                src,
-                p_seq,
-                p_data + bsz,
-                lits,
-                state_in,
-                max_out,
-            ) {
-                #corruptBlock -> #corruptBlock,
-                #truncated -> #truncated,
-                #badSequence -> #badSequence,
-                #outputOverflow -> #outputOverflow,
-                #badOffset -> #badOffset,
-                (out, zst) -> (last, out, zst, p_data + bsz),
-            },
-        }
-    }
-};
+    | ZstdError = decode_block_bounded(
+    src,
+    pos,
+    state_in,
+    max_out,
+    ZSTD_CFG[#maxBlockSize],
+    state_in.ring.mask + 1,
+);
 
 /// Wraps one or more encoded Zstd blocks into a Zstd frame (`0xFD2FB528`, window + XXH32 checksum).
 zstd_encode_frame(blocks: [int], orig_data: [int]) -> [int] = push_u32_le(
@@ -439,60 +315,56 @@ zstd_encode_frame(blocks: [int], orig_data: [int]) -> [int] = push_u32_le(
     xxh32(orig_data, 0),
 );
 
-/// Decodes a multi-block Zstd frame, verifying magic, header, every block, and optional content checksum.
-zstd_decode_frame(frame: [int], max_out: int) -> [int] | ZstdError = if frame.len < ZSTD_CFG[#minFrameBytes] {
-    #truncated
-} else if read_u32_le(frame, 0) != ZSTD_CFG[#frameMagic] { #badMagic } else {
-    fhd = get_u8(frame, ZSTD_CFG[#offFhd]);
-    if bitAnd(fhd, ZSTD_CFG[#fhdResBit]) != 0 { #badHeader } else {
-        single_seg = bitAnd(fhd, ZSTD_CFG[#fhdSingleSegBit]) != 0;
-        has_chk = bitAnd(fhd, ZSTD_CFG[#fhdChkBit]) != 0;
-        df = bitAnd(fhd, ZSTD_CFG[#fhdDictMask]);
-        ff = shr(fhd, ZSTD_CFG[#fhdFcsShift]);
-        dsz = if df == 0 then 0 else if df == 1 then 1 else if df
-            == ZSTD_CFG[#fcs2Bytes] then ZSTD_CFG[#fcs2Bytes] else ZSTD_CFG[#fcs4Bytes];
-        fsz = if ff == 0 then if single_seg then 1 else 0 else if ff == 1 then ZSTD_CFG[#fcs2Bytes] else if ff
-            == ZSTD_CFG[#fcs2Bytes] then ZSTD_CFG[#fcs4Bytes] else ZSTD_CFG[#fcs8Bytes];
-        fcs_off = ZSTD_CFG[#fhdBaseLen] + (if single_seg then 0 else 1) + dsz;
-        p0 = fcs_off + fsz;
-        if p0 > frame.len { #truncated } else {
-            fcs_val = if fsz == 0 { -1 } else if fsz == 1 { get_u8(frame, fcs_off) } else if fsz
-                == ZSTD_CFG[#fcs2Bytes] {
-                get_u8(frame, fcs_off) + shl(get_u8(frame, fcs_off + 1), ZSTD_CFG[#shift8]) + 256
-            } else if fsz == ZSTD_CFG[#fcs4Bytes] { read_u32_le(frame, fcs_off) } else {
-                read_u32_le(frame, fcs_off) + shl(read_u32_le(frame, fcs_off + ZSTD_CFG[#u32Bytes]), 32)
+/// Decodes a multi-block Zstd frame, verifying magic, header, `Window_Descriptor`, `Frame_Content_Size`,
+/// every block, optional content checksum, and exact frame termination.
+zstd_decode_frame(frame: [int], max_out: int) -> [int] | ZstdError = match zstd_parse_frame_hdr(
+    frame,
+    max_out,
+) {
+    #outputOverflow -> #outputOverflow,
+    #truncated -> #truncated,
+    #badMagic -> #badMagic,
+    #badHeader -> #badHeader,
+    (p0, fcs_val, win_sz, has_chk) -> {
+        blk_max = min(win_sz, ZSTD_CFG[#maxBlockSize]);
+        eff_max = if fcs_val >= 0 { min(max_out, fcs_val) } else { max_out };
+        ring_lim = min(eff_max, win_sz);
+        st = loop {
+            initial .pos = p0;
+            initial .out: [int] = [];
+            initial .zst = zstd_state_new(ring_cap_for(ring_lim, ZSTD_CFG[#maxRingCap]));
+            initial .done = false;
+            initial .err: ZstdError | #ok = #ok;
+            while !.done && .err is #ok;
+            match decode_block_bounded(frame, .pos, .zst, eff_max - .out.len, blk_max, win_sz) {
+                #outputOverflow -> {
+                    .out' = [];
+                    .zst' = empty_zstd_state();
+                    .err' = if fcs_val >= 0 { #corruptBlock } else { #outputOverflow };
+                },
+                (e is ZstdError) -> {
+                    .out' = [];
+                    .zst' = empty_zstd_state();
+                    .err' = e;
+                },
+                (last, blk, z1, np) -> {
+                    .out' = push_slice(.out, blk, 0, blk.len);
+                    .zst' = z1;
+                    .pos' = np;
+                    .done' = last;
+                },
             };
-            if fcs_val >= 0 && fcs_val > max_out { #outputOverflow } else {
-                st = loop {
-                    initial .pos = p0;
-                    initial .out: [int] = [];
-                    initial .zst = zstd_state_new(ring_cap_for(max_out, ZSTD_CFG[#defaultRingCap]));
-                    initial .done = false;
-                    initial .err: ZstdError | #ok = #ok;
-                    while !.done && .err is #ok;
-                    match zstd_decode_block_stream(frame, .pos, .zst, max_out - .out.len) {
-                        (e is ZstdError) -> {
-                            .err' = e;
-                        },
-                        (last, blk, z1, np) -> {
-                            .out' = push_slice(.out, blk, 0, blk.len);
-                            .zst' = z1;
-                            .pos' = np;
-                            .done' = last;
-                        },
-                    };
-                };
-                match st.err {
-                    #ok -> if fcs_val >= 0 && st.out.len != fcs_val { #corruptBlock } else if has_chk {
-                        if st.pos + ZSTD_CFG[#u32Bytes] > frame.len { #truncated } else if read_u32_le(
-                            frame,
-                            st.pos,
-                        )
-                            != xxh32(st.out, 0) { #checksumMismatch } else { st.out }
-                    } else { st.out },
-                    e -> e,
-                }
-            }
+        };
+        match st.err {
+            #ok -> if fcs_val >= 0 && st.out.len != fcs_val { #corruptBlock } else if has_chk {
+                if st.pos + ZSTD_CFG[#u32Bytes] > frame.len { #truncated } else if read_u32_le(
+                    frame,
+                    st.pos,
+                )
+                    != xxh32(st.out, 0) { #checksumMismatch } else if st.pos + ZSTD_CFG[#u32Bytes]
+                    != frame.len { #corruptBlock } else { st.out }
+            } else if st.pos != frame.len { #corruptBlock } else { st.out },
+            e -> e,
         }
-    }
+    },
 };

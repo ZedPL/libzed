@@ -27,6 +27,7 @@ import src.vfs.policy.{
     VFS_PLAN_MEM_CACHE,
     VFS_PLAN_TEMP_SPILL,
     VFS_PLAN_ZERO_COPY,
+    VFS_RATIO_CHECK_MIN_UNCOMPRESSED,
     VfsAllowance,
     VfsCachePolicy,
     VfsTracker,
@@ -81,45 +82,56 @@ local vfs_open_compressed_tar(comp_kind: int, s: VfsSlice, st: VfsState) -> (Vfs
         mt = vfs_mount_tar(hit[2], st1.allowance.cfg.max_entries_per_container);
         if mt is VfsMount { (mt, st1) } else { mt }
     } else {
-        // Cache miss: bound single-stream decompression by remaining global inflation allowance.
+        // Cache miss: bound single-stream decompression by remaining global allowance & VfsAllowance ratio.
         rem = st.allowance.cfg.max_total_inflated_bytes - st.allowance.total_inflated_bytes;
-        raw_comp = codec_slice_bytes(s.data, s.offset, s.len);
-        dec = comp_decode_limited(comp_kind, raw_comp, rem, st.allowance.cfg.max_compression_ratio);
-        if dec is #badGzip
-            | #badBzip2
-            | #badXz
-            | #badDeflate
-            | #corruptChecksum
-            | #limitExceeded
-            | #unsupportedCompression { dec } else {
-            na = vfs_allowance_reserve(st.allowance, dec.len, 0, s.len);
-            if na is VfsAllowance {
-                plan = vfs_decide_materialization(st.policy, false, dec.len, VFS_HINT_NESTED(), 2);
-                if plan is int {
-                    match vfs_materialize_bytes(
-                        dec,
-                        plan,
-                        hit[0],
-                        hit[1],
-                        st.next_spill_id,
-                        min(st.policy.max_spill_bytes, st.cache.spill.cap_bytes),
-                        na.cfg.max_open_fds,
-                    ) {
-                        #limitExceeded -> #limitExceeded,
-                        (sl, nc, nt, nid) -> {
-                            ins = vfs_cache_insert(nc, nt, pid, key, sl);
-                            st2 = st with {
-                                allowance = na,
-                                cache = ins[0],
-                                tracker = ins[1],
-                                next_spill_id = nid,
-                            };
-                            mt = vfs_mount_tar(sl, na.cfg.max_entries_per_container);
-                            if mt is VfsMount { (mt, st2) } else { mt }
-                        },
-                    }
-                } else { plan }
-            } else { na }
+        if st.allowance.total_inflated_bytes < 0 || st.allowance.cfg.max_total_inflated_bytes < 0 || rem < 0 {
+            #limitExceeded
+        } else {
+            floor_b = VFS_RATIO_CHECK_MIN_UNCOMPRESSED();
+            max_r = st.allowance.cfg.max_compression_ratio;
+            eff_cap = if max_r <= 0 { min(rem, floor_b) } else {
+                denom = max(s.len, 1);
+                by_ratio = if denom > rem div max_r { rem } else { max(denom * max_r, floor_b) };
+                min(rem, by_ratio)
+            };
+            raw_comp = codec_slice_bytes(s.data, s.offset, s.len);
+            dec = comp_decode_limited(comp_kind, raw_comp, eff_cap, 0);
+            if dec is #badGzip
+                | #badBzip2
+                | #badXz
+                | #badDeflate
+                | #corruptChecksum
+                | #limitExceeded
+                | #unsupportedCompression { dec } else {
+                na = vfs_allowance_reserve(st.allowance, dec.len, 0, s.len);
+                if na is VfsAllowance {
+                    plan = vfs_decide_materialization(st.policy, false, dec.len, VFS_HINT_NESTED(), 2);
+                    if plan is int {
+                        match vfs_materialize_bytes(
+                            dec,
+                            plan,
+                            hit[0],
+                            hit[1],
+                            st.next_spill_id,
+                            min(st.policy.max_spill_bytes, st.cache.spill.cap_bytes),
+                            na.cfg.max_open_fds,
+                        ) {
+                            #limitExceeded -> #limitExceeded,
+                            (sl, nc, nt, nid) -> {
+                                ins = vfs_cache_insert(nc, nt, pid, key, sl);
+                                st2 = st with {
+                                    allowance = na,
+                                    cache = ins[0],
+                                    tracker = ins[1],
+                                    next_spill_id = nid,
+                                };
+                                mt = vfs_mount_tar(sl, na.cfg.max_entries_per_container);
+                                if mt is VfsMount { (mt, st2) } else { mt }
+                            },
+                        }
+                    } else { plan }
+                } else { na }
+            }
         }
     }
 }

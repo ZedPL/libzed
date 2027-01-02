@@ -52,36 +52,45 @@ avl_cmp_sym(it: StringInterner, a: SymIdx, b: SymIdx) -> int {
     if ta < tb { -1 } else if ta > tb { 1 } else if ra < rb { -1 } else if ra > rb { 1 } else { 0 }
 }
 
-/// Allocates a leaf [AvlNode] for [sym], reusing a freed slot in `O(1)` when available.
+/// Allocates a leaf [AvlNode] for [sym], reusing a freed slot in `O(1)` when available (`RC = 1`).
+/// Fails closed with `#none` if `free_head` is corrupted (out of bounds or pointing to a live node).
 avl_alloc_node(arena: AvlArena, sym: SymIdx) -> (AvlArena, int | #none) {
+    ns = arena.nodes;
+    fh = arena.free_head;
+    fc = arena.free_count;
     leaf = AvlNode(sym:, sub_min: sym, sub_max: sym, left: AVL_NONE, right: AVL_NONE, height: 1);
-    if arena.free_head != AVL_NONE {
-        idx = arena.free_head;
-        next_free = avl_get(arena.nodes, idx).left;
-        ns = avl_set(arena.nodes, idx, leaf);
-        (arena with { nodes = ns, free_head = next_free, free_count = arena.free_count - 1 }, idx)
-    } else if arena.nodes.len >= AVL_NONE { (arena, #none) } else {
-        idx = arena.nodes.len;
-        (arena with { nodes = arena.nodes.push(leaf) }, idx)
+    if fh != AVL_NONE {
+        if fh < 0 || fh >= ns.len || avl_get(ns, fh).height > 0 {
+            (AvlArena(nodes: ns, free_head: fh, free_count: fc), #none)
+        } else {
+            next_free = avl_get(ns, fh).left;
+            ns2 = avl_set(ns, fh, leaf);
+            (AvlArena(nodes: ns2, free_head: next_free, free_count: max(0, fc - 1)), fh)
+        }
+    } else if ns.len >= AVL_NONE { (AvlArena(nodes: ns, free_head: fh, free_count: fc), #none) } else {
+        idx = ns.len;
+        (AvlArena(nodes: ns.push(leaf), free_head: fh, free_count: fc), idx)
     }
 }
 
-/// Reclaims node slot [idx] onto [arena]'s intrusive free list in `O(1)`.
-avl_free_node(arena: AvlArena, idx: int) -> AvlArena {
+/// Reclaims live node slot [idx] directly on unpacked `(ns, fh, fc)` preserving `RC = 1` in-place mutation.
+local avl_free_slot(ns: [AvlNode], fh: int, fc: int, idx: int) -> ([AvlNode], int, int) = if idx < 0
+    || idx >= ns.len
+    || avl_get(ns, idx).height <= 0 { (ns, fh, fc) } else {
     n_sym = sym_idx(AVL_NONE);
-    freed = AvlNode(
-        sym: n_sym,
-        sub_min: n_sym,
-        sub_max: n_sym,
-        left: arena.free_head,
-        right: AVL_NONE,
-        height: 0,
-    );
-    arena with {
-        nodes = avl_set(arena.nodes, idx, freed),
-        free_head = idx,
-        free_count = arena.free_count + 1,
-    }
+    freed = AvlNode(sym: n_sym, sub_min: n_sym, sub_max: n_sym, left: fh, right: AVL_NONE, height: 0);
+    (avl_set(ns, idx, freed), idx, fc + 1)
+};
+
+/// Reclaims live node slot [idx] onto [arena]'s intrusive free list in `O(1)` (`RC = 1`).
+///
+/// Fails closed (no-op) when [idx] is out of bounds or already freed (`height <= 0`).
+avl_free_node(arena: AvlArena, idx: int) -> AvlArena {
+    ns = arena.nodes;
+    fh = arena.free_head;
+    fc = arena.free_count;
+    (ns2, fh2, fc2) = avl_free_slot(ns, fh, fc, idx);
+    AvlArena(nodes: ns2, free_head: fh2, free_count: fc2)
 }
 
 /// Returns the cached height of node [idx] (`0` for `AVL_NONE`).
@@ -194,7 +203,7 @@ local avl_find_path(arena: AvlArena, it: StringInterner, root: int, sym: SymIdx)
     (res.cur, res.pp, res.pr)
 }
 
-/// Inserts [sym] into the AVL tree rooted at [root] in `O(log k)` time without recursion.
+/// Inserts [sym] into the AVL tree rooted at [root] in `O(log k)` time without recursion (`RC = 1`).
 avl_insert(arena: AvlArena, it: StringInterner, root: int, sym: SymIdx) -> (AvlArena, int, bool) {
     (hit, pp, pr) = avl_find_path(arena, it, root, sym);
     if hit != AVL_NONE { (arena, root, false) } else {
@@ -202,23 +211,29 @@ avl_insert(arena: AvlArena, it: StringInterner, root: int, sym: SymIdx) -> (AvlA
         match alloc_res {
             #none -> (a1, root, false),
             new_idx -> {
-                (ns2, new_root) = avl_rebalance_path(a1.nodes, pp, pr, new_idx);
-                (a1 with { nodes = ns2 }, new_root, true)
+                ns1 = a1.nodes;
+                fh1 = a1.free_head;
+                fc1 = a1.free_count;
+                (ns2, new_root) = avl_rebalance_path(ns1, pp, pr, new_idx);
+                (AvlArena(nodes: ns2, free_head: fh1, free_count: fc1), new_root, true)
             },
         }
     }
 }
 
-/// Removes [sym] from the AVL tree rooted at [root] in `O(log k)`, reclaiming its node slot.
+/// Removes [sym] from the AVL tree rooted at [root] in `O(log k)`, reclaiming its node slot (`RC = 1`).
 avl_remove(arena: AvlArena, it: StringInterner, root: int, sym: SymIdx) -> (AvlArena, int, bool) {
     (target, pp, pr) = avl_find_path(arena, it, root, sym);
     if target == AVL_NONE { (arena, root, false) } else {
         tnd = avl_get(arena.nodes, target);
         if tnd.left == AVL_NONE || tnd.right == AVL_NONE {
             child = if tnd.left != AVL_NONE then tnd.left else tnd.right;
-            a1 = avl_free_node(arena, target);
-            (ns2, new_root) = avl_rebalance_path(a1.nodes, pp, pr, child);
-            (a1 with { nodes = ns2 }, new_root, true)
+            ns0 = arena.nodes;
+            fh0 = arena.free_head;
+            fc0 = arena.free_count;
+            (ns1, fh1, fc1) = avl_free_slot(ns0, fh0, fc0, target);
+            (ns2, new_root) = avl_rebalance_path(ns1, pp, pr, child);
+            (AvlArena(nodes: ns2, free_head: fh1, free_count: fc1), new_root, true)
         } else {
             sw = loop {
                 initial .succ = tnd.right;
@@ -230,10 +245,13 @@ avl_remove(arena: AvlArena, it: StringInterner, root: int, sym: SymIdx) -> (AvlA
                 .succ' = avl_get(arena.nodes, .succ).left;
             };
             snd = avl_get(arena.nodes, sw.succ);
-            a0 = arena with { nodes = avl_set(arena.nodes, target, tnd with { sym = snd.sym }) };
-            a1 = avl_free_node(a0, sw.succ);
-            (ns2, new_root) = avl_rebalance_path(a1.nodes, sw.sp, sw.sr, snd.right);
-            (a1 with { nodes = ns2 }, new_root, true)
+            ns0 = arena.nodes;
+            fh0 = arena.free_head;
+            fc0 = arena.free_count;
+            ns_sw = avl_set(ns0, target, tnd with { sym = snd.sym });
+            (ns1, fh1, fc1) = avl_free_slot(ns_sw, fh0, fc0, sw.succ);
+            (ns2, new_root) = avl_rebalance_path(ns1, sw.sp, sw.sr, snd.right);
+            (AvlArena(nodes: ns2, free_head: fh1, free_count: fc1), new_root, true)
         }
     }
 }

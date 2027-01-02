@@ -1,0 +1,268 @@
+//! Red-Then-Green (RTG) regression & certification tests for Audit Slice `lz_07` (`src/core/`, `src/lib.zed`,
+//! `src/lib_wasi.zed`).
+//!
+//! Covers:
+//! - `LZ_07-1`: `ieee754_bits.frexp_pos` termination on `0.0`, `-0.0`, negative finite, `+/-Inf`, `NaN`.
+//! - `LZ_07-2`: `ieee754_bits.round_even_u` non-negative contract for `hi <= 0` & `NaN`, plus `pow2_f64`
+//!   `O(1)` overflow fast path for huge positive BigInt exponents (`2^4096`).
+//! - `LZ_07-3`: `union_find.{uf_find_root_raw, uf_compress_path, uf_find_raw}` termination, array
+//!   preservation, and fail-closed `-1` root on cyclic or out-of-bounds `parent` arrays.
+//! - `LZ_07-4`: `intern.avl.{avl_free_node, avl_alloc_node}` fail-closed protection against OOB frees and
+//!   head/deep double-free cycles.
+//! - `LZ_07-5`: `prelude.{cursor_depth, cursor_next_sibling, cursor_prev_sibling}` consistency with
+//!   `cursor_parent` on self-parenting root nodes.
+//! - `LZ_07-6`: `O(N)` / `O(N log N)` Perceus `RC = 1` scaling (`1x -> 8x`) for `BitSet`, `SymMap`, `SymSet`,
+//!   `AvlArena`, `UndoLog` trial rollback (`.pop()`), and `SpellingIndex`, eliminating `O(N^2)` CoW cloning
+//!   and `O(target)` rollback slice copies.
+//! - `LZ_07-7`: `src/lib.zed` (`314`) and `src/lib_wasi.zed` (`300` pure/WASI-safe, zero `@foreign` leaks)
+//!   umbrella export completeness & ABI parity.
+//! - `PhysicalRep` & BigInt / reserved-tag safety across `src/core/` structs, branded aliases, bit ops,
+//!   hashing, sorting, and byte codecs.
+
+PortCaps = [#clock, #stdio, #pmu, #foreign];
+
+import src.core.ds.union_find.{uf_compress_path, uf_find_raw, uf_find_root_raw};
+import src.core.ieee754_bits.{frexp_pos, pow2_f64, round_even_u};
+import src.core.intern.{interner_intern, interner_new};
+import src.core.intern.avl.{avl_alloc_node, avl_arena_new, avl_free_node, avl_none};
+import src.core.prelude.{
+    CursorNode,
+    cursor_depth,
+    cursor_new,
+    cursor_next_sibling,
+    cursor_parent,
+    cursor_prev_sibling,
+};
+import tests.helium_ldc.lz_07_physrep_helpers.{
+    lz07_physrep_bits_radix_and_ieee,
+    lz07_physrep_brands_and_maps,
+    lz07_physrep_structs_eq,
+};
+import tests.helium_ldc.lz_07_scaling_helpers.{lz07_6_measure};
+
+/// Monotonic wall-clock timestamp in nanoseconds for algorithmic scaling regressions.
+local tns() -> int = now() else _ -> @sentinel 0;
+
+/// Widens any `int` for string conversion.
+local i2s(x: int) -> Utf8String = Utf8String(x);
+
+/// LZ_07-2: `round_even_u` must never return negative values for `hi < 0`, must reject `NaN` in `O(1)`, and
+/// `pow2_f64` must handle huge positive BigInt exponents (`2^4096`) in `O(1)`.
+test_lz07_2_round_even_u_and_pow2() -> bool {
+    nan = 0.0 / 0.0;
+    inf = 1.0 / 0.0;
+    r_neg_hi = round_even_u(1.0, -5);
+    r_zero_hi = round_even_u(1.0, 0);
+    r_nan = round_even_u(nan, 10);
+    r_nan_big = round_even_u(nan, shl(1, 52));
+    p_max_fin = pow2_f64(1023);
+    p_ovf = pow2_f64(1024);
+    p_huge = pow2_f64(shl(1, 200));
+    p_neg_huge = pow2_f64(0 - shl(1, 200));
+    // O(1) timing check: 500 calls of pow2_f64(2^4096) vs 500 calls of pow2_f64(-2000).
+    big_exp = shl(1, 4096);
+    t0 = tns();
+    s_under = loop i {
+        initial .ok = true;
+        while i < 500;
+        .ok' = .ok && pow2_f64(-2000) == 0.0;
+    }.ok;
+    t1 = tns();
+    s_over = loop i {
+        initial .ok = true;
+        while i < 500;
+        .ok' = .ok && pow2_f64(big_exp) == inf;
+    }.ok;
+    t2 = tns();
+    // Without O(1) e > 1023 fast path, 500 * 4096 BigInt shr iterations take >100x longer than O(1).
+    fast_ok = s_under && s_over && t2 - t1 < max(500000, (t1 - t0) * 20);
+    r_neg_hi == 0
+        && r_zero_hi == 0
+        && r_nan == 0
+        && r_nan_big == 0
+        && p_max_fin > 0.0
+        && p_max_fin - p_max_fin == 0.0
+        && p_ovf == inf
+        && p_huge == inf
+        && p_neg_huge == 0.0
+        && fast_ok
+}
+
+/// LZ_07-4: `avl_free_node` must fail closed (no-op) on out-of-bounds indices and both head and deep
+/// double-free attempts so the intrusive free list can never hand back invalid indices or form cycles.
+test_lz07_4_avl_free_node_safety() -> bool {
+    (it1, s0) = interner_intern(interner_new(), "alpha");
+    (it2, s1) = interner_intern(it1, "beta");
+    (it3, s2) = interner_intern(it2, "gamma");
+    _ = it3;
+
+    // 1. Out-of-bounds frees on empty arena must be no-ops.
+    a0 = avl_arena_new();
+    a_oob1 = avl_free_node(a0, -1);
+    a_oob2 = avl_free_node(a_oob1, 999);
+    a_oob3 = avl_free_node(a_oob2, avl_none());
+    oob_clean = a_oob3.free_count == 0 && a_oob3.free_head == avl_none();
+
+    // 2. Allocate 2 slots, free slot 0 TWICE (head double-free), then allocate 2 slots.
+    (a1, r0) = avl_alloc_node(a_oob3, s0);
+    (a2, r1) = avl_alloc_node(a1, s1);
+    i0 = match r0 { #none -> -1, v -> v };
+    i1 = match r1 { #none -> -1, v -> v };
+    a3 = avl_free_node(a2, i0);
+    a4 = avl_free_node(a3, i0);
+    (a5, r2) = avl_alloc_node(a4, s2);
+    (a6, r3) = avl_alloc_node(a5, s0);
+    i2 = match r2 { #none -> -1, v -> v };
+    i3 = match r3 { #none -> -1, v -> v };
+
+    // 3. Deep double-free: free slot 0, free slot 1, then free slot 0 again (must NOT form 0 <-> 1 cycle).
+    d1 = avl_free_node(a6, 0);
+    d2 = avl_free_node(d1, 1);
+    d3 = avl_free_node(d2, 0);
+    (d4, q0) = avl_alloc_node(d3, s0);
+    (d5, q1) = avl_alloc_node(d4, s1);
+    (d6, q2) = avl_alloc_node(d5, s2);
+    j0 = match q0 { #none -> -1, v -> v };
+    j1 = match q1 { #none -> -1, v -> v };
+    j2 = match q2 { #none -> -1, v -> v };
+    deep_ok = d2.free_count == 2 && d3.free_count == 2 && j0 == 1 && j1 == 0 && j2 == 3 && d6.free_count == 0;
+
+    oob_clean
+        && i0 == 0
+        && i1 == 1
+        && a3.free_count == 1
+        && a4.free_count == 1
+        && i2 == 0
+        && i3 == 2
+        && i2 != i3
+        && a6.free_count == 0
+        && deep_ok
+}
+
+/// LZ_07-5: `cursor_depth`, `cursor_next_sibling`, and `cursor_prev_sibling` must agree with `cursor_parent`
+/// that a self-parenting node (`parent == pos`) is at root with depth 0 and no siblings.
+test_lz07_5_cursor_self_parent_consistency() -> bool {
+    nodes = [
+        CursorNode(kind: "root", name: "r", summary: "", parent: 0, children: [0, 1]),
+        CursorNode(kind: "leaf", name: "c", summary: "", parent: 0, children: []),
+    ];
+    match cursor_new(nodes) {
+        #emptyCursor -> false,
+        c -> cursor_parent(c) is #atRoot
+            && cursor_depth(c) == 0
+            && cursor_next_sibling(c) is #noSibling
+            && cursor_prev_sibling(c) is #noSibling,
+    }
+}
+
+/// LZ_07-6: Verify `O(N)` / `O(N log N)` scaling (no `O(N^2)` CoW cloning or `O(target)` rollback copies) in
+/// `BitSet`, `SymMap`, `SymSet`, `AvlArena`, `UndoLog`, `SpellingIndex`, `UnionFind`, and `IntArena`, plus
+/// `UndoLog` LIFO correctness.
+test_lz07_6_rc1_cow_scaling_and_undo_correctness() -> bool {
+    (ok, _, _, _, _, _, _, _, _) = lz07_6_measure();
+    ok
+}
+
+/// PhysicalRep + BigInt + reserved-tag safety across `src/core/` structs, branded aliases, and bit ops.
+test_lz07_physrep_and_bigint_tag_safety() -> bool = lz07_physrep_brands_and_maps()
+    && lz07_physrep_structs_eq()
+    && lz07_physrep_bits_radix_and_ieee();
+
+/// LZ_07-1: `frexp_pos` must terminate cleanly (no infinite loop) on `0.0`, `-0.0`, negative finite, `+Inf`,
+/// `-Inf`, and `NaN`, while preserving exact normalization on positive finite and subnormal values.
+test_lz07_1_frexp_pos_termination() -> bool {
+    inf = 1.0 / 0.0;
+    nan = 0.0 / 0.0;
+    (e0, s0) = frexp_pos(0.0);
+    (em0, sm0) = frexp_pos(-0.0);
+    (eneg, sneg) = frexp_pos(-3.5);
+    (epinf, spinf) = frexp_pos(inf);
+    (eninf, sninf) = frexp_pos(-inf);
+    (enan, snan) = frexp_pos(nan);
+    (eok, sok) = frexp_pos(6.0);
+    (esub, ssub) = frexp_pos(pow2_f64(-1074));
+    e0 == 0
+        && s0 == 0.0
+        && em0 == 0
+        && sm0 == 0.0
+        && 1.0 / sm0 < 0.0
+        && eneg == 0
+        && sneg == -3.5
+        && epinf == 0
+        && spinf == inf
+        && eninf == 0
+        && sninf == -inf
+        && enan == 0
+        && snan != snan
+        && eok == 2
+        && sok == 1.5
+        && esub == -1074
+        && ssub == 1.0
+}
+
+/// LZ_07-3: `uf_find_root_raw`, `uf_compress_path`, and `uf_find_raw` must terminate cleanly (no infinite
+/// loop), preserve `parent`, and fail closed with `-1` on cyclic or out-of-bounds parent arrays.
+test_lz07_3_union_find_raw_termination() -> bool {
+    r_cyc = uf_find_root_raw([1, 0], 0);
+    r_cyc3 = uf_find_root_raw([1, 2, 1], 0);
+    r_oob = uf_find_root_raw([5], 0);
+    r_neg = uf_find_root_raw([-1], 0);
+    c_oob = uf_compress_path([0], 5, 1);
+    c_cyc = uf_compress_path([1, 0], 0, 0);
+    (f_par, f_root) = uf_find_raw([1, 0], 0);
+    (f_par2, f_root2) = uf_find_raw([5], 0);
+    r_cyc == -1
+        && r_cyc3 == -1
+        && r_oob == -1
+        && r_neg == -1
+        && c_oob.len == 1
+        && (c_oob[0] else #outOfBounds -> @sentinel -1) == 0
+        && c_cyc.len == 2
+        && f_root == -1
+        && f_par == [1, 0]
+        && f_root2 == -1
+        && f_par2 == [5]
+}
+
+main(m: MainArgs) -> int {
+    report = (id: Utf8String, ok: bool) -> id ++ "=" ++ (if ok then "PASS" else "FAIL") ++ "\n";
+    t2 = test_lz07_2_round_even_u_and_pow2();
+    m.stdout <- report("LZ_07-2", t2);
+    t4 = test_lz07_4_avl_free_node_safety();
+    m.stdout <- report("LZ_07-4", t4);
+    t5 = test_lz07_5_cursor_self_parent_consistency();
+    m.stdout <- report("LZ_07-5", t5);
+    (t6, bs_r, sm_r, ss_r, avl_r, undo_r, sp_r, uf_r, ia_r) = lz07_6_measure();
+    m.stdout <- "LZ_07-6="
+        ++ (if t6 then "PASS" else "FAIL")
+        ++ " (1x->8x ratios: BitSet="
+        ++ i2s(bs_r)
+        ++ "x SymMap="
+        ++ i2s(sm_r)
+        ++ "x SymSet="
+        ++ i2s(ss_r)
+        ++ "x Avl="
+        ++ i2s(avl_r)
+        ++ "x Undo="
+        ++ i2s(undo_r)
+        ++ "x Spell="
+        ++ i2s(sp_r)
+        ++ "x UF="
+        ++ i2s(uf_r)
+        ++ "x IntArena="
+        ++ i2s(ia_r)
+        ++ "x)\n";
+    tp = test_lz07_physrep_and_bigint_tag_safety();
+    m.stdout <- report("PHYSREP", tp);
+    t1 = test_lz07_1_frexp_pos_termination();
+    m.stdout <- report("LZ_07-1", t1);
+    t3 = test_lz07_3_union_find_raw_termination();
+    m.stdout <- report("LZ_07-3", t3);
+    (if t2 then 0 else 1)
+        + (if t4 then 0 else 2)
+        + (if t5 then 0 else 4)
+        + (if t6 then 0 else 8)
+        + (if tp then 0 else 16)
+        + (if t1 then 0 else 32)
+        + (if t3 then 0 else 64)
+}

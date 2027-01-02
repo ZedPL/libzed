@@ -1,0 +1,440 @@
+//! Red-Then-Green (RTG) regression & adversarial audit test suite for slice `lz_15` (`src/geom/`,
+//! `zed.manifest`, `tests/`).
+//!
+//! Every test below targets a confirmed root-cause defect discovered during the `lz_15` audit (verified RED
+//! before patching, GREEN after patching) under `ZED_RT_STRICT=1 ZED_S1_VERIFY_LIVE_ZERO=1`.
+
+PortCaps = [];
+
+import src.geom.bvh_rtree.{
+    Aabb,
+    Bvh,
+    BvhNode,
+    RTree,
+    RTreeNode,
+    Ray3,
+    aabb_contains_box,
+    aabb_intersects,
+    aabb_is_valid,
+    aabb_union,
+    bvh_build,
+    bvh_closest_ray_hit,
+    bvh_query_aabb,
+    bvh_query_ray,
+    bvh_validate_invariants,
+    ray_aabb_hit,
+    rtree_empty,
+    rtree_insert,
+    rtree_query_aabb,
+    rtree_validate_invariants,
+};
+import src.geom.bvh_rtree_math.{geom_mn, geom_mx};
+import src.geom.gjk_convex_hull.{
+    Vec2,
+    Vec3,
+    convex_hull_2d,
+    gjk_epa_collide,
+    gjk_intersects,
+    hull_2d_area,
+    hull_2d_contains_point,
+    orient2d_f64,
+    v2_cross,
+    v3_norm,
+};
+
+local cube3(cx: f64, cy: f64, cz: f64, r: f64) -> [Vec3] = [
+    Vec3(x: cx - r, y: cy - r, z: cz - r),
+    Vec3(x: cx + r, y: cy - r, z: cz - r),
+    Vec3(x: cx - r, y: cy + r, z: cz - r),
+    Vec3(x: cx + r, y: cy + r, z: cz - r),
+    Vec3(x: cx - r, y: cy - r, z: cz + r),
+    Vec3(x: cx + r, y: cy - r, z: cz + r),
+    Vec3(x: cx - r, y: cy + r, z: cz + r),
+    Vec3(x: cx + r, y: cy + r, z: cz + r),
+];
+
+/// LZ_15-1: `ray_aabb_hit`, `aabb_intersects`, `aabb_contains_box`, `geom_mn`/`geom_mx`, and BVH ray queries
+/// must fail closed on inverted/NaN/Inf AABBs, zero-dir/NaN rays, and out-of-bounds BVH roots.
+test_lz15_1_invalid_aabb_ray_and_nan_propagation() -> bool {
+    nan = 0.0 / 0.0;
+    pinf = 1.0 / 0.0;
+    ninf = -1.0 / 0.0;
+    good_box = Aabb(x0: 0.0, y0: 0.0, z0: 0.0, x1: 2.0, y1: 2.0, z1: 2.0);
+    inv_box = Aabb(x0: 5.0, y0: 0.0, z0: 0.0, x1: 1.0, y1: 2.0, z1: 2.0);
+    nan_box = Aabb(x0: nan, y0: 0.0, z0: 0.0, x1: 2.0, y1: 2.0, z1: 2.0);
+    ebox = Aabb(x0: pinf, y0: pinf, z0: pinf, x1: ninf, y1: ninf, z1: ninf);
+    good_ray = Ray3(ox: -1.0, oy: 1.0, oz: 1.0, dx: 1.0, dy: 0.0, dz: 0.0);
+    zero_ray = Ray3(ox: 1.0, oy: 1.0, oz: 1.0, dx: 0.0, dy: 0.0, dz: 0.0);
+    nan_origin_ray = Ray3(ox: nan, oy: 1.0, oz: 1.0, dx: 0.0, dy: 1.0, dz: 0.0);
+    diag_ray = Ray3(ox: 0.0, oy: 0.0, oz: 0.0, dx: 1.0, dy: 1.0, dz: 1.0);
+
+    // Invalid/inverted/NaN/EBOX boxes and invalid rays must NEVER report a ray hit.
+    ray_rej = ray_aabb_hit(good_ray, inv_box, 100.0) < 0.0
+        && ray_aabb_hit(good_ray, nan_box, 100.0) < 0.0
+        && ray_aabb_hit(diag_ray, ebox, 100.0) < 0.0
+        && ray_aabb_hit(zero_ray, good_box, 100.0) < 0.0
+        && ray_aabb_hit(nan_origin_ray, good_box, 100.0) < 0.0;
+
+    // Inverted and infinite boxes must fail closed in `aabb_intersects` and `aabb_contains_box`.
+    inv_wide = Aabb(x0: 10.0, y0: 0.0, z0: 0.0, x1: 0.0, y1: 1.0, z1: 1.0);
+    outer_wide = Aabb(x0: -1.0, y0: 0.0, z0: 0.0, x1: 11.0, y1: 1.0, z1: 1.0);
+    box_ops_rej = !aabb_intersects(inv_wide, outer_wide)
+        && !aabb_contains_box(good_box, ebox)
+        && !aabb_contains_box(outer_wide, inv_wide);
+
+    // `geom_mn` / `geom_mx` and `aabb_union` must propagate NaN symmetrically regardless of arg order.
+    mn_a = geom_mn(nan, 1.0);
+    mn_b = geom_mn(1.0, nan);
+    mx_a = geom_mx(nan, 1.0);
+    mx_b = geom_mx(1.0, nan);
+    u_left_nan = aabb_union(nan_box, good_box);
+    nan_sym = mn_a != mn_a && mn_b != mn_b && mx_a != mx_a && mx_b != mx_b && !aabb_is_valid(u_left_nan);
+
+    // Invalid rays passed to `bvh_query_ray` and `bvh_closest_ray_hit` must fail closed.
+    bvh_ray_rej = match bvh_build([good_box]) {
+        (#emptyInput | #invalidAabb) -> false,
+        bvh -> bvh_query_ray(bvh, zero_ray, 100.0).len == 0
+            && bvh_query_ray(bvh, nan_origin_ray, 100.0).len == 0
+            && bvh_closest_ray_hit(bvh, zero_ray, 100.0).id == -1
+            && bvh_closest_ray_hit(bvh, nan_origin_ray, 100.0).id == -1,
+    };
+
+    // Corrupted BVH with out-of-bounds root (`nodes.len > 0, root: -1`) must NOT hang/OOM on ray query.
+    bad_root_bvh = Bvh(
+        nodes: [BvhNode(bounds: good_box, left: -1, right: -1, start: 0, count: 1)],
+        prim_ids: [0],
+        prim_boxes: [good_box],
+        root: -1,
+    );
+    bad_root_ok = bvh_query_ray(bad_root_bvh, diag_ray, 10.0).len == 0
+        && bvh_closest_ray_hit(bad_root_bvh, diag_ray, 10.0).id == -1;
+
+    ray_rej && box_ops_rej && nan_sym && bvh_ray_rej && bad_root_ok
+}
+
+/// LZ_15-2: `bvh_validate_invariants` and `rtree_validate_invariants` must reject out-of-bounds roots,
+/// out-of-bounds child/prim indices, negative counts, invalid leaf boxes, invalid `max_entries`, and cycles.
+test_lz15_2_bvh_and_rtree_invariant_validators_fail_closed() -> bool {
+    b0 = Aabb(x0: 0.0, y0: 0.0, z0: 0.0, x1: 3.0, y1: 3.0, z1: 3.0);
+    inv_in_b0 = Aabb(x0: 2.0, y0: 0.0, z0: 0.0, x1: 1.0, y1: 1.0, z1: 1.0);
+
+    // 1. Out-of-bounds root.
+    bvh_bad_root = Bvh(
+        nodes: [BvhNode(bounds: b0, left: -1, right: -1, start: 0, count: 1)],
+        prim_ids: [0],
+        prim_boxes: [b0],
+        root: 99,
+    );
+    // 2. Internal node with out-of-bounds child indices (`left = -1, right = -1`).
+    bvh_bad_child = Bvh(
+        nodes: [BvhNode(bounds: b0, left: -1, right: -1, start: 0, count: 0)],
+        prim_ids: [0],
+        prim_boxes: [b0],
+        root: 0,
+    );
+    // 3. Leaf node with out-of-bounds `prim_ids` slice or out-of-bounds primitive ID.
+    bvh_bad_prim_oob = Bvh(
+        nodes: [BvhNode(bounds: b0, left: -1, right: -1, start: 0, count: 1)],
+        prim_ids: [999],
+        prim_boxes: [b0],
+        root: 0,
+    );
+    // 4. Leaf node containing an inverted primitive box whose endpoints fall numerically inside `b0`.
+    bvh_bad_prim_inv = Bvh(
+        nodes: [BvhNode(bounds: b0, left: -1, right: -1, start: 0, count: 1)],
+        prim_ids: [0],
+        prim_boxes: [inv_in_b0],
+        root: 0,
+    );
+    // 5. Cyclic BVH (`node 0` points to itself).
+    bvh_cyclic = Bvh(
+        nodes: [BvhNode(bounds: b0, left: 0, right: 0, start: 0, count: 0)],
+        prim_ids: [0],
+        prim_boxes: [b0],
+        root: 0,
+    );
+    // 6. R-Tree with `max_entries < 4` or empty internal node or cycle.
+    rt_bad_cap = RTree(nodes: [], root: -1, max_entries: 2, count: 0);
+    rt_empty_internal = RTree(
+        nodes: [RTreeNode(is_leaf: false, bounds: b0, child_boxes: [], child_ids: [])],
+        root: 0,
+        max_entries: 4,
+        count: 0,
+    );
+    rt_cyclic = RTree(
+        nodes: [RTreeNode(is_leaf: false, bounds: b0, child_boxes: [b0], child_ids: [0])],
+        root: 0,
+        max_entries: 4,
+        count: 0,
+    );
+
+    !bvh_validate_invariants(bvh_bad_root)
+        && !bvh_validate_invariants(bvh_bad_child)
+        && !bvh_validate_invariants(bvh_bad_prim_oob)
+        && !bvh_validate_invariants(bvh_bad_prim_inv)
+        && !bvh_validate_invariants(bvh_cyclic)
+        && bvh_query_aabb(bvh_cyclic, b0).len == 0
+        && !rtree_validate_invariants(rt_bad_cap)
+        && !rtree_validate_invariants(rt_empty_internal)
+        && !rtree_validate_invariants(rt_cyclic)
+        && rtree_query_aabb(rt_cyclic, b0).len == 0
+}
+
+/// Verifies `bvh_build` succeeds, passes invariants, and splits root children cleanly without overlap.
+local bvh_splits_cleanly(boxes: [Aabb]) -> bool = match bvh_build(boxes) {
+    (#emptyInput | #invalidAabb) -> false,
+    bvh -> {
+        fb = boxes[0]
+            else #outOfBounds -> @sentinel Aabb(x0: 0.0, y0: 0.0, z0: 0.0, x1: 0.0, y1: 0.0, z1: 0.0);
+        root = bvh.nodes[0]
+            else #outOfBounds -> @sentinel BvhNode(bounds: fb, left: -1, right: -1, start: 0, count: 0);
+        ln = bvh.nodes[root.left] else #outOfBounds -> @sentinel root;
+        rn = bvh.nodes[root.right] else #outOfBounds -> @sentinel root;
+        bvh_validate_invariants(bvh) && !aabb_intersects(ln.bounds, rn.bounds)
+    },
+};
+
+/// LZ_15-3: SAH BVH must partition spatially without overflow/NaN at extreme scales (`1e307`,
+/// `[-1e308, +1e308]`, `1e200`, `1e-15`) and on 1D collinear boxes (`psa == 0`).
+test_lz15_3_bvh_sah_extreme_and_degenerate_scales() -> bool {
+    // 8 boxes interleaved in input order: 4 on far negative X (-1e308), 4 on far positive X (+1e308). If SAH
+    // overflows `span = hi - lo = +Inf`, it falls back to index-midpoint split leaving BOTH children spanning
+    // `[-1e308, +1e308]`. A real spatial SAH split puts all 4 negative boxes in one child and all 4 positive
+    // boxes in the other!
+    boxes_span = [
+        Aabb(x0: -1.0e308, y0: 0.0, z0: 0.0, x1: -0.9e308, y1: 1.0, z1: 1.0),
+        Aabb(x0: 0.9e308, y0: 0.0, z0: 0.0, x1: 1.0e308, y1: 1.0, z1: 1.0),
+        Aabb(x0: -1.0e308, y0: 0.0, z0: 0.0, x1: -0.85e308, y1: 1.0, z1: 1.0),
+        Aabb(x0: 0.85e308, y0: 0.0, z0: 0.0, x1: 1.0e308, y1: 1.0, z1: 1.0),
+        Aabb(x0: -1.0e308, y0: 0.0, z0: 0.0, x1: -0.8e308, y1: 1.0, z1: 1.0),
+        Aabb(x0: 0.8e308, y0: 0.0, z0: 0.0, x1: 1.0e308, y1: 1.0, z1: 1.0),
+        Aabb(x0: -1.0e308, y0: 0.0, z0: 0.0, x1: -0.75e308, y1: 1.0, z1: 1.0),
+        Aabb(x0: 0.75e308, y0: 0.0, z0: 0.0, x1: 1.0e308, y1: 1.0, z1: 1.0),
+    ];
+    // 8 boxes clustered near `+1.2e308` vs `+1.6e308` (where `b.x0 + b.x1` overflows `f64`!).
+    boxes_hi = [
+        Aabb(x0: 1.1e308, y0: 0.0, z0: 0.0, x1: 1.15e308, y1: 1.0, z1: 1.0),
+        Aabb(x0: 1.6e308, y0: 0.0, z0: 0.0, x1: 1.65e308, y1: 1.0, z1: 1.0),
+        Aabb(x0: 1.12e308, y0: 0.0, z0: 0.0, x1: 1.16e308, y1: 1.0, z1: 1.0),
+        Aabb(x0: 1.62e308, y0: 0.0, z0: 0.0, x1: 1.66e308, y1: 1.0, z1: 1.0),
+        Aabb(x0: 1.13e308, y0: 0.0, z0: 0.0, x1: 1.17e308, y1: 1.0, z1: 1.0),
+        Aabb(x0: 1.63e308, y0: 0.0, z0: 0.0, x1: 1.67e308, y1: 1.0, z1: 1.0),
+        Aabb(x0: 1.14e308, y0: 0.0, z0: 0.0, x1: 1.18e308, y1: 1.0, z1: 1.0),
+        Aabb(x0: 1.64e308, y0: 0.0, z0: 0.0, x1: 1.68e308, y1: 1.0, z1: 1.0),
+    ];
+    // 8 tiny boxes at `1e-15` scale (`span = 1e-14 < 1e-12`!).
+    boxes_tiny = [
+        Aabb(x0: 0.0, y0: 0.0, z0: 0.0, x1: 1.0e-15, y1: 1.0e-15, z1: 1.0e-15),
+        Aabb(x0: 9.0e-15, y0: 0.0, z0: 0.0, x1: 1.0e-14, y1: 1.0e-15, z1: 1.0e-15),
+        Aabb(x0: 0.1e-15, y0: 0.0, z0: 0.0, x1: 1.1e-15, y1: 1.0e-15, z1: 1.0e-15),
+        Aabb(x0: 9.1e-15, y0: 0.0, z0: 0.0, x1: 1.01e-14, y1: 1.0e-15, z1: 1.0e-15),
+        Aabb(x0: 0.2e-15, y0: 0.0, z0: 0.0, x1: 1.2e-15, y1: 1.0e-15, z1: 1.0e-15),
+        Aabb(x0: 9.2e-15, y0: 0.0, z0: 0.0, x1: 1.02e-14, y1: 1.0e-15, z1: 1.0e-15),
+        Aabb(x0: 0.3e-15, y0: 0.0, z0: 0.0, x1: 1.3e-15, y1: 1.0e-15, z1: 1.0e-15),
+        Aabb(x0: 9.3e-15, y0: 0.0, z0: 0.0, x1: 1.03e-14, y1: 1.0e-15, z1: 1.0e-15),
+    ];
+    bvh_splits_cleanly(boxes_span) && bvh_splits_cleanly(boxes_hi) && bvh_splits_cleanly(boxes_tiny)
+}
+
+/// Helper for `LZ_15-4`: R-Tree split minimum fill `>= max_entries div 2` when seeds are at the tail.
+local lz15_4_rtree_min_fill() -> bool {
+    // 5 boxes inserted into `max_entries = 4` R-Tree where boxes 3 & 4 are the maximally wasteful seeds
+    // (`s0 = 3, s1 = 4`) and boxes 0, 1, 2 are tightly clustered next to box 3! Old `rt_put` used `n - i`
+    // without subtracting placed seeds `3, 4`, producing a `4 vs 1` split (violating
+    // `min_fill = max_e div 2 = 2`)!
+    b0 = Aabb(x0: 0.0, y0: 0.0, z0: 0.0, x1: 1.0, y1: 1.0, z1: 1.0);
+    b1 = Aabb(x0: 0.1, y0: 0.0, z0: 0.0, x1: 1.1, y1: 1.0, z1: 1.0);
+    b2 = Aabb(x0: 0.2, y0: 0.0, z0: 0.0, x1: 1.2, y1: 1.0, z1: 1.0);
+    b3 = Aabb(x0: -1.0, y0: -1.0, z0: -1.0, x1: 0.0, y1: 0.0, z1: 0.0);
+    b4 = Aabb(x0: 1000.0, y0: 1000.0, z0: 1000.0, x1: 1001.0, y1: 1001.0, z1: 1001.0);
+    match rtree_empty(4) {
+        #invalidCapacity -> false,
+        rt0 -> {
+            rt = loop i {
+                initial .r = rt0;
+                while i < 5;
+                bx = [b0, b1, b2, b3, b4][i] else #outOfBounds -> @sentinel b0;
+                .r' = rtree_insert(.r, i, bx) else #invalidAabb -> @sentinel .r;
+            }.r;
+            root = rt.nodes[rt.root]
+                else #outOfBounds -> @sentinel RTreeNode(
+                    is_leaf: true,
+                    bounds: b0,
+                    child_boxes: [],
+                    child_ids: [],
+                );
+            c0_id = root.child_ids[0] else #outOfBounds -> @sentinel -1;
+            c1_id = root.child_ids[1] else #outOfBounds -> @sentinel -1;
+            c0 = rt.nodes[c0_id] else #outOfBounds -> @sentinel root;
+            c1 = rt.nodes[c1_id] else #outOfBounds -> @sentinel root;
+            rtree_validate_invariants(rt)
+                && !root.is_leaf
+                && root.child_ids.len == 2
+                && c0.child_ids.len >= 2
+                && c1.child_ids.len >= 2
+        },
+    }
+}
+
+/// Helper for `LZ_15-4`: overflow-safe spatial split on huge-volume (`1e110`) and flat 2D (`dz == 0`) boxes.
+local lz15_4_rtree_huge_and_flat2d() -> bool {
+    // Huge-volume boxes (`1e110` side -> volume `1e330 = +Inf`!): must split spatially without NaN!
+    h0 = Aabb(x0: 0.0, y0: 0.0, z0: 0.0, x1: 1.0e110, y1: 1.0e110, z1: 1.0e110);
+    h1 = Aabb(x0: 1.0e115, y0: 0.0, z0: 0.0, x1: 1.00001e115, y1: 1.0e110, z1: 1.0e110);
+    h2 = Aabb(x0: 0.1e110, y0: 0.0, z0: 0.0, x1: 1.1e110, y1: 1.0e110, z1: 1.0e110);
+    h3 = Aabb(x0: 1.00002e115, y0: 0.0, z0: 0.0, x1: 1.00003e115, y1: 1.0e110, z1: 1.0e110);
+    h4 = Aabb(x0: 0.2e110, y0: 0.0, z0: 0.0, x1: 1.2e110, y1: 1.0e110, z1: 1.0e110);
+    huge_ok = match rtree_empty(4) {
+        #invalidCapacity -> false,
+        rt0 -> {
+            rt = loop i {
+                initial .r = rt0;
+                while i < 5;
+                bx = [h0, h1, h2, h3, h4][i] else #outOfBounds -> @sentinel h0;
+                .r' = rtree_insert(.r, i, bx) else #invalidAabb -> @sentinel .r;
+            }.r;
+            root = rt.nodes[rt.root]
+                else #outOfBounds -> @sentinel RTreeNode(
+                    is_leaf: true,
+                    bounds: h0,
+                    child_boxes: [],
+                    child_ids: [],
+                );
+            cb0 = root.child_boxes[0] else #outOfBounds -> @sentinel h0;
+            cb1 = root.child_boxes[1] else #outOfBounds -> @sentinel h0;
+            q_right = Aabb(x0: 0.99e115, y0: 0.0, z0: 0.0, x1: 1.01e115, y1: 1.0e110, z1: 1.0e110);
+            rtree_validate_invariants(rt)
+                && !aabb_intersects(cb0, cb1)
+                && rtree_query_aabb(rt, h0).len == 3
+                && rtree_query_aabb(rt, q_right).len == 2
+        },
+    };
+    // Flat 2D boxes (`z0 == z1 == 0.0`, `volume == 0.0`) clustered [0,1,2] vs [3,4]: old `aabb_volume`-only
+    // split picked seeds (0, 1) and alternated by index, producing overlapping children!
+    f0 = Aabb(x0: 0.0, y0: 0.0, z0: 0.0, x1: 1.0, y1: 1.0, z1: 0.0);
+    f1 = Aabb(x0: 0.5, y0: 0.0, z0: 0.0, x1: 1.5, y1: 1.0, z1: 0.0);
+    f2 = Aabb(x0: 1.0, y0: 0.0, z0: 0.0, x1: 2.0, y1: 1.0, z1: 0.0);
+    f3 = Aabb(x0: 100.0, y0: 0.0, z0: 0.0, x1: 101.0, y1: 1.0, z1: 0.0);
+    f4 = Aabb(x0: 100.5, y0: 0.0, z0: 0.0, x1: 101.5, y1: 1.0, z1: 0.0);
+    flat2d_ok = match rtree_empty(4) {
+        #invalidCapacity -> false,
+        rt0 -> {
+            rt = loop i {
+                initial .r = rt0;
+                while i < 5;
+                bx = [f0, f1, f2, f3, f4][i] else #outOfBounds -> @sentinel f0;
+                .r' = rtree_insert(.r, i, bx) else #invalidAabb -> @sentinel .r;
+            }.r;
+            root = rt.nodes[rt.root]
+                else #outOfBounds -> @sentinel RTreeNode(
+                    is_leaf: true,
+                    bounds: f0,
+                    child_boxes: [],
+                    child_ids: [],
+                );
+            cb0 = root.child_boxes[0] else #outOfBounds -> @sentinel f0;
+            cb1 = root.child_boxes[1] else #outOfBounds -> @sentinel f0;
+            rtree_validate_invariants(rt) && !aabb_intersects(cb0, cb1)
+        },
+    };
+    huge_ok && flat2d_ok
+}
+
+/// LZ_15-4: R-Tree split must maintain minimum fill `>= max_entries div 2` even when seeds are at the tail
+/// (`s0 = 3, s1 = 4`), and must partition spatially without NaN on huge-volume (`1e110`) and 2D (`dz == 0`)
+/// boxes.
+test_lz15_4_rtree_min_fill_and_overflow_safe_split() -> bool = lz15_4_rtree_min_fill()
+    && lz15_4_rtree_huge_and_flat2d();
+
+/// LZ_15-5: `orient2d_f64`, `convex_hull_2d`, and `hull_2d_contains_point` must handle large coordinates
+/// without overflow-to-NaN, avoid cancellation sign-flip near collinearity, and validate `eps`.
+test_lz15_5_convex_hull_2d_overflow_cancellation_and_contains() -> bool {
+    // 1. Large coordinates (`1e200`) rotated 45 deg: naive `(ax - ox)*(by - oy) - (ay - oy)*(bx - ox)`
+    //    computes `Inf - Inf = NaN`, breaking `chain_push` and leaving interior points inside the hull!
+    pts_big = [
+        Vec2(x: 0.0, y: 1.0e200),
+        Vec2(x: 1.0e200, y: 0.0),
+        Vec2(x: 2.0e200, y: 1.0e200),
+        Vec2(x: 1.0e200, y: 2.0e200),
+        Vec2(x: 1.0e200, y: 1.0e200),
+        Vec2(x: 0.8e200, y: 1.1e200),
+    ];
+    big_ok = match convex_hull_2d(pts_big) {
+        (#emptyInput | #nonFinite) -> false,
+        h -> h.len == 4
+            && hull_2d_contains_point(h, Vec2(x: 1.0e200, y: 1.0e200), 1.0e-9)
+            && !hull_2d_contains_point(h, Vec2(x: 3.0e200, y: 1.0e200), 1.0e-9),
+    };
+
+    // 2. Shewchuk exact-orientation cancellation counterexample: o = (0, 0), a = (2^27 + 1, 2^27 + 1), b =
+    //    (2^27 + 2, 2^27 + 3) -> exact det = +(2^27 + 1) > 0, and a = (134217729.0, 134217728.0), b =
+    //    (134217731.0, 134217730.0) -> exact det = +2.0 (naive loses low bits in 2^54!). Exact check: a =
+    //    (134217729.0, 134217729.0), b = (268435458.0, 268435458.0) is collinear (=0), while o=(0,0),
+    //    a=(134217729.0, 134217728.0), b=(268435459.0, 268435457.0): exact det = 134217729 * 268435457 -
+    //    134217728 * 268435459 = (2^27+1)(2^28+1) - 2^27(2^28+3) = 2^55 + 2^28 + 2^27 + 1 - 2^55 - 3*2^27 =
+    //    +1.0! Naive f64 rounds BOTH products at 2^55 (ULP = 8!), getting 0.0 (WRONG)!
+    det_exact = orient2d_f64(0.0, 0.0, 134217729.0, 134217728.0, 268435459.0, 268435457.0);
+    det_neg = orient2d_f64(0.0, 0.0, 268435459.0, 268435457.0, 134217729.0, 134217728.0);
+    shewchuk_ok = det_exact == 1.0 && det_neg == -1.0;
+
+    // 3. `hull_2d_contains_point` must reject non-finite/negative `eps` and non-finite hull vertices.
+    pinf = 1.0 / 0.0;
+    nan = 0.0 / 0.0;
+    eps_ok = !hull_2d_contains_point([Vec2(x: 0.0, y: 0.0)], Vec2(x: 100.0, y: 100.0), pinf)
+        && !hull_2d_contains_point([Vec2(x: 0.0, y: 0.0)], Vec2(x: 0.0, y: 0.0), -1.0)
+        && !hull_2d_contains_point([Vec2(x: 0.0, y: 0.0)], Vec2(x: 0.0, y: 0.0), nan);
+
+    big_ok && shewchuk_ok && eps_ok
+}
+
+/// LZ_15-6: 3D GJK & EPA must be scale-invariant (no false positives on disjoint small shapes, exact depth on
+/// small/large/far-translated/identical shapes) and properly orient coplanar/degenerate simplices.
+test_lz15_6_gjk_and_epa_scale_and_degenerate_accuracy() -> bool {
+    // 1. Disjoint tiny cubes separated by 10x their width (`[0, 1e-6]^3` vs
+    //    `[0, 1e-6]x[1e-5, 1.1e-5]x[0, 1e-6]`): Old unnormalized GJK reported FALSE POSITIVE `hit == true`!
+    tiny_a = cube3(0.5e-6, 0.5e-6, 0.5e-6, 0.5e-6);
+    tiny_b = cube3(0.5e-6, 1.05e-5, 0.5e-6, 0.5e-6);
+    tiny_disj_ok = match gjk_intersects(tiny_a, tiny_b) { false -> true, _ -> false };
+
+    // 2. Disjoint 1D segment `[(-1e-4, 1e-4, 0), (1e-4, 1e-4, 0)]` and origin point `(0, 0, 0)`: Old GJK fell
+    //    into collinear `abc == 0 -> dir == 0 -> hit == true` FALSE POSITIVE!
+    seg_off = [Vec3(x: 1.0e-4, y: 1.0e-4, z: 0.0), Vec3(x: -1.0e-4, y: 1.0e-4, z: 0.0)];
+    pt_zero = [Vec3(x: 0.0, y: 0.0, z: 0.0)];
+    seg_disj_ok = match gjk_intersects(seg_off, pt_zero) { false -> true, _ -> false };
+
+    // 3. Overlapping tiny cubes (`r = 1e-5`, centers `1.5e-5` apart -> exact depth = `0.5e-5`): Old EPA
+    //    rejected all faces because `v3_norm(cross) ~ 1e-10 <= 1e-9` and returned `depth = 0.0`!
+    ov_tiny_a = cube3(0.0, 0.0, 0.0, 1.0e-5);
+    ov_tiny_b = cube3(1.5e-5, 0.0, 0.0, 1.0e-5);
+    tiny_epa_ok = match gjk_epa_collide(ov_tiny_a, ov_tiny_b) {
+        (#emptyInput | #nonFinite) -> false,
+        r -> r.hit && fabs(r.depth - 0.5e-5) < 1.0e-10 && fabs(v3_norm(r.normal) - 1.0) < 1.0e-6,
+    };
+
+    // 4. Overlapping huge cubes (`r = 1e160`, centers `1.5e160` apart -> exact depth = `0.5e160`): Old
+    //    GJK/EPA overflowed `v3_dot` / `v3_cross` to `Inf`/`NaN`!
+    ov_big_a = cube3(0.0, 0.0, 0.0, 1.0e160);
+    ov_big_b = cube3(1.5e160, 0.0, 0.0, 1.0e160);
+    big_epa_ok = match gjk_epa_collide(ov_big_a, ov_big_b) {
+        (#emptyInput | #nonFinite) -> false,
+        r -> r.hit && fabs(r.depth / 1.0e160 - 0.5) < 1.0e-5 && fabs(v3_norm(r.normal) - 1.0) < 1.0e-5,
+    };
+
+    // 5. Identical unit cubes (`[-1, 1]^3` vs `[-1, 1]^3`): exact penetration depth = `2.0`! Old EPA could
+    //    fail or under-report depth on origin-on-face tetrahedra / coplanar inflation.
+    id_c = cube3(0.0, 0.0, 0.0, 1.0);
+    ident_epa_ok = match gjk_epa_collide(id_c, id_c) {
+        (#emptyInput | #nonFinite) -> false,
+        r -> r.hit && fabs(r.depth - 2.0) < 1.0e-5 && fabs(v3_norm(r.normal) - 1.0) < 1.0e-5,
+    };
+
+    // 6. Overlapping unit cubes translated to `(1e12, 1e12, 1e12)` (exact depth = `0.5`):
+    far_a = cube3(1.0e12, 1.0e12, 1.0e12, 1.0);
+    far_b = cube3(1.0e12 + 1.5, 1.0e12, 1.0e12, 1.0);
+    far_epa_ok = match gjk_epa_collide(far_a, far_b) {
+        (#emptyInput | #nonFinite) -> false,
+        r -> r.hit && fabs(r.depth - 0.5) < 1.0e-5 && fabs(v3_norm(r.normal) - 1.0) < 1.0e-5,
+    };
+
+    tiny_disj_ok && seg_disj_ok && tiny_epa_ok && big_epa_ok && ident_epa_ok && far_epa_ok
+}

@@ -66,11 +66,15 @@ local scan_varint(data: Bytes, pos: int[0..], limit: int[0..]) -> (int, int[0..]
         } else {
             b = codec_bytes_get_u8(data, .cur);
             low = bitAnd(b, WIRE_CONST[#varintDataMask]);
-            .acc' = bitOr(.acc, shl(low, .shift));
-            .cur' = .cur + 1;
-            .shift' = .shift + LV_CFG[#shift7];
-            if bitAnd(b, WIRE_CONST[#varintContBit]) == 0 {
-                .status' = #ok;
+            if step == WIRE_CONST[#varintMaxBytes] - 1 && low > 1 {
+                .status' = #varintOverflow;
+            } else {
+                .acc' = bitOr(.acc, shl(low, .shift));
+                .cur' = .cur + 1;
+                .shift' = .shift + LV_CFG[#shift7];
+                if bitAnd(b, WIRE_CONST[#varintContBit]) == 0 {
+                    .status' = #ok;
+                }
             }
         }
     };
@@ -102,7 +106,7 @@ local skip_payload_non_group(data: Bytes, after_tag: int[0..], limit: int[0..], 
     #len -> match scan_varint(data, after_tag, limit) {
         #truncated -> #truncated,
         #varintOverflow -> #varintOverflow,
-        lv -> if lv[0] < 0 || lv[1] + lv[0] > limit { #truncated } else { max(0, lv[1] + lv[0]) },
+        lv -> if lv[0] < 0 || lv[0] > limit - lv[1] { #truncated } else { max(0, lv[1] + lv[0]) },
     },
     #sgroup -> #invalidWireType,
     #egroup -> #groupMismatch,
@@ -305,40 +309,61 @@ view_slice_payload_bytes(v: LazyView, span: FieldSpan) -> Bytes {
 
 /// Computes sorted, disjoint `ComplementSpans` of sorted non-overlapping [covered] ranges inside [total].
 compute_complement_spans(total: WireRange, covered: [WireRange]) -> ComplementSpans {
+    t_end = max(total.start, total.end);
     res = loop i {
         initial .cur: int[0..] = total.start;
         initial .comps = complement_spans_empty();
         while i < covered.len;
         r = covered[i];
-        .comps' = if r.start > .cur {
-            complement_spans_push(.comps, WireRange(start: .cur, end: r.start))
-        } else { .comps };
-        .cur' = max(.cur, min(r.end, total.end));
+        rs = max(0, clamp(r.start, total.start, t_end));
+        re = max(0, clamp(r.end, rs, t_end));
+        if re > rs {
+            .comps' = if rs > .cur { complement_spans_push(.comps, WireRange(start: .cur, end: rs)) } else {
+                .comps
+            };
+            .cur' = max(.cur, re);
+        }
     };
-    if res.cur < total.end {
-        complement_spans_push(res.comps, WireRange(start: res.cur, end: total.end))
-    } else { res.comps }
+    if res.cur < t_end { complement_spans_push(res.comps, WireRange(start: res.cur, end: t_end)) } else {
+        res.comps
+    }
 }
 
 /// Verifies that known `FieldSpan`s and unknown `ComplementSpans` partition [total] with exact byte
 /// conservation and strictly sorted disjointness.
-verify_complement_partition(total: WireRange, known: [FieldSpan], cs: ComplementSpans) -> bool {
-    known_bytes = loop i {
-        initial .acc = 0;
-        while i < known.len;
-        sp = known[i];
-        .acc' = .acc + wire_range_len(sp.full_range);
-    }.acc;
-    cs_ordered = loop i {
+verify_complement_partition(total: WireRange, known: [FieldSpan], cs: ComplementSpans) -> bool = if total.end
+    < total.start { false } else {
+    res = loop {
+        initial .ki = 0;
+        initial .ci = 0;
+        initial .cur: int = total.start;
+        initial .cs_sum = 0;
         initial .ok = true;
-        initial .prev_end = total.start;
-        while i < cs.spans.len && .ok;
-        r = cs.spans[i];
-        .ok' = r.start >= .prev_end && r.end > r.start && r.end <= total.end;
-        .prev_end' = r.end;
-    }.ok;
-    cs_ordered && known_bytes + cs.total_bytes == wire_range_len(total)
-}
+        while .ok && (.ki < known.len || .ci < cs.spans.len);
+        if .ki < known.len
+            && known[.ki].full_range.start == .cur
+            && known[.ki].full_range.end > .cur
+            && known[.ki].full_range.end <= total.end {
+            .cur' = known[.ki].full_range.end;
+            .ki' = .ki + 1;
+        } else if .ci < cs.spans.len
+            && cs.spans[.ci].start == .cur
+            && cs.spans[.ci].end > .cur
+            && cs.spans[.ci].end <= total.end {
+            cr = cs.spans[.ci];
+            .cur' = cr.end;
+            .cs_sum' = .cs_sum + (cr.end - cr.start);
+            .ci' = .ci + 1;
+        } else {
+            .ok' = false;
+        }
+    };
+    res.ok
+        && res.ki == known.len
+        && res.ci == cs.spans.len
+        && res.cur == total.end
+        && res.cs_sum == cs.total_bytes
+};
 
 /// Copies all unknown-field `ComplementSpans` verbatim from [data] into [pb] in reverse order (`0 B` scratch
 /// alloc).

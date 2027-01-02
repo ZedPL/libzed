@@ -1,9 +1,11 @@
 //! Pure-Zed `@cryptosafe` TLS 1.3 (RFC 8446) Transcript-Hash State Machine, ChaCha20-Poly1305 Encrypted
-//! Record Framing / Unframing (RFC 8439 + RFC 8446 §5.2/§5.3), RFC 8446 §7.1 `HKDF-Expand-Label`,
-//! Downgrade Sentinel Guard (§4.1.3), and Strict Handshake FSM with Live Ed25519 X.509v3 +
-//! `CertificateVerify` Verification (`PortCaps = []`).
+//! Record Framing / Unframing (RFC 8439 + RFC 8446 §5.2/§5.3), RFC 8446 §7.1 `HKDF-Expand-Label`, Downgrade
+//! Sentinel Guard (§4.1.3), and Strict Handshake FSM with Live Ed25519 X.509v3 + `CertificateVerify`
+//! Verification (`PortCaps = []`).
 
-import src.crypto.aead_chacha_poly.{aead_chacha20_poly1305_open, aead_chacha20_poly1305_seal};
+PortCaps = [];
+
+import src.crypto.aead_chacha_poly.{aead_chacha20_poly1305_open, aead_chacha20_poly1305_seal, ct_select};
 import src.crypto.tls13_key_schedule.{
     TlsKeySchedule,
     TlsTrafficKeys,
@@ -67,6 +69,42 @@ TLS12_DOWNGRADE_SENTINEL = [68, 79, 87, 78, 71, 82, 68, 1];
 /// RFC 8446 §4.1.3 TLS 1.1/1.0 downgrade sentinel (`"DOWNGRD\x00"`).
 TLS11_DOWNGRADE_SENTINEL = [68, 79, 87, 78, 71, 82, 68, 0];
 
+/// RFC 8446 §4.1.3 `HelloRetryRequest` special `server_random` (`SHA-256("HelloRetryRequest")`).
+local TLS13_HRR_RANDOM = [
+    207,
+    33,
+    173,
+    116,
+    229,
+    154,
+    97,
+    17,
+    190,
+    29,
+    140,
+    2,
+    30,
+    101,
+    184,
+    145,
+    194,
+    162,
+    17,
+    22,
+    122,
+    187,
+    140,
+    94,
+    7,
+    158,
+    9,
+    226,
+    200,
+    168,
+    51,
+    156,
+];
+
 /// RFC 8446 §7.1 ASCII prefix `"tls13 "` for `HkdfLabel.label`.
 local TLS13_HKDF_PREFIX = [116, 108, 115, 49, 51, 32];
 
@@ -92,12 +130,15 @@ transcript_hash(t: TlsTranscript) -> [int] = sha256_bytes(t.buf);
 @cryptosafe
 tls_hkdf_expand_label(secret: [int], label: [int], context: [int], out_len: int) -> [int] | #invalidLength {
     full_label = tls_concat_bytes(TLS13_HKDF_PREFIX, label);
-    if out_len < 0 || out_len > 8160 || label.len < 1 || full_label.len > 255 || context.len > 255 {
-        #invalidLength
-    } else if out_len == 0 { [] } else {
+    if secret.len < 32
+        || out_len < 0
+        || out_len > 8160
+        || label.len < 1
+        || full_label.len > 255
+        || context.len > 255 { #invalidLength } else if out_len == 0 { [] } else {
         hdr = [bitAnd(shr(out_len, 8), 255), bitAnd(out_len, 255), full_label.len];
         info = tls_concat_bytes(tls_concat_bytes(tls_concat_bytes(hdr, full_label), [context.len]), context);
-        blocks = (out_len + 31) div 32;
+        blocks = shr(out_len + 31, 5);
         okm = loop {
             initial c = 1;
             initial .prev: [int] = [];
@@ -166,11 +207,11 @@ tls_record_seal(st: TlsRecordState, content_type: int, plaintext: [int], pad_len
     valid_ct = content_type == TLS_REC_CFG[#ctAlert]
         || content_type == TLS_REC_CFG[#ctHandshake]
         || content_type == TLS_REC_CFG[#ctAppData];
-    if !valid_ct { #invalidContentType } else if st.seq >= TLS_REC_CFG[#maxSeq] {
-        #seqOverflow
-    } else if st.keys.key.len != 32 { #invalidKeyLen } else if st.keys.iv.len != 12 {
-        #invalidNonceLen
-    } else if plaintext.len > TLS_REC_CFG[#maxPlaintext]
+    if !valid_ct || plaintext.len == 0 && content_type != TLS_REC_CFG[#ctAppData] {
+        #invalidContentType
+    } else if st.seq < 0 || st.seq >= TLS_REC_CFG[#maxSeq] { #seqOverflow } else if st.keys.key.len != 32 {
+        #invalidKeyLen
+    } else if st.keys.iv.len != 12 { #invalidNonceLen } else if plaintext.len > TLS_REC_CFG[#maxPlaintext]
         || pad_len < 0
         || plaintext.len + 1 + pad_len > TLS_REC_CFG[#maxInner] { #recordOverflow } else {
         inner = tls_concat_bytes(tls_concat_bytes(plaintext, [content_type]), tls_zero_bytes(pad_len));
@@ -194,20 +235,21 @@ tls_record_seal(st: TlsRecordState, content_type: int, plaintext: [int], pad_len
     }
 }
 
-/// Strips trailing zero padding from `TLSInnerPlaintext`, returning `(content_type, plaintext)`.
+/// Strips trailing zero padding from `TLSInnerPlaintext` in constant time, returning `(content_type, pt)`.
+@cryptosafe
 strip_inner_padding(inner: [int]) -> (int, [int]) | #unexpectedRecord | #recordOverflow {
-    last_nz = loop {
-        initial i = inner.len - 1;
+    st = loop i {
         initial .pos = -1;
-        while i >= 0 && .pos < 0;
-        if rec_b(inner, i) != 0 {
-            .pos' = i;
-        }
-        i' = i - 1;
-    }.pos;
-    if last_nz < 0 { #unexpectedRecord } else if last_nz > TLS_REC_CFG[#maxPlaintext] {
-        #recordOverflow
-    } else { (rec_b(inner, last_nz), tls_slice_bytes(inner, 0, last_nz)) }
+        initial .ct = 0;
+        while i < inner.len;
+        b = rec_b(inner, i);
+        nz_mask = -(1 - bitAnd(shr(b - 1, 62), 1));
+        .pos' = ct_select(nz_mask, i, .pos);
+        .ct' = ct_select(nz_mask, b, .ct);
+    };
+    if st.pos < 0 { #unexpectedRecord } else if st.pos > TLS_REC_CFG[#maxPlaintext] { #recordOverflow } else {
+        (st.ct, tls_slice_bytes(inner, 0, st.pos))
+    }
 }
 
 /// Authenticates and decrypts a TLS 1.3 `TLSCiphertext` record with RFC 8439 ChaCha20-Poly1305.
@@ -219,7 +261,7 @@ tls_record_open(st: TlsRecordState, record: [int]) -> (TlsRecordState, int, [int
     | #seqOverflow
     | #invalidKeyLen
     | #invalidNonceLen {
-    if st.seq >= TLS_REC_CFG[#maxSeq] { #seqOverflow } else if st.keys.key.len != 32 {
+    if st.seq < 0 || st.seq >= TLS_REC_CFG[#maxSeq] { #seqOverflow } else if st.keys.key.len != 32 {
         #invalidKeyLen
     } else if st.keys.iv.len != 12 { #invalidNonceLen } else if record.len < TLS_REC_CFG[#hdrLen] {
         #unexpectedRecord
@@ -245,7 +287,14 @@ tls_record_open(st: TlsRecordState, record: [int]) -> (TlsRecordState, int, [int
                 inner -> match strip_inner_padding(inner) {
                     #unexpectedRecord -> #unexpectedRecord,
                     #recordOverflow -> #recordOverflow,
-                    (content_type, pt) -> (st with { seq = st.seq + 1 }, content_type, pt),
+                    (content_type, pt) -> {
+                        valid_ct = content_type == TLS_REC_CFG[#ctAlert]
+                            || content_type == TLS_REC_CFG[#ctHandshake]
+                            || content_type == TLS_REC_CFG[#ctAppData];
+                        if !valid_ct || pt.len == 0 && content_type != TLS_REC_CFG[#ctAppData] {
+                            #unexpectedRecord
+                        } else { (st with { seq = st.seq + 1 }, content_type, pt) }
+                    },
                 },
             }
         }
@@ -297,7 +346,7 @@ tls_fsm_on_server_hello(
         match tls_check_downgrade_sentinel(server_random) {
             #downgradeDetected -> #downgradeDetected,
             #invalidRandom -> #invalidRandom,
-            #ok -> {
+            #ok -> if ct_bytes_eq(server_random, TLS13_HRR_RANDOM) { #unexpectedMessage } else {
                 t2 = transcript_update(fsm.transcript, sh_bytes);
                 ch_sh_h = transcript_hash(t2);
                 match tls_ks_advance_handshake(fsm.ks, shared_secret, ch_sh_h) {
@@ -369,15 +418,16 @@ tls_fsm_on_server_finished(fsm: TlsHandshakeFsm, fin_bytes: [int], verify_data: 
     | #invalidLength {
     if fsm.state != #waitFinished || !fsm.cert_verified || !fsm.cv_verified { #unexpectedMessage } else {
         pre_hash = transcript_hash(fsm.transcript);
-        expected: [int] = tls_finished_verify_data(fsm.ks.server_hs_traffic, pre_hash)
-            else #invalidLength -> @sentinel [];
-        if !ct_bytes_eq(verify_data, expected) { #decryptError } else {
-            t2 = transcript_update(fsm.transcript, fin_bytes);
-            ch_sf_h = transcript_hash(t2);
-            match tls_ks_advance_master(fsm.ks, ch_sf_h) {
-                (#invalidKeyScheduleState | #invalidLength) -> #invalidKeyScheduleState,
-                ks2 -> fsm with { state = #connected, transcript = t2, ks = ks2 },
-            }
+        match tls_finished_verify_data(fsm.ks.server_hs_traffic, pre_hash) {
+            #invalidLength -> #invalidLength,
+            expected -> if expected.len != 32 || !ct_bytes_eq(verify_data, expected) { #decryptError } else {
+                t2 = transcript_update(fsm.transcript, fin_bytes);
+                ch_sf_h = transcript_hash(t2);
+                match tls_ks_advance_master(fsm.ks, ch_sf_h) {
+                    (#invalidKeyScheduleState | #invalidLength) -> #invalidKeyScheduleState,
+                    ks2 -> fsm with { state = #connected, transcript = t2, ks = ks2 },
+                }
+            },
         }
     }
 }

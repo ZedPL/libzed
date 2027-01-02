@@ -1,6 +1,7 @@
 //! EventLoop lifecycle supervision, virtual-time progression, and atomic `LoopCmd` execution
 //! (`libzed::sys::event_loop::reactor_lifecycle`, `PortCaps = []`, §7.3–§7.6).
 
+import src.sys.event_loop.heap.{EventRecord, heap_push};
 import src.sys.event_loop.reactor.{
     EventLoop,
     SourceSlot,
@@ -19,7 +20,7 @@ import src.sys.event_loop.supervision.{
     reopen_on_close,
     reopen_on_opened,
 };
-import src.sys.event_loop.types.{CloseReason, EventLoopError, LoopCmd, SourceId};
+import src.sys.event_loop.types.{ArrivalStamp, CloseReason, EventLoopError, LoopCmd, SourceId};
 
 // --- 1. Local `RC = 1` Slot Update Helper ---
 
@@ -125,21 +126,23 @@ local handle_reopen_close(
 
 /// Applies `ClosePolicy` directly to a verified `slot` at `sid` (shared by public close and timer ticks).
 local notify_close_slot(el: EventLoop, sid: SourceId, slot: SourceSlot, reason: CloseReason) -> EventLoop {
-    el0 = el_emit_liveness(el, slot, #portUnavailable(source: sid, tag: slot.spec.tag, reason:));
-    match slot.spec.on_close {
-        #terminateLoop(exit:) -> {
-            slot2 = slot with { active = false, state = #closed(reason:) };
-            el_with_slot(el0, sid.raw, slot2) with { stopped = true, exit_code = exit }
-        },
-        #removePort -> if !slot.active { el } else {
-            slot2 = slot with { active = false, state = #closed(reason:) };
-            rem_open = max(0, el0.pressure.open_ports - 1);
-            el1 = el_with_slot(el0, sid.raw, slot2) with {
-                pressure = el0.pressure with { open_ports = rem_open },
-            };
-            el_check_empty(el1)
-        },
-        #reopen(_) -> handle_reopen_close(el0, slot, sid, reason),
+    if !slot.active { el } else {
+        el0 = el_emit_liveness(el, slot, #portUnavailable(source: sid, tag: slot.spec.tag, reason:));
+        match slot.spec.on_close {
+            #terminateLoop(exit:) -> {
+                slot2 = slot with { active = false, state = #closed(reason:) };
+                el_with_slot(el0, sid.raw, slot2) with { stopped = true, exit_code = exit }
+            },
+            #removePort -> {
+                slot2 = slot with { active = false, state = #closed(reason:) };
+                rem_open = max(0, el0.pressure.open_ports - 1);
+                el1 = el_with_slot(el0, sid.raw, slot2) with {
+                    pressure = el0.pressure with { open_ports = rem_open },
+                };
+                el_check_empty(el1)
+            },
+            #reopen(_) -> handle_reopen_close(el0, slot, sid, reason),
+        }
     }
 }
 
@@ -213,9 +216,64 @@ local tick_open_slot(cur: EventLoop, idx: int[0..], slot: SourceSlot) -> EventLo
     }
 }
 
-/// Advances virtual clock by `delta_ms`, ticking keep-alive probes, reopen schedules, and `resetAfter`.
+/// Fires all uncancelled `#after` timers whose `fire_at_ms <= el.now_ms` into `el.heap` (`RC = 1`).
+local fire_due_timers(el: EventLoop) -> EventLoop = if el.timers.len == 0 { el } else {
+    config = el.config;
+    now_ms = el.now_ms;
+    seed = el.seed;
+    slots = el.slots;
+    pressure = el.pressure;
+    liveness_log = el.liveness_log;
+    replay_log = el.replay_log;
+    key_in_flight = el.key_in_flight;
+    stopped = el.stopped;
+    exit_code = el.exit_code;
+    res = loop i {
+        initial .ts = el.timers;
+        initial .h = el.heap;
+        initial .seq: int[0..] = el.next_seq;
+        while i < .ts.len;
+        t = .ts[i];
+        if !t.cancelled && t.fire_at_ms <= now_ms {
+            rec = EventRecord(
+                stamp: ArrivalStamp(
+                    at_ms: max(0, t.fire_at_ms),
+                    seq: max(0, .seq),
+                    priority: 0,
+                    source: SourceId(raw: 0),
+                ),
+                payload_id: t.payload_id,
+                payload_bytes: 0,
+                key_id: t.id,
+                is_liveness: true,
+                kind_tag: "timer",
+            );
+            .h' = heap_push(.h, rec);
+            .seq' = .seq + 1;
+            .ts' = el_set_timer(.ts, i, t with { cancelled = true });
+        }
+    };
+    EventLoop(
+        config:,
+        now_ms:,
+        next_seq: res.seq,
+        seed:,
+        slots:,
+        heap: res.h,
+        pressure:,
+        timers: res.ts,
+        liveness_log:,
+        replay_log:,
+        key_in_flight:,
+        stopped:,
+        exit_code:,
+    )
+};
+
+/// Advances virtual clock by `delta_ms`, firing due `#after` timers and ticking keep-alive, reopen, and
+/// `resetAfter` schedules.
 el_advance_time(el: EventLoop, delta_ms: int[0..], reopen_succeeds: bool = true) -> EventLoop {
-    el0 = el with { now_ms = max(0, el.now_ms + delta_ms) };
+    el0 = fire_due_timers(el with { now_ms = max(0, el.now_ms + delta_ms) });
     loop i {
         initial .cur = el0;
         while i < .cur.slots.len;

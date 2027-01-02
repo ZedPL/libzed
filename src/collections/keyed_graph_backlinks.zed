@@ -6,6 +6,9 @@
 //! - COW snapshot sharing (`RC > 1`) keeps snapshots immutable and self-consistent.
 //! - Zero-`#notFound` `NodeView(G, K)` validates liveness once for statically total traversals.
 
+PortCaps = [];
+
+import src.collections.keyed_graph_view as kgv;
 import src.collections.robin_hood.{RobinHoodMap, rh_get, rh_insert, rh_len, rh_remove, rh_with_capacity};
 
 /// Supported comparable external key types for `KeyedGraph(K, V)` keyspace indexing.
@@ -16,9 +19,6 @@ type GraphVal = int | Utf8String | bool;
 
 /// Sentinel and default-capacity constants for `KeyedGraph(K, V)`.
 KG_CFG = { #noneSlot -> -1, #defaultCap -> 4 };
-
-/// Total constant map converting boolean checks to `0`/`1` scores.
-local BOOL_SCORE = { true -> 1, false -> 0 };
 
 /// Intrusive outgoing edge handle stored on owner `u`, pointing to `G[target_slot].backlinks[bl_idx]`.
 struct OutSlot { target_slot: int, bl_idx: int }
@@ -44,19 +44,11 @@ struct KeyedGraph {
 /// Lightweight immutable cursor binding a `KeyedGraph` snapshot to a guaranteed-live key and dense slot.
 struct NodeView { graph: KeyedGraph, key: GraphKey, slot: int }
 
-local struct OutSwapRes { entries: [OutSlot], removed: OutSlot, moved: OutSlot, did_move: bool }
-
-local struct BlSwapRes { entries: [BacklinkSlot], removed: BacklinkSlot, moved: BacklinkSlot, did_move: bool }
-
 local EMPTY_OUT = OutSlot(target_slot: KG_CFG[#noneSlot], bl_idx: KG_CFG[#noneSlot]);
 
 local EMPTY_BL = BacklinkSlot(owner_slot: KG_CFG[#noneSlot], out_idx: KG_CFG[#noneSlot]);
 
 local empty_entry() -> GraphEntry = { key: 0, value: 0, out_edges: [], backlinks: [] };
-
-local get_bool(xs: [bool], i: int) -> bool = xs[i] else #outOfBounds -> @sentinel false;
-
-local set_bool(xs: [bool], i: int, v: bool) -> [bool] = xs.set(i, v) else #outOfBounds -> @sentinel xs;
 
 local get_out(xs: [OutSlot], i: int) -> OutSlot = xs[i] else #outOfBounds -> @sentinel EMPTY_OUT;
 
@@ -71,55 +63,75 @@ local set_bl(xs: [BacklinkSlot], i: int, v: BacklinkSlot) -> [BacklinkSlot] = xs
 local raw_entry(g: KeyedGraph, s: int) -> GraphEntry = g.entries[s]
     else #outOfBounds -> @sentinel empty_entry();
 
-local set_entry(g: KeyedGraph, slot: int, e: GraphEntry) -> KeyedGraph = g with {
-    entries = g.entries.set(slot, e) else #outOfBounds -> @sentinel g.entries,
-};
-
-local take_entry(g: KeyedGraph, slot: int) -> (KeyedGraph, GraphEntry) {
-    e = raw_entry(g, slot);
-    (set_entry(g, slot, empty_entry()), e)
+local set_entry(g: KeyedGraph, slot: int, e: GraphEntry) -> KeyedGraph {
+    es = g.entries;
+    ee: [GraphEntry] = [];
+    g1 = g with { entries = ee };
+    ne = if slot >= 0 && slot < es.len then es.set(slot, e) else es;
+    g1 with { entries = ne }
 }
 
-local index_get(g: KeyedGraph, k: GraphKey) -> int | #notFound = if k is int { rh_get(g.int_index, k) } else {
-    g.str_index.get(k)
-};
+local take_entry(g: KeyedGraph, slot: int) -> (KeyedGraph, GraphEntry) {
+    es = g.entries;
+    ee: [GraphEntry] = [];
+    g1 = g with { entries = ee };
+    e = es[slot] else #outOfBounds -> @sentinel empty_entry();
+    ne = if slot >= 0 && slot < es.len then es.set(slot, empty_entry()) else es;
+    (g1 with { entries = ne }, e)
+}
 
 local index_set(g: KeyedGraph, k: GraphKey, slot: int) -> KeyedGraph = if k is int {
-    g with { int_index = rh_insert(g.int_index, k, slot) }
-} else { g with { str_index = g.str_index.set(k, slot) } };
+    ii = g.int_index;
+    g1 = g with { int_index = kgv.kg_empty_rh() };
+    g1 with { int_index = rh_insert(ii, k, slot) }
+} else {
+    si = g.str_index;
+    g1 = g with { str_index = Map() };
+    g1 with { str_index = si.set(k, slot) }
+};
 
 local index_remove(g: KeyedGraph, k: GraphKey) -> KeyedGraph = if k is int {
-    match rh_remove(g.int_index, k) { #notFound -> g, res -> g with { int_index = res[0] } }
-} else { g with { str_index = g.str_index.remove(k) } };
+    if rh_get(g.int_index, k) is #notFound { g } else {
+        ii = g.int_index;
+        g1 = g with { int_index = kgv.kg_empty_rh() };
+        nii = match rh_remove(ii, k) { #notFound -> kgv.kg_empty_rh(), (nxt, _) -> nxt };
+        g1 with { int_index = nii }
+    }
+} else {
+    si = g.str_index;
+    g1 = g with { str_index = Map() };
+    g1 with { str_index = si.remove(k) }
+};
 
-local swap_remove_out(xs: [OutSlot], idx: int) -> OutSwapRes | #outOfBounds {
+local swap_remove_out(xs: [OutSlot], idx: int) -> ([OutSlot], OutSlot, OutSlot, bool) | #outOfBounds {
     n = xs.len;
     if idx < 0 || idx >= n { #outOfBounds } else {
         removed = get_out(xs, idx);
-        last = n - 1;
-        if idx == last {
-            p = xs.pop() else #empty -> @sentinel (([], removed));
-            OutSwapRes(entries: p[0], removed:, moved: EMPTY_OUT, did_move: false)
+        if idx == n - 1 {
+            (rem, _) = xs.pop() else #empty -> @sentinel (([], removed));
+            (rem, removed, EMPTY_OUT, false)
         } else {
-            moved = get_out(xs, last);
-            p = set_out(xs, idx, moved).pop() else #empty -> @sentinel (([], moved));
-            OutSwapRes(entries: p[0], removed:, moved:, did_move: true)
+            moved = get_out(xs, n - 1);
+            (rem, _) = set_out(xs, idx, moved).pop() else #empty -> @sentinel (([], moved));
+            (rem, removed, moved, true)
         }
     }
 }
 
-local swap_remove_bl(xs: [BacklinkSlot], idx: int) -> BlSwapRes | #outOfBounds {
+local swap_remove_bl(
+    xs: [BacklinkSlot],
+    idx: int,
+) -> ([BacklinkSlot], BacklinkSlot, BacklinkSlot, bool) | #outOfBounds {
     n = xs.len;
     if idx < 0 || idx >= n { #outOfBounds } else {
         removed = get_bl(xs, idx);
-        last = n - 1;
-        if idx == last {
-            p = xs.pop() else #empty -> @sentinel (([], removed));
-            BlSwapRes(entries: p[0], removed:, moved: EMPTY_BL, did_move: false)
+        if idx == n - 1 {
+            (rem, _) = xs.pop() else #empty -> @sentinel (([], removed));
+            (rem, removed, EMPTY_BL, false)
         } else {
-            moved = get_bl(xs, last);
-            p = set_bl(xs, idx, moved).pop() else #empty -> @sentinel (([], moved));
-            BlSwapRes(entries: p[0], removed:, moved:, did_move: true)
+            moved = get_bl(xs, n - 1);
+            (rem, _) = set_bl(xs, idx, moved).pop() else #empty -> @sentinel (([], moved));
+            (rem, removed, moved, true)
         }
     }
 }
@@ -133,22 +145,15 @@ kg_handles_consistent(
     target: int,
     out_i: int,
     bl_i: int,
-) -> bool = BOOL_SCORE[o.target_slot == target]
-    + BOOL_SCORE[o.bl_idx == bl_i]
-    + BOOL_SCORE[b.owner_slot == owner]
-    + BOOL_SCORE[b.out_idx == out_i]
-    == 4;
+) -> bool = kgv.kg_handles_match(
+    o.target_slot, o.bl_idx, b.owner_slot, b.out_idx, owner, target, out_i, bl_i,
+);
 
 /// Constructs an empty `KeyedGraph` pre-sized for [cap] integer-keyed nodes.
 kg_with_capacity(cap: int) -> KeyedGraph = {
-    entries: [],
-    live: [],
-    free_slots: [],
-    int_index: rh_with_capacity(cap * 2),
-    str_index: Map(),
-    live_count: 0,
-    edge_count: 0,
-    version: 0,
+    entries: [], live: [], free_slots: [],
+    int_index: rh_with_capacity(cap * 2), str_index: Map(),
+    live_count: 0, edge_count: 0, version: 0,
 };
 
 /// Constructs an empty `KeyedGraph(GraphKey, GraphVal)`.
@@ -163,10 +168,9 @@ kg_edge_count(g: KeyedGraph) -> int = g.edge_count;
 /// Returns the monotonic snapshot version counter of [g].
 kg_version(g: KeyedGraph) -> int = g.version;
 
-local slot_of(g: KeyedGraph, k: GraphKey) -> int | #notFound = match index_get(g, k) {
-    #notFound -> #notFound,
-    s -> if get_bool(g.live, s) { s } else { #notFound },
-};
+local slot_of(g: KeyedGraph, k: GraphKey) -> int | #notFound = kgv.kg_slot_of(
+    g.int_index, g.str_index, g.live, k,
+);
 
 /// Returns `true` iff external key [k] is live in [g].
 kg_contains(g: KeyedGraph, k: GraphKey) -> bool = slot_of(g, k) is not #notFound;
@@ -181,27 +185,25 @@ kg_get(g: KeyedGraph, k: GraphKey) -> GraphVal | #notFound = match slot_of(g, k)
 kg_insert_node(g: KeyedGraph, k: GraphKey, val: GraphVal) -> KeyedGraph | #duplicateKey {
     if kg_contains(g, k) { #duplicateKey } else {
         entry: GraphEntry = { key: k, value: val, out_edges: [], backlinks: [] };
-        if g.free_slots.len > 0 {
-            p = g.free_slots.pop() else #empty -> @sentinel (([], 0));
-            slot = p[1];
-            g0 = set_entry(g, slot, entry);
-            g1 = g0 with {
-                live = set_bool(g.live, slot, true),
-                free_slots = p[0],
-                live_count = g.live_count + 1,
-                version = g.version + 1,
-            };
-            index_set(g1, k, slot)
-        } else {
-            slot = g.entries.len;
-            g1 = g with {
-                entries = g.entries.push(entry),
-                live = g.live.push(true),
-                live_count = g.live_count + 1,
-                version = g.version + 1,
-            };
-            index_set(g1, k, slot)
-        }
+        es = g.entries;
+        lv = g.live;
+        fs = g.free_slots;
+        ee: [GraphEntry] = [];
+        eb: [bool] = [];
+        ei: [int] = [];
+        g0 = g with { entries = ee, live = eb, free_slots = ei };
+        (nlv, nfs, slot, reused) = kgv.kg_alloc_slot(lv, fs, es.len);
+        ne = if reused {
+            if slot >= 0 && slot < es.len then es.set(slot, entry) else es
+        } else { es.push(entry) };
+        g1 = g0 with {
+            entries = ne,
+            live = nlv,
+            free_slots = nfs,
+            live_count = g0.live_count + 1,
+            version = g0.version + 1,
+        };
+        index_set(g1, k, slot)
     }
 }
 
@@ -209,8 +211,9 @@ kg_insert_node(g: KeyedGraph, k: GraphKey, val: GraphVal) -> KeyedGraph | #dupli
 kg_set_value(g: KeyedGraph, k: GraphKey, val: GraphVal) -> KeyedGraph | #notFound = match slot_of(g, k) {
     #notFound -> #notFound,
     s -> {
+        next_ver = g.version + 1;
         (g1, e) = take_entry(g, s);
-        set_entry(g1, s, e with { value = val }) with { version = g.version + 1 }
+        set_entry(g1, s, e with { value = val }) with { version = next_ver }
     },
 };
 
@@ -225,24 +228,23 @@ local find_out_idx(g: KeyedGraph, su: int, sc: int) -> int {
     }.found
 }
 
-local add_edge_slots(g: KeyedGraph, su: int, sc: int) -> KeyedGraph = if su == sc {
-    (g1, ue) = take_entry(g, su);
-    out_idx = ue.out_edges.len;
-    bl_idx = ue.backlinks.len;
-    ue2 = ue with {
-        out_edges = ue.out_edges.push(OutSlot(target_slot: sc, bl_idx:)),
-        backlinks = ue.backlinks.push(BacklinkSlot(owner_slot: su, out_idx:)),
-    };
-    set_entry(g1, su, ue2) with { edge_count = g.edge_count + 1, version = g.version + 1 }
-} else {
+local add_edge_slots(g: KeyedGraph, su: int, sc: int) -> KeyedGraph {
+    next_ec = g.edge_count + 1;
+    next_ver = g.version + 1;
     bl_idx = raw_entry(g, sc).backlinks.len;
     (g1, ue) = take_entry(g, su);
-    out_idx = ue.out_edges.len;
-    g2 = set_entry(g1, su, ue with { out_edges = ue.out_edges.push(OutSlot(target_slot: sc, bl_idx:)) });
+    uo = ue.out_edges;
+    eo: [OutSlot] = [];
+    ue1 = ue with { out_edges = eo };
+    out_idx = uo.len;
+    g2 = set_entry(g1, su, ue1 with { out_edges = uo.push(OutSlot(target_slot: sc, bl_idx:)) });
     (g3, ce) = take_entry(g2, sc);
-    ce2 = ce with { backlinks = ce.backlinks.push(BacklinkSlot(owner_slot: su, out_idx:)) };
-    set_entry(g3, sc, ce2) with { edge_count = g.edge_count + 1, version = g.version + 1 }
-};
+    cb = ce.backlinks;
+    ebl: [BacklinkSlot] = [];
+    ce1 = ce with { backlinks = ebl };
+    ce2 = ce1 with { backlinks = cb.push(BacklinkSlot(owner_slot: su, out_idx:)) };
+    set_entry(g3, sc, ce2) with { edge_count = next_ec, version = next_ver }
+}
 
 /// Adds directed edge `u_key -> c_key` in `O(1)` without duplicate scanning (caller ensures distinctness).
 kg_add_edge_unchecked(g: KeyedGraph, u_key: GraphKey, c_key: GraphKey) -> KeyedGraph
@@ -266,36 +268,46 @@ kg_add_edge(g: KeyedGraph, u_key: GraphKey, c_key: GraphKey) -> KeyedGraph
 
 local patch_owner_bl(g: KeyedGraph, owner: int, out_i: int, new_bl: int) -> KeyedGraph {
     (g1, oe) = take_entry(g, owner);
-    patched = get_out(oe.out_edges, out_i) with { bl_idx = new_bl };
-    set_entry(g1, owner, oe with { out_edges = set_out(oe.out_edges, out_i, patched) })
+    oo = oe.out_edges;
+    eo: [OutSlot] = [];
+    oe1 = oe with { out_edges = eo };
+    patched = get_out(oo, out_i) with { bl_idx = new_bl };
+    set_entry(g1, owner, oe1 with { out_edges = set_out(oo, out_i, patched) })
 }
 
 local patch_target_out(g: KeyedGraph, target: int, bl_i: int, new_out: int) -> KeyedGraph {
     (g1, te) = take_entry(g, target);
-    patched = get_bl(te.backlinks, bl_i) with { out_idx = new_out };
-    set_entry(g1, target, te with { backlinks = set_bl(te.backlinks, bl_i, patched) })
+    tb = te.backlinks;
+    ebl: [BacklinkSlot] = [];
+    te1 = te with { backlinks = ebl };
+    patched = get_bl(tb, bl_i) with { out_idx = new_out };
+    set_entry(g1, target, te1 with { backlinks = set_bl(tb, bl_i, patched) })
 }
 
 local remove_edge_slots(g: KeyedGraph, su: int, out_idx: int) -> KeyedGraph | #outOfBounds {
+    next_ec = g.edge_count - 1;
+    next_ver = g.version + 1;
     (g0, ue) = take_entry(g, su);
-    match swap_remove_out(ue.out_edges, out_idx) {
+    uo = ue.out_edges;
+    eo: [OutSlot] = [];
+    ue1 = ue with { out_edges = eo };
+    match swap_remove_out(uo, out_idx) {
         #outOfBounds -> #outOfBounds,
-        os -> {
-            g1 = set_entry(g0, su, ue with { out_edges = os.entries });
-            g2 = if os.did_move {
-                patch_target_out(g1, os.moved.target_slot, os.moved.bl_idx, out_idx)
-            } else { g1 };
-            sc = os.removed.target_slot;
-            bl_idx = os.removed.bl_idx;
+        (o_ent, o_rem, o_mov, o_did) -> {
+            g1 = set_entry(g0, su, ue1 with { out_edges = o_ent });
+            g2 = if o_did { patch_target_out(g1, o_mov.target_slot, o_mov.bl_idx, out_idx) } else { g1 };
+            sc = o_rem.target_slot;
+            bl_idx = o_rem.bl_idx;
             (g3, ce) = take_entry(g2, sc);
-            match swap_remove_bl(ce.backlinks, bl_idx) {
+            cb = ce.backlinks;
+            ebl: [BacklinkSlot] = [];
+            ce1 = ce with { backlinks = ebl };
+            match swap_remove_bl(cb, bl_idx) {
                 #outOfBounds -> #outOfBounds,
-                bs -> {
-                    g4 = set_entry(g3, sc, ce with { backlinks = bs.entries });
-                    g5 = if bs.did_move {
-                        patch_owner_bl(g4, bs.moved.owner_slot, bs.moved.out_idx, bl_idx)
-                    } else { g4 };
-                    g5 with { edge_count = g.edge_count - 1, version = g.version + 1 }
+                (b_ent, _, b_mov, b_did) -> {
+                    g4 = set_entry(g3, sc, ce1 with { backlinks = b_ent });
+                    g5 = if b_did { patch_owner_bl(g4, b_mov.owner_slot, b_mov.out_idx, bl_idx) } else { g4 };
+                    g5 with { edge_count = next_ec, version = next_ver }
                 },
             }
         },
@@ -311,31 +323,31 @@ kg_remove_edge_at(g: KeyedGraph, u_key: GraphKey, out_idx: int) -> KeyedGraph
 };
 
 /// Removes directed edge `u_key -> c_key` in `O(deg_out(u_key))` search + `O(1)` intrusive unlink.
-kg_remove_edge(g: KeyedGraph, u_key: GraphKey, c_key: GraphKey) -> KeyedGraph | #notFound = match slot_of(
-    g,
-    u_key,
-) {
-    #notFound -> #notFound,
-    su -> match slot_of(g, c_key) {
+kg_remove_edge(g: KeyedGraph, u_key: GraphKey, c_key: GraphKey) -> KeyedGraph | #notFound {
+    match slot_of(g, u_key) {
         #notFound -> #notFound,
-        sc -> {
-            idx = find_out_idx(g, su, sc);
-            if idx == KG_CFG[#noneSlot] { #notFound } else {
-                remove_edge_slots(g, su, idx) else #outOfBounds -> @sentinel g
-            }
+        su -> match slot_of(g, c_key) {
+            #notFound -> #notFound,
+            sc -> {
+                idx = find_out_idx(g, su, sc);
+                if idx == KG_CFG[#noneSlot] { #notFound } else {
+                    remove_edge_slots(g, su, idx) else #outOfBounds -> @sentinel kg_new()
+                }
+            },
         },
-    },
-};
+    }
+}
 
 /// Removes live node [k] and unlinks all its outgoing edges and incoming backlinks in `O(deg(k))`.
 kg_remove_node(g: KeyedGraph, k: GraphKey) -> KeyedGraph | #notFound = match slot_of(g, k) {
     #notFound -> #notFound,
     su -> {
+        next_ver = g.version + 1;
         g_no_out = loop {
             initial .cur = g;
             while raw_entry(.cur, su).out_edges.len > 0;
             last_i = raw_entry(.cur, su).out_edges.len - 1;
-            .cur' = remove_edge_slots(.cur, su, last_i) else #outOfBounds -> @sentinel .cur;
+            .cur' = remove_edge_slots(.cur, su, last_i) else #outOfBounds -> @sentinel kg_new();
         }.cur;
         g_no_in = loop {
             initial .cur = g_no_out;
@@ -343,14 +355,20 @@ kg_remove_node(g: KeyedGraph, k: GraphKey) -> KeyedGraph | #notFound = match slo
             bls = raw_entry(.cur, su).backlinks;
             last_b = get_bl(bls, bls.len - 1);
             .cur' = remove_edge_slots(.cur, last_b.owner_slot, last_b.out_idx)
-                else #outOfBounds -> @sentinel .cur;
+                else #outOfBounds -> @sentinel kg_new();
         }.cur;
         g_clean = set_entry(g_no_in, su, empty_entry());
-        g_upd = g_clean with {
-            live = set_bool(g_clean.live, su, false),
-            free_slots = g_clean.free_slots.push(su),
-            live_count = g_clean.live_count - 1,
-            version = g.version + 1,
+        lv = g_clean.live;
+        fs = g_clean.free_slots;
+        eb: [bool] = [];
+        ei: [int] = [];
+        g_c1 = g_clean with { live = eb, free_slots = ei };
+        (nlv, nfs) = kgv.kg_release_slot(lv, fs, su);
+        g_upd = g_c1 with {
+            live = nlv,
+            free_slots = nfs,
+            live_count = g_c1.live_count - 1,
+            version = next_ver,
         };
         index_remove(g_upd, k)
     },
@@ -387,18 +405,10 @@ nv_neighbor(v: NodeView, out_idx: int) -> NodeView {
 }
 
 /// Returns all outgoing neighbor cursors of [v] (guaranteed live, zero `#notFound`).
-nv_neighbors(v: NodeView) -> [NodeView] = loop i {
-    initial .out: [NodeView] = [];
-    while i < nv_out_count(v);
-    .out' = .out.push(nv_neighbor(v, i));
-}.out;
+nv_neighbors(v: NodeView) -> [NodeView] = for i in 0..<nv_out_count(v) { nv_neighbor(v, i) };
 
 /// Returns all incoming backlink owner cursors of [v] (guaranteed live, zero `#notFound`).
-nv_backlinks(v: NodeView) -> [NodeView] = loop i {
-    initial .out: [NodeView] = [];
-    while i < nv_backlink_count(v);
-    .out' = .out.push(nv_backlink(v, i));
-}.out;
+nv_backlinks(v: NodeView) -> [NodeView] = for i in 0..<nv_backlink_count(v) { nv_backlink(v, i) };
 
 /// Follows the primary outgoing edge (`out_edges[0]`) from [v], or `#endOfChain` if out-degree is zero.
 nv_next(v: NodeView) -> NodeView | #endOfChain = if nv_out_count(v) > 0 { nv_neighbor(v, 0) } else {
@@ -408,34 +418,14 @@ nv_next(v: NodeView) -> NodeView | #endOfChain = if nv_out_count(v) > 0 { nv_nei
 /// Cycle-safe `O(V + E)` breadth-first traversal starting from [start], returning visited keys in BFS order.
 nv_bfs(start: NodeView) -> [GraphKey] {
     cap = start.graph.entries.len;
-    vis0 = loop i {
-        initial .vs: [bool] = [];
-        while i < cap;
-        .vs' = .vs.push(false);
-    }.vs;
-    loop {
-        initial .q: [int] = [start.slot];
-        initial .head = 0;
-        initial .vis = set_bool(vis0, start.slot, true);
-        initial .order: [GraphKey] = [];
-        while .head < .q.len;
-        cur = .q[.head];
-        entry = raw_entry(start.graph, cur);
-        pushed = loop j {
-            initial .q_in = .q;
-            initial .v_in = .vis;
-            while j < entry.out_edges.len;
-            t = get_out(entry.out_edges, j).target_slot;
-            if !get_bool(.v_in, t) {
-                .q_in' = .q_in.push(t);
-                .v_in' = set_bool(.v_in, t, true);
-            }
-        };
-        .q' = pushed.q_in;
-        .vis' = pushed.v_in;
-        .order' = .order.push(entry.key);
-        .head' = .head + 1;
-    }.order
+    adj: [[int]] = for u in 0..<cap {
+        oe = raw_entry(start.graph, u).out_edges;
+        for j in 0..<oe.len { get_out(oe, j).target_slot }
+    };
+    slots = kgv.kg_bfs_order(start.slot, cap, adj);
+    for i in 0..<slots.len {
+        raw_entry(start.graph, slots[i] else #outOfBounds -> @sentinel KG_CFG[#noneSlot]).key
+    }
 }
 
 /// Verifies every Option-A structural, intrusive slot, and keyspace bijection invariant on [g]:
@@ -445,54 +435,28 @@ nv_bfs(start: NodeView) -> [GraphKey] {
 /// 4. Each dead slot occurs exactly once in the free list.
 kg_verify_invariants(g: KeyedGraph) -> bool {
     cap = g.entries.len;
-    scan = loop u {
-        initial .bad = BOOL_SCORE[g.live.len != cap]; initial .live_seen = 0;
-        initial .out_seen = 0; initial .bl_seen = 0; while u < cap;
-        ue = raw_entry(g, u);
-        if get_bool(g.live, u) {
-            mapped = index_get(g, ue.key) else #notFound -> @sentinel KG_CFG[#noneSlot];
-            (.live_seen', .out_seen', .bl_seen') = (
-                .live_seen + 1, .out_seen + ue.out_edges.len, .bl_seen + ue.backlinks.len,
-            );
-            outs_bad = loop i {
-                initial .err = BOOL_SCORE[mapped != u]; while i < ue.out_edges.len;
-                e = get_out(ue.out_edges, i);
-                ce = raw_entry(g, e.target_slot);
-                bl = get_bl(ce.backlinks, e.bl_idx);
-                ok_s = BOOL_SCORE[e.target_slot >= 0] + BOOL_SCORE[e.target_slot < cap]
-                    + BOOL_SCORE[get_bool(g.live, e.target_slot)] + BOOL_SCORE[e.bl_idx >= 0]
-                    + BOOL_SCORE[e.bl_idx < ce.backlinks.len]
-                    + BOOL_SCORE[kg_handles_consistent(e, bl, u, e.target_slot, i, e.bl_idx)];
-                .err' = .err + (6 - ok_s);
-            }.err;
-            bls_bad = loop j {
-                initial .err = outs_bad;
-                while j < ue.backlinks.len;
-                b = get_bl(ue.backlinks, j);
-                oe = raw_entry(g, b.owner_slot);
-                out_e = get_out(oe.out_edges, b.out_idx);
-                ok_s = BOOL_SCORE[b.owner_slot >= 0] + BOOL_SCORE[b.owner_slot < cap]
-                    + BOOL_SCORE[get_bool(g.live, b.owner_slot)] + BOOL_SCORE[b.out_idx >= 0]
-                    + BOOL_SCORE[b.out_idx < oe.out_edges.len]
-                    + BOOL_SCORE[kg_handles_consistent(out_e, b, b.owner_slot, u, b.out_idx, j)];
-                .err' = .err + (6 - ok_s);
-            }.err;
-            .bad' = .bad + bls_bad;
-        } else {
-            .bad' = .bad + BOOL_SCORE[ue.out_edges.len != 0] + BOOL_SCORE[ue.backlinks.len != 0];
+    mapped: [int] = for u in 0..<cap {
+        if kgv.kg_get_bool(g.live, u) {
+            kgv.kg_index_get(g.int_index, g.str_index, raw_entry(g, u).key)
+                else #notFound -> @sentinel KG_CFG[#noneSlot]
+        } else { KG_CFG[#noneSlot] }
+    };
+    outs: [[(int, int)]] = for u in 0..<cap {
+        oe = raw_entry(g, u).out_edges;
+        for i in 0..<oe.len {
+            e = get_out(oe, i);
+            (e.target_slot, e.bl_idx)
         }
     };
-    free_ok = loop i {
-        initial .seen = g.live;
-        initial .ok = scan.bad == 0 && g.free_slots.len == cap - scan.live_seen;
-        while i < g.free_slots.len && .ok;
-        slot = g.free_slots[i];
-        if slot < 0 || slot >= cap || get_bool(.seen, slot) { .ok' = false; } else {
-            .seen' = set_bool(.seen, slot, true);
+    bls: [[(int, int)]] = for u in 0..<cap {
+        be = raw_entry(g, u).backlinks;
+        for j in 0..<be.len {
+            b = get_bl(be, j);
+            (b.owner_slot, b.out_idx)
         }
-    }.ok;
-    total = BOOL_SCORE[free_ok] + BOOL_SCORE[scan.live_seen == g.live_count]
-        + BOOL_SCORE[scan.out_seen == g.edge_count] + BOOL_SCORE[scan.bl_seen == g.edge_count]
-        + BOOL_SCORE[rh_len(g.int_index) + g.str_index.len == g.live_count];
-    total == 5
+    };
+    kgv.kg_verify_graph_invariants(
+        g.live, g.free_slots, mapped, outs, bls,
+        g.live_count, g.edge_count, rh_len(g.int_index) + g.str_index.len,
+    )
 }

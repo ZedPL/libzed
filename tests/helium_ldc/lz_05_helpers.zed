@@ -1,0 +1,390 @@
+//! Protocol & wire-parsing regression case helpers (`LZ_05-01` through `LZ_05-09`) for
+//! `tests.helium_ldc.lz_05_rtg_tests` (`PortCaps = [#net, #foreign]`).
+
+PortCaps = [#net, #foreign];
+
+import src.core.bytes_util.{bytes_eq};
+import src.net.dns.{
+    DNS_TYPE,
+    DnsResponse,
+    dns_decode_response,
+    dns_encode_query,
+    dns_resolve_local,
+};
+import src.net.dns_live as dl;
+import src.net.http1.{
+    Http1ChunkedDecode,
+    Http1Header,
+    Http1Request,
+    Http1RequestDecode,
+    Http1Response,
+    http1_decode_chunked,
+    http1_encode_chunked,
+    http1_encode_request,
+    http1_encode_response_chunked,
+    http1_header_get,
+    http1_parse_request,
+    http1_parse_requests_pipeline,
+    http1_parse_response,
+};
+import src.net.http1_wire.{h1_trim_ows};
+import src.net.http2_hpack.{
+    H2Frame,
+    H2_FLAG,
+    H2_FRAME,
+    h2_encode_frame,
+    h2_validate_frame,
+    hpack_huffman_decode,
+    hpack_huffman_encode,
+    hpack_static_entry,
+};
+import src.net.ip_addr.{HostPort, parse_host_port};
+import src.net.quic_v1_frames.{
+    QUIC_CFG,
+    quic_decode_frame,
+    quic_encode_ack_frame,
+    quic_encode_stream_frame,
+    quic_stream_new,
+    quic_stream_on_data,
+};
+import src.net.url.{Url, url_builder, url_parse};
+import src.net.websocket.{
+    WsFrameDecode,
+    ws_decode_frame,
+    ws_encode_frame,
+    ws_text_frame,
+};
+import src.text.text.ascii.{ascii_bytes_to_u8, ascii_repeat_str};
+
+/// LZ_05-1: HTTP/1.1 UTF-8 byte-vs-codepoint slicing corruption & pipeline smuggling.
+case_lz05_01_http1_utf8_byte_slicing() -> bool {
+    // 1a. Pipelined Content-Length request with multi-byte UTF-8 body ("café" = 5 bytes, 4 codepoints)
+    //     followed immediately by a second request MUST NOT steal bytes from the next request.
+    p1 = "POST /u1 HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\ncafé"
+        ++ "GET /u2 HTTP/1.1\r\nHost: x\r\n\r\n";
+    ok_pipe = match http1_parse_requests_pipeline(p1) {
+        (reqs, rem) -> reqs.len == 2
+            && reqs[0].body == "café"
+            && reqs[1].method == "GET"
+            && reqs[1].target == "/u2"
+            && rem == "",
+        _ -> false,
+    };
+    // 1b. Multi-byte UTF-8 in an earlier header value MUST NOT corrupt subsequent header slicing.
+    h_req = "GET /h HTTP/1.1\r\nX-Note: café\r\nHost: example.com\r\n\r\n";
+    ok_hdr = match http1_parse_request(h_req) {
+        (d is Http1RequestDecode) -> {
+            note = http1_header_get(d.request.headers, "x-note") else #notFound -> @sentinel "";
+            host = http1_header_get(d.request.headers, "host") else #notFound -> @sentinel "";
+            note == "café" && host == "example.com"
+        },
+        _ -> false,
+    };
+    // 1c. Chunked encode + decode roundtrip on multi-byte UTF-8 body.
+    enc_c = http1_encode_chunked("café🚀", 4);
+    ok_chk = match http1_decode_chunked(enc_c, 0, 1024) {
+        (cd is Http1ChunkedDecode) -> cd.body == "café🚀" && cd.consumed == enc_c.byte_len,
+        _ -> false,
+    };
+    // 1d. h1_trim_ows on multi-byte UTF-8 with trailing whitespace.
+    ok_trim = h1_trim_ows("  café  \t") == "café";
+    // 1e. Content-Length cutting mid-UTF-8-codepoint must fail closed (never corrupt).
+    mid_utf8 = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\ncafé";
+    ok_mid = !(http1_parse_request(mid_utf8) is Http1RequestDecode);
+    ok_pipe && ok_hdr && ok_chk && ok_trim && ok_mid
+}
+
+/// LZ_05-2: HTTP/1.1 smuggling, bare CR/LF/CTL in response/chunk-ext, token validation, and chunked 204.
+case_lz05_02_http1_smuggling_and_ctl_guards() -> bool {
+    // 2a. Bare LF in response reason phrase must be rejected.
+    bad_rsn = http1_parse_response("HTTP/1.1 200 OK\nInjected: 1\r\nContent-Length: 0\r\n\r\n")
+        is #malformedStartLine;
+    // 2b. Bare LF in chunk extension must be rejected.
+    bad_cext = http1_decode_chunked("1;ext=a\nb\r\nx\r\n0\r\n\r\n", 0, 1024) is #malformedChunk;
+    // 2c. Oversized chunk extension line (> 8192 B) must be rejected.
+    huge_ext = "1;" ++ ascii_repeat_str("a", 9000) ++ "\r\nx\r\n0\r\n\r\n";
+    bad_cext_big = !(http1_decode_chunked(huge_ext, 0, 1024) is Http1ChunkedDecode);
+    // 2d. Delimiters in header field name (RFC 9110 tchar) must be rejected.
+    bad_hname = http1_parse_request("GET / HTTP/1.1\r\nTransfer-Encoding;x: chunked\r\n\r\n")
+        is #malformedHeader;
+    // 2e. Request-line space injection in http1_encode_request must be rejected.
+    bad_enc_sp = !(http1_encode_request(
+        Http1Request(method: "GET", target: "/a HTTP/1.0", version: "HTTP/1.1", headers: [], body: ""),
+    ) is Utf8String);
+    bad_enc_meth = !(http1_encode_request(
+        Http1Request(method: "GET /evil", target: "/", version: "HTTP/1.1", headers: [], body: ""),
+    ) is Utf8String);
+    // 2f. Conflicting CL + TE in http1_encode_request must be rejected.
+    bad_enc_clte = http1_encode_request(
+        Http1Request(
+            method: "POST",
+            target: "/",
+            version: "HTTP/1.1",
+            headers: [
+                Http1Header(name: "Content-Length", value: "4"),
+                Http1Header(name: "Transfer-Encoding", value: "chunked"),
+            ],
+            body: "abcd",
+        ),
+    ) is #conflictingFraming;
+    // 2g. Transfer-Encoding on HTTP/1.0 request must be rejected.
+    bad_te10 = http1_parse_request(
+        "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n",
+    ) is #unsupportedTransferEncoding;
+    // 2h. Chunked encoding of 204 No Content must fail closed (RFC 9112 §6.1).
+    bad_204_chk = !(http1_encode_response_chunked(
+        Http1Response(version: "HTTP/1.1", status: 204, reason: "No Content", headers: [], body: ""),
+        16,
+    ) is Utf8String);
+    // 2i. CTL byte (VT = 0x0b) in header value must be rejected.
+    bad_vt = http1_parse_request("GET / HTTP/1.1\r\nHost: a" ++ from_codepoint(11) ++ "b\r\n\r\n")
+        is #malformedHeader;
+    bad_rsn
+        && bad_cext
+        && bad_cext_big
+        && bad_hname
+        && bad_enc_sp
+        && bad_enc_meth
+        && bad_enc_clte
+        && bad_te10
+        && bad_204_chk
+        && bad_vt
+}
+
+/// LZ_05-3: RFC 7541 Appendix A complete 61-entry HPACK static table.
+case_lz05_03_hpack_full_static_table() -> bool {
+    all_61 = loop i {
+        initial .ok = true;
+        while i < 61 && .ok;
+        .ok' = match hpack_static_entry(i + 1) {
+            #invalidIndex -> false,
+            h -> h.name.len > 0,
+        };
+    }.ok;
+    ok_9 = match hpack_static_entry(9) {
+        #invalidIndex -> false,
+        h -> bytes_eq(h.name, ascii_bytes_to_u8(":status".bytes()))
+            && bytes_eq(h.val, ascii_bytes_to_u8("204".bytes())),
+    };
+    ok_16 = match hpack_static_entry(16) {
+        #invalidIndex -> false,
+        h -> bytes_eq(h.name, ascii_bytes_to_u8("accept-encoding".bytes()))
+            && bytes_eq(h.val, ascii_bytes_to_u8("gzip, deflate".bytes())),
+    };
+    ok_28 = match hpack_static_entry(28) {
+        #invalidIndex -> false,
+        h -> bytes_eq(h.name, ascii_bytes_to_u8("content-length".bytes())) && h.val.len == 0,
+    };
+    ok_61 = match hpack_static_entry(61) {
+        #invalidIndex -> false,
+        h -> bytes_eq(h.name, ascii_bytes_to_u8("www-authenticate".bytes())) && h.val.len == 0,
+    };
+    bad_0 = hpack_static_entry(0) is #invalidIndex;
+    bad_62 = hpack_static_entry(62) is #invalidIndex;
+    all_61 && ok_9 && ok_16 && ok_28 && ok_61 && bad_0 && bad_62
+}
+
+/// LZ_05-4: RFC 7541 Appendix B full 256-symbol Huffman table + RFC 7541 C.4.2/C.4.3 real header chars.
+case_lz05_04_hpack_full_huffman() -> bool {
+    // Common HTTP header characters >= 8-bit Huffman codes: 'X', 'Z', ',', ';', '?', '&', '+', '*', '@'
+    hdr_val = ascii_bytes_to_u8("text/html; charset=utf-8, X-Z?a=1&b=2+3*@!".bytes());
+    ok_hdr = match hpack_huffman_encode(hdr_val) {
+        #invalidHuffman -> false,
+        enc -> {
+            dec = hpack_huffman_decode(enc, 128);
+            dec.ok && bytes_eq(dec.bytes, hdr_val)
+        },
+    };
+    // RFC 7541 C.6.1 exact wire vector: "Mon, 21 Oct 2013 20:13:21 GMT" ->
+    // d0 7a be 94 10 54 d4 44 a8 20 05 95 04 0b 81 66 e0 82 a6 2d 1b ff
+    date_src = ascii_bytes_to_u8("Mon, 21 Oct 2013 20:13:21 GMT".bytes());
+    date_wire = [
+        0xd0, 0x7a, 0xbe, 0x94, 0x10, 0x54, 0xd4, 0x44, 0xa8, 0x20, 0x05,
+        0x95, 0x04, 0x0b, 0x81, 0x66, 0xe0, 0x82, 0xa6, 0x2d, 0x1b, 0xff,
+    ];
+    ok_rfc_date = match hpack_huffman_encode(date_src) {
+        #invalidHuffman -> false,
+        enc -> bytes_eq(enc, date_wire) && {
+            dec = hpack_huffman_decode(date_wire, 64);
+            dec.ok && bytes_eq(dec.bytes, date_src)
+        },
+    };
+    // Full 0..=255 roundtrip!
+    all_256 = loop i {
+        initial .out: [int] = [];
+        while i < 256;
+        .out' = .out.push(i);
+    }.out;
+    ok_all256 = match hpack_huffman_encode(all_256) {
+        #invalidHuffman -> false,
+        enc -> {
+            dec = hpack_huffman_decode(enc, 512);
+            dec.ok && bytes_eq(dec.bytes, all_256)
+        },
+    };
+    // Negative controls: EOS symbol (30 ones: 0xff 0xff 0xff 0xfc) and >7-bit padding (0xff) rejected!
+    rej_eos = !hpack_huffman_decode([0xff, 0xff, 0xff, 0xfc], 64).ok;
+    rej_pad8 = !hpack_huffman_decode([0xff], 64).ok;
+    rej_bad_sym = hpack_huffman_encode([256]) is #invalidHuffman
+        && hpack_huffman_encode([-1]) is #invalidHuffman;
+    ok_hdr && ok_rfc_date && ok_all256 && rej_eos && rej_pad8 && rej_bad_sym
+}
+
+/// LZ_05-5: RFC 9113 HTTP/2 frame validation (DATA/PRIORITY/PUSH_PROMISE/CONTINUATION sid==0,
+/// PADDED/PRIORITY/WINDOW_UPDATE).
+case_lz05_05_h2_frame_validation() -> bool {
+    bad_data_sid0 = h2_validate_frame(0, 0, 0, 4, 16384) is #invalidStreamId;
+    bad_prio_sid0 = h2_validate_frame(2, 0, 0, 5, 16384) is #invalidStreamId;
+    bad_prio_len = h2_validate_frame(2, 0, 1, 4, 16384) is #invalidFrameLength;
+    bad_pp_sid0 = h2_validate_frame(5, 0, 0, 8, 16384) is #invalidStreamId;
+    bad_pp_len = h2_validate_frame(5, 0, 1, 3, 16384) is #invalidFrameLength;
+    bad_cont_sid0 = h2_validate_frame(9, 0, 0, 4, 16384) is #invalidStreamId;
+    bad_pad0 = h2_validate_frame(0, H2_FLAG[#padded], 1, 0, 16384) is #invalidFrameLength;
+    bad_hdr_prio = h2_validate_frame(1, H2_FLAG[#priority], 1, 4, 16384) is #invalidFrameLength;
+    bad_hdr_pad_prio = h2_validate_frame(1, bitOr(H2_FLAG[#padded], H2_FLAG[#priority]), 1, 5, 16384)
+        is #invalidFrameLength;
+    // Pad length >= payload length must be rejected on encode!
+    bad_pad_ovf = h2_encode_frame(
+        H2Frame(frame_type: 0, flags: H2_FLAG[#padded], stream_id: 1, payload: [5, 1, 2, 3]),
+        16384,
+    ) is #invalidFrameLength;
+    // WINDOW_UPDATE with increment 0 must be rejected!
+    bad_wu_zero = h2_encode_frame(
+        H2Frame(frame_type: H2_FRAME[#windowUpdate], flags: 0, stream_id: 0, payload: [0, 0, 0, 0]),
+        16384,
+    ) is #invalidFrameLength;
+    bad_data_sid0
+        && bad_prio_sid0
+        && bad_prio_len
+        && bad_pp_sid0
+        && bad_pp_len
+        && bad_cont_sid0
+        && bad_pad0
+        && bad_hdr_prio
+        && bad_hdr_pad_prio
+        && bad_pad_ovf
+        && bad_wu_zero
+}
+
+/// LZ_05-6: QUIC v1 RFC 9000 missing frame decoders + ACK negative range + offset overflow + gap bomb.
+case_lz05_06_quic_frames_and_bounds() -> bool {
+    // 6a. STOP_SENDING (0x05), CRYPTO (0x06), MAX_STREAM_DATA (0x11), CONNECTION_CLOSE (0x1c)
+    d_ss = quic_decode_frame([5, 4, 9], 0);
+    ok_ss = d_ss.ok && d_ss.frame.stream_id == 4 && d_ss.frame.error_code == 9 && d_ss.next_pos == 3;
+    d_cr = quic_decode_frame([6, 0, 3, 10, 20, 30], 0);
+    ok_cr = d_cr.ok
+        && d_cr.frame.offset == 0
+        && bytes_eq(d_cr.frame.payload, [10, 20, 30])
+        && d_cr.next_pos == 6;
+    d_msd = quic_decode_frame([17, 4, 60], 0);
+    ok_msd = d_msd.ok && d_msd.frame.stream_id == 4 && d_msd.frame.max_data == 60 && d_msd.next_pos == 3;
+    d_cc = quic_decode_frame([28, 10, 6, 2, 111, 107], 0);
+    ok_cc = d_cc.ok
+        && d_cc.frame.error_code == 10
+        && bytes_eq(d_cc.frame.payload, [111, 107])
+        && d_cc.next_pos == 6;
+    // 6b. ACK frame with first_ack_range > largest_ack (underflow below pkt 0) must fail closed!
+    bad_ack1 = !quic_decode_frame([2, 3, 0, 0, 10], 0).ok;
+    bad_ack2 = !quic_decode_frame([2, 5, 0, 1, 4, 1, 0], 0).ok; // 5-4=1, 1-1-2=-2 < 0!
+    bad_ack_enc = quic_encode_ack_frame(3, 0, 10) is #varintOutOfRange;
+    // 6c. STREAM frame with offset + len > 2^62 - 1 must fail closed!
+    v8_max = QUIC_CFG[#v8Max];
+    bad_st_enc = quic_encode_stream_frame(4, v8_max, false, [1]) is #varintOutOfRange;
+    bad_st_dec = !quic_decode_frame([14, 4, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 65], 0).ok;
+    // 6d. QUIC receive-stream disjoint gap bomb capped cleanly.
+    gap_res = loop i {
+        initial .s = quic_stream_new(4, 1000000);
+        initial .hit_err = false;
+        while i < 300 && !.hit_err;
+        r = quic_stream_on_data(.s, i * 2, 1, false);
+        if r.ok {
+            .s' = r.stream;
+        } else {
+            .hit_err' = true;
+        }
+    };
+    ok_ss && ok_cr && ok_msd && ok_cc && bad_ack1 && bad_ack2 && bad_ack_enc && bad_st_enc && bad_st_dec
+        && gap_res.hit_err
+}
+
+/// LZ_05-7: WebSocket RFC 6455 UTF-8 validation on complete TEXT frames & close-frame decode validation.
+case_lz05_07_ws_utf8_and_close_validation() -> bool {
+    // Unfragmented TEXT frame with invalid UTF-8 [0xFF, 0xFE] must fail with #invalidUtf8!
+    bad_txt1 = ws_decode_frame([0x81, 0x02, 0xff, 0xfe], 0, 1024) is #invalidUtf8;
+    // Overlong UTF-8 [0xC0, 0xAF] in TEXT frame must fail with #invalidUtf8!
+    bad_txt2 = ws_decode_frame([0x81, 0x02, 0xc0, 0xaf], 0, 1024) is #invalidUtf8;
+    // UTF-16 surrogate [0xED, 0xA0, 0x80] in TEXT frame must fail with #invalidUtf8!
+    bad_txt3 = ws_decode_frame([0x81, 0x03, 0xed, 0xa0, 0x80], 0, 1024) is #invalidUtf8;
+    // Valid multi-byte UTF-8 TEXT frame ("café🚀") MUST succeed!
+    ok_utf8 = match ws_encode_frame(ws_text_frame("café🚀", true, [1, 2, 3, 4])) {
+        (w is [int]) -> ws_decode_frame(w, 0, 1024) is WsFrameDecode,
+        _ -> false,
+    };
+    // Fragmented TEXT frame (FIN=0) ending mid-codepoint [0xC3] MUST still decode (validated on reassembly).
+    ok_frag = ws_decode_frame([0x01, 0x01, 0xc3], 0, 1024) is WsFrameDecode;
+    // Invalid 1-byte close frame in ws_decode_frame must fail with #invalidCloseFrame!
+    bad_cls = ws_decode_frame([0x88, 0x01, 0x03], 0, 1024) is #invalidCloseFrame;
+    bad_txt1 && bad_txt2 && bad_txt3 && ok_utf8 && ok_frag && bad_cls
+}
+
+/// LZ_05-8: DNS RFC 1035 label/compression bomb, header pointer, QR=0 query rejection, CLASS!=IN,
+/// and bracketed IPv4 rejection.
+case_lz05_08_dns_bombs_and_wire_guards() -> bool {
+    // 8a. DNS query packet (QR=0) passed to dns_decode_response must be rejected (#formatError)!
+    q_pkt = dns_encode_query(0x1234, "a.com", DNS_TYPE[#a]) else _ -> @sentinel [];
+    bad_qr0 = dns_decode_response(q_pkt) is #formatError;
+    // 8b. Compression pointer into 12-byte DNS header (ptr = 0 < 12) must be rejected!
+    hdr_ptr_pkt = [0, 1, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0x00, 0, 1, 0, 1];
+    bad_hdr_ptr = !(dns_decode_response(hdr_ptr_pkt) is DnsResponse);
+    // 8c. DNS name length bomb (> 253 bytes via 5 x 60-byte labels = 304 chars) must be rejected!
+    lbl60 = loop i {
+        initial .out: [int] = [60];
+        while i < 60;
+        .out' = .out.push(97);
+    }.out;
+    bomb_pkt0: [int] = [0, 1, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+    bomb_pkt = loop k {
+        initial .p = bomb_pkt0;
+        while k < 5;
+        .p' = loop j {
+            initial .a = .p;
+            while j < lbl60.len;
+            .a' = .a.push(lbl60[j]);
+        }.a;
+    }.p.push(0).push(0).push(1).push(0).push(1);
+    bad_bomb = !(dns_decode_response(bomb_pkt) is DnsResponse);
+    // 8d. Answer with CLASS=CH (3) instead of IN (1) must NOT be returned as an IN A record!
+    ch_pkt = [
+        0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0,
+        1, 97, 0, 0, 1, 0, 1,
+        0xc0, 0x0c, 0, 1, 0, 3, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4,
+    ];
+    ok_ch = match dns_decode_response(ch_pkt) {
+        (r is DnsResponse) -> r.answers.len == 0,
+        _ -> false,
+    };
+    // 8e. Bracketed IPv4 "[127.0.0.1]" must be rejected as #invalidName!
+    bad_bv4 = dns_resolve_local("[127.0.0.1]") is #invalidName && dl.resolve("[127.0.0.1]") is #invalidName;
+    bad_qr0 && bad_hdr_ptr && bad_bomb && ok_ch && bad_bv4
+}
+
+/// LZ_05-9: URL authority backslash/delimiter SSRF bypass, empty-host-with-port, UTF-8 url_builder,
+/// and parse_host_port validation.
+case_lz05_09_url_and_hostport_validation() -> bool {
+    // 9a. Backslash in authority/userinfo/host (classic WHATWG vs RFC 3986 SSRF differential).
+    bad_bs1 = !(url_parse("http://attacker.com\\@victim.com/path") is Url);
+    bad_bs2 = !(url_parse("http://evil.com\\good.com/") is Url);
+    bad_ui_sp = !(url_parse("http://bad user@example.com/") is Url);
+    // 9b. Empty host with port or userinfo must be rejected (while file:///path stays valid!).
+    bad_emp_port = !(url_parse("http://:80/path") is Url);
+    bad_emp_ui = !(url_parse("http://user@/path") is Url);
+    ok_file = url_parse("file:///etc/hosts") is Url;
+    // 9c. url_builder with non-ASCII host must not produce UTF-8 mojibake.
+    ok_utf8_b = url_builder("HTTP", "Café.COM").host == "café.com";
+    // 9d. parse_host_port must reject slash/at/backslash injection.
+    bad_hp1 = !(parse_host_port("evil.com/path:80") is HostPort);
+    bad_hp2 = !(parse_host_port("user@evil.com:80") is HostPort);
+    bad_hp3 = !(parse_host_port("evil.com\\foo:80") is HostPort);
+    bad_bs1 && bad_bs2 && bad_ui_sp && bad_emp_port && bad_emp_ui && ok_file && ok_utf8_b
+        && bad_hp1 && bad_hp2 && bad_hp3
+}

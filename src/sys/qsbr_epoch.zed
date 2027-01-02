@@ -1,7 +1,7 @@
-//! Wave-Scoped QSBR (Quiescent-State-Based Reclamation) Epoch Reclamation (`PortCaps = []`, DOCS/TODO
-//! §13.1). Implements `EpochQuiesce` wave horizon tracking with `QSBR_INACTIVE` parked-thread exclusion, an
-//! intrusive zero-extra-allocation `RetireQueue` backed by a Perceus `RC=1` recycled slab, asymmetric
-//! grace-period barrier advancement, and bounded `O(1)` quantum draining.
+//! Wave-Scoped QSBR (Quiescent-State-Based Reclamation) Epoch Reclamation (`PortCaps = []`, DOCS/TODO §13.1).
+//! Implements `EpochQuiesce` wave horizon tracking with `QSBR_INACTIVE` parked-thread exclusion, an intrusive
+//! zero-extra-allocation `RetireQueue` backed by a Perceus `RC=1` recycled slab, asymmetric grace-period
+//! barrier advancement, and bounded `O(1)` quantum draining.
 
 PortCaps = [];
 
@@ -98,15 +98,17 @@ qsbr_new(num_workers: int) -> QsbrDomain {
 local get_i(xs: [int], i: int, d: int) -> int = if i >= 0 && i < xs.len { xs[i] } else { d };
 
 /// Bounds-checked in-place `int` update preserving Perceus `RC = 1` reuse.
-local set_i(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> @sentinel xs;
+local set_i(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len { xs.set(i, v) } else { xs };
 
 /// Returns `xs[i]` when in bounds, or fallback `d` otherwise.
-local get_blk(xs: [RetiredBlock], i: int, d: RetiredBlock) -> RetiredBlock = xs[i]
-    else #outOfBounds -> @sentinel d;
+local get_blk(xs: [RetiredBlock], i: int, d: RetiredBlock) -> RetiredBlock = if i >= 0 && i < xs.len {
+    xs[i]
+} else { d };
 
 /// Bounds-checked in-place `RetiredBlock` update preserving Perceus `RC = 1` reuse.
-local set_blk(xs: [RetiredBlock], i: int, v: RetiredBlock) -> [RetiredBlock] = xs.set(i, v)
-    else #outOfBounds -> @sentinel xs;
+local set_blk(xs: [RetiredBlock], i: int, v: RetiredBlock) -> [RetiredBlock] = if i >= 0 && i < xs.len {
+    xs.set(i, v)
+} else { xs };
 
 /// Returns the published epoch of [worker_id], or `QSBR_INACTIVE` if parked or out of range.
 qsbr_worker_epoch(dom: QsbrDomain, worker_id: int) -> int = get_i(
@@ -184,14 +186,17 @@ qsbr_advance_wave(dom: QsbrDomain) -> QsbrDomain {
 
 /// Runs the reclaimer-side asymmetric grace-period barrier (`membarrier` / `FlushProcessWriteBuffers`),
 /// certifying `safe_epoch = min(barrier_epoch, min_active_epoch - 1)` with `QSBR_INACTIVE` threads excluded.
+/// Advances `global_epoch` to `safe_epoch + 1` whenever the current epoch is closed so subsequent worker
+/// entries and retirements never reuse an already-certified epoch (preventing epoch-ABA UAF).
 qsbr_grace_barrier(dom: QsbrDomain) -> QsbrDomain {
     q = dom.quiesce;
     min_act = qsbr_min_active_epoch(q);
     bar_ep = q.global_epoch;
     horizon = min(bar_ep, min_act - 1);
     safe_ep = max(q.safe_epoch, horizon);
+    next_global = if safe_ep >= q.global_epoch { safe_ep + 1 } else { q.global_epoch };
     q2 = EpochQuiesce(
-        global_epoch: q.global_epoch,
+        global_epoch: next_global,
         worker_epochs: q.worker_epochs,
         barrier_epoch: bar_ep,
         safe_epoch: safe_ep,
@@ -199,53 +204,80 @@ qsbr_grace_barrier(dom: QsbrDomain) -> QsbrDomain {
     QsbrDomain(quiesce: q2, retire_q: dom.retire_q, max_pending_seen: dom.max_pending_seen)
 }
 
+/// Pushes one retired block into `rq` while stealing `rq.slots`/`bucket_heads`/`bucket_tails` at `RC == 1`.
+local retire_q_push(rq: RetireQueue, ep: int, block_id: int, sz: int) -> RetireQueue {
+    b = epoch_bucket(ep);
+    node = RetiredBlock(block_id:, size_bytes: sz, retire_epoch: ep, next_idx: QSBR_NIL);
+    free0 = rq.free_head;
+    tail = get_i(rq.bucket_tails, b, QSBR_NIL);
+    npend = rq.pending_count + 1;
+    nbytes = rq.pending_bytes + sz;
+    if free0 != QSBR_NIL {
+        fi = free0;
+        fnext = get_blk(rq.slots, fi, node).next_idx;
+        if tail == QSBR_NIL {
+            rq with {
+                slots = set_blk(rq.slots, fi, node),
+                free_head = fnext,
+                bucket_heads = set_i(rq.bucket_heads, b, fi),
+                bucket_tails = set_i(rq.bucket_tails, b, fi),
+                pending_count = npend,
+                pending_bytes = nbytes,
+            }
+        } else {
+            tn = get_blk(rq.slots, tail, node);
+            tn2 = RetiredBlock(
+                block_id: tn.block_id,
+                size_bytes: tn.size_bytes,
+                retire_epoch: tn.retire_epoch,
+                next_idx: fi,
+            );
+            rq with {
+                slots = set_blk(set_blk(rq.slots, fi, node), tail, tn2),
+                free_head = fnext,
+                bucket_tails = set_i(rq.bucket_tails, b, fi),
+                pending_count = npend,
+                pending_bytes = nbytes,
+            }
+        }
+    } else {
+        ni = rq.slots.len;
+        if tail == QSBR_NIL {
+            rq with {
+                slots = rq.slots.push(node),
+                free_head = QSBR_NIL,
+                bucket_heads = set_i(rq.bucket_heads, b, ni),
+                bucket_tails = set_i(rq.bucket_tails, b, ni),
+                pending_count = npend,
+                pending_bytes = nbytes,
+            }
+        } else {
+            tn = get_blk(rq.slots, tail, node);
+            tn2 = RetiredBlock(
+                block_id: tn.block_id,
+                size_bytes: tn.size_bytes,
+                retire_epoch: tn.retire_epoch,
+                next_idx: ni,
+            );
+            rq with {
+                slots = set_blk(rq.slots.push(node), tail, tn2),
+                free_head = QSBR_NIL,
+                bucket_tails = set_i(rq.bucket_tails, b, ni),
+                pending_count = npend,
+                pending_bytes = nbytes,
+            }
+        }
+    }
+}
+
 /// Pushes a retired block `(block_id, size_bytes)` onto the current epoch bucket of the intrusive
 /// `RetireQueue`, recycling a freed slab slot in `O(1)` when `free_head != QSBR_NIL`.
 qsbr_retire(dom: QsbrDomain, block_id: int, size_bytes: int) -> QsbrDomain {
     ep = dom.quiesce.global_epoch;
     sz = max(size_bytes, 0);
-    rq = dom.retire_q;
-    b = epoch_bucket(ep);
-    node = RetiredBlock(block_id:, size_bytes: sz, retire_epoch: ep, next_idx: QSBR_NIL);
-    (slots2, free2, idx) = if rq.free_head != QSBR_NIL {
-        fi = rq.free_head;
-        fnode = get_blk(rq.slots, fi, node);
-        s2: [RetiredBlock] = set_blk(rq.slots, fi, node);
-        (s2, fnode.next_idx, fi)
-    } else {
-        ni = rq.slots.len;
-        s_push: [RetiredBlock] = rq.slots.push(node);
-        (s_push, QSBR_NIL, ni)
-    };
-    tail = get_i(rq.bucket_tails, b, QSBR_NIL);
-    (slots3, heads2, tails2) = if tail == QSBR_NIL {
-        h2 = set_i(rq.bucket_heads, b, idx);
-        t2 = set_i(rq.bucket_tails, b, idx);
-        (slots2, h2, t2)
-    } else {
-        tn = get_blk(slots2, tail, node);
-        tn2 = RetiredBlock(
-            block_id: tn.block_id,
-            size_bytes: tn.size_bytes,
-            retire_epoch: tn.retire_epoch,
-            next_idx: idx,
-        );
-        s3: [RetiredBlock] = set_blk(slots2, tail, tn2);
-        t2 = set_i(rq.bucket_tails, b, idx);
-        (s3, rq.bucket_heads, t2)
-    };
-    npend = rq.pending_count + 1;
-    rq2 = RetireQueue(
-        slots: slots3,
-        free_head: free2,
-        bucket_heads: heads2,
-        bucket_tails: tails2,
-        pending_count: npend,
-        pending_bytes: rq.pending_bytes + sz,
-        reclaimed_count: rq.reclaimed_count,
-        reclaimed_bytes: rq.reclaimed_bytes,
-    );
-    QsbrDomain(quiesce: dom.quiesce, retire_q: rq2, max_pending_seen: max(dom.max_pending_seen, npend))
+    npend = dom.retire_q.pending_count + 1;
+    max_p = max(dom.max_pending_seen, npend);
+    dom with { retire_q = retire_q_push(dom.retire_q, ep, block_id, sz), max_pending_seen = max_p }
 }
 
 /// Finds the first bucket (`0..=2`) whose head node is certified reclaimable (`<= safe_epoch`), or `-1`.
@@ -274,13 +306,22 @@ local find_reclaimable_bucket(q: EpochQuiesce, slots: [RetiredBlock], heads: [in
 qsbr_drain_quantum(dom: QsbrDomain, max_items: int) -> DrainStats {
     q = dom.quiesce;
     rq0 = dom.retire_q;
+    max_pend = dom.max_pending_seen;
+    slots0 = rq0.slots;
+    free0 = rq0.free_head;
+    heads0 = rq0.bucket_heads;
+    tails0 = rq0.bucket_tails;
+    pend_cnt = rq0.pending_count;
+    pend_bytes = rq0.pending_bytes;
+    recl_cnt = rq0.reclaimed_count;
+    recl_bytes = rq0.reclaimed_bytes;
     limit = max(max_items, 0);
     empty_blk = RetiredBlock(block_id: -1, size_bytes: 0, retire_epoch: -1, next_idx: QSBR_NIL);
     res = loop step {
-        initial .slots = rq0.slots;
-        initial .free_head = rq0.free_head;
-        initial .heads = rq0.bucket_heads;
-        initial .tails = rq0.bucket_tails;
+        initial .slots = slots0;
+        initial .free_head = free0;
+        initial .heads = heads0;
+        initial .tails = tails0;
         initial .dc = 0;
         initial .db = 0;
         initial .done = false;
@@ -308,12 +349,12 @@ qsbr_drain_quantum(dom: QsbrDomain, max_items: int) -> DrainStats {
         free_head: res.free_head,
         bucket_heads: res.heads,
         bucket_tails: res.tails,
-        pending_count: rq0.pending_count - res.dc,
-        pending_bytes: rq0.pending_bytes - res.db,
-        reclaimed_count: rq0.reclaimed_count + res.dc,
-        reclaimed_bytes: rq0.reclaimed_bytes + res.db,
+        pending_count: pend_cnt - res.dc,
+        pending_bytes: pend_bytes - res.db,
+        reclaimed_count: recl_cnt + res.dc,
+        reclaimed_bytes: recl_bytes + res.db,
     );
-    dom2 = QsbrDomain(quiesce: q, retire_q: rq2, max_pending_seen: dom.max_pending_seen);
+    dom2 = QsbrDomain(quiesce: q, retire_q: rq2, max_pending_seen: max_pend);
     DrainStats(domain: dom2, drained_count: res.dc, drained_bytes: res.db)
 }
 
@@ -321,13 +362,22 @@ qsbr_drain_quantum(dom: QsbrDomain, max_items: int) -> DrainStats {
 qsbr_drain_quantum_ids(dom: QsbrDomain, max_items: int) -> DrainResult {
     q = dom.quiesce;
     rq0 = dom.retire_q;
+    max_pend = dom.max_pending_seen;
+    slots0 = rq0.slots;
+    free0 = rq0.free_head;
+    heads0 = rq0.bucket_heads;
+    tails0 = rq0.bucket_tails;
+    pend_cnt = rq0.pending_count;
+    pend_bytes = rq0.pending_bytes;
+    recl_cnt = rq0.reclaimed_count;
+    recl_bytes = rq0.reclaimed_bytes;
     limit = max(max_items, 0);
     empty_blk = RetiredBlock(block_id: -1, size_bytes: 0, retire_epoch: -1, next_idx: QSBR_NIL);
     res = loop step {
-        initial .slots = rq0.slots;
-        initial .free_head = rq0.free_head;
-        initial .heads = rq0.bucket_heads;
-        initial .tails = rq0.bucket_tails;
+        initial .slots = slots0;
+        initial .free_head = free0;
+        initial .heads = heads0;
+        initial .tails = tails0;
         initial .ids: [int] = [];
         initial .db = 0;
         initial .done = false;
@@ -356,12 +406,12 @@ qsbr_drain_quantum_ids(dom: QsbrDomain, max_items: int) -> DrainResult {
         free_head: res.free_head,
         bucket_heads: res.heads,
         bucket_tails: res.tails,
-        pending_count: rq0.pending_count - dc,
-        pending_bytes: rq0.pending_bytes - res.db,
-        reclaimed_count: rq0.reclaimed_count + dc,
-        reclaimed_bytes: rq0.reclaimed_bytes + res.db,
+        pending_count: pend_cnt - dc,
+        pending_bytes: pend_bytes - res.db,
+        reclaimed_count: recl_cnt + dc,
+        reclaimed_bytes: recl_bytes + res.db,
     );
-    dom2 = QsbrDomain(quiesce: q, retire_q: rq2, max_pending_seen: dom.max_pending_seen);
+    dom2 = QsbrDomain(quiesce: q, retire_q: rq2, max_pending_seen: max_pend);
     DrainResult(domain: dom2, drained_count: dc, drained_bytes: res.db, drained_ids: res.ids)
 }
 

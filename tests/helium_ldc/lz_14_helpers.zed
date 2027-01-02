@@ -1,0 +1,256 @@
+//! Pure codec, Protobuf, JSON-RPC, and oracle case helpers (`LZ_14-10` through `LZ_14-16` + oracles)
+//! for `tests.helium_ldc.lz_14_rtg_tests` (`PortCaps = []`).
+
+PortCaps = [];
+
+import src.compress.lz4_frame.{LZ4_CFG, lz4_decode_frame, lz4_encode_frame};
+import src.compress.ring_xxh32.{
+    RingCopyOut,
+    copy_match_ring,
+    get_u8,
+    push_u32_le,
+    ring_get_back,
+    ring_new,
+    ring_push,
+    xxh32,
+};
+import src.compress.zstd_block.{
+    zstd_decode_frame,
+    zstd_encode_compressed_block,
+    zstd_encode_raw_block,
+    zstd_encode_rle_block,
+};
+import src.compress.zstd_tables.{ZSTD_CFG, zstd_resolve_repeat_offset};
+import src.proto.json_rpc.{json_parse_strict};
+import src.proto.json_rpc.framing.{rpc_parse_headers};
+import src.proto.protobuf.{
+    pb_decode_varint,
+    pb_decode_view,
+    pb_encode_varint_into,
+    pb_scan_field_span,
+    pb_sum_packed_varints_fused,
+    pb_sum_repeated_varint_fused,
+    pb_zigzag_decode,
+    pb_zigzag_encode,
+};
+import src.proto.protobuf_rev.{pb_rev_finish, pb_rev_varint};
+
+/// Helper: computes LZ4 Frame Header Checksum byte (`(xxh32(hdr_fields, 0) >> 8) & 0xFF`).
+lz4_hdr_hc(hdr_fields: [int]) -> int = bitAnd(shr(xxh32(hdr_fields, 0), 8), 255);
+
+/// Helper: builds an LZ4 frame header `[magic, hdr_fields..., hc]`.
+lz4_make_hdr(hdr_fields: [int]) -> [int] = push_u32_le([], LZ4_CFG[#frameMagic])
+    .concat(hdr_fields)
+    .push(lz4_hdr_hc(hdr_fields));
+
+/// Helper: appends 8-byte little-endian unsigned integer `v` onto `out`.
+push_u64_le_local(out: [int], v: int) -> [int] = push_u32_le(
+    push_u32_le(out, bitAnd(v, 4294967295)),
+    bitAnd(shr(v, 32), 4294967295),
+);
+
+/// Helper: generates `n` copies of byte `b`.
+repeat_byte(b: int, n: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    .out' = .out.push(b);
+}.out;
+
+/// `LZ_14-10`: `zstd_resolve_repeat_offset` must reject `offset_val <= 0` and `lit_len < 0` with
+/// `#badOffset`, and `copy_match_ring` must reject invalid `dist <= 0` / `dist > filled` even when `ml <= 0`.
+case_lz14_10_invalid_offset_fail_closed() -> bool {
+    ro_zero_pos = zstd_resolve_repeat_offset(0, 1, 1, 4, 8) is #badOffset;
+    ro_neg_pos = zstd_resolve_repeat_offset(-3, 1, 1, 4, 8) is #badOffset;
+    ro_zero_zero = zstd_resolve_repeat_offset(0, 0, 5, 4, 8) is #badOffset;
+    ro_neg_ll = zstd_resolve_repeat_offset(1, -1, 1, 4, 8) is #badOffset;
+    r0 = ring_new(64);
+    cm_zero_dist = copy_match_ring([], r0, 0, 0) is #badOffset;
+    cm_oob_dist = copy_match_ring([], r0, 99, 0) is #badOffset;
+    cm_neg_ml = copy_match_ring([], ring_push(r0, 65), 1, -1) is #badOffset;
+    ro_zero_pos && ro_neg_pos && ro_zero_zero && ro_neg_ll && cm_zero_dist && cm_oob_dist && cm_neg_ml
+}
+
+/// `LZ_14-11`: `pb_scan_field_span(..., packed: true)` must fail closed on truncated AND overflowing
+/// packed varints instead of silently returning a bogus element count.
+case_lz14_11_pb_scan_packed_varint_fail_closed() -> bool {
+    // Field 7, wire_type 2 (tag = 58):
+    // 1. Truncated packed payload [0x80, 0x80] -> #protoTruncated.
+    tr1 = pb_scan_field_span([58, 2, 128, 128], 7, true) is #protoTruncated;
+    // 2. Valid varint followed by trailing truncated byte [0x05, 0x80] -> #protoTruncated.
+    tr2 = pb_scan_field_span([58, 2, 5, 128], 7, true) is #protoTruncated;
+    // 3. 10-byte overflowing packed varint (10th byte = 2 > 1) -> #protoVarintOverflow.
+    ov1 = pb_scan_field_span([58, 10, 128, 128, 128, 128, 128, 128, 128, 128, 128, 2], 7, true)
+        is #protoVarintOverflow;
+    // 4. 11-byte overflowing packed varint -> #protoVarintOverflow.
+    ov2 = pb_scan_field_span([58, 11, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 1], 7, true)
+        is #protoVarintOverflow;
+    // 5. Positive control: valid 10-byte u64_max packed varint [0xFF x 9, 0x01] -> OK, elems=1.
+    ok10 = match pb_scan_field_span([58, 10, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1], 7, true) {
+        (#protoTruncated | #protoVarintOverflow | #protoInvalidTag | #protoInvalidWireType) -> false,
+        sp -> sp.records == 1 && sp.elems == 1,
+    };
+    tr1 && tr2 && ov1 && ov2 && ok10
+}
+
+/// `LZ_14-12`: `pb_sum_packed_varints_fused` (and `pb_sum_repeated_varint_fused`) must NEVER read past
+/// `end_off` into adjacent fields of `buf` when a packed varint is truncated at `end_off`.
+case_lz14_12_pb_sum_packed_slice_isolation() -> bool {
+    // Packed field 7 (tag=58, len=2, payload=[0x80, 0x80] truncated!) followed by bytes with continuation
+    // bits + 0x02. Reading past end_off hits the 10th byte (0x02) and misreports #protoVarintOverflow
+    // instead of #protoTruncated! Direct call on slice [0, 2) of a 10-byte buffer:
+    buf = [128, 128, 128, 128, 128, 128, 128, 128, 128, 2];
+    direct_tr = pb_sum_packed_varints_fused(buf, 0, 2) is #protoTruncated;
+    // Full wire message: field 7 [58, 2, 0x80, 0x80] followed by bytes starting with 0x82, 0x80... 0x02.
+    // `pb_sum_packed_varints_fused` stops at byte 4 with `#protoTruncated` regardless of what follows!
+    wire = [58, 2, 128, 128, 130, 128, 128, 128, 128, 128, 128, 2];
+    fused_tr = pb_sum_repeated_varint_fused(wire, 7) is #protoTruncated;
+    direct_tr && fused_tr
+}
+
+/// `LZ_14-13`: `rpc_parse_headers` must fail closed in `O(1)` when `sep < 0` or `sep > raw.len`.
+case_lz14_13_rpc_parse_headers_sep_bounds() -> bool {
+    raw = [67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 50];
+    neg_sep = rpc_parse_headers(raw, -1, 64) is #malformedHeader;
+    oob_sep = rpc_parse_headers(raw, 1000000, 64) is #malformedHeader;
+    // Also verify valid sep == raw.len succeeds.
+    ok_sep = match rpc_parse_headers(raw, raw.len, 64) { 2 -> true, _ -> false };
+    neg_sep && oob_sep && ok_sep
+}
+
+/// Positive-control oracle checks: official XXH32 reference vectors, ring-wrap overlapping RLE match copy,
+/// and Protobuf 64-bit / BigInt boundary round-trips (`2^63`, `2^64 - 1`, `2^64`, ZigZag `INT64_MIN`).
+case_lz14_oracles_xxh32_ring_wrap_and_pb_bigint() -> bool {
+    // 1. Official XXH32 test vectors verified against reference xxHash32.
+    spammish = [
+        78, 111, 98, 111, 100, 121, 32, 105, 110, 115, 112, 101, 99, 116, 115, 32, 116, 104, 101, 32, 115,
+        112, 97, 109, 109, 105, 115, 104, 32, 114, 101, 112, 101, 116, 105, 116, 105, 111, 110,
+    ];
+    xxh_ok = xxh32([], 0) == 0x02CC5D05
+        && xxh32([], 0x9E3779B1) == 0x36B78AE7
+        && xxh32(spammish, 0) == 0xE2293B2F
+        && xxh32(spammish, 0x9E3779B1) == 0xC9E89E68;
+
+    // 2. Overlapping RLE match copy crossing exact 64-byte ring buffer wrap boundary (pos 62 -> 68).
+    r0 = loop i {
+        initial .r = ring_new(64);
+        while i < 60;
+        .r' = ring_push(.r, 0);
+    }.r;
+    r1 = ring_push(ring_push(r0, 65), 66);
+    wrap_ok = match copy_match_ring([], r1, 2, 6) {
+        #badOffset -> false,
+        RingCopyOut(out: o, ring: r2) -> o.len == 6
+            && get_u8(o, 0) == 65
+            && get_u8(o, 1) == 66
+            && get_u8(o, 2) == 65
+            && get_u8(o, 5) == 66
+            && r2.filled == 64
+            && match ring_get_back(r2, 64) { #badOffset -> false, v -> v == 0 }
+            && ring_get_back(r2, 65) is #badOffset,
+    };
+
+    // 3. Protobuf uint64 & BigInt boundary round-trips (2^63, 2^64-1, reject 2^64/2^100, ZigZag INT64_MIN).
+    p63 = shl(1, 63);
+    p64 = shl(1, 64);
+    u64_max = p64 - 1;
+    pb_u64_ok = match pb_encode_varint_into([], u64_max) {
+        #protoVarintOverflow -> false,
+        enc -> enc.len == 10
+            && match pb_decode_varint(enc, 0) {
+                (#protoTruncated | #protoVarintOverflow) -> false,
+                vi -> vi.value == u64_max && vi.next_off == 10,
+            }
+            && pb_decode_view(enc, 0) is #protoTruncated,
+    };
+    pb_rev_ok = match pb_rev_varint([], u64_max) {
+        #protoVarintOverflow -> false,
+        rv -> match pb_decode_varint(pb_rev_finish(rv), 0) {
+            (#protoTruncated | #protoVarintOverflow) -> false,
+            vi -> vi.value == u64_max,
+        },
+    };
+    pb_ovf_ok = pb_encode_varint_into([], p64) is #protoVarintOverflow
+        && pb_encode_varint_into([], shl(1, 100)) is #protoVarintOverflow
+        && pb_rev_varint([], p64) is #protoVarintOverflow;
+    zz_ok = pb_zigzag_encode(0 - p63) == u64_max
+        && pb_zigzag_decode(u64_max) == 0 - p63
+        && pb_zigzag_decode(pb_zigzag_encode(p63 - 1)) == p63 - 1;
+
+    xxh_ok && wrap_ok && pb_u64_ok && pb_rev_ok && pb_ovf_ok && zz_ok
+}
+
+/// `LZ_14-14`: 64-bit unsigned max `C.Size` (`2^64 - 1`) and Zstd 8-byte `FCS` (`2^64 - 1`) must NOT wrap
+/// negative and must fail closed with `#outputOverflow`; exercises `RingBuf` / LZ4 / Zstd `RC == 1` paths.
+case_lz14_14_u64max_size_and_rc1_ring_paths() -> bool {
+    // 1. LZ4 8-byte C.Size = 0xFFFFFFFFFFFFFFFF -> must reject with #outputOverflow (never negative wrap).
+    u64_ff = [255, 255, 255, 255, 255, 255, 255, 255];
+    lz4_u64_fr = push_u32_le(lz4_make_hdr([0x68, 0x40].concat(u64_ff)), 0);
+    lz4_u64_rej = lz4_decode_frame(lz4_u64_fr, 1024) is #outputOverflow;
+
+    // 2. Zstd 8-byte FCS = 0xFFFFFFFFFFFFFFFF (fhd=0xC0, wd=0x38, 8x0xFF) -> #outputOverflow.
+    magic = push_u32_le([], ZSTD_CFG[#frameMagic]);
+    zstd_u64_fr = magic.concat([0xC0, 0x38]).concat(u64_ff).concat(zstd_encode_raw_block([], true));
+    zstd_u64_rej = zstd_decode_frame(zstd_u64_fr, 1024) is #outputOverflow;
+
+    // 3. Multi-block LZ4 compress/decompress round-trip exercising hash table + streaming RingBuf.
+    pat = loop i {
+        initial .b: [int] = [];
+        while i < 4096;
+        .b' = .b.push(65 + i mod 17);
+    }.b;
+    fr = lz4_encode_frame(pat);
+    lz4_rt_ok = match lz4_decode_frame(fr, 8192) {
+        (xs is [int]) -> xs.len == 4096 && xxh32(xs, 0) == xxh32(pat, 0),
+        _ -> false,
+    };
+
+    lz4_u64_rej && zstd_u64_rej && lz4_rt_ok
+}
+
+/// `LZ_14-15`: `json_parse_strict` must parse deeply nested containers (`D = 256` with empty `[]`/`{}`)
+/// accurately without `O(D^2)` stack CoW clones and enforce `max_depth` strictly at the boundary.
+case_lz14_15_json_deep_nesting_no_cow() -> bool {
+    // Build 256 nested arrays wrapping `{"k":[],"e":{}}` -> max_depth_seen == 258.
+    open = repeat_byte(91, 256);
+    mid = [123, 34, 107, 34, 58, 91, 93, 44, 34, 101, 34, 58, 123, 125, 125];
+    close = repeat_byte(93, 256);
+    doc = open.concat(mid).concat(close);
+    ok_300 = match json_parse_strict(doc, 300) {
+        (#invalidJson | #nestingTooDeep) -> false,
+        s -> s.root_kind == 5 && s.max_depth_seen == 258,
+    };
+    rej_257 = json_parse_strict(doc, 257) is #nestingTooDeep;
+    ok_300 && rej_257
+}
+
+/// `LZ_14-16`: Forged tiny `C.Size = 4` (LZ4) and `Frame_Content_Size = 4` (Zstd) followed by an oversized
+/// block must fail closed IMMEDIATELY with `#corruptBlock` (even before EndMark/last block), not decompress
+/// up to `max_out`.
+case_lz14_16_forged_small_declared_size_bomb_early_reject() -> bool {
+    // 1. LZ4: FLG=0x68 (C.Size=1), BD=0x50 (256 KiB), C.Size=4, Block 1 = compressed 70000-byte bomb,
+    // NO EndMark (truncated after block 1), max_out = 262144 -> must fail IMMEDIATELY with #corruptBlock!
+    ext_ml = repeat_byte(255, 274).push(110);
+    bomb_blk = [0x1F, 65, 1, 0].concat(ext_ml);
+    lz4_hdr = lz4_make_hdr(push_u64_le_local([0x68, 0x50], 4));
+    lz4_bomb_no_end = push_u32_le(lz4_hdr, bomb_blk.len).concat(bomb_blk);
+    lz4_comp_rej = lz4_decode_frame(lz4_bomb_no_end, 262144) is #corruptBlock;
+
+    // 2. LZ4 uncompressed block (100 bytes > C.Size=4) with NO EndMark -> #corruptBlock immediately!
+    raw100 = repeat_byte(66, 100);
+    lz4_raw_no_end = push_u32_le(lz4_hdr, bitOr(100, LZ4_CFG[#uncompFlag])).concat(raw100);
+    lz4_raw_rej = lz4_decode_frame(lz4_raw_no_end, 262144) is #corruptBlock;
+
+    // 3. Zstd: fhd=0x80 (single_seg=0, 4-byte FCS), wd=0x38 (128 KiB), FCS=4, Block 1 (last=false) = RLE
+    // 100000 bytes, truncated (no last block), max_out = 262144 -> must fail IMMEDIATELY with #corruptBlock!
+    magic = push_u32_le([], ZSTD_CFG[#frameMagic]);
+    zstd_rle_100k = zstd_encode_rle_block(65, 100000, false);
+    zstd_bomb_no_end = magic.concat([0x80, 0x38, 4, 0, 0, 0]).concat(zstd_rle_100k);
+    zstd_rle_rej = zstd_decode_frame(zstd_bomb_no_end, 262144) is #corruptBlock;
+
+    // 4. Zstd compressed block exceeding FCS=4 (no last block) -> #corruptBlock immediately!
+    zstd_cmp_blk = zstd_encode_compressed_block([65, 66, 67, 68, 69, 70], false, [], false);
+    zstd_cmp_no_end = magic.concat([0x80, 0x38, 4, 0, 0, 0]).concat(zstd_cmp_blk);
+    zstd_cmp_rej = zstd_decode_frame(zstd_cmp_no_end, 262144) is #corruptBlock;
+
+    lz4_comp_rej && lz4_raw_rej && zstd_rle_rej && zstd_cmp_rej
+}

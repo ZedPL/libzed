@@ -46,16 +46,18 @@ local TAR_HDR = {
     #fileMode -> 420,
 };
 
-/// Returns `true` when all 512 bytes starting at `pos` are NUL (`0x00`), which marks a POSIX tar
-/// end-of-archive sentinel block.
-tar_block_is_zero(data: [int], pos: int) -> bool = loop {
-    initial i = 0;
-    initial .ok = true;
-    // Exit early as soon as any non-zero byte is encountered in the 512-byte block.
-    while i < 512 && .ok;
-    .ok' = codec_get_u8(data, pos + i) == 0;
-    i' = i + 1;
-}.ok;
+/// Returns `true` when all 512 bytes starting at `pos` lie within `data` and are NUL (`0x00`), which marks a
+/// POSIX tar end-of-archive sentinel block.
+tar_block_is_zero(data: [int], pos: int) -> bool = if pos < 0 || 512 > data.len - pos { false } else {
+    loop {
+        initial i = 0;
+        initial .ok = true;
+        // Exit early as soon as any non-zero byte is encountered in the 512-byte block.
+        while i < 512 && .ok;
+        .ok' = codec_get_u8(data, pos + i) == 0;
+        i' = i + 1;
+    }.ok
+};
 
 /// Decodes a positive GNU base-256 numeric header field (`b0 == 0x80`), rejecting high-byte overflow beyond
 /// 52-bit exact integer range (`2^52 - 1`).
@@ -96,14 +98,14 @@ tar_parse_octal(data: [int], start: int, len: int) -> int | #badTar = if len <= 
             initial i = 0;
             initial .acc = 0;
             initial started = false;
-            initial done = false;
+            initial ended = false;
             initial .bad = false;
-            while i < len && !done && !.bad;
+            while i < len && !.bad;
             b = codec_get_u8(data, start + i);
             if b is TarPadByte {
-                // Trailing NUL or space terminates once at least one digit has been seen.
-                done' = started;
-            } else if b is TarOctalDigit && .acc <= 562949953421311 {
+                // Once digits have started, only NUL/space padding may follow in the numeric field.
+                ended' = ended || started;
+            } else if !ended && b is TarOctalDigit && .acc <= 562949953421311 {
                 .acc' = .acc * 8 + (b - 48);
                 started' = true;
             } else {
@@ -126,10 +128,10 @@ local tar_has_octal_digit(data: [int], start: int, len: int) -> bool = loop {
 
 /// Verifies the 512-byte tar header checksum stored in bytes `148..156`, treating the checksum field itself
 /// as ASCII spaces (`0x20`). Accepts both canonical unsigned byte sums and legacy signed two's-complement
-/// byte sums while rejecting blank checksum fields.
-tar_verify_checksum(data: [int], pos: int) -> bool = if !tar_has_octal_digit(data, pos + 148, 8) {
-    false
-} else {
+/// byte sums while rejecting truncated buffers and blank checksum fields.
+tar_verify_checksum(data: [int], pos: int) -> bool = if pos < 0
+    || 512 > data.len - pos
+    || !tar_has_octal_digit(data, pos + 148, 8) { false } else {
     match tar_parse_octal(data, pos + 148, 8) {
         #badTar -> false,
         want -> {
@@ -290,7 +292,9 @@ tar_parse_pax(payload: [int]) -> ([int], bool, int) | #badTar {
 /// Reconstructs the entry path from a 512-byte tar header at `pos`. Reads the 100-byte `name` field
 /// (`0..100`) and, when POSIX `ustar` magic is present at bytes `257..262`, prepends any non-empty 155-byte
 /// `prefix` (`345..500`) with `'/'`.
-tar_join_ustar_name(data: [int], pos: int) -> [int] {
+tar_join_ustar_name(data: [int], pos: int) -> [int] = if pos < 0 || 512 > data.len - pos {
+    codec_empty()
+} else {
     name = archive_trim_nul(data, pos, 100);
     // Check 5-byte ASCII `"ustar"` magic at header offset 257.
     is_ustar = codec_get_u8(data, pos + 257) == TAR_HDR[#u]
@@ -302,7 +306,7 @@ tar_join_ustar_name(data: [int], pos: int) -> [int] {
         pref = archive_trim_nul(data, pos + 345, 155);
         if pref.len == 0 { name } else { codec_append(pref.push(47), name) }
     }
-}
+};
 
 /// Writes non-negative integer `val` as `width - 1` zero-padded ASCII octal digits followed by a NUL byte at
 /// `hdr[off..off+width]`.
@@ -334,9 +338,26 @@ tar_write_bytes(hdr: [int], off: int[0..], src: [int], max_len: int[0..]) -> [in
     }.h
 }
 
+/// Writes non-negative integer `val` in GNU base-256 format (`0x80` followed by `width - 1` big-endian bytes)
+/// at `hdr[off..off+width]`, preserving sizes `>= 8 GiB` without octal wrap-around.
+local tar_write_base256(hdr: [int], off: int[0..], width: int[2..], val: int[0..]) -> [int] {
+    h1 = codec_set_i(hdr, off, TAR_HDR[#base256]);
+    bytes = width - 1;
+    loop {
+        initial step = 0;
+        initial v = val;
+        initial .h = h1;
+        while step < bytes;
+        i = width - 1 - step;
+        .h' = codec_set_i(.h, off + i, v mod 256);
+        v' = v div 256;
+        step' = step + 1;
+    }.h
+}
+
 /// Serializes a canonical 512-byte POSIX `ustar` header block with deterministic permissions (`0755` for
 /// directories, `0644` for files), zero uid/gid/mtime, `"ustar\000"` magic, and verified 6-digit octal +
-/// NUL + space header checksum.
+/// NUL + space header checksum. Uses GNU base-256 when `sz >= 8^11` (8 GiB) to prevent silent truncation.
 tar_make_header(name: [int], prefix: [int], sz: int[0..], tflag: int[0..=255]) -> [int] {
     // Allocate a clean 512-byte zeroed header block and populate standard ustar fields.
     h0 = codec_zeros(512);
@@ -346,7 +367,9 @@ tar_make_header(name: [int], prefix: [int], sz: int[0..], tflag: int[0..=255]) -
     h_mode = tar_write_octal(h1, 100, 8, mode);
     h_uid = tar_write_octal(h_mode, 108, 8, 0);
     h_gid = tar_write_octal(h_uid, 116, 8, 0);
-    h_sz = tar_write_octal(h_gid, 124, 12, sz);
+    h_sz = if sz < 8589934592 { tar_write_octal(h_gid, 124, 12, sz) } else {
+        tar_write_base256(h_gid, 124, 12, sz)
+    };
     h_mt = tar_write_octal(h_sz, 136, 12, 0);
     // Pre-fill checksum slot (148..156) with ASCII spaces before summing all 512 bytes.
     h_sp = tar_write_bytes(h_mt, 148, [32, 32, 32, 32, 32, 32, 32, 32], 8);

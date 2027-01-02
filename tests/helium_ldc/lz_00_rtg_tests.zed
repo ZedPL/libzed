@@ -1,0 +1,447 @@
+//! Red-Then-Green (RTG) regression test suite for Libzed Audit Slice `lz_00` (`src/sys/[a-m]*`).
+//!
+//! Covers confirmed bugs `LZ_00-1` through `LZ_00-12` across `src/sys/fs.zed`, `src/sys/ffi_handle_kit.zed`,
+//! `src/sys/arch/os/{path,macos/fs,windows/fs,windows/proc}.zed`,
+//! `src/sys/event_loop/{reactor,reactor_lifecycle}.zed`, and `src/sys/cli/args.zed`.
+//!
+//! Run under `ZED_RT_STRICT=1 ZED_S1_VERIFY_LIVE_ZERO=1`; exits `0` iff all RTG checks pass with `0` leaked
+//! heap objects.
+
+import src.sys.arch.os.contract.{ProcPlan, ProcRequest};
+import src.sys.arch.os.macos.fs as mac_fs;
+import src.sys.arch.os.path.{join_under};
+import src.sys.arch.os.windows.fs as win_fs;
+import src.sys.arch.os.windows.proc as win_proc;
+import src.sys.arch.spec.{target_x86_64_windows};
+import src.sys.cli.args.{CliOptSpec, CliSchema, cli_get_bool, cli_parse_argv};
+import src.sys.event_loop.reactor.{
+    BatchArrival,
+    EventLoop,
+    el_attach,
+    el_detach,
+    el_ingest,
+    el_ingest_batch,
+    el_new,
+    el_next_event,
+};
+import src.sys.event_loop.reactor_lifecycle.{el_advance_time, el_apply_cmds, el_notify_close};
+import src.sys.event_loop.types.{
+    EventLoopError,
+    LoopCmd,
+    LoopConfig,
+    QueueBounds,
+    ReopenPolicy,
+    SourceId,
+    SourceSpec,
+    default_loop_config,
+    default_queue_bounds,
+};
+import src.sys.ffi_handle_kit.{ht_alloc, ht_lookup, ht_new, ht_pack};
+import src.sys.fs.{
+    OsFsError,
+    fs_cap_from_strings,
+    os_fs_eval_stage_report,
+    os_fs_stage_write_verify,
+    os_remove_file,
+};
+
+local unwrap_el(res: EventLoop | EventLoopError, fb: EventLoop) -> EventLoop = match res {
+    (lp is EventLoop) -> lp,
+    _ -> fb,
+};
+
+/// `LZ_00-1`: `os_fs_stage_write_verify` must enforce `FsCap` and traversal rejection on `denied_probe_path`
+/// via `os_fs_read` rather than calling raw `readFile` (which bypassed `FsCap` and read `/etc/passwd` and
+/// `/tmp/../etc/hostname` directly from disk).
+local test_lz00_1_fs_stage_denied_probe_enforces_cap() -> bool {
+    tmp_cap = fs_cap_from_strings(["/tmp"], false);
+    target = "/tmp/lz_00_rtg_stage_probe.txt";
+    // 1. Out-of-allowlist probe `/etc/passwd` must be blocked by `FsCap` -> `denied_probe_blocked == true`.
+    cap_probe_ok = match os_fs_stage_write_verify(tmp_cap, "/tmp", target, "lz00-ok", "/etc/passwd") {
+        (_e is OsFsError) -> false,
+        rep -> rep.exists && rep.content == "lz00-ok" && rep.denied_probe_blocked,
+    };
+    // 2. Traversal probe `/tmp/../etc/hostname` must be blocked -> `denied_probe_blocked == true`.
+    trav_probe_ok = match os_fs_stage_write_verify(
+        tmp_cap,
+        "/tmp",
+        target,
+        "lz00-ok2",
+        "/tmp/../etc/hostname",
+    ) {
+        (_e is OsFsError) -> false,
+        rep -> rep.exists && rep.content == "lz00-ok2" && rep.denied_probe_blocked,
+    };
+    // 3. Pure report evaluator must treat `#pathTraversal` as blocked (while `#notFound` stays false).
+    eval_ok = match os_fs_eval_stage_report(true, "x", "x", [], #pathTraversal) {
+        #digestMismatch -> false,
+        rep -> rep.denied_probe_blocked,
+    }
+        && match os_fs_eval_stage_report(true, "x", "x", [], #notFound) {
+            #digestMismatch -> false,
+            rep -> !rep.denied_probe_blocked,
+        };
+    _ = match os_remove_file(target) { _ -> 0 };
+    cap_probe_ok && trav_probe_ok && eval_ok
+}
+
+/// `LZ_00-3`: `ht_pack` must fail closed (`0`) on out-of-range `slot > 0xFFFF_FFFF` (preventing silent 32-bit
+/// truncation aliasing slot 0!) and `gen > maxGen` (`1073741823`), and `ht_new` must clamp `max_cap` to
+/// `2^32`.
+local test_lz00_3_ffi_handle_pack_no_truncation_alias() -> bool {
+    t0 = ht_new(4);
+    alias_blocked = match ht_alloc(t0, 999, 7) {
+        #tableFull -> false,
+        a -> {
+            // `slot = 2^32` must NOT alias slot `0`!
+            forged_slot = ht_pack(4294967296, 1);
+            // `gen = maxGen + 1` (`2^30`) and `2^31` must fail closed to null handle `0`.
+            forged_gen1 = ht_pack(0, 1073741824);
+            forged_gen2 = ht_pack(0, 2147483648);
+            // Max valid `(slotMask, maxGen)` must still pack non-zero.
+            max_valid = ht_pack(4294967295, 1073741823);
+            forged_slot == 0
+                && forged_slot != a.handle
+                && !ht_lookup(a.table, forged_slot).ok
+                && forged_gen1 == 0
+                && forged_gen2 == 0
+                && max_valid > 0
+        },
+    };
+    t_huge = ht_new(5000000000);
+    cap_clamped = t_huge.max_cap == 4294967296;
+    alias_blocked && cap_clamped
+}
+
+/// `LZ_00-4`: Windows `proc_spawn_plan` must accept valid extended-length (`\\?\C:\...`) and device
+/// (`\\.\C:\...`) drive-rooted executable paths while still rejecting ADS colons (`\\?\C:\a.bat::$DATA`) and
+/// non-drive-rooted forms (`\\?\C:rel.exe`).
+local test_lz00_4_win_proc_extended_length_path() -> bool {
+    win = target_x86_64_windows();
+    mk = (prog: Utf8String) -> ProcRequest(
+        granted: true,
+        program: prog,
+        args: [],
+        path_dirs: [],
+        sandbox: false,
+    );
+    ok_ext = win_proc.proc_spawn_plan(win, mk("\\\\?\\C:\\bin\\tool.exe")) is ProcPlan;
+    ok_dev = win_proc.proc_spawn_plan(win, mk("\\\\.\\C:\\bin\\tool.exe")) is ProcPlan;
+    ok_ext_bat = match win_proc.proc_spawn_plan(win, mk("\\\\?\\C:\\bin\\run.bat")) {
+        (p is ProcPlan) -> p.is_batch,
+        _ -> false,
+    };
+    rej_ads = win_proc.proc_spawn_plan(win, mk("\\\\?\\C:\\bin\\evil.bat::$DATA")) is #badName;
+    rej_rel = win_proc.proc_spawn_plan(win, mk("\\\\?\\C:rel.exe")) is #badName;
+    rej_unc_ads = win_proc.proc_spawn_plan(win, mk("\\\\?\\UNC\\srv\\sh\\a:b")) is #badName;
+    ok_ext && ok_dev && ok_ext_bat && rej_ads && rej_rel && rej_unc_ads
+}
+
+/// `LZ_00-5`: `win_native_to_unix_path` must handle lowercase/mixed-case extended UNC prefixes
+/// (`\\?\unc\...`, `\\.\Unc\...`) case-insensitively instead of corrupting them into relative paths.
+local test_lz00_5_win_native_to_unix_unc_case() -> bool {
+    win_fs.win_native_to_unix_path("\\\\?\\unc\\srv\\sh\\f") == "//srv/sh/f"
+        && win_fs.win_native_to_unix_path("\\\\?\\Unc\\srv\\sh\\f") == "//srv/sh/f"
+        && win_fs.win_native_to_unix_path("\\\\.\\unc\\srv\\sh\\f") == "//srv/sh/f"
+}
+
+/// `LZ_00-6`: `join_under` must preserve bare extended/device Windows drive roots (`\\?\C:\`, `\\.\C:\`) when
+/// `comps == []` rather than stripping the trailing backslash into a raw volume device path.
+local test_lz00_6_join_under_extended_bare_drive_root() -> bool {
+    join_under("\\\\?\\C:\\", [], "\\") == "\\\\?\\C:\\"
+        && join_under("\\\\.\\D:\\", [], "\\") == "\\\\.\\D:\\"
+        && join_under("\\\\?\\C:\\", ["a", "b"], "\\") == "\\\\?\\C:\\a\\b"
+}
+
+/// `LZ_00-7`: macOS `fs_map_error` must map Darwin `EOPNOTSUPP` (`102`) to `#unsupported`, matching Linux
+/// `EOPNOTSUPP` (`95`) parity.
+local test_lz00_7_macos_eopnotsupp_parity() -> bool {
+    mac_fs.fs_map_error(102, false) is #unsupported && mac_fs.fs_map_error(45, false) is #unsupported
+}
+
+/// `LZ_00-8`: `el_next_event` must skip stale heap entries dropped by `#dropOldest` or overwritten by
+/// `#coalesce`, delivering only the live events from `slot.queue` in exact chronological order.
+local test_lz00_8_event_loop_no_stale_drop_or_coalesce_delivery() -> bool {
+    cfg = default_loop_config(true) with { on_empty = #wait };
+    match el_new(cfg, 0, 1) {
+        (lp0 is EventLoop) -> {
+            // Part A: `#dropOldest` with `high_water = 2`, ingest 1, 2, 3 -> must deliver ONLY 2, 3, then
+            // #empty!
+            q_drop = QueueBounds(
+                high_water: 2,
+                low_water: 1,
+                max_bytes: 100,
+                low_water_bytes: 50,
+                overflow: #dropOldest,
+            );
+            sp_drop = SourceSpec(
+                tag: "d",
+                kind: #socket,
+                priority: 10,
+                wait: #registered(trigger: #level),
+                keep_alive: #none,
+                on_close: #removePort,
+                liveness: #none,
+                queue: q_drop,
+            );
+            drop_ok = match el_attach(lp0, sp_drop) {
+                (lp1, sid) -> {
+                    lp2 = match el_ingest(lp1, sid, 1, 10, 0) { (r, _) -> r, _ -> lp1 };
+                    lp3 = match el_ingest(lp2, sid, 2, 20, 0) { (r, _) -> r, _ -> lp2 };
+                    lp4 = match el_ingest(lp3, sid, 3, 30, 0) { (r, _) -> r, _ -> lp3 };
+                    (lp5, e1) = el_next_event(lp4);
+                    (lp6, e2) = el_next_event(lp5);
+                    (lp7, e3) = el_next_event(lp6);
+                    p1 = match e1 { #empty -> -1, r -> r.payload_id };
+                    p2 = match e2 { #empty -> -1, r -> r.payload_id };
+                    p1 == 2
+                        && p2 == 3
+                        && e3 is #empty
+                        && lp7.pressure.total_events == 0
+                        && lp7.pressure.total_bytes == 0
+                },
+                _ -> false,
+            };
+            // Part B: `#coalesce` with `high_water = 1`, ingest 10 then 20 -> must deliver ONLY 20, then
+            // #empty!
+            q_coal = QueueBounds(
+                high_water: 1,
+                low_water: 0,
+                max_bytes: 100,
+                low_water_bytes: 50,
+                overflow: #coalesce,
+            );
+            sp_coal = sp_drop with { tag = "c", queue = q_coal };
+            coal_ok = match el_attach(lp0, sp_coal) {
+                (lp1, sid) -> {
+                    lp2 = match el_ingest(lp1, sid, 10, 10, 0) { (r, _) -> r, _ -> lp1 };
+                    lp3 = match el_ingest(lp2, sid, 20, 25, 0) { (r, _) -> r, _ -> lp2 };
+                    (lp4, e1) = el_next_event(lp3);
+                    (lp5, e2) = el_next_event(lp4);
+                    p1 = match e1 { #empty -> -1, r -> r.payload_id };
+                    p1 == 20
+                        && e2 is #empty
+                        && lp5.pressure.total_events == 0
+                        && lp5.pressure.total_bytes == 0
+                },
+                _ -> false,
+            };
+            drop_ok && coal_ok
+        },
+        _ -> false,
+    }
+}
+
+/// `LZ_00-9`: `el_advance_time` must fire due uncancelled `#after` timers in exact `fire_at_ms` order, skip
+/// cancelled `#cancelTimer` entries, and never double-fire timers on subsequent advances.
+local test_lz00_9_event_loop_after_timers_fire() -> bool {
+    cfg = default_loop_config(true) with { on_empty = #wait };
+    match el_new(cfg, 100, 1) {
+        (lp0 is EventLoop) -> {
+            cmds: [LoopCmd] = [
+                #after(id: 1, delay_ms: 80, payload_id: 201),
+                #after(id: 2, delay_ms: 30, payload_id: 202),
+                #after(id: 3, delay_ms: 50, payload_id: 203),
+                #cancelTimer(id: 3),
+            ];
+            lp1 = unwrap_el(el_apply_cmds(lp0, cmds), lp0);
+            // Advance 20ms (to t=120): no timer due yet.
+            lp2 = el_advance_time(lp1, 20, true);
+            (_, e_early) = el_next_event(lp2);
+            // Advance 100ms (to t=220): timer 2 (130ms, payload 202) then timer 1 (180ms, payload 201);
+            // cancelled timer 3 must NOT fire.
+            lp3 = el_advance_time(lp2, 100, true);
+            (lp4, e1) = el_next_event(lp3);
+            (lp5, e2) = el_next_event(lp4);
+            (lp6, e3) = el_next_event(lp5);
+            // Advancing again must NOT re-fire already fired timers.
+            lp7 = el_advance_time(lp6, 50, true);
+            (_, e4) = el_next_event(lp7);
+            p1 = match e1 { #empty -> -1, r -> r.payload_id };
+            t1 = match e1 { #empty -> -1, r -> r.stamp.at_ms };
+            p2 = match e2 { #empty -> -1, r -> r.payload_id };
+            t2 = match e2 { #empty -> -1, r -> r.stamp.at_ms };
+            e_early is #empty
+                && p1 == 202
+                && t1 == 130
+                && p2 == 201
+                && t2 == 180
+                && e3 is #empty
+                && e4 is #empty
+        },
+        _ -> false,
+    }
+}
+
+/// `LZ_00-10`: `el_notify_close` on an already-inactive/exhausted `#reopen` or detached `#terminateLoop` slot
+/// must be an idempotent no-op (never double-decrementing `open_ports` or terminating the loop).
+local test_lz00_10_event_loop_double_close_no_underflow() -> bool {
+    cfg = default_loop_config(true);  // `on_empty = #terminate(0)`
+    match el_new(cfg, 0, 1) {
+        (lp0 is EventLoop) -> {
+            q = default_queue_bounds(#block);
+            rp_exh = ReopenPolicy(
+                max_attempts: #count(n: 0),
+                backoff: #fixed(delay_ms: 10),
+                frequency_cap: #none,
+                reset_after_ms: #none,
+                retry_on: #all,
+                on_exhausted: #removePort,
+            );
+            sp_live = SourceSpec(
+                tag: "live",
+                kind: #socket,
+                priority: 10,
+                wait: #registered(trigger: #level),
+                keep_alive: #none,
+                on_close: #removePort,
+                liveness: #none,
+                queue: q,
+            );
+            sp_re = sp_live with { tag = "re", on_close = #reopen(policy: rp_exh) };
+            sp_term = sp_live with { tag = "tm", on_close = #terminateLoop(exit: 9) };
+            match el_attach(lp0, sp_live) {
+                (lp1, _s_live) -> match el_attach(lp1, sp_re) {
+                    (lp2, s_re) -> match el_attach(lp2, sp_term) {
+                        (lp3, s_term) -> {
+                            // Detach `s_term`, then send stale `el_notify_close`: must NOT stop loop!
+                            lp4 = unwrap_el(el_detach(lp3, s_term, false), lp3);
+                            lp5 = unwrap_el(el_notify_close(lp4, s_term, #eof), lp4);
+                            // Exhaust `s_re` once (`open_ports`: 2 -> 1), then call `el_notify_close` again:
+                            // `open_ports` must stay `1` and loop must NOT stop!
+                            lp6 = unwrap_el(el_notify_close(lp5, s_re, #eof), lp5);
+                            lp7 = unwrap_el(el_notify_close(lp6, s_re, #eof), lp6);
+                            !lp5.stopped
+                                && lp6.pressure.open_ports == 1
+                                && lp7.pressure.open_ports == 1
+                                && !lp7.stopped
+                        },
+                        _ -> false,
+                    },
+                    _ -> false,
+                },
+                _ -> false,
+            }
+        },
+        _ -> false,
+    }
+}
+
+/// `LZ_00-11`: `el_ingest_batch` must tie-break equal-priority sources strictly by `source_id` ascending
+/// regardless of input order in `arrivals`, while preserving arrival order within each source.
+local test_lz00_11_event_loop_batch_source_id_order() -> bool {
+    cfg = default_loop_config(true) with { on_empty = #wait };
+    match el_new(cfg, 10, 1) {
+        (lp0 is EventLoop) -> {
+            q = default_queue_bounds(#block);
+            sp = SourceSpec(
+                tag: "s",
+                kind: #socket,
+                priority: 10,
+                wait: #registered(trigger: #level),
+                keep_alive: #none,
+                on_close: #removePort,
+                liveness: #none,
+                queue: q,
+            );
+            match el_attach(lp0, sp with { tag = "s0" }) {
+                (lp1, s0) -> match el_attach(lp1, sp with { tag = "s1" }) {
+                    (lp2, s1) -> {
+                        // Reverse source order in `arrivals`, plus two events on `s1` to test FIFO stability.
+                        arrs = [
+                            BatchArrival(
+                                source_idx: max(0, s1.raw),
+                                payload_id: 101,
+                                payload_bytes: 8,
+                                key_id: 0,
+                            ),
+                            BatchArrival(
+                                source_idx: max(0, s0.raw),
+                                payload_id: 201,
+                                payload_bytes: 8,
+                                key_id: 0,
+                            ),
+                            BatchArrival(
+                                source_idx: max(0, s1.raw),
+                                payload_id: 102,
+                                payload_bytes: 8,
+                                key_id: 0,
+                            ),
+                        ];
+                        lp3 = el_ingest_batch(lp2, arrs);
+                        (lp4, e1) = el_next_event(lp3);
+                        (lp5, e2) = el_next_event(lp4);
+                        (_, e3) = el_next_event(lp5);
+                        p1 = match e1 { #empty -> -1, r -> r.payload_id };
+                        p2 = match e2 { #empty -> -1, r -> r.payload_id };
+                        p3 = match e3 { #empty -> -1, r -> r.payload_id };
+                        // Expect s0 (201) before s1 (101, then 102).
+                        p1 == 201 && p2 == 101 && p3 == 102
+                    },
+                    _ -> false,
+                },
+                _ -> false,
+            }
+        },
+        _ -> false,
+    }
+}
+
+/// `LZ_00-12`: `cli_parse_argv` `required_if` must NOT fire when a boolean dependency flag was explicitly
+/// disabled (`--tls=false` or `-t=false`), while still firing when `--tls` / `--tls=true` is enabled.
+local test_lz00_12_cli_required_if_false_bool() -> bool {
+    schema = CliSchema(
+        prog: "srv",
+        opts: [
+            CliOptSpec(field: "tls", short_flag: "-t", long_flag: "--tls", kind: #kBool, takes_arg: false),
+            CliOptSpec(
+                field: "cert",
+                short_flag: "-c",
+                long_flag: "--cert",
+                kind: #kStr,
+                takes_arg: true,
+                required_if: ["tls"],
+            ),
+        ],
+    );
+    // Explicitly disabling `--tls=false` or `-t=false` should succeed without requiring `--cert`.
+    long_false_ok = match cli_parse_argv(schema, ["--tls=false"]) {
+        #ok(p) -> !cli_get_bool(p, "tls", true),
+        _ -> false,
+    };
+    short_false_ok = match cli_parse_argv(schema, ["-t=false"]) {
+        #ok(p) -> !cli_get_bool(p, "tls", true),
+        _ -> false,
+    };
+    // Enabling `--tls` or `--tls=true` without `--cert` must still fail closed.
+    true_fails = cli_parse_argv(schema, ["--tls"]) is #err(_)
+        && cli_parse_argv(schema, ["--tls=true"]) is #err(_);
+    long_false_ok && short_false_ok && true_fails
+}
+
+main(m: MainArgs) -> int {
+    r1 = test_lz00_1_fs_stage_denied_probe_enforces_cap();
+    r3 = test_lz00_3_ffi_handle_pack_no_truncation_alias();
+    r4 = test_lz00_4_win_proc_extended_length_path();
+    r5 = test_lz00_5_win_native_to_unix_unc_case();
+    r6 = test_lz00_6_join_under_extended_bare_drive_root();
+    r7 = test_lz00_7_macos_eopnotsupp_parity();
+    r8 = test_lz00_8_event_loop_no_stale_drop_or_coalesce_delivery();
+    r9 = test_lz00_9_event_loop_after_timers_fire();
+    r10 = test_lz00_10_event_loop_double_close_no_underflow();
+    r11 = test_lz00_11_event_loop_batch_source_id_order();
+    r12 = test_lz00_12_cli_required_if_false_bool();
+    report = (id: Utf8String, ok: bool) -> id ++ "=" ++ (if ok then "PASS" else "FAIL") ++ "\n";
+    m.stdout <- report("LZ_00-1", r1);
+    m.stdout <- report("LZ_00-3", r3);
+    m.stdout <- report("LZ_00-4", r4);
+    m.stdout <- report("LZ_00-5", r5);
+    m.stdout <- report("LZ_00-6", r6);
+    m.stdout <- report("LZ_00-7", r7);
+    m.stdout <- report("LZ_00-8", r8);
+    m.stdout <- report("LZ_00-9", r9);
+    m.stdout <- report("LZ_00-10", r10);
+    m.stdout <- report("LZ_00-11", r11);
+    m.stdout <- report("LZ_00-12", r12);
+    if r1 && r3 && r4 && r5 && r6 && r7 && r8 && r9 && r10 && r11 && r12 { 0 } else { 1 }
+}

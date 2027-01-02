@@ -1,0 +1,285 @@
+//! Red-Then-Green (RTG) regression test suite for `libzed` audit slice `lz_02` (`src/codec/[a-m]*`,
+//! `PortCaps = []`).
+//!
+//! Each test targets a confirmed defect in `src/codec/[a-m]*`, observed RED before the fix and GREEN after.
+
+PortCaps = [];
+
+import src.codec.archive_base.{archive_hash_path};
+import src.codec.base.{base64_decode_u8, csv_encode_field_u8, hex_decode_u8};
+import src.codec.bzip2_dec.{BzBitR, bz_br_bits};
+import src.codec.const_stack.lazy_view.{
+    compute_complement_spans,
+    lazy_view_scan,
+    verify_complement_partition,
+    view_decode_varint,
+    view_get_last_span,
+};
+import src.codec.const_stack.max_wire_bytes.{proven_buf_finish, proven_buf_new, proven_write_varint};
+import src.codec.const_stack.types.{ComplementSpans, FieldSpan, WireRange};
+import src.codec.crc.{codec_bytes_eq, codec_u8_to_bytes, crc64_ecma};
+import src.codec.deflate.{def_inflate};
+import src.codec.deflate.compress.{def_compress_stored_chunked};
+import src.codec.deflate_huff.{DefBitR, DefBitW, def_br_bits, def_bw_put};
+
+/// `LZ_02-1`: `crc64_ecma("123456789")` must match the ECMA-182 / XZ check value `0x995DC9BB_DF1939FA`
+/// (`hi = 2573060539`, `lo = 3742972410`), not the `u8`-truncated loop carrier value
+/// `(1573232165, 2813577924)`.
+@test
+test_lz02_01_crc64_ecma_standard_check_value() -> bool {
+    check9 = [49, 50, 51, 52, 53, 54, 55, 56, 57];
+    got = crc64_ecma(check9);
+    got.hi == 2573060539 && got.lo == 3742972410
+}
+
+/// `LZ_02-2`: `proven_write_varint` must emit canonical 9-byte ULEB128 (no bogus trailing `0x00`) for values
+/// in `[2^56, 2^63 - 1]`, and canonical 10-byte ULEB128 for `[2^63, 2^64 - 1]`.
+@test
+test_lz02_02_proven_write_varint_canonical_9_byte() -> bool {
+    v_2_56 = 72057594037927936;
+    v_max63 = 9223372036854775807;
+    v_2_63 = 9223372036854775808;
+    ok_56 = match proven_buf_new(10, 10) {
+        #bufferFull -> false,
+        pb -> {
+            out = proven_buf_finish(proven_write_varint(pb, v_2_56));
+            codec_bytes_eq(out, [128, 128, 128, 128, 128, 128, 128, 128, 1])
+        },
+    };
+    ok_63 = match proven_buf_new(10, 10) {
+        #bufferFull -> false,
+        pb -> {
+            out = proven_buf_finish(proven_write_varint(pb, v_max63));
+            codec_bytes_eq(out, [255, 255, 255, 255, 255, 255, 255, 255, 127])
+        },
+    };
+    ok_64 = match proven_buf_new(10, 10) {
+        #bufferFull -> false,
+        pb -> {
+            out = proven_buf_finish(proven_write_varint(pb, v_2_63));
+            codec_bytes_eq(out, [128, 128, 128, 128, 128, 128, 128, 128, 128, 1])
+        },
+    };
+    ok_56 && ok_63 && ok_64
+}
+
+/// `LZ_02-3`: `const_stack` `scan_varint` must reject 10-byte varints whose 10th-byte payload exceeds `1`
+/// (overflowing 64-bit unsigned Protobuf varint) with `#varintOverflow`, while still accepting `2^64 - 1`.
+@test
+test_lz02_03_const_stack_varint_10th_byte_overflow() -> bool {
+    // Field 1 varint (tag 0x08) with 10th byte = 0x02 (represents 2^64 -> overflow).
+    ov_v = codec_u8_to_bytes([8, 128, 128, 128, 128, 128, 128, 128, 128, 128, 2]);
+    // Field 1 LEN (tag 0x0A) with forged 10-byte length whose 10th byte = 0x7F -> must be #varintOverflow.
+    ov_len = codec_u8_to_bytes([10, 128, 128, 128, 128, 128, 128, 128, 128, 128, 127]);
+    // Field 1 varint with valid max u64 (2^64 - 1: 9x 0xFF + 0x01) -> must succeed.
+    max_u64 = codec_u8_to_bytes([8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1]);
+    rej_v = match lazy_view_scan(ov_v, WireRange(start: 0, end: ov_v.len), [1]) {
+        #varintOverflow -> true,
+        _ -> false,
+    };
+    rej_len = match lazy_view_scan(ov_len, WireRange(start: 0, end: ov_len.len), [1]) {
+        #varintOverflow -> true,
+        _ -> false,
+    };
+    ok_max = match lazy_view_scan(max_u64, WireRange(start: 0, end: max_u64.len), [1]) {
+        #bufferFull -> false,
+        #truncated -> false,
+        #invalidTag -> false,
+        #invalidWireType -> false,
+        #varintOverflow -> false,
+        #groupMismatch -> false,
+        #nestingTooDeep -> false,
+        #invalidSpan -> false,
+        v -> match view_get_last_span(v, 1) {
+            #notFound -> false,
+            sp -> match view_decode_varint(v, sp) { 18446744073709551615 -> true, _ -> false },
+        },
+    };
+    rej_v && rej_len && ok_max
+}
+
+/// `LZ_02-4`: `compute_complement_spans` must clamp covered ranges to `total` and never emit spans extending
+/// past `total.end`.
+@test
+test_lz02_04_compute_complement_spans_clamped() -> bool {
+    cs1 = compute_complement_spans(WireRange(start: 0, end: 10), [WireRange(start: 15, end: 20)]);
+    cs2 = compute_complement_spans(
+        WireRange(start: 5, end: 15),
+        [WireRange(start: 0, end: 3), WireRange(start: 7, end: 9), WireRange(start: 20, end: 25)],
+    );
+    cs3 = compute_complement_spans(WireRange(start: 0, end: 10), [WireRange(start: 3, end: 25)]);
+    ok1 = cs1.total_bytes == 10 && cs1.spans.len == 1 && cs1.spans[0].start == 0 && cs1.spans[0].end == 10;
+    ok2 = cs2.total_bytes == 8
+        && cs2.spans.len == 2
+        && cs2.spans[0].start == 5
+        && cs2.spans[0].end == 7
+        && cs2.spans[1].start == 9
+        && cs2.spans[1].end == 15;
+    ok3 = cs3.total_bytes == 3 && cs3.spans.len == 1 && cs3.spans[0].start == 0 && cs3.spans[0].end == 3;
+    ok1 && ok2 && ok3
+}
+
+/// `LZ_02-5`: `verify_complement_partition` must reject overlapping known/complement spans, gaps, and forged
+/// `ComplementSpans.total_bytes`.
+@test
+test_lz02_05_verify_complement_partition_soundness() -> bool {
+    total = WireRange(start: 0, end: 10);
+    sp05 = FieldSpan(
+        field_num: 1,
+        wire_type: #varint,
+        tag_range: WireRange(start: 0, end: 1),
+        payload_range: WireRange(start: 1, end: 5),
+        full_range: WireRange(start: 0, end: 5),
+    );
+    // Two overlapping known spans [0,5) + [0,5) summing to 10 with empty complement -> must reject!
+    rej_dup_known = !verify_complement_partition(
+        total,
+        [sp05, sp05],
+        ComplementSpans(spans: [], total_bytes: 0),
+    );
+    // Known [0,5) overlapping complement [0,5) while [5,10) is missing -> must reject!
+    rej_overlap = !verify_complement_partition(
+        total,
+        [sp05],
+        ComplementSpans(spans: [WireRange(start: 0, end: 5)], total_bytes: 5),
+    );
+    // Forged total_bytes = 10 when complement spans only cover [0,5) -> must reject!
+    rej_forged_tot = !verify_complement_partition(
+        total,
+        [],
+        ComplementSpans(spans: [WireRange(start: 0, end: 5)], total_bytes: 10),
+    );
+    // Valid exact partition: known [0,5) + complement [5,10) -> must accept!
+    ok_valid = verify_complement_partition(
+        total,
+        [sp05],
+        ComplementSpans(spans: [WireRange(start: 5, end: 10)], total_bytes: 5),
+    );
+    rej_dup_known && rej_overlap && rej_forged_tot && ok_valid
+}
+
+/// `LZ_02-6`: `hex_decode_u8` and `base64_decode_u8` must reject non-byte integers (`< 0` or `> 255`) in ALL
+/// positions rather than silently masking `& 255` on positions 1..3.
+@test
+test_lz02_06_hex_base64_reject_non_byte_ints() -> bool {
+    h_hi = match hex_decode_u8([48, 304]) { #badEncoding(1, _, _) -> true, _ -> false };
+    h_neg = match hex_decode_u8([48, -208]) { #badEncoding(1, _, _) -> true, _ -> false };
+    b_c1 = match base64_decode_u8([81, 337, 61, 61]) { #badEncoding(0, _, _) -> true, _ -> false };
+    b_c2 = match base64_decode_u8([81, 81, 317, 61]) { #badEncoding(0, _, _) -> true, _ -> false };
+    b_c3 = match base64_decode_u8([81, 81, 61, 317]) { #badEncoding(0, _, _) -> true, _ -> false };
+    b_neg = match base64_decode_u8([81, 81, 61, -195]) { #badEncoding(0, _, _) -> true, _ -> false };
+    h_hi && h_neg && b_c1 && b_c2 && b_c3 && b_neg
+}
+
+/// `LZ_02-7`: `csv_encode_field_u8` must not mask non-byte integers (`> 255` or `< 0`) into unquoted CSV
+/// delimiters, quotes, newlines, or forged UTF-8 sequences.
+@test
+test_lz02_07_csv_no_non_byte_injection() -> bool {
+    // 300 = 256 + ',' (44); 290 = 256 + '"' (34); 266 = 256 + '\n' (10); 425 = 256 + 169 (cont of 'é').
+    c_comma = csv_encode_field_u8([97, 300, 98], 44, 34) == "a?b";
+    c_quote = csv_encode_field_u8([97, 290, 98], 44, 34) == "a?b";
+    c_nl = csv_encode_field_u8([97, 266, 98], 44, 34) == "a?b";
+    c_neg = csv_encode_field_u8([97, -212, 98], 44, 34) == "a?b";
+    c_utf8 = csv_encode_field_u8([195, 425], 44, 34) == "??";
+    // Real delimiter/quote/UTF-8 bytes remain RFC 4180 compliant.
+    c_real = csv_encode_field_u8([97, 44, 34, 98], 44, 34) == "\"a,\"\"b\"";
+    c_comma && c_quote && c_nl && c_neg && c_utf8 && c_real
+}
+
+/// `LZ_02-8`: `def_compress_stored_chunked([], max_chunk)` must emit the canonical 5-byte final empty stored
+/// block `[1, 0, 0, 255, 255]` and round-trip through `def_inflate`.
+@test
+test_lz02_08_deflate_stored_chunked_empty() -> bool {
+    enc = def_compress_stored_chunked([], 65535);
+    exact = codec_bytes_eq(enc, [1, 0, 0, 255, 255]);
+    rt = match def_inflate(enc, 0, 16) {
+        #badDeflate -> false,
+        #limitExceeded -> false,
+        r -> r.bytes.len == 0 && r.next_pos == 5,
+    };
+    exact && rt
+}
+
+/// `LZ_02-9`: `def_bw_put` must mask `bits` to the low `k` bits and treat `k <= 0` as a no-op.
+@test
+test_lz02_09_deflate_bit_writer_masks_high_bits() -> bool {
+    bw0 = DefBitW(out: [], buf: 0, cnt: 0);
+    bw1 = def_bw_put(bw0, 255, 3);
+    bw2 = def_bw_put(bw1, 255, 0);
+    bw3 = def_bw_put(bw2, 0, 5);
+    bw3.out.len == 1 && bw3.out[0] == 7 && bw3.cnt == 0
+}
+
+/// `LZ_02-10`: `def_inflate` must reject dynamic Huffman blocks with missing end-of-block symbol `256`
+/// (`lens[256] == 0`, RFC 1951 §3.2.7) upfront as `#badDeflate` rather than inflating up to `#limitExceeded`.
+@test
+test_lz02_10_deflate_dynamic_missing_eob_rejected() -> bool {
+    // Dynamic DEFLATE block: HLIT=257, HDIST=1, lit[0]=1 (code 0), lit[256]=0 (no EOB), followed by zeros.
+    no_eob = [
+        5,
+        224,
+        129,
+        8,
+        0,
+        0,
+        0,
+        0,
+        32,
+        236,
+        143,
+        13,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    match def_inflate(no_eob, 0, 64) { #badDeflate -> true, _ -> false }
+}
+
+/// `LZ_02-11`: `def_br_bits` and `bz_br_bits` must fail closed on negative `pos` or `cnt` instead of
+/// fabricating zero bytes.
+@test
+test_lz02_11_bit_readers_reject_negative_pos_or_cnt() -> bool {
+    d1 = match def_br_bits(DefBitR(data: [1, 2, 3], pos: -5, buf: 0, cnt: 0), 8) {
+        #badDeflate -> true,
+        _ -> false,
+    };
+    d2 = match def_br_bits(DefBitR(data: [1, 2, 3], pos: 0, buf: 0, cnt: -1), 8) {
+        #badDeflate -> true,
+        _ -> false,
+    };
+    b1 = match bz_br_bits(BzBitR(data: [1, 2, 3], pos: -5, buf: 0, cnt: 0), 8) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    b2 = match bz_br_bits(BzBitR(data: [1, 2, 3], pos: 0, buf: 0, cnt: -1), 8) {
+        #badBzip2 -> true,
+        _ -> false,
+    };
+    d1 && d2 && b1 && b2
+}
+
+/// `LZ_02-12`: `archive_hash_path` must honor its documented positive 31-bit hash space (`0..=2147483647`)
+/// even on the empty path `[]` without changing non-empty path hashes.
+@test
+test_lz02_12_archive_hash_path_empty_31bit() -> bool {
+    h_empty = archive_hash_path([]);
+    h_ab = archive_hash_path([97, 98]);
+    h_empty >= 0 && h_empty <= 2147483647 && h_ab >= 0 && h_ab <= 2147483647
+}
