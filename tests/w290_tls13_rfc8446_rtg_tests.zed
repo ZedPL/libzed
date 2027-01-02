@@ -21,6 +21,7 @@ import src.crypto.tls13_record_fsm.{
     tls_fsm_on_handshake_msg,
     tls_fsm_on_server_finished,
     tls_fsm_on_server_hello,
+    tls_fsm_with_trust_anchor,
     tls_hkdf_expand_label,
     tls_record_nonce,
     tls_record_open,
@@ -28,18 +29,15 @@ import src.crypto.tls13_record_fsm.{
     tls_record_state_new,
     transcript_hash,
 };
+import src.crypto.tests.tls13_cert_fixture.{
+    build_self_signed_ed25519_cert,
+    s2b,
+    tls_test_trust_anchor,
+    wrap_tls13_cert_msg,
+    wrap_tls13_cv_msg,
+};
 import src.crypto.tls13_x509_verify.{tls13_cert_verify_input, x509_match_hostname, x509_parse_der};
-import src.crypto.x25519_ed25519.{ed25519_public_key, ed25519_sign};
-
-/// Converts a `Utf8String` into an `[int]` byte slice.
-local s2b(s: Utf8String) -> [int] {
-    raw = s.bytes();
-    loop i {
-        initial .out: [int] = [];
-        while i < raw.len;
-        .out' = .out.push(raw[i]);
-    }.out
-}
+import src.crypto.x25519_ed25519.{ed25519_sign};
 
 /// Flips bit 0 of byte [idx] in [xs].
 local flip_bit(xs: [int], idx: int) -> [int] {
@@ -47,80 +45,11 @@ local flip_bit(xs: [int], idx: int) -> [int] {
     xs.set(idx, bitXor(b, 1)) else #outOfBounds -> @sentinel xs
 }
 
-/// Encodes canonical ASN.1 DER TLV `(tag, value)`.
-local der_tlv(tag: int, val: [int]) -> [int] {
-    n = val.len;
-    hdr = if n < 128 { [tag, n] } else if n < 256 { [tag, 129, n] } else {
-        [tag, 130, bitAnd(shr(n, 8), 255), bitAnd(n, 255)]
-    };
-    tls_concat_bytes(hdr, val)
-}
-
-/// Encodes an Ed25519 `AlgorithmIdentifier` (`SEQUENCE { OID 1.3.101.112 }`).
-local der_ed25519_alg() -> [int] = der_tlv(48, der_tlv(6, [43, 101, 112]));
-
-/// Encodes a single-CN X.509 `Name` (`SEQUENCE { SET { SEQUENCE { OID 2.5.4.3, UTF8String cn } } }`).
-local der_name_cn(cn: Utf8String) -> [int] {
-    atv = der_tlv(48, tls_concat_bytes(der_tlv(6, [85, 4, 3]), der_tlv(12, s2b(cn))));
-    der_tlv(48, der_tlv(49, atv))
-}
-
-/// Builds a real self-signed ASN.1 DER X.509v3 Ed25519 certificate with SAN DNS entries and validity times.
-local build_self_signed_ed25519_cert(
-    seed: [int],
-    cn: Utf8String,
-    san1: Utf8String,
-    san2: Utf8String,
-    nb_tag: int,
-    nb_str: Utf8String,
-    na_tag: int,
-    na_str: Utf8String,
-) -> [int] {
-    pub_k: [int] = ed25519_public_key(seed) else #invalidKeyLen -> @sentinel [];
-    ver = der_tlv(160, der_tlv(2, [2]));
-    ser = der_tlv(2, [1, 2, 3, 4]);
-    alg = der_ed25519_alg();
-    name = der_name_cn(cn);
-    val = der_tlv(48, tls_concat_bytes(der_tlv(nb_tag, s2b(nb_str)), der_tlv(na_tag, s2b(na_str))));
-    spki = der_tlv(48, tls_concat_bytes(alg, der_tlv(3, tls_concat_bytes([0], pub_k))));
-    gns = der_tlv(48, tls_concat_bytes(der_tlv(130, s2b(san1)), der_tlv(130, s2b(san2))));
-    san_ext = der_tlv(48, tls_concat_bytes(der_tlv(6, [85, 29, 17]), der_tlv(4, gns)));
-    exts = der_tlv(163, der_tlv(48, san_ext));
-    tbs_body = tls_concat_bytes(
-        tls_concat_bytes(tls_concat_bytes(tls_concat_bytes(ver, ser), alg), name),
-        tls_concat_bytes(tls_concat_bytes(tls_concat_bytes(val, name), spki), exts),
-    );
-    tbs = der_tlv(48, tbs_body);
-    sig: [int] = ed25519_sign(seed, tbs) else #invalidKeyLen -> @sentinel [];
-    sig_bs = der_tlv(3, tls_concat_bytes([0], sig));
-    der_tlv(48, tls_concat_bytes(tls_concat_bytes(tbs, alg), sig_bs))
-}
-
-/// Wraps a single DER certificate in an RFC 8446 §4.4.2 `Certificate` handshake message (`msg_type = 11`).
-local wrap_tls13_cert_msg(cert_der: [int]) -> [int] {
-    clen = cert_der.len;
-    entry = tls_concat_bytes(
-        [bitAnd(shr(clen, 16), 255), bitAnd(shr(clen, 8), 255), bitAnd(clen, 255)],
-        tls_concat_bytes(cert_der, [0, 0]),
-    );
-    llen = entry.len;
-    body = tls_concat_bytes(
-        [0, bitAnd(shr(llen, 16), 255), bitAnd(shr(llen, 8), 255), bitAnd(llen, 255)],
-        entry,
-    );
-    blen = body.len;
-    tls_concat_bytes([11, bitAnd(shr(blen, 16), 255), bitAnd(shr(blen, 8), 255), bitAnd(blen, 255)], body)
-}
-
-/// Wraps a 64-byte Ed25519 signature in an RFC 8446 §4.4.3 `CertificateVerify` handshake message
-/// (`type 15`).
-local wrap_tls13_cv_msg(sig64: [int]) -> [int] = tls_concat_bytes([15, 0, 0, 68, 8, 7, 0, 64], sig64);
-
 /// Advances a fresh `TlsHandshakeFsm` to `#waitCertCr` for [host] at [now_secs].
 local make_fsm_at_cert_stage(host: Utf8String, now_secs: int) -> TlsHandshakeFsm | #setupFailed {
     shared = hex_to_bytes("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d");
     srv_rand = hex_to_bytes("0102030405060708090a0b0c0d0e0f1011121314151617180102030405060708");
-    f0 = tls_fsm_new_for_host(host, now_secs);
+    f0 = tls_fsm_with_trust_anchor(tls_fsm_new_for_host(host, now_secs), tls_test_trust_anchor());
     match tls_fsm_on_client_hello(f0, [1, 0, 0, 4, 11, 22, 33, 44]) {
         #unexpectedMessage -> #setupFailed,
         f1 -> match tls_fsm_on_server_hello(f1, [2, 0, 0, 4, 55, 66, 77, 88], srv_rand, shared) {
