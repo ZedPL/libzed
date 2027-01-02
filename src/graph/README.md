@@ -284,12 +284,12 @@ example_network_analytics() -> bool {
 | `src/graph/tests/network_flow_tests.zed` | Unit tests | `PortCaps = []` | Branch-coverage tests for `centrality`, `centrality_flow`, `community`, `flow_match` |
 | `src/graph/tests/cyclic_arena_ffi_tests.zed` | Unit tests | `PortCaps = []` | Roundtrip, lifecycle, header-error, and body-error tests for `cyclic_arena_ffi` |
 | `src/graph/tests/existing_suites_tests.zed` | Wrapper test suite | `PortCaps = []` | Invokes `tests_struct`, `tests_paths`, `tests_network`, `tests_centrality_flow`, facade, and PMU kernels |
-| `src/graph/tests/bench_pmu_tests.zed` | Entry coverage test | `PortCaps = []` | Invokes `src.graph.bench_pmu.main` |
-| `src/graph/tests/bench_cf_pmu_tests.zed` | Entry coverage test | `PortCaps = []` | Invokes `src.graph.bench_centrality_flow_pmu.main` |
-| `src/graph/tests/tests_paths_entry_tests.zed` | Entry coverage test | `PortCaps = []` | Invokes `src.graph.tests_paths.main` |
-| `src/graph/tests/tests_struct_entry_tests.zed` | Entry coverage test | `PortCaps = []` | Invokes `src.graph.tests_struct.main` |
-| `src/graph/tests/tests_network_entry_tests.zed` | Entry coverage test | `PortCaps = []` | Invokes `src.graph.tests_network.main` |
-| `src/graph/tests/tests_cf_entry_tests.zed` | Entry coverage test | `PortCaps = []` | Invokes `src.graph.tests_centrality_flow.main` |
+| `src/graph/tests/bench_pmu_tests.zed` | Entry coverage test | `PortCaps = []` | Invokes `src.graph.bench_pmu.run_bench_pmu` |
+| `src/graph/tests/bench_cf_pmu_tests.zed` | Entry coverage test | `PortCaps = []` | Invokes `src.graph.bench_centrality_flow_pmu.run_bench_cf_pmu` |
+| `src/graph/tests/tests_paths_entry_tests.zed` | Entry coverage test | `PortCaps = []` | Invokes `src.graph.tests_paths.run_tests_paths` |
+| `src/graph/tests/tests_struct_entry_tests.zed` | Entry coverage test | `PortCaps = []` | Invokes `src.graph.tests_struct.run_tests_struct` |
+| `src/graph/tests/tests_network_entry_tests.zed` | Entry coverage test | `PortCaps = []` | Invokes `src.graph.tests_network.run_tests_network` |
+| `src/graph/tests/tests_cf_entry_tests.zed` | Entry coverage test | `PortCaps = []` | Invokes `src.graph.tests_centrality_flow.run_tests_centrality_flow` |
 
 ---
 
